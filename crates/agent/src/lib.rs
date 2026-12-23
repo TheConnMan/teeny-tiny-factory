@@ -498,3 +498,253 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
     let plan = "Scripted plan: make one small harmless documentation edit.".to_string();
     r.out_line("plan", &plan);
     r.out.plan = format!("- {plan}");
+    r.stage("working");
+    let edited = match scripted_edit(&r.repo, task) {
+        Ok(p) => p,
+        Err(e) => {
+            r.out_line("say", &format!("Could not edit repository: {e}"));
+            r.fail(&format!("scripted edit failed: {e}"), true);
+            return 1;
+        }
+    };
+    r.out_line("edit", &format!("Edited {edited}"));
+    r.out_line("say", "Applied a small harmless documentation edit.");
+    r.stage("checking");
+    r.out_line("run", "Ran scripted check: ok");
+    let summary = format!(
+        "Scripted change: added a short note to {edited} for ticket #{}.",
+        task.number
+    );
+    r.out_line("say", &summary);
+    r.out.summary = summary;
+    r.out.tested = vec![format!("scripted edit applied to {edited}")];
+    r.out.untested = vec![];
+    r.out.decisions = vec![];
+    r.out.unfinished = false;
+    r.finish("pr");
+    0
+}
+
+fn scripted_edit(repo: &Path, task: &Task) -> Result<String, String> {
+    let _ = fs::create_dir_all(repo);
+    let mut target: Option<PathBuf> = None;
+    let readme = repo.join("README.md");
+    if readme.is_file() {
+        target = Some(readme);
+    } else if let Ok(rd) = fs::read_dir(repo) {
+        let mut cands: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().map(|e| e == "md").unwrap_or(false))
+            .collect();
+        cands.sort();
+        target = cands.into_iter().next();
+    }
+    if target.is_none() {
+        let docs = repo.join("docs");
+        if let Ok(rd) = fs::read_dir(&docs) {
+            let mut cands: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file() && p.extension().map(|e| e == "md").unwrap_or(false))
+                .collect();
+            cands.sort();
+            target = cands.into_iter().next();
+        }
+    }
+    let (path, name) = match target {
+        Some(p) => {
+            let name = p
+                .strip_prefix(repo)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .to_string();
+            (p, name)
+        }
+        None => (repo.join("NOTE.md"), "NOTE.md".to_string()),
+    };
+    let mut content = fs::read_to_string(&path).unwrap_or_default();
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&format!(
+        "\nScripted agent run: ticket #{} ({}).\n",
+        task.number, task.title
+    ));
+    fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+// ---------- real ----------
+
+fn run_real(r: &mut Runner, task: &Task) -> i32 {
+    let _opencode_config = write_opencode_config(task);
+    if let Some(sig) = signal_received() {
+        let e = format!("terminated by signal {sig}");
+        r.fail(&e, true);
+        return 1;
+    }
+    if let Err(e) = wait_gate(&task.gate_url) {
+        r.out_line("say", &e);
+        r.fail(&e, false);
+        return 1;
+    }
+    let temp_git = prepare_temp_git(&r.repo);
+    let before = snapshot(&r.repo);
+
+    let ticket = ticket_text(task);
+    let plan_prompt = planner_prompt(&r.repo, &r.work, &ticket);
+    r.stage("planning");
+    let planner_model = model_arg(&task.planner_model);
+    let plan_val = match call_model_json(
+        r,
+        &planner_model,
+        &plan_prompt,
+        &r.work.join("plan.json"),
+        "planner",
+        &["decision", "title", "summary", "plan", "test_command", "question", "recommendation", "evidence", "reason"],
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.out_line("say", &e);
+            r.fail(&e, true);
+            return 1;
+        }
+    };
+    let decision = str_field(&plan_val, "decision").to_lowercase().replace('-', "_");
+    let plan_md = str_field(&plan_val, "plan");
+    let test_cmd = read_repo_check(&r.repo).unwrap_or_else(|| str_field(&plan_val, "test_command"));
+    r.out.plan = plan_md.clone();
+    r.out.title = nonempty(str_field(&plan_val, "title"), &task.title);
+    if decision == "question" || decision == "question?" {
+        let q = nonempty(str_field(&plan_val, "question"), "What should be done?");
+        r.out.question = q.clone();
+        r.out.recommendation = str_field(&plan_val, "recommendation");
+        r.out.evidence = str_field(&plan_val, "evidence");
+        r.out.summary = str_field(&plan_val, "summary");
+        r.out_line("say", &format!("Question: {}", cut(&q, 200)));
+        cleanup_temp_git(&r.repo, &temp_git);
+        r.finish("question");
+        return 0;
+    }
+    if decision == "no_pr" || decision == "no pr" {
+        let reason = nonempty(str_field(&plan_val, "reason"), "No change should be made.");
+        r.out.reason = reason.clone();
+        r.out.summary = str_field(&plan_val, "summary");
+        r.out_line("say", &format!("No PR: {}", cut(&reason, 200)));
+        cleanup_temp_git(&r.repo, &temp_git);
+        r.finish("no_pr");
+        return 0;
+    }
+    if decision != "build" {
+        let e = format!("planner returned unknown decision '{}'", decision);
+        cleanup_temp_git(&r.repo, &temp_git);
+        r.fail(&e, true);
+        return 1;
+    }
+
+    r.stage("working");
+    let implementer_model = model_arg(&task.implementer_model);
+    let impl_prompt = implementer_prompt(&r.repo, &r.work, &ticket, &plan_md);
+    let mut impl_val = match call_model_json(
+        r,
+        &implementer_model,
+        &impl_prompt,
+        &r.work.join("implement.json"),
+        "implementer",
+        &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.out_line("say", &e);
+            r.fail(&e, true);
+            return 1;
+        }
+    };
+    let outcome = str_field(&impl_val, "outcome").to_lowercase();
+    if outcome == "question" || outcome == "question?" {
+        apply_impl_fields(r, &impl_val, &task.title);
+        cleanup_temp_git(&r.repo, &temp_git);
+        r.finish("question");
+        return 0;
+    }
+    if outcome == "no_pr" || outcome == "no pr" {
+        apply_impl_fields(r, &impl_val, &task.title);
+        cleanup_temp_git(&r.repo, &temp_git);
+        r.finish("no_pr");
+        return 0;
+    }
+    if outcome != "pr" {
+        let e = format!("implementer returned unknown outcome '{}'", outcome);
+        cleanup_temp_git(&r.repo, &temp_git);
+        r.fail(&e, true);
+        return 1;
+    }
+    apply_impl_fields(r, &impl_val, &task.title);
+
+    r.stage("checking");
+    if test_cmd.trim().is_empty() {
+        r.out.untested.push("no test command was provided by the planner".into());
+        r.out_line("say", "No test command was provided by the planner.");
+    } else {
+        let mut last_fail = String::new();
+        let mut passed = false;
+        let mut attempts = 0;
+        loop {
+            let (ok, output) = run_shell_timeout(&test_cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+            if let Some(sig) = signal_received() {
+                let e = format!("terminated by signal {sig}");
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.fail(&e, true);
+                return 1;
+            }
+            if ok {
+                passed = true;
+                r.out_line("run", &format!("Ran {}: passed", cut(&test_cmd, 80)));
+                r.out.tested.push(format!("ran `{test_cmd}`: passed"));
+                break;
+            }
+            last_fail = output;
+            r.out_line("run", &format!("Ran {}: failed", cut(&test_cmd, 80)));
+            if attempts >= 2 {
+                break;
+            }
+            attempts += 1;
+            r.out_line("say", &format!("Tests failed, asking implementer to repair ({attempts}/2)."));
+            let repair_prompt = repair_test_prompt(&test_cmd, &last_fail, &ticket);
+            match call_model_json(
+                r,
+                &implementer_model,
+                &repair_prompt,
+                &r.work.join("implement.json"),
+                "implementer",
+                &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
+            ) {
+                Ok(v) => {
+                    impl_val = v;
+                    let o2 = str_field(&impl_val, "outcome").to_lowercase();
+                    if o2 == "question" {
+                        apply_impl_fields(r, &impl_val, &task.title);
+                        cleanup_temp_git(&r.repo, &temp_git);
+                        r.finish("question");
+                        return 0;
+                    }
+                    if o2 == "no_pr" {
+                        apply_impl_fields(r, &impl_val, &task.title);
+                        cleanup_temp_git(&r.repo, &temp_git);
+                        r.finish("no_pr");
+                        return 0;
+                    }
+                    apply_impl_fields(r, &impl_val, &task.title);
+                }
+                Err(e) => {
+                    cleanup_temp_git(&r.repo, &temp_git);
+                    r.out_line("say", &e);
+                    r.fail(&e, true);
+                    return 1;
+                }
+            }
+        }
+        if !passed {
+            let msg = format!(
+                "Tests failed after 2 repair attempts: `{}`: {}",
