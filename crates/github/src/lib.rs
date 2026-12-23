@@ -1,0 +1,2121 @@
+use base64::Engine as _;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024;
+const GIT_TIMEOUT: u64 = 120;
+const API_TIMEOUT: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Http(String),
+    Api { status: u16, message: String },
+    RateLimit { wait: Duration },
+    Git(String),
+    Refused(String),
+    Invalid(String),
+}
+
+impl Error {
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Error::RateLimit { wait } => Some(*wait),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Http(m) => write!(f, "HTTP request failed: {}.", trim_sentence(m)),
+            Error::Api { status, message } => {
+                write!(f, "GitHub API returned {}: {}.", status, trim_sentence(message))
+            }
+            Error::RateLimit { wait } => {
+                write!(f, "GitHub rate limit reached; wait {} seconds.", wait.as_secs().max(1))
+            }
+            Error::Git(m) => write!(f, "Git command failed: {}.", trim_sentence(m)),
+            Error::Refused(m) => write!(f, "{}.", trim_sentence(m)),
+            Error::Invalid(m) => write!(f, "{}.", trim_sentence(m)),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn trim_sentence(s: &str) -> &str {
+    s.trim().trim_end_matches('.')
+}
+
+fn sanitize(s: &str, secrets: &[&str]) -> String {
+    let mut out = s.replace(['\r', '\n'], " ");
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[redacted]");
+        }
+    }
+    let out = out.trim();
+    if out.chars().count() > 200 {
+        out.chars().take(200).collect()
+    } else {
+        out.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LabelEvent {
+    pub id: u64,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub author: String,
+    pub created_at: i64,
+    pub labeled: LabelEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Comment {
+    pub id: u64,
+    pub author: String,
+    pub is_bot: bool,
+    pub body: String,
+    pub created_at: i64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pr {
+    pub number: u64,
+    pub url: String,
+    pub state: PrState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    NoChanges,
+    Pushed { sha: String },
+}
+
+struct CachedToken {
+    token: String,
+    expires_at: i64,
+}
+
+#[derive(Clone)]
+struct BotIdentity {
+    login: String,
+    email: String,
+}
+
+type CachedGet = (String, Value, Option<String>);
+
+pub struct GitHub {
+    api: String,
+    git_base: Option<String>,
+    owner: String,
+    name: String,
+    label: String,
+    app_id: u64,
+    private_key_pem: String,
+    client: Client,
+    token: Mutex<Option<CachedToken>>,
+    install_id: Mutex<Option<u64>>,
+    bot: Mutex<Option<BotIdentity>>,
+    default_branch: Mutex<Option<String>>,
+    etags: StdMutex<HashMap<String, CachedGet>>,
+}
+
+impl GitHub {
+    pub fn new(
+        api_base: impl Into<String>,
+        owner: impl Into<String>,
+        name: impl Into<String>,
+        label: impl Into<String>,
+        app_id: u64,
+        private_key_pem: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(API_TIMEOUT))
+            .build()
+            .map_err(|e| Error::Http(sanitize(&e.to_string(), &[])))?;
+        Ok(Self {
+            api: api_base.into().trim_end_matches('/').to_string(),
+            git_base: None,
+            owner: owner.into(),
+            name: name.into(),
+            label: label.into(),
+            app_id,
+            private_key_pem: private_key_pem.into(),
+            client,
+            token: Mutex::new(None),
+            install_id: Mutex::new(None),
+            bot: Mutex::new(None),
+            default_branch: Mutex::new(None),
+            etags: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn with_git_base(mut self, base: impl Into<String>) -> Self {
+        self.git_base = Some(base.into().trim_end_matches('/').to_string());
+        self
+    }
+
+    fn api_url(&self, path: &str) -> String {
+        format!("{}/{}", self.api, path.trim_start_matches('/'))
+    }
+
+    fn remote_url(&self) -> String {
+        let base = self.git_base.clone().unwrap_or_else(|| {
+            let host = self
+                .api
+                .split("://")
+                .nth(1)
+                .unwrap_or("")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if host.eq_ignore_ascii_case("api.github.com") {
+                "https://github.com".to_string()
+            } else {
+                let scheme = self.api.split("://").next().unwrap_or("https");
+                format!("{}://{}", scheme, host)
+            }
+        });
+        format!("{}/{}/{}.git", base.trim_end_matches('/'), self.owner, self.name)
+    }
+
+    fn app_jwt(&self) -> Result<String, Error> {
+        let key = EncodingKey::from_rsa_pem(self.private_key_pem.as_bytes()).map_err(|_| {
+            Error::Invalid("The GitHub App private key is not a valid RSA PEM key".into())
+        })?;
+        let now = unix_now();
+        let claims = json!({
+            "iat": now - 60,
+            "exp": now + 540,
+            "iss": self.app_id,
+        });
+        jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &key)
+            .map_err(|_| Error::Invalid("Could not sign the GitHub App JWT".into()))
+    }
+
+    async fn installation_token(&self) -> Result<String, Error> {
+        let mut guard = self.token.lock().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.expires_at > unix_now() + 300 {
+                return Ok(cached.token.clone());
+            }
+        }
+        let jwt = self.app_jwt()?;
+        let installation_id = {
+            let mut id_guard = self.install_id.lock().await;
+            if let Some(id) = *id_guard {
+                id
+            } else {
+                let url = self.api_url(&format!(
+                    "repos/{}/{}/installation",
+                    enc(&self.owner),
+                    enc(&self.name)
+                ));
+                let value = self.get_with_bearer(&url, &jwt).await?;
+                let id = value
+                    .get("id")
+                    .and_then(as_u64)
+                    .ok_or_else(|| Error::Invalid("GitHub did not return an installation id".into()))?;
+                *id_guard = Some(id);
+                id
+            }
+        };
+        let url = self.api_url(&format!("app/installations/{}/access_tokens", installation_id));
+        let req = self
+            .client
+            .post(&url)
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "tiny-factory");
+        let resp = self.send_checked(req, &[&jwt]).await?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|_| Error::Http("Could not read the token response".into()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|_| Error::Invalid("GitHub returned invalid JSON for the installation token".into()))?;
+        let token = value
+            .get("token")
+            .and_then(as_str)
+            .ok_or_else(|| Error::Invalid("GitHub did not return an installation token".into()))?
+            .to_string();
+        let expires_at = value
+            .get("expires_at")
+            .and_then(as_str)
+            .map(parse_rfc3339)
+            .filter(|t| *t > 0)
+            .unwrap_or_else(|| unix_now() + 3600);
+        *guard = Some(CachedToken { token: token.clone(), expires_at });
+        Ok(token)
+    }
+
+    async fn send_checked(&self, req: RequestBuilder, secrets: &[&str]) -> Result<Response, Error> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| Error::Http(sanitize(&e.to_string(), secrets)))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_MODIFIED || status.is_success() {
+            return Ok(resp);
+        }
+        let headers = resp.headers().clone();
+        let text = resp.text().await.unwrap_or_default();
+        let lower = text.to_ascii_lowercase();
+        let retry_after = headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let reset = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let remaining_zero = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false);
+        let limited = status == StatusCode::TOO_MANY_REQUESTS
+            || retry_after.is_some()
+            || remaining_zero
+            || (status == StatusCode::FORBIDDEN && lower.contains("rate limit"));
+        if limited {
+            let wait = if let Some(secs) = retry_after {
+                Duration::from_secs(secs.max(1))
+            } else if let Some(reset) = reset {
+                Duration::from_secs(((reset - unix_now()).max(0) as u64) + 1)
+            } else {
+                Duration::from_secs(60)
+            };
+            return Err(Error::RateLimit { wait });
+        }
+        let message = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("message").and_then(as_str).map(String::from))
+            .unwrap_or_else(|| {
+                if text.trim().is_empty() {
+                    status.canonical_reason().unwrap_or("request failed").to_string()
+                } else {
+                    text.trim().chars().take(200).collect()
+                }
+            });
+        Err(Error::Api { status: status.as_u16(), message: sanitize(&message, secrets) })
+    }
+
+    async fn get_with_bearer(&self, url: &str, bearer: &str) -> Result<Value, Error> {
+        let req = self
+            .client
+            .get(url)
+            .bearer_auth(bearer)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "tiny-factory");
+        let resp = self.send_checked(req, &[bearer]).await?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|_| Error::Http("Could not read the response body".into()))?;
+        serde_json::from_str(&text)
+            .map_err(|_| Error::Invalid("GitHub returned a response that was not valid JSON".into()))
+    }
+
+    async fn get_cached(&self, url: &str, token: &str) -> Result<(Value, Option<String>), Error> {
+        let cached = self.etags.lock().unwrap().get(url).cloned();
+        let mut req = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "tiny-factory");
+        if let Some((etag, _, _)) = &cached {
+            req = req.header("If-None-Match", etag);
+        }
+        let resp = self.send_checked(req, &[token]).await?;
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            if let Some((_, value, link)) = cached {
+                return Ok((value, link));
+            }
+            return Err(Error::Http("GitHub returned 304 without a cached response".into()));
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let link = resp
+            .headers()
+            .get("link")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let text = resp
+            .text()
+            .await
+            .map_err(|_| Error::Http("Could not read the response body".into()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|_| Error::Invalid("GitHub returned a response that was not valid JSON".into()))?;
+        if let Some(etag) = etag {
+            self.etags
+                .lock()
+                .unwrap()
+                .insert(url.to_string(), (etag, value.clone(), link.clone()));
+        }
+        Ok((value, link))
+    }
+
+    async fn post_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
+        let req = self
+            .client
+            .post(url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "tiny-factory")
+            .json(body);
+        let resp = self.send_checked(req, &[token]).await?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|_| Error::Http("Could not read the response body".into()))?;
+        self.etags.lock().unwrap().clear();
+        if text.trim().is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|_| Error::Invalid("GitHub returned a response that was not valid JSON".into()))
+        }
+    }
+
+    async fn get_paged(&self, first_url: &str, token: &str) -> Result<Vec<Value>, Error> {
+        let mut items = Vec::new();
+        let mut next = Some(first_url.to_string());
+        let mut page = 1u64;
+        while let Some(url) = next.take() {
+            let (value, link) = self.get_cached(&url, token).await?;
+            let arr = value
+                .as_array()
+                .ok_or_else(|| Error::Invalid("GitHub returned a list response that was not a list".into()))?;
+            let len = arr.len();
+            items.extend(arr.iter().cloned());
+            if let Some(next_url) = link.as_deref().and_then(next_link) {
+                next = Some(resolve_link(&self.api, &next_url));
+            } else if len >= 100 {
+                page += 1;
+                next = Some(with_page(&url, page));
+            }
+        }
+        Ok(items)
+    }
+
+    async fn default_branch(&self, token: &str) -> Result<String, Error> {
+        {
+            let guard = self.default_branch.lock().await;
+            if let Some(branch) = guard.as_ref() {
+                return Ok(branch.clone());
+            }
+        }
+        let url = self.api_url(&format!("repos/{}/{}", enc(&self.owner), enc(&self.name)));
+        let value = self.get_with_bearer(&url, token).await?;
+        let branch = value
+            .get("default_branch")
+            .and_then(as_str)
+            .unwrap_or("main")
+            .to_string();
+        *self.default_branch.lock().await = Some(branch.clone());
+        Ok(branch)
+    }
+
+    async fn bot_identity(&self, token: &str) -> Result<BotIdentity, Error> {
+        {
+            let guard = self.bot.lock().await;
+            if let Some(bot) = guard.as_ref() {
+                return Ok(bot.clone());
+            }
+        }
+        let url = self.api_url("user");
+        if let Ok(value) = self.get_with_bearer(&url, token).await {
+            if let Some(login) = value.get("login").and_then(as_str) {
+                if !login.is_empty() {
+                    let id = value.get("id").and_then(as_u64).unwrap_or(self.app_id);
+                    let bot = BotIdentity {
+                        login: login.to_string(),
+                        email: format!("{}+{}@users.noreply.github.com", id, login),
+                    };
+                    *self.bot.lock().await = Some(bot.clone());
+                    return Ok(bot);
+                }
+            }
+        }
+        let jwt = self.app_jwt()?;
+        let slug = self
+            .get_with_bearer(&self.api_url("app"), &jwt)
+            .await
+            .ok()
+            .and_then(|v| v.get("slug").and_then(as_str).map(String::from))
+            .unwrap_or_else(|| "tiny-factory".to_string());
+        let login = format!("{}[bot]", slug);
+        let bot = BotIdentity {
+            email: format!("{}+{}@users.noreply.github.com", self.app_id, login),
+            login,
+        };
+        *self.bot.lock().await = Some(bot.clone());
+        Ok(bot)
+    }
+
+    pub async fn labelled_issues(&self) -> Result<Vec<Issue>, Error> {
+        let token = self.installation_token().await?;
+        let url = self.api_url(&format!(
+            "repos/{}/{}/issues?state=open&labels={}&per_page=100&page=1",
+            enc(&self.owner),
+            enc(&self.name),
+            enc(&self.label)
+        ));
+        let values = self.get_paged(&url, &token).await?;
+        let mut issues = Vec::new();
+        for value in values {
+            if value.get("pull_request").is_some() {
+                continue;
+            }
+            if value.get("state").and_then(as_str) == Some("closed") {
+                continue;
+            }
+            if let Some(labels) = value.get("labels").and_then(|l| l.as_array()) {
+                let has_label = labels.iter().any(|l| {
+                    l.get("name")
+                        .and_then(as_str)
+                        .map(|n| n.eq_ignore_ascii_case(&self.label))
+                        .unwrap_or(false)
+                });
+                if !has_label {
+                    continue;
+                }
+            }
+            let number = match value.get("number").and_then(as_u64) {
+                Some(n) => n,
+                None => continue,
+            };
+            let events_url = self.api_url(&format!(
+                "repos/{}/{}/issues/{}/events?per_page=100&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                number
+            ));
+            let events = self.get_paged(&events_url, &token).await?;
+            let mut newest: Option<(i64, u64, String)> = None;
+            for event in events {
+                if event.get("event").and_then(as_str) != Some("labeled") {
+                    continue;
+                }
+                let label_name = event
+                    .get("label")
+                    .and_then(|l| l.get("name").and_then(as_str).or_else(|| l.as_str()));
+                if !label_name
+                    .map(|n| n.eq_ignore_ascii_case(&self.label))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let id = event.get("id").and_then(as_u64).unwrap_or(0);
+                let created = event
+                    .get("created_at")
+                    .and_then(as_str)
+                    .map(parse_rfc3339)
+                    .unwrap_or(0);
+                let actor = event
+                    .get("actor")
+                    .and_then(|a| a.get("login"))
+                    .and_then(as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let better = match &newest {
+                    None => true,
+                    Some((t, i, _)) => (created, id) > (*t, *i),
+                };
+                if better {
+                    newest = Some((created, id, actor));
+                }
+            }
+            let labeled = match newest {
+                Some((_, id, actor)) => LabelEvent { id, actor },
+                None => LabelEvent { id: 0, actor: String::new() },
+            };
+            issues.push(Issue {
+                number,
+                title: value.get("title").and_then(as_str).unwrap_or("").to_string(),
+                body: value.get("body").and_then(as_str).unwrap_or("").to_string(),
+                url: value
+                    .get("html_url")
+                    .and_then(as_str)
+                    .or_else(|| value.get("url").and_then(as_str))
+                    .unwrap_or("")
+                    .to_string(),
+                author: value
+                    .get("user")
+                    .and_then(|u| u.get("login"))
+                    .and_then(as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                created_at: value
+                    .get("created_at")
+                    .and_then(as_str)
+                    .map(parse_rfc3339)
+                    .unwrap_or(0),
+                labeled,
+            });
+        }
+        Ok(issues)
+    }
+
+    pub async fn comments(&self, number: u64) -> Result<Vec<Comment>, Error> {
+        let token = self.installation_token().await?;
+        let url = self.api_url(&format!(
+            "repos/{}/{}/issues/{}/comments?per_page=100&page=1",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        let values = self.get_paged(&url, &token).await?;
+        Ok(values.iter().map(parse_comment).collect())
+    }
+
+    pub async fn post_comment_once(
+        &self,
+        number: u64,
+        marker: &str,
+        body: &str,
+    ) -> Result<Comment, Error> {
+        let existing = self.comments(number).await?;
+        for comment in &existing {
+            if comment.is_bot && comment.body.contains(marker) {
+                return Ok(comment.clone());
+            }
+        }
+        let token = self.installation_token().await?;
+        let full_body = if body.contains(marker) {
+            body.to_string()
+        } else {
+            format!("{}\n\n{}", body.trim_end(), marker)
+        };
+        let url = self.api_url(&format!(
+            "repos/{}/{}/issues/{}/comments",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        let value = self.post_json(&url, &token, &json!({ "body": full_body })).await?;
+        Ok(parse_comment(&value))
+    }
+
+    pub async fn find_pr(&self, branch: &str) -> Result<Option<Pr>, Error> {
+        let token = self.installation_token().await?;
+        let url = self.api_url(&format!(
+            "repos/{}/{}/pulls?state=all&head={}:{}&per_page=100&page=1",
+            enc(&self.owner),
+            enc(&self.name),
+            enc(&self.owner),
+            enc(branch)
+        ));
+        let values = self.get_paged(&url, &token).await?;
+        let mut best: Option<Pr> = None;
+        for value in values {
+            let head_ref = value
+                .get("head")
+                .and_then(|h| h.get("ref"))
+                .and_then(as_str)
+                .unwrap_or("");
+            if head_ref != branch {
+                continue;
+            }
+            let pr = parse_pr(&value);
+            if best.as_ref().map(|b| pr.number > b.number).unwrap_or(true) {
+                best = Some(pr);
+            }
+        }
+        Ok(best)
+    }
+
+    pub async fn open_pr_once(&self, branch: &str, title: &str, body: &str) -> Result<Pr, Error> {
+        if let Some(pr) = self.find_pr(branch).await? {
+            return Ok(pr);
+        }
+        let token = self.installation_token().await?;
+        let base = self.default_branch(&token).await?;
+        let url = self.api_url(&format!("repos/{}/{}/pulls", enc(&self.owner), enc(&self.name)));
+        let payload = json!({
+            "title": title,
+            "body": body,
+            "head": branch,
+            "base": base,
+            "draft": false,
+        });
+        match self.post_json(&url, &token, &payload).await {
+            Ok(value) => Ok(parse_pr(&value)),
+            Err(Error::Api { status: 422, .. }) => {
+                if let Some(pr) = self.find_pr(branch).await? {
+                    Ok(pr)
+                } else {
+                    Err(Error::Api {
+                        status: 422,
+                        message: "GitHub rejected the pull request".into(),
+                    })
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn pr_state(&self, number: u64) -> Result<PrState, Error> {
+        let token = self.installation_token().await?;
+        let url = self.api_url(&format!(
+            "repos/{}/{}/pulls/{}",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        let value = self.get_with_bearer(&url, &token).await?;
+        Ok(parse_pr(&value).state)
+    }
+
+    pub async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> Result<String, Error> {
+        let token = self.installation_token().await?;
+        fs::create_dir_all(repo_dir)
+            .map_err(|_| Error::Refused("Could not create the work tree directory".into()))?;
+        fs::create_dir_all(git_dir)
+            .map_err(|_| Error::Refused("Could not create the git directory".into()))?;
+        clear_dir(repo_dir)?;
+        remove_any(&repo_dir.join(".git"));
+        if !git_dir.join("HEAD").exists() {
+            let mut args = git_base_args_with(None, None, &["init", "--bare"]);
+            args.push(git_dir.as_os_str().to_os_string());
+            self.git(&args, None, None, &[], 30).await?;
+        }
+        let remote = self.remote_url();
+        let _ = self
+            .git(&git_base_args_with(Some(git_dir), None, &["remote", "remove", "origin"]), None, None, &[], 30)
+            .await;
+        let mut add = git_base_args_with(Some(git_dir), None, &["remote", "add", "origin"]);
+        add.push(remote.into());
+        self.git(&add, None, None, &[], 30).await?;
+
+        let out = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["ls-remote", "--symref", "origin", "HEAD"]),
+                None,
+                Some(&token),
+                &[],
+                GIT_TIMEOUT,
+            )
+            .await?;
+        let text = String::from_utf8_lossy(&out);
+        let mut branch = "main".to_string();
+        let mut sha = String::new();
+        let parse_remote = |text: &str, branch: &mut String, sha: &mut String| {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("ref: refs/heads/") {
+                    if let Some(name) = rest.split('\t').next() {
+                        if !name.is_empty() && line.ends_with("\tHEAD") {
+                            *branch = name.to_string();
+                        }
+                    }
+                } else if let Some((first, tail)) = line.split_once('\t') {
+                    if tail == "HEAD"
+                        && first.len() >= 40
+                        && first.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        *sha = first.to_string();
+                    } else if tail.starts_with("refs/heads/") && sha.is_empty() {
+                        if let Some(name) = tail.strip_prefix("refs/heads/") {
+                            if (name == "main" || name == "master" || branch.is_empty())
+                                && first.len() >= 40
+                                && first.chars().all(|c| c.is_ascii_hexdigit())
+                            {
+                                *branch = name.to_string();
+                                *sha = first.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        parse_remote(&text, &mut branch, &mut sha);
+        if sha.is_empty() {
+            let all = self
+                .git(
+                    &git_base_args_with(Some(git_dir), None, &["ls-remote", "--symref", "origin"]),
+                    None,
+                    Some(&token),
+                    &[],
+                    GIT_TIMEOUT,
+                )
+                .await?;
+            let all_text = String::from_utf8_lossy(&all);
+            parse_remote(&all_text, &mut branch, &mut sha);
+        }
+        if sha.is_empty() {
+            return Err(Error::Git("Could not find the default branch commit".into()));
+        }
+        *self.default_branch.lock().await = Some(branch.clone());
+        let refspec = format!("refs/heads/{}", branch);
+        let fetch = git_base_args_with(Some(git_dir), None, &["fetch", "--no-tags", "--depth=1", "origin", &refspec]);
+        self.git(&fetch, None, Some(&token), &[], GIT_TIMEOUT).await?;
+        let fetch_out = self
+            .git(&git_base_args_with(Some(git_dir), None, &["rev-parse", "FETCH_HEAD"]), None, None, &[], 30)
+            .await?;
+        let fetched = String::from_utf8_lossy(&fetch_out).trim().to_string();
+        if fetched.is_empty() {
+            return Err(Error::Git("Could not resolve the fetched commit".into()));
+        }
+        let update = git_base_args_with(Some(git_dir), None, &["update-ref", &refspec, &fetched]);
+        self.git(&update, None, None, &[], 30).await?;
+        let symref = format!("refs/heads/{}", branch);
+        self.git(
+            &git_base_args_with(Some(git_dir), None, &["symbolic-ref", "HEAD", &symref]),
+            None,
+            None,
+            &[],
+            30,
+        )
+        .await?;
+        self.git(
+            &git_base_args_with(Some(git_dir), Some(repo_dir), &["read-tree", &fetched]),
+            None,
+            None,
+            &[],
+            30,
+        )
+        .await?;
+        self.git(
+            &git_base_args_with(Some(git_dir), Some(repo_dir), &["checkout-index", "-a", "-f"]),
+            None,
+            None,
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        remove_any(&repo_dir.join(".git"));
+        Ok(fetched)
+    }
+
+    pub async fn publish(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        message: &str,
+    ) -> Result<PublishOutcome, Error> {
+        validate_branch(self, branch).await?;
+        let head_ref = self
+            .git(&git_base_args_with(Some(git_dir), None, &["symbolic-ref", "--short", "HEAD"]), None, None, &[], 30)
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+            .unwrap_or_default();
+        if !head_ref.is_empty() && head_ref == branch {
+            return Err(Error::Refused("Refusing to publish to the default branch".into()));
+        }
+        let token = self.installation_token().await?;
+        let bot = self.bot_identity(&token).await?;
+        clean_untrusted(repo_dir, repo_dir)?;
+        let base_sha = self
+            .git(&git_base_args_with(Some(git_dir), None, &["rev-parse", "HEAD"]), None, None, &[], 30)
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        let base_tree = self
+            .git(&git_base_args_with(Some(git_dir), None, &["rev-parse", "HEAD^{tree}"]), None, None, &[], 30)
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        let base_ls = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["ls-tree", "-r", "-z", "--full-tree", "HEAD"]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        let base_entries = parse_ls_tree(&base_ls)?;
+        let files = collect_files(repo_dir)?;
+        let mut new_entries: HashMap<String, (String, String)> = HashMap::new();
+        for (path, mode, content) in files {
+            let sha = self.hash_object(git_dir, &content).await?;
+            new_entries.insert(path, (mode, sha));
+        }
+        let untracked: Vec<String> = new_entries
+            .keys()
+            .filter(|p| !base_entries.contains_key(*p))
+            .cloned()
+            .collect();
+        let ignored = self.base_gitignored(git_dir, &base_entries, &untracked).await?;
+        new_entries.retain(|path, _| {
+            !is_generated_path(path) && !(ignored.contains(path) && !base_entries.contains_key(path))
+        });
+        for (path, entry) in &base_entries {
+            if is_generated_path(path) {
+                new_entries.insert(path.clone(), entry.clone());
+            }
+        }
+        let mut all_paths: HashSet<&String> = base_entries.keys().collect();
+        all_paths.extend(new_entries.keys());
+        for path in all_paths {
+            if path.starts_with(".github/workflows/")
+                && base_entries.get(path) != new_entries.get(path)
+            {
+                return Err(Error::Refused(
+                    "Changes under .github/workflows are not allowed".into(),
+                ));
+            }
+        }
+        if base_entries == new_entries {
+            return Ok(PublishOutcome::NoChanges);
+        }
+        self.git(
+            &git_base_args_with(Some(git_dir), None, &["read-tree", "--empty"]),
+            None,
+            None,
+            &[],
+            30,
+        )
+        .await?;
+        let mut entries: Vec<(&String, &(String, String))> = new_entries.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut index_data = Vec::new();
+        for (path, (mode, sha)) in entries {
+            index_data.extend_from_slice(format!("{} {}\t{}\0", mode, sha, path).as_bytes());
+        }
+        self.git(
+            &git_base_args_with(Some(git_dir), None, &["update-index", "-z", "--index-info"]),
+            Some(&index_data),
+            None,
+            &[],
+            60,
+        )
+        .await?;
+        let new_tree = self
+            .git(&git_base_args_with(Some(git_dir), None, &["write-tree"]), None, None, &[], 30)
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        if new_tree == base_tree {
+            return Ok(PublishOutcome::NoChanges);
+        }
+        let branch_ref = format!("refs/heads/{}", branch);
+        let existing = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", "--verify", "--quiet", &branch_ref]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut commit_sha = None;
+        if let Some(existing_sha) = existing.as_deref() {
+            let existing_tree = self
+                .git(
+                    &git_base_args_with(Some(git_dir), None, &["rev-parse", &format!("{}^{{tree}}", existing_sha)]),
+                    None,
+                    None,
+                    &[],
+                    30,
+                )
+                .await
+                .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+                .unwrap_or_default();
+            let parents = self
+                .git(
+                    &git_base_args_with(Some(git_dir), None, &["rev-list", "--parents", "-n", "1", existing_sha]),
+                    None,
+                    None,
+                    &[],
+                    30,
+                )
+                .await
+                .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+                .unwrap_or_default();
+            let parent = parents.split_whitespace().nth(1).unwrap_or("");
+            if existing_tree == new_tree && parent == base_sha {
+                commit_sha = Some(existing_sha.to_string());
+            }
+        }
+        let sha = match commit_sha {
+            Some(sha) => sha,
+            None => {
+                let full_message = ensure_skip_ci(message);
+                let args = git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["commit-tree", &new_tree, "-p", &base_sha, "-F", "-"],
+                );
+                let env = [
+                    ("GIT_AUTHOR_NAME", bot.login.as_str()),
+                    ("GIT_AUTHOR_EMAIL", bot.email.as_str()),
+                    ("GIT_COMMITTER_NAME", bot.login.as_str()),
+                    ("GIT_COMMITTER_EMAIL", bot.email.as_str()),
+                ];
+                let out = self
+                    .git(&args, Some(full_message.as_bytes()), None, &env, 60)
+                    .await?;
+                let sha = String::from_utf8_lossy(&out).trim().to_string();
+                self.git(
+                    &git_base_args_with(Some(git_dir), None, &["update-ref", &branch_ref, &sha]),
+                    None,
+                    None,
+                    &[],
+                    30,
+                )
+                .await?;
+                sha
+            }
+        };
+        let refspec = format!("{}:{}", branch_ref, branch_ref);
+        self.git(
+            &git_base_args_with(Some(git_dir), None, &["push", "origin", &refspec]),
+            None,
+            Some(&token),
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        Ok(PublishOutcome::Pushed { sha })
+    }
+
+    pub async fn run_ci(&self, branch: &str) -> Result<(), Error> {
+        validate_branch(self, branch).await?;
+        let token = self.installation_token().await?;
+        let bot = self.bot_identity(&token).await?;
+        let remote = self.remote_url();
+        let tmp = std::env::temp_dir().join(format!(
+            "tf-ci-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        fs::create_dir_all(&tmp).map_err(|_| Error::Refused("Could not create a temporary directory".into()))?;
+        let _guard = TempGuard(tmp.clone());
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let clone_args = git_base_args_with(None, None, &[
+            "clone",
+            "--depth=1",
+            "--single-branch",
+            "--branch",
+            branch,
+            &remote,
+            &tmp_str,
+        ]);
+        self.git(&clone_args, None, Some(&token), &[], GIT_TIMEOUT).await?;
+        let tmp_git = tmp.join(".git");
+        let env = [
+            ("GIT_AUTHOR_NAME", bot.login.as_str()),
+            ("GIT_AUTHOR_EMAIL", bot.email.as_str()),
+            ("GIT_COMMITTER_NAME", bot.login.as_str()),
+            ("GIT_COMMITTER_EMAIL", bot.email.as_str()),
+        ];
+        self.git(
+            &git_base_args_with(Some(&tmp_git), Some(&tmp), &["commit", "--allow-empty", "-m", "Trigger CI"]),
+            None,
+            None,
+            &env,
+            60,
+        )
+        .await?;
+        let refspec = format!("HEAD:refs/heads/{}", branch);
+        self.git(
+            &git_base_args_with(Some(&tmp_git), Some(&tmp), &["push", "origin", &refspec]),
+            None,
+            Some(&token),
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn hash_object(&self, git_dir: &Path, content: &[u8]) -> Result<String, Error> {
+        let args = git_base_args_with(Some(git_dir), None, &["hash-object", "-w", "--no-filters", "--stdin"]);
+        let out = self.git(&args, Some(content), None, &[], 30).await?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    async fn base_gitignored(
+        &self,
+        git_dir: &Path,
+        base_entries: &HashMap<String, (String, String)>,
+        candidates: &[String],
+    ) -> Result<HashSet<String>, Error> {
+        if candidates.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let has_ignore = base_entries
+            .keys()
+            .any(|p| p.rsplit('/').next() == Some(".gitignore"));
+        if !has_ignore {
+            return Ok(HashSet::new());
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "tf-ignore-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let work = tmp.join("work");
+        let bare = tmp.join("git.git");
+        let _guard = TempGuard(tmp.clone());
+        fs::create_dir_all(&work)
+            .map_err(|_| Error::Refused("Could not create a temporary directory".into()))?;
+        for (path, (_, sha)) in base_entries {
+            if path.rsplit('/').next() != Some(".gitignore") {
+                continue;
+            }
+            let rel = Path::new(path);
+            if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+                continue;
+            }
+            let content = self
+                .git(
+                    &git_base_args_with(Some(git_dir), None, &["cat-file", "blob", sha]),
+                    None,
+                    None,
+                    &[],
+                    30,
+                )
+                .await?;
+            let dest = work.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|_| Error::Refused("Could not create a temporary directory".into()))?;
+            }
+            fs::write(&dest, content)
+                .map_err(|_| Error::Refused("Could not write a temporary file".into()))?;
+        }
+        let bare_str = bare.to_string_lossy().to_string();
+        self.git(
+            &git_base_args_with(None, None, &["init", "--bare", "-q", &bare_str]),
+            None,
+            None,
+            &[],
+            30,
+        )
+        .await?;
+        let mut input = Vec::new();
+        for candidate in candidates {
+            input.extend_from_slice(candidate.as_bytes());
+            input.push(0);
+        }
+        let args = git_base_args_with(
+            Some(&bare),
+            Some(&work),
+            &["-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "-z", "--stdin"],
+        );
+        let out = self.git_run(&args, Some(&input), None, &[], 30).await?;
+        let code = out.status.code();
+        if code != Some(0) && code != Some(1) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
+            return Err(Error::Git(line.to_string()));
+        }
+        let mut ignored = HashSet::new();
+        for chunk in out.stdout.split(|b| *b == 0) {
+            if !chunk.is_empty() {
+                if let Ok(path) = std::str::from_utf8(chunk) {
+                    ignored.insert(path.to_string());
+                }
+            }
+        }
+        Ok(ignored)
+    }
+
+    async fn git(
+        &self,
+        args: &[OsString],
+        stdin: Option<&[u8]>,
+        token: Option<&str>,
+        extra_env: &[(&str, &str)],
+        timeout_secs: u64,
+    ) -> Result<Vec<u8>, Error> {
+        let secrets: Vec<&str> = token.into_iter().collect();
+        let output = self.git_run(args, stdin, token, extra_env, timeout_secs).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let line = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("unknown error");
+            return Err(Error::Git(sanitize(line, &secrets)));
+        }
+        Ok(output.stdout)
+    }
+
+    async fn git_run(
+        &self,
+        args: &[OsString],
+        stdin: Option<&[u8]>,
+        token: Option<&str>,
+        extra_env: &[(&str, &str)],
+        timeout_secs: u64,
+    ) -> Result<std::process::Output, Error> {
+        let secrets: Vec<&str> = token.into_iter().collect();
+        let mut cmd = Command::new("git");
+        cmd.args(args);
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.env("HOME", "/nonexistent");
+        cmd.env("LC_ALL", "C");
+        cmd.env_remove("GIT_CONFIG_PARAMETERS");
+        cmd.env_remove("GIT_CONFIG_COUNT");
+        cmd.env_remove("GIT_CONFIG_KEY_0");
+        cmd.env_remove("GIT_CONFIG_VALUE_0");
+        cmd.env_remove("GIT_ASKPASS");
+        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        if let Some(token) = token {
+            let basic = base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", token));
+            cmd.env("GIT_CONFIG_COUNT", "1");
+            cmd.env("GIT_CONFIG_KEY_0", "http.extraHeader");
+            cmd.env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {}", basic));
+        }
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::Git(sanitize(&e.to_string(), &secrets)))?;
+        if let Some(data) = stdin {
+            if let Some(mut si) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = si.write_all(data).await;
+                let _ = si.shutdown().await;
+            }
+        } else {
+            drop(child.stdin.take());
+        }
+        let output = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => return Err(Error::Git(sanitize(&e.to_string(), &secrets))),
+            Err(_) => return Err(Error::Git("git command timed out".into())),
+        };
+        Ok(output)
+    }
+}
+
+struct TempGuard(PathBuf);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git_base_args_with(
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    rest: &[&str],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    if let Some(git_dir) = git_dir {
+        args.push("--git-dir".into());
+        args.push(git_dir.as_os_str().to_os_string());
+    }
+    if let Some(work_tree) = work_tree {
+        args.push("--work-tree".into());
+        args.push(work_tree.as_os_str().to_os_string());
+    }
+    for (key, value) in [
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("core.attributesFile", "/dev/null"),
+        ("core.autocrlf", "false"),
+    ] {
+        args.push("-c".into());
+        args.push(format!("{}={}", key, value).into());
+    }
+    for arg in rest {
+        args.push((*arg).into());
+    }
+    args
+}
+
+async fn validate_branch(gh: &GitHub, branch: &str) -> Result<(), Error> {
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err(Error::Refused("The branch name is not valid".into()));
+    }
+    let refname = format!("refs/heads/{}", branch);
+    let args = git_base_args_with(None, None, &["check-ref-format", &refname]);
+    gh.git(&args, None, None, &[], 30)
+        .await
+        .map_err(|_| Error::Refused("The branch name is not valid".into()))?;
+    Ok(())
+}
+
+fn ensure_skip_ci(message: &str) -> String {
+    let trimmed = message.trim_end();
+    let has_last = trimmed
+        .lines()
+        .last()
+        .map(|l| l.trim() == "[skip ci]")
+        .unwrap_or(false);
+    if trimmed.is_empty() {
+        "[skip ci]\n".to_string()
+    } else if has_last {
+        format!("{}\n", trimmed)
+    } else {
+        format!("{}\n\n[skip ci]\n", trimmed)
+    }
+}
+
+fn parse_ls_tree(bytes: &[u8]) -> Result<HashMap<String, (String, String)>, Error> {
+    let mut map = HashMap::new();
+    for chunk in bytes.split(|b| *b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let tab = chunk
+            .iter()
+            .position(|b| *b == b'\t')
+            .ok_or_else(|| Error::Git("Could not parse the base tree".into()))?;
+        let left = std::str::from_utf8(&chunk[..tab])
+            .map_err(|_| Error::Git("Could not parse the base tree".into()))?;
+        let path = std::str::from_utf8(&chunk[tab + 1..])
+            .map_err(|_| Error::Refused("A tracked file name is not valid UTF-8".into()))?
+            .to_string();
+        let mut parts = left.split_whitespace();
+        let mode = parts.next().unwrap_or("").to_string();
+        let _kind = parts.next();
+        let sha = parts.next().unwrap_or("").to_string();
+        map.insert(path, (mode, sha));
+    }
+    Ok(map)
+}
+
+fn is_generated_path(path: &str) -> bool {
+    for comp in path.split('/') {
+        if matches!(
+            comp,
+            "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | "node_modules"
+                | ".venv"
+        ) || comp.ends_with(".egg-info")
+        {
+            return true;
+        }
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".pyc")
+        || name.ends_with(".pyo")
+        || name == ".coverage"
+        || name == ".DS_Store"
+}
+
+fn remove_any(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn clear_dir(dir: &Path) -> Result<(), Error> {
+    let rd = fs::read_dir(dir)
+        .map_err(|_| Error::Refused("Could not read the work tree directory".into()))?;
+    for entry in rd.flatten() {
+        remove_any(&entry.path());
+    }
+    Ok(())
+}
+
+fn clean_untrusted(root: &Path, dir: &Path) -> Result<(), Error> {
+    let rd = fs::read_dir(dir)
+        .map_err(|_| Error::Refused("Could not read the work tree directory".into()))?;
+    for entry in rd {
+        let entry = entry.map_err(|_| Error::Refused("Could not read the work tree directory".into()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| Error::Refused("Could not inspect a work tree entry".into()))?;
+        if name == ".git" {
+            remove_any(&path);
+            continue;
+        }
+        if meta.file_type().is_symlink() {
+            check_symlink_inside(root, dir, &path)?;
+            continue;
+        }
+        if meta.is_dir() {
+            clean_untrusted(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_symlink_inside(root: &Path, dir: &Path, path: &Path) -> Result<(), Error> {
+    let target = fs::read_link(path)
+        .map_err(|_| Error::Refused("Could not read a symlink in the work tree".into()))?;
+    if target.is_absolute() {
+        return Err(Error::Refused("A symlink points outside the repository".into()));
+    }
+    let rel_dir = dir.strip_prefix(root).unwrap_or(Path::new(""));
+    let mut depth: i32 = rel_dir
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count() as i32;
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(Error::Refused("A symlink points outside the repository".into()));
+                }
+            }
+            Component::Normal(_) => depth += 1,
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::Refused("A symlink points outside the repository".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, Error> {
+    let mut out = Vec::new();
+    collect_files_inner(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn collect_files_inner(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, String, Vec<u8>)>,
+) -> Result<(), Error> {
+    let rd = fs::read_dir(dir)
+        .map_err(|_| Error::Refused("Could not read the work tree directory".into()))?;
+    for entry in rd {
+        let entry = entry.map_err(|_| Error::Refused("Could not read the work tree directory".into()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| Error::Refused("Could not inspect a work tree entry".into()))?;
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| Error::Refused("Could not resolve a work tree path".into()))?;
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| Error::Refused("A file name in the work tree is not valid UTF-8".into()))?
+            .replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            check_symlink_inside(root, dir, &path)?;
+            let target = fs::read_link(&path)
+                .map_err(|_| Error::Refused("Could not read a symlink in the work tree".into()))?;
+            #[cfg(unix)]
+            let bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let bytes = target.to_string_lossy().as_bytes().to_vec();
+            out.push((rel_str, "120000".to_string(), bytes));
+        } else if meta.is_dir() {
+            collect_files_inner(root, &path, out)?;
+        } else if meta.is_file() {
+            if meta.len() > MAX_FILE_SIZE {
+                return Err(Error::Refused("A file in the work tree is too large".into()));
+            }
+            let file = open_nofollow(&path)?;
+            let mut bytes = Vec::new();
+            use std::io::Read;
+            (&file)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Error::Refused("Could not read a file in the work tree".into()))?;
+            if bytes.len() as u64 > MAX_FILE_SIZE {
+                return Err(Error::Refused("A file in the work tree is too large".into()));
+            }
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 { "100755" } else { "100644" }
+            };
+            #[cfg(not(unix))]
+            let mode = "100644";
+            out.push((rel_str, mode.to_string(), bytes));
+        }
+    }
+    Ok(())
+}
+
+fn open_nofollow(path: &Path) -> Result<fs::File, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| Error::Refused("Could not open a file in the work tree".into()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path).map_err(|_| Error::Refused("Could not open a file in the work tree".into()))
+    }
+}
+
+fn parse_comment(value: &Value) -> Comment {
+    let login = value
+        .get("user")
+        .and_then(|u| u.get("login"))
+        .and_then(as_str)
+        .unwrap_or("")
+        .to_string();
+    let user_type = value
+        .get("user")
+        .and_then(|u| u.get("type"))
+        .and_then(as_str)
+        .unwrap_or("");
+    let is_bot = user_type.eq_ignore_ascii_case("bot") || login.ends_with("[bot]");
+    Comment {
+        id: value.get("id").and_then(as_u64).unwrap_or(0),
+        author: login,
+        is_bot,
+        body: value.get("body").and_then(as_str).unwrap_or("").to_string(),
+        created_at: value
+            .get("created_at")
+            .and_then(as_str)
+            .map(parse_rfc3339)
+            .unwrap_or(0),
+        url: value
+            .get("html_url")
+            .and_then(as_str)
+            .or_else(|| value.get("url").and_then(as_str))
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+fn parse_pr(value: &Value) -> Pr {
+    let merged = value.get("merged").and_then(as_bool) == Some(true)
+        || value.get("merged_at").map(|v| !v.is_null()).unwrap_or(false);
+    let state = if merged {
+        PrState::Merged
+    } else if value.get("state").and_then(as_str) == Some("open") {
+        PrState::Open
+    } else {
+        PrState::Closed
+    };
+    Pr {
+        number: value.get("number").and_then(as_u64).unwrap_or(0),
+        url: value
+            .get("html_url")
+            .and_then(as_str)
+            .or_else(|| value.get("url").and_then(as_str))
+            .unwrap_or("")
+            .to_string(),
+        state,
+    }
+}
+
+fn as_str(value: &Value) -> Option<&str> {
+    value.as_str()
+}
+
+fn as_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn as_bool(value: &Value) -> Option<bool> {
+    value.as_bool()
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_rfc3339(s: &str) -> i64 {
+    let s = s.trim();
+    if s.len() < 19 {
+        return 0;
+    }
+    let year: i64 = match s.get(0..4).and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let month: i64 = match s.get(5..7).and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let day: i64 = match s.get(8..10).and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let hour: i64 = match s.get(11..13).and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let minute: i64 = match s.get(14..16).and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let second: i64 = match s.get(17..19).and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let rest = &s[19..];
+    let mut offset = 0i64;
+    for (i, ch) in rest.char_indices() {
+        if ch == '+' || ch == '-' {
+            let sign = if ch == '+' { 1 } else { -1 };
+            let tz = &rest[i + 1..];
+            let oh: i64 = tz.get(0..2).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let om: i64 = tz.get(3..5).and_then(|v| v.parse().ok()).unwrap_or(0);
+            offset = sign * (oh * 3600 + om * 60);
+            break;
+        }
+    }
+    days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn next_link(header: &str) -> Option<String> {
+    for part in header.split(',') {
+        if part.contains("rel=\"next\"") || part.contains("rel=next") {
+            let start = part.find('<')?;
+            let rest = &part[start + 1..];
+            let end = rest.find('>')?;
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+fn resolve_link(api: &str, link: &str) -> String {
+    if link.starts_with("http://") || link.starts_with("https://") {
+        return link.to_string();
+    }
+    if link.starts_with('/') {
+        if let Some(scheme_end) = api.find("://") {
+            let scheme = &api[..scheme_end];
+            let host = api[scheme_end + 3..].split('/').next().unwrap_or("");
+            return format!("{}://{}{}", scheme, host, link);
+        }
+    }
+    format!("{}/{}", api.trim_end_matches('/'), link.trim_start_matches('/'))
+}
+
+fn with_page(url: &str, page: u64) -> String {
+    if let Some(pos) = url.find("page=") {
+        let start = pos + 5;
+        let end = url[start..]
+            .find('&')
+            .map(|i| start + i)
+            .unwrap_or(url.len());
+        return format!("{}{}{}", &url[..start], page, &url[end..]);
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{}{}page={}", url, sep, page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::{Path as AxPath, Query, State};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::process::Command as StdCommand;
+
+    fn test_key() -> String {
+        static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| {
+            let out = StdCommand::new("openssl")
+                .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+                .output()
+                .expect("openssl genpkey");
+            assert!(out.status.success(), "openssl genpkey failed");
+            String::from_utf8(out.stdout).expect("key is utf8")
+        })
+        .clone()
+    }
+
+    #[derive(Default)]
+    struct Standin {
+        issue_requests: AtomicUsize,
+        not_modified: AtomicUsize,
+        posts: AtomicUsize,
+        prs: StdMutex<Vec<Value>>,
+    }
+
+    async fn spawn_standin() -> (String, Arc<Standin>) {
+        let state = Arc::new(Standin::default());
+        let app = Router::new()
+            .route("/repos/{owner}/{repo}/installation", get(installation))
+            .route("/app/installations/{id}/access_tokens", post(access_token))
+            .route("/user", get(user))
+            .route("/repos/{owner}/{repo}", get(repo))
+            .route("/repos/{owner}/{repo}/issues", get(issues))
+            .route("/repos/{owner}/{repo}/issues/{number}/events", get(events))
+            .route(
+                "/repos/{owner}/{repo}/issues/{number}/comments",
+                get(comments).post(post_comment),
+            )
+            .route("/repos/{owner}/{repo}/pulls", get(list_pulls).post(create_pull))
+            .route("/repos/{owner}/{repo}/pulls/{number}", get(get_pull))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), state)
+    }
+
+    async fn installation() -> Json<Value> {
+        Json(json!({"id": 42}))
+    }
+
+    async fn access_token() -> Json<Value> {
+        Json(json!({"token": "tok-secret", "expires_at": "2099-01-01T00:00:00Z"}))
+    }
+
+    async fn user() -> Json<Value> {
+        Json(json!({"login": "tf-bot[bot]", "id": 999, "type": "Bot"}))
+    }
+
+    async fn repo() -> Json<Value> {
+        Json(json!({"default_branch": "main"}))
+    }
+
+    async fn issues(
+        State(state): State<Arc<Standin>>,
+        Query(q): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+    ) -> Response {
+        state.issue_requests.fetch_add(1, Ordering::SeqCst);
+        let page = q.get("page").cloned().unwrap_or_else(|| "1".into());
+        let (etag, value, link) = if page == "2" {
+            (
+                "\"p2\"",
+                json!([{
+                    "number": 2,
+                    "title": "Two",
+                    "body": "second",
+                    "html_url": "https://github.com/o/r/issues/2",
+                    "user": {"login": "carol", "type": "User"},
+                    "created_at": "2026-01-03T00:00:00Z",
+                    "labels": [{"name": "tf"}]
+                }]),
+                None,
+            )
+        } else {
+            (
+                "\"p1\"",
+                json!([
+                    {
+                        "number": 3,
+                        "title": "PR",
+                        "body": "",
+                        "html_url": "https://github.com/o/r/pull/3",
+                        "user": {"login": "alice", "type": "User"},
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "labels": [{"name": "tf"}],
+                        "pull_request": {}
+                    },
+                    {
+                        "number": 1,
+                        "title": "One",
+                        "body": "first",
+                        "html_url": "https://github.com/o/r/issues/1",
+                        "user": {"login": "alice", "type": "User"},
+                        "created_at": "2026-01-02T03:04:05Z",
+                        "labels": [{"name": "tf"}]
+                    }
+                ]),
+                Some("</repos/o/r/issues?state=open&labels=tf&per_page=100&page=2>; rel=\"next\""),
+            )
+        };
+        if headers
+            .get("if-none-match")
+            .and_then(|v| v.to_str().ok())
+            == Some(etag)
+        {
+            state.not_modified.fetch_add(1, Ordering::SeqCst);
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            resp.headers_mut().insert("etag", HeaderValue::from_static(etag));
+            return resp;
+        }
+        let mut resp = Json(value).into_response();
+        resp.headers_mut().insert("etag", HeaderValue::from_str(etag).unwrap());
+        if let Some(link) = link {
+            resp.headers_mut().insert("link", HeaderValue::from_str(link).unwrap());
+        }
+        resp
+    }
+
+    async fn events(AxPath((_owner, _repo, number)): AxPath<(String, String, u64)>) -> Json<Value> {
+        if number == 1 {
+            Json(json!([
+                {"id": 10, "event": "labeled", "created_at": "2026-01-02T03:04:05Z", "actor": {"login": "alice"}, "label": {"name": "tf"}},
+                {"id": 12, "event": "labeled", "created_at": "2026-01-04T00:00:00Z", "actor": {"login": "zed"}, "label": {"name": "other"}},
+                {"id": 11, "event": "labeled", "created_at": "2026-01-05T00:00:00Z", "actor": {"login": "bob"}, "label": {"name": "tf"}}
+            ]))
+        } else {
+            Json(json!([
+                {"id": 20, "event": "labeled", "created_at": "2026-01-03T00:00:00Z", "actor": {"login": "carol"}, "label": {"name": "tf"}}
+            ]))
+        }
+    }
+
+    async fn comments(AxPath((_owner, _repo, number)): AxPath<(String, String, u64)>) -> Json<Value> {
+        if number == 1 {
+            Json(json!([
+                {"id": 5, "body": "existing <!-- m -->", "created_at": "2026-01-02T00:00:00Z", "html_url": "https://github.com/o/r/issues/1#c5", "user": {"login": "tf-bot[bot]", "type": "Bot"}},
+                {"id": 6, "body": "human <!-- m -->", "created_at": "2026-01-02T00:01:00Z", "html_url": "https://github.com/o/r/issues/1#c6", "user": {"login": "alice", "type": "User"}}
+            ]))
+        } else {
+            Json(json!([]))
+        }
+    }
+
+    async fn post_comment(
+        State(state): State<Arc<Standin>>,
+        AxPath((_owner, _repo, _number)): AxPath<(String, String, u64)>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let n = state.posts.fetch_add(1, Ordering::SeqCst);
+        Json(json!({
+            "id": 7 + n as u64,
+            "body": body.get("body").and_then(as_str).unwrap_or(""),
+            "created_at": "2026-01-06T00:00:00Z",
+            "html_url": "https://github.com/o/r/issues/1#c7",
+            "user": {"login": "tf-bot[bot]", "type": "Bot"}
+        }))
+    }
+
+    async fn list_pulls(
+        State(state): State<Arc<Standin>>,
+        Query(q): Query<HashMap<String, String>>,
+    ) -> Json<Value> {
+        let head = q.get("head").cloned().unwrap_or_default();
+        let branch = head.split(':').nth(1).unwrap_or("");
+        let prs = state.prs.lock().unwrap();
+        let out: Vec<Value> = prs
+            .iter()
+            .filter(|p| p.get("head").and_then(|h| h.get("ref")).and_then(as_str) == Some(branch))
+            .cloned()
+            .collect();
+        Json(Value::Array(out))
+    }
+
+    async fn create_pull(
+        State(state): State<Arc<Standin>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let number = 12u64;
+        let pr = json!({
+            "number": number,
+            "html_url": format!("https://github.com/o/r/pull/{}", number),
+            "state": "open",
+            "merged": false,
+            "head": {"ref": body.get("head").and_then(as_str).unwrap_or("")},
+            "draft": body.get("draft").and_then(as_bool).unwrap_or(false)
+        });
+        state.prs.lock().unwrap().push(pr.clone());
+        Json(pr)
+    }
+
+    async fn get_pull(
+        State(state): State<Arc<Standin>>,
+        AxPath((_owner, _repo, number)): AxPath<(String, String, u64)>,
+    ) -> Response {
+        let prs = state.prs.lock().unwrap();
+        if let Some(pr) = prs.iter().find(|p| p.get("number").and_then(as_u64) == Some(number)) {
+            return Json(pr.clone()).into_response();
+        }
+        Json(json!({"number": number, "state": "closed", "merged": false})).into_response()
+    }
+
+    fn git_cmd(args: &[&str], cwd: &Path) -> String {
+        let out = StdCommand::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("HOME", "/nonexistent")
+            .env("GIT_AUTHOR_NAME", "seed")
+            .env("GIT_AUTHOR_EMAIL", "seed@example.com")
+            .env("GIT_COMMITTER_NAME", "seed")
+            .env("GIT_COMMITTER_EMAIL", "seed@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn make_remote(root: &Path) -> (String, PathBuf) {
+        let seed = root.join("seed");
+        fs::create_dir_all(seed.join(".github/workflows")).unwrap();
+        fs::create_dir_all(seed.join("pkg/__pycache__")).unwrap();
+        fs::write(seed.join("hello.txt"), "hello\n").unwrap();
+        fs::write(seed.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(seed.join("pkg/__pycache__/a.pyc"), "base pyc").unwrap();
+        fs::write(seed.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        let bare = root.join("remotes/o/r.git");
+        fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git_cmd(&["init", "--bare", bare.to_str().unwrap()], root);
+        git_cmd(&["init", "-b", "main"], &seed);
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "initial"], &seed);
+        let base = git_cmd(&["rev-parse", "HEAD"], &seed);
+        git_cmd(&["remote", "add", "origin", bare.to_str().unwrap()], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+        (base, bare)
+    }
+
+    #[tokio::test]
+    async fn api_lists_comments_prs_and_etag() {
+        let (url, state) = spawn_standin().await;
+        let gh = GitHub::new(&url, "o", "r", "tf", 12345, test_key()).unwrap();
+        let issues = gh.labelled_issues().await.unwrap();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].number, 1);
+        assert_eq!(issues[0].body, "first");
+        assert_eq!(issues[0].created_at, 1767323045);
+        assert_eq!(issues[0].labeled, LabelEvent { id: 11, actor: "bob".into() });
+        assert_eq!(issues[1].number, 2);
+        assert_eq!(issues[1].labeled, LabelEvent { id: 20, actor: "carol".into() });
+        let again = gh.labelled_issues().await.unwrap();
+        assert_eq!(again.len(), 2);
+        assert!(state.not_modified.load(Ordering::SeqCst) > 0);
+
+        let comments = gh.comments(1).await.unwrap();
+        assert_eq!(comments.len(), 2);
+        assert!(comments[0].is_bot);
+        assert!(!comments[1].is_bot);
+        let existing = gh.post_comment_once(1, "<!-- m -->", "new body").await.unwrap();
+        assert_eq!(existing.id, 5);
+        assert_eq!(state.posts.load(Ordering::SeqCst), 0);
+        let posted = gh.post_comment_once(1, "<!-- n -->", "fresh").await.unwrap();
+        assert_eq!(posted.id, 7);
+        assert_eq!(state.posts.load(Ordering::SeqCst), 1);
+        assert!(posted.body.contains("<!-- n -->"));
+
+        let pr = gh.open_pr_once("feature/x", "Title", "Body").await.unwrap();
+        assert_eq!(pr.number, 12);
+        assert_eq!(pr.state, PrState::Open);
+        let found = gh.find_pr("feature/x").await.unwrap().unwrap();
+        assert_eq!(found.number, 12);
+        let state_open = gh.pr_state(12).await.unwrap();
+        assert_eq!(state_open, PrState::Open);
+        let state_closed = gh.pr_state(99).await.unwrap();
+        assert_eq!(state_closed, PrState::Closed);
+    }
+
+    #[tokio::test]
+    async fn checkout_publish_and_run_ci_are_safe_and_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, bare) = make_remote(tmp.path());
+        let (url, _state) = spawn_standin().await;
+        let git_base = format!("file://{}", tmp.path().join("remotes").to_str().unwrap());
+        let gh = GitHub::new(&url, "o", "r", "tf", 12345, test_key())
+            .unwrap()
+            .with_git_base(git_base);
+        let repo_dir = tmp.path().join("run/repo");
+        let git_dir = tmp.path().join("run/git");
+        let checked_out = gh.checkout(&repo_dir, &git_dir).await.unwrap();
+        assert_eq!(checked_out, base);
+        assert!(!repo_dir.join(".git").exists());
+        assert_eq!(fs::read_to_string(repo_dir.join("hello.txt")).unwrap(), "hello\n");
+
+        // Escaping symlink is refused.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", repo_dir.join("escape")).unwrap();
+        let err = gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-a", "msg").await.unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{}", err);
+        #[cfg(unix)]
+        fs::remove_file(repo_dir.join("escape")).unwrap();
+
+        // Workflow changes are refused.
+        fs::write(repo_dir.join(".github/workflows/ci.yml"), "name: changed\n").unwrap();
+        let err = gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-a", "msg").await.unwrap_err();
+        assert!(err.to_string().contains(".github/workflows"), "{}", err);
+        fs::write(repo_dir.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+
+        // Malicious nested .git and junk are dropped; real change is committed.
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(repo_dir.join(".git/config"), "[core]\n\thooksPath = /tmp/evil\n").unwrap();
+        fs::create_dir_all(repo_dir.join("__pycache__")).unwrap();
+        fs::write(repo_dir.join("__pycache__/x.pyc"), "junk").unwrap();
+        fs::create_dir_all(repo_dir.join("build")).unwrap();
+        fs::write(repo_dir.join("build/out"), "junk").unwrap();
+        fs::write(repo_dir.join("hello.txt"), "hello changed\n").unwrap();
+        fs::write(repo_dir.join("new.txt"), "new\n").unwrap();
+        let out = gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-a", "Do the thing").await.unwrap();
+        let sha = match out {
+            PublishOutcome::Pushed { sha } => sha,
+            PublishOutcome::NoChanges => panic!("expected pushed"),
+        };
+        assert!(!repo_dir.join(".git").exists());
+        let log = git_cmd(&["--git-dir", git_dir.to_str().unwrap(), "log", "-1", "--format=%an%n%B", &sha], tmp.path());
+        assert!(log.starts_with("tf-bot[bot]\n"), "{}", log);
+        assert_eq!(log.trim_end().lines().last(), Some("[skip ci]"));
+        let files = git_cmd(&["--git-dir", git_dir.to_str().unwrap(), "show", "--name-only", "--format=", &sha], tmp.path());
+        let names: HashSet<&str> = files.lines().collect();
+        assert!(names.contains("hello.txt"));
+        assert!(names.contains("new.txt"));
+        assert!(names.contains("build/out"));
+        assert!(!names.iter().any(|n| n.contains("__pycache__") || n.contains(".git")));
+        assert!(repo_dir.join("__pycache__/x.pyc").exists());
+        assert!(repo_dir.join("build/out").exists());
+        assert_eq!(git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/teeny-tiny/1-a"], tmp.path()), sha);
+
+        // Repeated publish reuses the same commit.
+        let again = gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-a", "Do the thing").await.unwrap();
+        assert_eq!(again, PublishOutcome::Pushed { sha: sha.clone() });
+
+        // run_ci adds an empty commit without [skip ci].
+        gh.run_ci("teeny-tiny/1-a").await.unwrap();
+        let new_sha = git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/teeny-tiny/1-a"], tmp.path());
+        assert_ne!(new_sha, sha);
+        let ci_msg = git_cmd(&["--git-dir", bare.to_str().unwrap(), "log", "-1", "--format=%B", &new_sha], tmp.path());
+        assert!(!ci_msg.contains("[skip ci]"));
+
+        // Reverting to base yields NoChanges.
+        fs::write(repo_dir.join("hello.txt"), "hello\n").unwrap();
+        fs::remove_file(repo_dir.join("new.txt")).unwrap();
+        fs::remove_file(repo_dir.join("build/out")).unwrap();
+        let clean = gh.publish(&repo_dir, &git_dir, "teeny-tiny/2-b", "nothing").await.unwrap();
+        assert_eq!(clean, PublishOutcome::NoChanges);
+    }
+
+    #[tokio::test]
+    async fn publish_ignores_generated_and_gitignored_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, bare) = make_remote(tmp.path());
+        let (url, _state) = spawn_standin().await;
+        let git_base = format!("file://{}", tmp.path().join("remotes").to_str().unwrap());
+        let gh = GitHub::new(&url, "o", "r", "tf", 12345, test_key())
+            .unwrap()
+            .with_git_base(git_base);
+        let repo_dir = tmp.path().join("run/repo");
+        let git_dir = tmp.path().join("run/git");
+        gh.checkout(&repo_dir, &git_dir).await.unwrap();
+
+        // Tracked .pyc modified, deleted, and new generated files only.
+        fs::write(repo_dir.join("pkg/__pycache__/a.pyc"), "changed pyc").unwrap();
+        assert_eq!(
+            gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-a", "m").await.unwrap(),
+            PublishOutcome::NoChanges
+        );
+        fs::remove_file(repo_dir.join("pkg/__pycache__/a.pyc")).unwrap();
+        fs::write(repo_dir.join("pkg/__pycache__/b.pyc"), "new pyc").unwrap();
+        fs::write(repo_dir.join("ignored.log"), "noise\n").unwrap();
+        fs::write(repo_dir.join(".coverage"), "cov").unwrap();
+        assert_eq!(
+            gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-b", "m").await.unwrap(),
+            PublishOutcome::NoChanges
+        );
+
+        // Real source and build/ files commit; generated changes do not.
+        fs::write(repo_dir.join("pkg/__pycache__/a.pyc"), "changed again").unwrap();
+        fs::write(repo_dir.join("new.py"), "print(1)\n").unwrap();
+        fs::create_dir_all(repo_dir.join("build")).unwrap();
+        fs::write(repo_dir.join("build/out"), "artifact\n").unwrap();
+        let out = gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-c", "m").await.unwrap();
+        let sha = match out {
+            PublishOutcome::Pushed { sha } => sha,
+            PublishOutcome::NoChanges => panic!("expected pushed"),
+        };
+        let names = git_cmd(
+            &["--git-dir", git_dir.to_str().unwrap(), "show", "--name-only", "--format=", &sha],
+            tmp.path(),
+        );
+        assert!(names.lines().any(|n| n == "new.py"));
+        assert!(names.lines().any(|n| n == "build/out"));
+        assert!(!names.lines().any(|n| n.contains("__pycache__") || n == "ignored.log" || n == ".coverage"));
+        assert_eq!(
+            git_cmd(
+                &["--git-dir", git_dir.to_str().unwrap(), "show", &format!("{}:pkg/__pycache__/a.pyc", sha)],
+                tmp.path()
+            ),
+            "base pyc"
+        );
+
+        // Crash after update-ref before push: repeating publish reuses the commit.
+        git_cmd(
+            &["--git-dir", bare.to_str().unwrap(), "update-ref", "-d", "refs/heads/teeny-tiny/1-c"],
+            tmp.path(),
+        );
+        let again = gh.publish(&repo_dir, &git_dir, "teeny-tiny/1-c", "m").await.unwrap();
+        assert_eq!(again, PublishOutcome::Pushed { sha: sha.clone() });
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/teeny-tiny/1-c"], tmp.path()),
+            sha
+        );
+        assert_eq!(git_cmd(&["--git-dir", git_dir.to_str().unwrap(), "rev-parse", "HEAD"], tmp.path()), base);
+    }
+}
