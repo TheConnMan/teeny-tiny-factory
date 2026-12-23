@@ -41,9 +41,8 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub type Call = Arc<
-    dyn Fn(&'static str, V) -> Pin<Box<dyn Future<Output = Result<V>> + Send>> + Send + Sync,
->;
+pub type Call =
+    Arc<dyn Fn(&'static str, V) -> Pin<Box<dyn Future<Output = Result<V>> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Config {
@@ -117,8 +116,10 @@ fn html_escape(s: &str) -> String {
 
 fn json_error(status: StatusCode, msg: &str) -> Response {
     let mut resp = (status, Json(json!({"error": msg}))).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     apply_common_headers(&mut resp);
     apply_private_headers(&mut resp);
     resp
@@ -332,10 +333,7 @@ fn origin_matches_request(headers: &HeaderMap, origin: &str) -> bool {
 }
 
 fn same_origin_referer(headers: &HeaderMap) -> bool {
-    let Some(referer) = headers
-        .get(header::REFERER)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) else {
         return false;
     };
     let Some((scheme, rest)) = referer.split_once("://") else {
@@ -425,10 +423,7 @@ fn check_form_origin_with(headers: &HeaderMap, public_origin: Option<&str>) -> b
             }
             return public_origin_matches(o, public);
         }
-        if let Some(fetch_site) = headers
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
             if fetch_site.eq_ignore_ascii_case("cross-site") {
                 return false;
             }
@@ -444,10 +439,7 @@ fn check_form_origin_with(headers: &HeaderMap, public_origin: Option<&str>) -> b
         }
         return origin_matches_request(headers, o);
     }
-    if let Some(fetch_site) = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if fetch_site.eq_ignore_ascii_case("cross-site") {
             return false;
         }
@@ -559,7 +551,10 @@ impl AppState {
         }))
     }
 
-    async fn require_session(&self, headers: &HeaderMap) -> std::result::Result<SessionInfo, Response> {
+    async fn require_session(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<SessionInfo, Response> {
         let Some(sid) = cookie_value(headers, SESSION_COOKIE) else {
             return Err(json_error(StatusCode::UNAUTHORIZED, "Login is required."));
         };
@@ -830,7 +825,10 @@ async fn logout_post(
     let Some(sid) = cookie_value(&headers, SESSION_COOKIE) else {
         return redirect(
             "/login",
-            vec![(header::SET_COOKIE, clear_session_cookie(state.cookie_secure()))],
+            vec![(
+                header::SET_COOKIE,
+                clear_session_cookie(state.cookie_secure()),
+            )],
         );
     };
     let session = match state.session(&sid).await {
@@ -838,7 +836,10 @@ async fn logout_post(
         Ok(None) => {
             return redirect(
                 "/login",
-                vec![(header::SET_COOKIE, clear_session_cookie(state.cookie_secure()))],
+                vec![(
+                    header::SET_COOKIE,
+                    clear_session_cookie(state.cookie_secure()),
+                )],
             )
         }
         Err(_) => {
@@ -855,7 +856,10 @@ async fn logout_post(
     let _ = state.call("logout", json!({"sid": sid})).await;
     redirect(
         "/login",
-        vec![(header::SET_COOKIE, clear_session_cookie(state.cookie_secure()))],
+        vec![(
+            header::SET_COOKIE,
+            clear_session_cookie(state.cookie_secure()),
+        )],
     )
 }
 
@@ -883,7 +887,10 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-async fn auth_github_start_real(State(state): State<Arc<AppState>>, _headers: HeaderMap) -> Response {
+async fn auth_github_start_real(
+    State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
+) -> Response {
     if !state.github_enabled() {
         return json_error(StatusCode::NOT_FOUND, "Not found.");
     }
@@ -1228,7 +1235,10 @@ async fn ticket_mutation(
     }
     let sid = cookie_value(headers, SESSION_COOKIE).unwrap_or_default();
     match state
-        .call(op, json!({"sid": sid, "csrf": session.csrf, "ticket": ticket}))
+        .call(
+            op,
+            json!({"sid": sid, "csrf": session.csrf, "ticket": ticket}),
+        )
         .await
     {
         Ok(v) => {
@@ -1530,22 +1540,12 @@ async fn api_output(
     };
     let ticket = match ticket_raw.trim().parse::<i64>() {
         Ok(n) if n > 0 => n,
-        _ => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "The ticket number is not valid.",
-            )
-        }
+        _ => return json_error(StatusCode::BAD_REQUEST, "The ticket number is not valid."),
     };
     let after = match q.after {
         Some(raw) => match raw.trim().parse::<i64>() {
             Ok(n) if n >= 0 => n,
-            _ => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "The output cursor is not valid.",
-                )
-            }
+            _ => return json_error(StatusCode::BAD_REQUEST, "The output cursor is not valid."),
         },
         None => 0,
     };
@@ -1631,12 +1631,7 @@ async fn api_stream(
     let ticket = match q.ticket {
         Some(raw) => match raw.trim().parse::<i64>() {
             Ok(n) if n > 0 => Some(n),
-            _ => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "The ticket number is not valid.",
-                )
-            }
+            _ => return json_error(StatusCode::BAD_REQUEST, "The ticket number is not valid."),
         },
         None => None,
     };
@@ -1661,10 +1656,7 @@ async fn api_stream(
             Ok(a) if a >= 0 => last_id = last_id.max(a),
             _ => {
                 drop(permit);
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "The output cursor is not valid.",
-                );
+                return json_error(StatusCode::BAD_REQUEST, "The output cursor is not valid.");
             }
         }
     }
@@ -1869,7 +1861,10 @@ pub fn router(config: Config, call: Call, wakes: broadcast::Sender<()>) -> Route
         .route("/auth/github", get(auth_github_start_real))
         .route("/auth/github/callback", get(auth_github_callback))
         .route("/api/state", get(api_state))
-        .route("/api/settings", get(api_settings_get).post(api_settings_post))
+        .route(
+            "/api/settings",
+            get(api_settings_get).post(api_settings_post),
+        )
         .route("/api/stream", get(api_stream))
         .route("/api/output", get(api_output))
         .route("/api/stop", post(api_stop))
@@ -1882,11 +1877,7 @@ pub fn router(config: Config, call: Call, wakes: broadcast::Sender<()>) -> Route
         .with_state(state)
 }
 
-pub async fn serve(
-    config: Config,
-    call: Call,
-    wakes: broadcast::Sender<()>,
-) -> Result<()> {
+pub async fn serve(config: Config, call: Call, wakes: broadcast::Sender<()>) -> Result<()> {
     let addr = config.listen;
     let app = router(config, call, wakes);
     let listener = tokio::net::TcpListener::bind(addr)
@@ -1916,12 +1907,8 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let n = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let base = std::env::temp_dir().join(format!(
-            "web-test-{}-{}-{}",
-            name,
-            std::process::id(),
-            n
-        ));
+        let base =
+            std::env::temp_dir().join(format!("web-test-{}-{}-{}", name, std::process::id(), n));
         std::fs::create_dir_all(&base).unwrap();
         base
     }
@@ -2164,11 +2151,7 @@ mod tests {
         req.send().await.unwrap()
     }
 
-    async fn read_until(
-        resp: &mut reqwest::Response,
-        needle: &str,
-        timeout: Duration,
-    ) -> String {
+    async fn read_until(resp: &mut reqwest::Response, needle: &str, timeout: Duration) -> String {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut buf = String::new();
         loop {
@@ -2239,7 +2222,11 @@ mod tests {
         let resp = get_with_cookie(&client, &server, "/static/geist-mono.woff2", None).await;
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(
-            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "font/woff2"
         );
         let resp = get_with_cookie(&client, &server, "/static/nope.css", None).await;
@@ -2255,13 +2242,21 @@ mod tests {
         let resp = get_with_cookie(&client, &server, "/static/favicon.svg", None).await;
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(
-            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "image/svg+xml"
         );
         let resp = get_with_cookie(&client, &server, "/favicon.ico", None).await;
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(
-            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "image/svg+xml"
         );
     }
@@ -2290,7 +2285,11 @@ mod tests {
         let resp = get_with_cookie(&client, &server, "/api/state", None).await;
         assert_eq!(resp.status().as_u16(), 401);
         assert_eq!(
-            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "application/json"
         );
     }
@@ -2322,12 +2321,7 @@ mod tests {
         .await;
         assert_eq!(resp.status().as_u16(), 303);
         assert_eq!(resp.headers().get("location").unwrap(), "/");
-        let cookie = resp
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap();
+        let cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Lax"));
     }
@@ -2406,14 +2400,7 @@ mod tests {
             ("/api/resume", "csrf=csrf1"),
         ];
         for (path, body) in cases {
-            let resp = post_form(
-                &client,
-                &server,
-                path,
-                Some("session=sid1"),
-                body,
-            )
-            .await;
+            let resp = post_form(&client, &server, path, Some("session=sid1"), body).await;
             assert_eq!(resp.status().as_u16(), 200, "path {}", path);
         }
         let resp = post_form(
@@ -2435,14 +2422,7 @@ mod tests {
         let (server, _tx) = start_server(test_config(&dir), &backend).await;
         let client = test_client();
         for path in ["/api/stop?t=41", "/api/retry?t=41"] {
-            let resp = post_form(
-                &client,
-                &server,
-                path,
-                Some("session=sid1"),
-                "csrf=csrf1",
-            )
-            .await;
+            let resp = post_form(&client, &server, path, Some("session=sid1"), "csrf=csrf1").await;
             assert_eq!(resp.status().as_u16(), 200, "path {}", path);
         }
     }
@@ -2614,7 +2594,11 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(
-            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "text/event-stream"
         );
         let buf = read_until(&mut resp, "id: 2", Duration::from_secs(1)).await;
@@ -2622,13 +2606,7 @@ mod tests {
         assert!(buf.contains("id: 2"));
         assert!(!buf.contains("id: 1"));
 
-        let mut resp = get_with_cookie(
-            &client,
-            &server,
-            "/api/stream",
-            Some("session=sid1"),
-        )
-        .await;
+        let mut resp = get_with_cookie(&client, &server, "/api/stream", Some("session=sid1")).await;
         let mut buf = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
         loop {
@@ -2655,13 +2633,7 @@ mod tests {
         let client = test_client();
         let mut held = Vec::new();
         for _ in 0..20 {
-            let resp = get_with_cookie(
-                &client,
-                &server,
-                "/api/stream",
-                Some("session=sid1"),
-            )
-            .await;
+            let resp = get_with_cookie(&client, &server, "/api/stream", Some("session=sid1")).await;
             assert_eq!(resp.status().as_u16(), 200);
             held.push(resp);
         }
@@ -2671,8 +2643,7 @@ mod tests {
         let mut ok = false;
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let resp =
-                get_with_cookie(&client, &server, "/api/stream", Some("session=sid1")).await;
+            let resp = get_with_cookie(&client, &server, "/api/stream", Some("session=sid1")).await;
             if resp.status().as_u16() == 200 {
                 ok = true;
                 break;
@@ -2687,13 +2658,7 @@ mod tests {
         let backend = FakeBackend::new();
         let (server, tx) = start_server(test_config(&dir), &backend).await;
         let client = test_client();
-        let mut resp = get_with_cookie(
-            &client,
-            &server,
-            "/api/stream",
-            Some("session=sid1"),
-        )
-        .await;
+        let mut resp = get_with_cookie(&client, &server, "/api/stream", Some("session=sid1")).await;
         assert_eq!(resp.status().as_u16(), 200);
         backend.sessions.lock().unwrap().remove("sid1");
         let _ = tx.send(());
@@ -2722,13 +2687,7 @@ mod tests {
         let backend = FakeBackend::new();
         let (server, _tx) = start_server(test_config(&dir), &backend).await;
         let client = test_client();
-        let mut resp = get_with_cookie(
-            &client,
-            &server,
-            "/api/stream",
-            Some("session=sid1"),
-        )
-        .await;
+        let mut resp = get_with_cookie(&client, &server, "/api/stream", Some("session=sid1")).await;
         assert_eq!(resp.status().as_u16(), 200);
         let buf = read_until(&mut resp, ": keepalive", Duration::from_secs(1)).await;
         assert!(buf.contains(": keepalive"));
@@ -2740,13 +2699,7 @@ mod tests {
         let backend = FakeBackend::new();
         let (server, tx) = start_server(test_config(&dir), &backend).await;
         let client = test_client();
-        let mut resp = get_with_cookie(
-            &client,
-            &server,
-            "/api/stream",
-            Some("session=sid1"),
-        )
-        .await;
+        let mut resp = get_with_cookie(&client, &server, "/api/stream", Some("session=sid1")).await;
         assert_eq!(resp.status().as_u16(), 200);
         *backend.state.lock().unwrap().get_mut("tickets").unwrap() = json!([
             {"number": 41, "title": "t", "group": "needs", "status": "queued", "run": 1,
@@ -2799,13 +2752,7 @@ mod tests {
         *backend.fail.lock().unwrap() = true;
         let (server, _tx) = start_server(test_config(&dir), &backend).await;
         let client = test_client();
-        let resp = get_with_cookie(
-            &client,
-            &server,
-            "/api/state",
-            Some("session=sid1"),
-        )
-        .await;
+        let resp = get_with_cookie(&client, &server, "/api/state", Some("session=sid1")).await;
         assert_eq!(resp.status().as_u16(), 500);
     }
 
@@ -2840,7 +2787,10 @@ mod tests {
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
         assert!(origin_matches_request(&headers, "http://127.0.0.1:8080"));
         assert!(!origin_matches_request(&headers, "https://127.0.0.1:8080"));
-        assert!(!origin_matches_request(&headers, "http://evil.example:8080"));
+        assert!(!origin_matches_request(
+            &headers,
+            "http://evil.example:8080"
+        ));
         assert!(!origin_matches_request(&headers, "null"));
     }
 

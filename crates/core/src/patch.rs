@@ -502,10 +502,7 @@ fn header_candidates(rest: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
                     if second_rest[0] == b'"' {
                         if let Some(end2) = find_quoted_end(second_rest) {
                             if end2 == second_rest.len() - 1 {
-                                result.push((
-                                    rest[..=end].to_vec(),
-                                    second_rest[..=end2].to_vec(),
-                                ));
+                                result.push((rest[..=end].to_vec(), second_rest[..=end2].to_vec()));
                             }
                         }
                     } else {
@@ -1031,7 +1028,8 @@ mod tests {
         let bad_index = "diff --git a/x.txt b/x.txt\nindex 1234567..89abcde 120000\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n";
         refused(bad_index);
 
-        let trunc = "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1,3 +1,3 @@\n-a\n+b\n";
+        let trunc =
+            "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1,3 +1,3 @@\n-a\n+b\n";
         refused(trunc);
 
         let mixed = "diff --git a/ok.txt b/ok.txt\n--- a/ok.txt\n+++ b/ok.txt\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n";
