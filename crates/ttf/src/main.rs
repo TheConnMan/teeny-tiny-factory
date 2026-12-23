@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
 use ttf_outside::{Feed, Outside};
 
 const USAGE: &str = "usage: ttf <work|web|hash-password>";
-const PLANNER_PROMPT: &str = "You are the planner for this ticket.\nRead /work/in/ticket.md and the repository at /work/repo.\nDo not change repository files. Write a short plan to /work/out/plan.md covering whether the ticket is true, the cause, the files to change, how to prove the change, and the risks.\nIf the ticket needs a human decision, write /work/out/result.json with ending question. If no pull request is needed, write ending no_pr with evidence.\n";
+const PLANNER_PROMPT: &str = "You are the planner for this ticket.\nRead /work/in/ticket.md and the repository at /work/repo.\nDo not change repository files. Write a short plan to /work/out/plan.md covering whether the ticket is true, the cause, the files to change, how to prove the change, and the risks.\nIf the ticket needs a human decision, write /work/out/result.json with ending question. If no pull request is needed, write ending no_pr with evidence.\nIf the ticket contradicts written documentation or repository rules, do not change repository files: end with question or no_pr quoting the exact line from the documentation.\n";
 const IMPLEMENTER_PROMPT: &str = "You are the implementer for this ticket.\nRead /work/in/ticket.md and the plan in /work/out/plan.md, then make the change in /work/repo and run the check named in /work/in/tiny-factory.yaml.\nWrite /work/out/result.json as valid JSON with keys: ending (\"pr\", \"question\", or \"no_pr\"), title (non-empty string for pr), summary (non-empty plain string for pr), question (non-empty for question), recommendation (non-empty for question), evidence (non-empty for no_pr), tested (string array), untested (string array), decisions (string array), cost_usd (null).\nNote any decision you made alone in decisions.\n";
 
 fn main() -> ExitCode {
@@ -60,7 +60,10 @@ fn env_or(name: &str, fallback: &str) -> String {
 }
 
 fn s(v: &V, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn field<'a>(v: &'a V, key: &str) -> &'a V {
@@ -118,7 +121,10 @@ impl Cfg {
             channel: env_or("SLACK_CHANNEL", ""),
             people,
             slack_enabled: std::env::var_os("SLACK_TOKEN_FILE").is_some(),
-            poll_ms: env_or("POLL_MS", "250").parse::<u64>().unwrap_or(250).max(20),
+            poll_ms: env_or("POLL_MS", "250")
+                .parse::<u64>()
+                .unwrap_or(250)
+                .max(20),
             token_cmd: env_or("GITHUB_TOKEN_CMD", ""),
             git_url: env_or("GITHUB_GIT_URL", ""),
             planner_model: env_or("PLANNER_MODEL", ""),
@@ -210,11 +216,17 @@ async fn run_work() -> Result<(), String> {
         config.insert(key.to_string(), value);
     };
     put("REPO", V::String(cfg.repo.clone()));
-    put("GITHUB_API_URL", V::String(env_or("GITHUB_API_URL", "https://api.github.com")));
+    put(
+        "GITHUB_API_URL",
+        V::String(env_or("GITHUB_API_URL", "https://api.github.com")),
+    );
     put("GITHUB_GIT_URL", V::String(cfg.git_url.clone()));
     put("GITHUB_TOKEN_CMD", V::String(cfg.token_cmd.clone()));
     put("GITHUB_BOT", V::String(cfg.bot.clone()));
-    put("SLACK_API_URL", V::String(env_or("SLACK_API_URL", "https://slack.com/api")));
+    put(
+        "SLACK_API_URL",
+        V::String(env_or("SLACK_API_URL", "https://slack.com/api")),
+    );
     if let Ok(value) = std::env::var("SLACK_TOKEN_FILE") {
         put("SLACK_TOKEN_FILE", V::String(value));
     }
@@ -224,12 +236,20 @@ async fn run_work() -> Result<(), String> {
     put("AGENT_IMAGE", V::String(env_or("AGENT_IMAGE", "")));
     put(
         "JOB_TIMEOUT_SECS",
-        json!(env_or("JOB_TIMEOUT_SECS", "1800").parse::<u64>().unwrap_or(1800)),
+        json!(env_or("JOB_TIMEOUT_SECS", "1800")
+            .parse::<u64>()
+            .unwrap_or(1800)),
     );
     put("MODEL_URL", V::String(env_or("MODEL_URL", "")));
-    put("MODEL_KEY_SECRET", V::String(env_or("MODEL_KEY_SECRET", "")));
+    put(
+        "MODEL_KEY_SECRET",
+        V::String(env_or("MODEL_KEY_SECRET", "")),
+    );
     put("PLANNER_MODEL", V::String(cfg.planner_model.clone()));
-    put("IMPLEMENTER_MODEL", V::String(cfg.implementer_model.clone()));
+    put(
+        "IMPLEMENTER_MODEL",
+        V::String(cfg.implementer_model.clone()),
+    );
     if let Some(value) = spend {
         put("SPEND_LIMIT_USD", json!(value));
     }
@@ -239,8 +259,7 @@ async fn run_work() -> Result<(), String> {
         }
     }
     let outside_config = V::Object(config.clone());
-    let outside =
-        Outside::new(outside_config.clone()).map_err(|error| error.to_string())?;
+    let outside = Outside::new(outside_config.clone()).map_err(|error| error.to_string())?;
 
     let worker = Arc::new(Worker {
         store: store.clone(),
@@ -264,11 +283,7 @@ async fn run_work() -> Result<(), String> {
     let mut wake_rx = wakes.subscribe();
     loop {
         worker.pass(&mut st).await;
-        match tokio::time::timeout(
-            Duration::from_millis(cfg.poll_ms.max(20)),
-            wake_rx.recv(),
-        )
-        .await
+        match tokio::time::timeout(Duration::from_millis(cfg.poll_ms.max(20)), wake_rx.recv()).await
         {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
@@ -464,7 +479,12 @@ fn job_terminal(v: &V) -> Option<&'static str> {
     if status.get("failed").and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
         return Some("failed");
     }
-    if status.get("succeeded").and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+    if status
+        .get("succeeded")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0)
+        > 0
+    {
         return Some("complete");
     }
     None
@@ -517,10 +537,7 @@ impl Worker {
         if let Some(value) = settings.get("planner_model").and_then(|v| v.as_str()) {
             next.planner_model = value.to_string();
         }
-        if let Some(value) = settings
-            .get("implementer_model")
-            .and_then(|v| v.as_str())
-        {
+        if let Some(value) = settings.get("implementer_model").and_then(|v| v.as_str()) {
             next.implementer_model = value.to_string();
         }
         if let Some(value) = settings.get("spend_limit_usd").and_then(|v| v.as_f64()) {
@@ -552,10 +569,7 @@ impl Worker {
                 })
                 .collect();
         }
-        *self
-            .cfg
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = next;
+        *self.cfg.write().unwrap_or_else(|error| error.into_inner()) = next;
     }
 
     fn launch_outside(&self) -> Outside {
@@ -649,9 +663,9 @@ impl Worker {
     async fn sweep_stopped(&self, tickets: &HashMap<i64, V>) {
         let followed: Vec<(i64, i64)> = self.followed.lock().await.iter().copied().collect();
         for (n, run) in followed {
-            let live = tickets
-                .get(&n)
-                .is_some_and(|t| s(t, "status") == "running" && t.get("run").and_then(|v| v.as_i64()) == Some(run));
+            let live = tickets.get(&n).is_some_and(|t| {
+                s(t, "status") == "running" && t.get("run").and_then(|v| v.as_i64()) == Some(run)
+            });
             if live {
                 continue;
             }
@@ -695,7 +709,10 @@ impl Worker {
         match self.store.ticket_state(number).await {
             Ok(Some(st)) => {
                 st.get("current_run").and_then(|v| v.as_i64()) != Some(run)
-                    || matches!(s(&st, "status").as_str(), "stopped" | "merged" | "queued" | "failed")
+                    || matches!(
+                        s(&st, "status").as_str(),
+                        "stopped" | "merged" | "queued" | "failed"
+                    )
             }
             Ok(None) => true,
             Err(_) => false,
@@ -792,7 +809,10 @@ impl Worker {
         if let Some(comments) = comments_v.as_array() {
             for comment in comments {
                 if let Some(n) = issue_number_from_url(&s(comment, "issue_url")) {
-                    comments_by_issue.entry(n).or_default().push(comment.clone());
+                    comments_by_issue
+                        .entry(n)
+                        .or_default()
+                        .push(comment.clone());
                 }
             }
         }
@@ -814,8 +834,7 @@ impl Worker {
             let events = events_by_issue.get(&n).cloned().unwrap_or_default();
 
             for event in &events {
-                if s(event, "event") != "labeled" || s(field(event, "label"), "name") != cfg.label
-                {
+                if s(event, "event") != "labeled" || s(field(event, "label"), "name") != cfg.label {
                     continue;
                 }
                 let eid = event.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -825,10 +844,8 @@ impl Worker {
                     let mut authorized = false;
                     let mut extra = json!({});
                     if let Some(ts) = slack_marker_ts(&s(issue, "body")) {
-                        if let Ok(Some(row)) = self
-                            .store
-                            .peek_effect(&format!("slack-req:{ts}"))
-                            .await
+                        if let Ok(Some(row)) =
+                            self.store.peek_effect(&format!("slack-req:{ts}")).await
                         {
                             let payload = row.get("payload").cloned().unwrap_or(V::Null);
                             let user = s(&payload, "user");
@@ -861,7 +878,7 @@ impl Worker {
                             }
                             if let Err(error) = self
                                 .store
-                                .ingest(&key, n, json!({"op": "queue", "data": data}))
+                                .ingest(&key, n, json!({"op": "queue", "data": data, "text": "Ticket labelled and queued."}))
                                 .await
                             {
                                 tracing::warn!("bot label queue failed: {error}");
@@ -875,7 +892,7 @@ impl Worker {
                 } else if cfg.allowed_login(&actor) {
                     match self
                         .store
-                        .ingest(&key, n, json!({"op": "queue", "data": issue_data(issue)}))
+                        .ingest(&key, n, json!({"op": "queue", "data": issue_data(issue), "text": "Ticket labelled and queued."}))
                         .await
                     {
                         Ok(false) => {}
@@ -904,7 +921,11 @@ impl Worker {
                 if st.known.contains(&n) {
                     if let Err(error) = self
                         .store
-                        .ingest(&key, n, json!({"op": "stop"}))
+                        .ingest(
+                            &key,
+                            n,
+                            json!({"op": "stop", "text": "Ticket unlabelled and stopped."}),
+                        )
                         .await
                     {
                         tracing::warn!("unlabel stop failed: {error}");
@@ -913,7 +934,11 @@ impl Worker {
             }
             if !is_open && st.known.contains(&n) {
                 let key = format!("closed:{}:{}", n, s(issue, "updated_at"));
-                if let Err(error) = self.store.ingest(&key, n, json!({"op": "closed"})).await {
+                if let Err(error) = self
+                    .store
+                    .ingest(&key, n, json!({"op": "closed", "text": "Ticket closed."}))
+                    .await
+                {
                     tracing::warn!("close handling failed: {error}");
                 }
             }
@@ -929,7 +954,10 @@ impl Worker {
             if !st.known.contains(&n) {
                 continue;
             }
-            let merged = pull.get("merged").and_then(|v| v.as_bool()).unwrap_or(false)
+            let merged = pull
+                .get("merged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
                 || !s(pull, "merged_at").is_empty();
             let outcome = if merged {
                 Some("merged")
@@ -940,7 +968,16 @@ impl Worker {
             };
             if let Some(op) = outcome {
                 let key = format!("pull:{pn}:{op}");
-                if let Err(error) = self.store.ingest(&key, n, json!({"op": op})).await {
+                let text = if op == "merged" {
+                    "Pull request merged."
+                } else {
+                    "Pull request closed."
+                };
+                if let Err(error) = self
+                    .store
+                    .ingest(&key, n, json!({"op": op, "text": text}))
+                    .await
+                {
                     tracing::warn!("pull change handling failed: {error}");
                 }
             }
@@ -954,12 +991,9 @@ impl Worker {
             let Some(comments) = comments_by_issue.get(&n) else {
                 continue;
             };
-            let status = tickets
-                .get(&n)
-                .map(|t| s(t, "status"))
-                .unwrap_or_default();
-            let eligible = s(issue, "state") == "open"
-                && matches!(status.as_str(), "question" | "running");
+            let status = tickets.get(&n).map(|t| s(t, "status")).unwrap_or_default();
+            let eligible =
+                s(issue, "state") == "open" && matches!(status.as_str(), "question" | "running");
             for comment in comments {
                 let cid = comment.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 if cid <= 0 {
@@ -1035,10 +1069,7 @@ impl Worker {
         }
         let history = match self
             .outside
-            .slack(
-                "conversations.history",
-                json!({"channel": cfg.channel}),
-            )
+            .slack("conversations.history", json!({"channel": cfg.channel}))
             .await
         {
             Ok(v) => v
@@ -1070,8 +1101,8 @@ impl Worker {
                 continue;
             }
             let text = s(msg, "text");
-            let mentioned = cfg.slack_bot.is_empty()
-                || text.contains(&format!("<@{}>", cfg.slack_bot));
+            let mentioned =
+                cfg.slack_bot.is_empty() || text.contains(&format!("<@{}>", cfg.slack_bot));
             if !mentioned {
                 continue;
             }
@@ -1096,7 +1127,11 @@ impl Worker {
                 st.known.insert(n);
                 continue;
             }
-            if receipt.get("refused").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if receipt
+                .get("refused")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 continue;
             }
             let stored = row.get("payload").cloned().unwrap_or(payload);
@@ -1203,7 +1238,11 @@ impl Worker {
             }
             if let Err(error) = self
                 .store
-                .ingest(&format!("slack-queue:{ts}"), n, json!({"op": "queue", "data": data_obj}))
+                .ingest(
+                    &format!("slack-queue:{ts}"),
+                    n,
+                    json!({"op": "queue", "data": data_obj, "text": "Ticket queued from Slack."}),
+                )
                 .await
             {
                 tracing::warn!("slack queue failed: {error}");
@@ -1220,12 +1259,10 @@ impl Worker {
             }
         }
 
-        let threads: Vec<(String, i64)> = st.thread_map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let threads: Vec<(String, i64)> =
+            st.thread_map.iter().map(|(k, v)| (k.clone(), *v)).collect();
         for (thread_ts, n) in threads {
-            let status = tickets
-                .get(&n)
-                .map(|t| s(t, "status"))
-                .unwrap_or_default();
+            let status = tickets.get(&n).map(|t| s(t, "status")).unwrap_or_default();
             let eligible = matches!(status.as_str(), "question" | "running");
             for reply in self.slack_replies(&thread_ts).await {
                 let rts = s(&reply, "ts");
@@ -1249,12 +1286,14 @@ impl Worker {
         }
     }
 
-
     async fn publish_bot_comment(&self, key: &str, payload: &V) -> Result<(), String> {
         let number = payload.get("number").and_then(|v| v.as_i64()).unwrap_or(0);
         let run = payload.get("run").and_then(|v| v.as_i64());
         if let Some(run) = run {
-            let marker_key = format!("finished:{}:{run}", payload.get("number").and_then(|v| v.as_i64()).unwrap_or(0));
+            let marker_key = format!(
+                "finished:{}:{run}",
+                payload.get("number").and_then(|v| v.as_i64()).unwrap_or(0)
+            );
             if !self.marker_done(&marker_key).await {
                 return Err("completion not finished".to_string());
             }
@@ -1298,7 +1337,10 @@ impl Worker {
             .map_err(|e| e.to_string())?;
         let _ = self
             .store
-            .ack(key, json!({"comment_id": created.get("id").cloned().unwrap_or(V::Null)}))
+            .ack(
+                key,
+                json!({"comment_id": created.get("id").cloned().unwrap_or(V::Null)}),
+            )
             .await;
         Ok(())
     }
@@ -1355,7 +1397,11 @@ impl Worker {
         };
         let pulls = self
             .outside
-            .github("GET", "/pulls", json!({"state": "all", "head": head_filter}))
+            .github(
+                "GET",
+                "/pulls",
+                json!({"state": "all", "head": head_filter}),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let list = pulls
@@ -1415,7 +1461,10 @@ impl Worker {
                 .to_string();
             return Err(msg);
         }
-        let stored = row.get("payload").cloned().unwrap_or_else(|| payload.clone());
+        let stored = row
+            .get("payload")
+            .cloned()
+            .unwrap_or_else(|| payload.clone());
         let branch = s(&stored, "branch");
         let base = s(&stored, "base");
         let patch_text = s(&stored, "patch");
@@ -1424,7 +1473,9 @@ impl Worker {
             .filter_map(|v| v.as_str().map(|x| x.to_string()))
             .collect();
         if let Some(pull) = self.find_pull(&branch).await? {
-            return self.ack_pull(key, number, run, &stored, &branch, &pull).await;
+            return self
+                .ack_pull(key, number, run, &stored, &branch, &pull)
+                .await;
         }
         if run > 0 {
             match self.store.begin_publishing(number, run).await {
@@ -1476,7 +1527,8 @@ impl Worker {
                     .map_err(|e| e.to_string())?
             }
         };
-        self.ack_pull(key, number, run, &stored, &branch, &pull).await
+        self.ack_pull(key, number, run, &stored, &branch, &pull)
+            .await
     }
 
     async fn publish_slack_post(&self, key: &str, payload: &V) -> Result<(), String> {
@@ -1488,7 +1540,9 @@ impl Worker {
         let thread_ts = s(payload, "thread_ts");
         let marker = format!("<!-- {key} -->");
         for reply in self.slack_replies(&thread_ts).await {
-            if s(&reply, "user") == self.cfg_snapshot().slack_bot && s(&reply, "text").contains(&marker) {
+            if s(&reply, "user") == self.cfg_snapshot().slack_bot
+                && s(&reply, "text").contains(&marker)
+            {
                 let _ = self.store.ack(key, json!({"ts": s(&reply, "ts")})).await;
                 return Ok(());
             }
@@ -1505,10 +1559,7 @@ impl Worker {
             )
             .await
             .map_err(|e| e.to_string())?;
-        let _ = self
-            .store
-            .ack(key, json!({"ts": s(&posted, "ts")}))
-            .await;
+        let _ = self.store.ack(key, json!({"ts": s(&posted, "ts")})).await;
         Ok(())
     }
 
@@ -1558,10 +1609,7 @@ impl Worker {
             }
             let result = match s(&payload, "kind").as_str() {
                 "bot_comment" => self.publish_bot_comment(&key, &payload).await,
-                "create_pr" => self
-                    .publish_create_pr(&key, &payload)
-                    .await
-                    .map(|_| ()),
+                "create_pr" => self.publish_create_pr(&key, &payload).await.map(|_| ()),
                 "slack_post" => self.publish_slack_post(&key, &payload).await,
                 _ => {
                     let _ = self.store.ack(&key, json!({"ignored": true})).await;
@@ -1682,7 +1730,7 @@ impl Worker {
                             n,
                             run,
                             &format!("finish:{n}:{run}"),
-                            json!({"op": "finish", "status": "failed", "data": {"failure": "The default branch could not be read, so no run was started."}}),
+                            json!({"op": "finish", "status": "failed", "text": "Run failed.", "data": {"failure": "The default branch could not be read, so no run was started."}}),
                         )
                         .await;
                     let _ = self
@@ -1698,7 +1746,12 @@ impl Worker {
             };
             let _ = self
                 .store
-                .advance(n, run, &format!("base:{n}:{run}"), json!({"op": "base", "base": base}))
+                .advance(
+                    n,
+                    run,
+                    &format!("base:{n}:{run}"),
+                    json!({"op": "base", "base": base}),
+                )
                 .await;
             let ticket_md = self.build_ticket_md(n, &data).await;
             let yaml = self.tiny_factory_yaml(&base).await;
@@ -1714,17 +1767,14 @@ impl Worker {
                 }
                 Err(error) => {
                     tracing::warn!("job launch failed: {error}");
-                    st.recover_at.insert((n, run), Instant::now() + Duration::from_secs(2));
+                    st.recover_at
+                        .insert((n, run), Instant::now() + Duration::from_secs(2));
                 }
             }
         }
     }
 
-    async fn recover_running(
-        self: &Arc<Self>,
-        st: &mut PollState,
-        tickets: &HashMap<i64, V>,
-    ) {
+    async fn recover_running(self: &Arc<Self>, st: &mut PollState, tickets: &HashMap<i64, V>) {
         for entry in tickets.values() {
             let n = entry.get("number").and_then(|v| v.as_i64()).unwrap_or(0);
             let run = entry.get("run").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1789,20 +1839,14 @@ impl Worker {
                 }
                 Err(error) => {
                     tracing::warn!("job recovery launch failed: {error}");
-                    st.recover_at.insert((n, run), Instant::now() + Duration::from_secs(2));
+                    st.recover_at
+                        .insert((n, run), Instant::now() + Duration::from_secs(2));
                 }
             }
         }
     }
 
-    fn spawn_follow(
-        self: &Arc<Self>,
-        number: i64,
-        run: i64,
-        job: String,
-        base: String,
-        data: V,
-    ) {
+    fn spawn_follow(self: &Arc<Self>, number: i64, run: i64, job: String, base: String, data: V) {
         let worker = self.clone();
         let followed = self.followed.clone();
         let follow_handles = self.follow_handles.clone();
@@ -1863,12 +1907,8 @@ impl Worker {
                         let digest = fnv1a(&kind, &text);
                         let occurrence = seen_lines.entry(digest.clone()).or_insert(0);
                         *occurrence += 1;
-                        let key =
-                            format!("out:{number}:{run}:{digest}:{}", *occurrence);
-                        let _ = worker
-                            .store
-                            .append(number, run, &key, &kind, &text)
-                            .await;
+                        let key = format!("out:{number}:{run}:{digest}:{}", *occurrence);
+                        let _ = worker.store.append(number, run, &key, &kind, &text).await;
                     }
                     Feed::Collector(envelope) => {
                         if !worker.run_still_live(number, run).await {
@@ -1988,7 +2028,9 @@ impl Worker {
         let result_obj: Option<V> = if result_text.trim().is_empty() {
             None
         } else {
-            serde_json::from_str::<V>(&result_text).ok().filter(|v| v.is_object())
+            serde_json::from_str::<V>(&result_text)
+                .ok()
+                .filter(|v| v.is_object())
         };
         let crashed = exit != 0 || timed_out || result_obj.is_none();
         let before_verdict = ttf_core::patch::validate(patch_text.as_bytes());
@@ -1998,9 +2040,7 @@ impl Worker {
                 ttf_core::patch::Verdict::Refuse(reason.clone())
             }
             ttf_core::patch::Verdict::Empty => ttf_core::patch::Verdict::Empty,
-            ttf_core::patch::Verdict::Allow(_) => {
-                ttf_core::patch::validate(filtered.as_bytes())
-            }
+            ttf_core::patch::Verdict::Allow(_) => ttf_core::patch::validate(filtered.as_bytes()),
         };
 
         let thread_ts = s(data, "thread_ts");
@@ -2012,9 +2052,7 @@ impl Worker {
 
         let result_fields = |obj: &V, data: &mut V| {
             let get = |k: &str| s(obj, k);
-            let list = |k: &str| -> V {
-                obj.get(k).cloned().unwrap_or_else(|| json!([]))
-            };
+            let list = |k: &str| -> V { obj.get(k).cloned().unwrap_or_else(|| json!([])) };
             if let Some(map) = data.as_object_mut() {
                 map.insert("summary".to_string(), V::String(get("summary")));
                 map.insert("plan".to_string(), V::String(get("plan")));
@@ -2039,27 +2077,26 @@ impl Worker {
 
         let cfg = self.cfg_snapshot();
         let make_pr = |title: String, unfinished: bool, obj: Option<&V>| -> (String, String) {
-            let (summary, plan, tested, untested, decisions, models, cost) =
-                match obj {
-                    Some(o) => (
-                        s(o, "summary"),
-                        s(o, "plan"),
-                        string_list(o, "tested"),
-                        string_list(o, "untested"),
-                        string_list(o, "decisions"),
-                        string_list(o, "models"),
-                        o.get("cost_usd").cloned().unwrap_or(V::Null),
-                    ),
-                    None => (
-                        String::new(),
-                        String::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        V::Null,
-                    ),
-                };
+            let (summary, plan, tested, untested, decisions, models, cost) = match obj {
+                Some(o) => (
+                    s(o, "summary"),
+                    s(o, "plan"),
+                    string_list(o, "tested"),
+                    string_list(o, "untested"),
+                    string_list(o, "decisions"),
+                    string_list(o, "models"),
+                    o.get("cost_usd").cloned().unwrap_or(V::Null),
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    V::Null,
+                ),
+            };
             let summary = if summary.is_empty() {
                 "Changes produced by the agent run.".to_string()
             } else {
@@ -2067,11 +2104,7 @@ impl Worker {
             };
             let mut model_parts: Vec<String> = models.clone();
             for m in [&cfg.planner_model, &cfg.implementer_model] {
-                if !m.is_empty()
-                    && !model_parts
-                        .iter()
-                        .any(|p| p.eq_ignore_ascii_case(m))
-                {
+                if !m.is_empty() && !model_parts.iter().any(|p| p.eq_ignore_ascii_case(m)) {
                     model_parts.push(m.clone());
                 }
             }
@@ -2116,7 +2149,9 @@ impl Worker {
                     let title = s(&obj, "title");
                     let summary = s(&obj, "summary");
                     if title.is_empty() || summary.is_empty() {
-                        comment_text = "The agent result was incomplete, so no pull request was created.".to_string();
+                        comment_text =
+                            "The agent result was incomplete, so no pull request was created."
+                                .to_string();
                     } else {
                         match &effective_verdict {
                             ttf_core::patch::Verdict::Allow(paths) => {
@@ -2133,10 +2168,13 @@ impl Worker {
                                     "title": pr_title,
                                     "body": pr_body,
                                 }));
-                                comment_text = format!("A pull request was opened for this ticket: {title}");
+                                comment_text =
+                                    format!("A pull request was opened for this ticket: {title}");
                             }
                             ttf_core::patch::Verdict::Empty => {
-                                comment_text = "The agent reported a pull request but produced no changes.".to_string();
+                                comment_text =
+                                    "The agent reported a pull request but produced no changes."
+                                        .to_string();
                             }
                             ttf_core::patch::Verdict::Refuse(reason) => {
                                 comment_text = format!("The patch was refused: {reason}");
@@ -2148,20 +2186,25 @@ impl Worker {
                     let question = s(&obj, "question");
                     let recommendation = s(&obj, "recommendation");
                     if question.is_empty() || recommendation.is_empty() {
-                        comment_text = "The agent result was incomplete, so no pull request was created.".to_string();
+                        comment_text =
+                            "The agent result was incomplete, so no pull request was created."
+                                .to_string();
                     } else {
                         status = "question";
                         result_fields(&obj, &mut finish_data);
                         comment_text = format!("{question}\n\nRecommendation: {recommendation}");
                         if !thread_ts.is_empty() {
-                            slack_text = Some(format!("{question}\n\nRecommendation: {recommendation}"));
+                            slack_text =
+                                Some(format!("{question}\n\nRecommendation: {recommendation}"));
                         }
                     }
                 }
                 "no_pr" => {
                     let evidence = s(&obj, "evidence");
                     if evidence.is_empty() {
-                        comment_text = "The agent result was incomplete, so no pull request was created.".to_string();
+                        comment_text =
+                            "The agent result was incomplete, so no pull request was created."
+                                .to_string();
                     } else {
                         status = "no_pr";
                         result_fields(&obj, &mut finish_data);
@@ -2169,7 +2212,9 @@ impl Worker {
                     }
                 }
                 _ => {
-                    comment_text = "The agent result was not understood, so no pull request was created.".to_string();
+                    comment_text =
+                        "The agent result was not understood, so no pull request was created."
+                            .to_string();
                 }
             }
         } else {
@@ -2188,8 +2233,7 @@ impl Worker {
                     if let Some(map) = finish_data.as_object_mut() {
                         map.insert("unfinished".to_string(), V::Bool(true));
                     }
-                    let (pr_title, pr_body) =
-                        make_pr(title.clone(), true, result_obj.as_ref());
+                    let (pr_title, pr_body) = make_pr(title.clone(), true, result_obj.as_ref());
                     let branch = format!("ttf-{number}-{run}");
                     pr_spec = Some(json!({
                         "branch": branch,
@@ -2206,13 +2250,17 @@ impl Worker {
             }
             if !handled_pr {
                 comment_text = if timed_out {
-                    "The agent timed out before finishing and produced no usable changes.".to_string()
+                    "The agent timed out before finishing and produced no usable changes."
+                        .to_string()
                 } else if s(&envelope, "job_terminal") == "failed" {
-                    "The agent job failed before finishing and produced no usable changes.".to_string()
+                    "The agent job failed before finishing and produced no usable changes."
+                        .to_string()
                 } else if s(&envelope, "job_terminal") == "complete" {
-                    "The agent finished without producing a result, so no changes were produced.".to_string()
+                    "The agent finished without producing a result, so no changes were produced."
+                        .to_string()
                 } else if result_obj.is_none() {
-                    "The agent result could not be read and no usable changes were produced.".to_string()
+                    "The agent result could not be read and no usable changes were produced."
+                        .to_string()
                 } else {
                     "The agent stopped unexpectedly and produced no usable changes.".to_string()
                 };
@@ -2235,10 +2283,7 @@ impl Worker {
                 map.insert("thread_ts".to_string(), V::String(thread_ts.clone()));
             }
             if !s(data, "ticket_url").is_empty() {
-                map.insert(
-                    "ticket_url".to_string(),
-                    V::String(s(data, "ticket_url")),
-                );
+                map.insert("ticket_url".to_string(), V::String(s(data, "ticket_url")));
             }
         }
 
@@ -2256,26 +2301,15 @@ impl Worker {
             }
             let _ = self.store.reserve(&pr_key, payload.clone()).await;
             match self.create_pr(&pr_key, &payload).await {
-                Ok(receipt)
-                    if receipt.get("number").and_then(|v| v.as_i64()).unwrap_or(0) > 0 =>
-                {
+                Ok(receipt) if receipt.get("number").and_then(|v| v.as_i64()).unwrap_or(0) > 0 => {
                     if let Some(map) = finish_data.as_object_mut() {
                         map.insert(
                             "pr_number".to_string(),
                             receipt.get("number").cloned().unwrap_or(V::Null),
                         );
-                        map.insert(
-                            "pr_url".to_string(),
-                            V::String(s(&receipt, "url")),
-                        );
-                        map.insert(
-                            "pr_head".to_string(),
-                            V::String(s(&receipt, "head")),
-                        );
-                        map.insert(
-                            "branch".to_string(),
-                            V::String(s(spec, "branch")),
-                        );
+                        map.insert("pr_url".to_string(), V::String(s(&receipt, "url")));
+                        map.insert("pr_head".to_string(), V::String(s(&receipt, "head")));
+                        map.insert("branch".to_string(), V::String(s(spec, "branch")));
                     }
                 }
                 Ok(_) => {
@@ -2317,13 +2351,19 @@ impl Worker {
                 .await;
         }
 
+        let finish_text = match status {
+            "pr_open" => "Pull request opened.",
+            "question" => "Question asked.",
+            "no_pr" => "No pull request was created.",
+            _ => "Run failed.",
+        };
         let finished = self
             .store
             .advance(
                 number,
                 run,
                 &format!("finish:{number}:{run}"),
-                json!({"op": "finish", "status": status, "data": finish_data}),
+                json!({"op": "finish", "status": status, "text": finish_text, "data": finish_data}),
             )
             .await;
         match finished {
@@ -2390,7 +2430,10 @@ impl Worker {
             if !open {
                 continue;
             }
-            let title = s(&data, "pr_title").replace("[skip ci]", "").trim().to_string();
+            let title = s(&data, "pr_title")
+                .replace("[skip ci]", "")
+                .trim()
+                .to_string();
             let title = if title.is_empty() {
                 "Ticket changes".to_string()
             } else {
@@ -2432,12 +2475,18 @@ impl Worker {
                     let basic = base64::engine::general_purpose::STANDARD
                         .encode(format!("x-access-token:{token}"));
                     env.push(("GIT_CONFIG_COUNT".to_string(), "2".to_string()));
-                    env.push(("GIT_CONFIG_KEY_0".to_string(), "http.extraHeader".to_string()));
+                    env.push((
+                        "GIT_CONFIG_KEY_0".to_string(),
+                        "http.extraHeader".to_string(),
+                    ));
                     env.push((
                         "GIT_CONFIG_VALUE_0".to_string(),
                         format!("Authorization: Basic {basic}"),
                     ));
-                    env.push(("GIT_CONFIG_KEY_1".to_string(), "credential.helper".to_string()));
+                    env.push((
+                        "GIT_CONFIG_KEY_1".to_string(),
+                        "credential.helper".to_string(),
+                    ));
                     env.push(("GIT_CONFIG_VALUE_1".to_string(), String::new()));
                 }
             }
@@ -2453,7 +2502,9 @@ impl Worker {
     ) -> Result<String, String> {
         let output = {
             let mut cmd = Command::new("git");
-            cmd.current_dir(dir).arg("-c").arg("core.hooksPath=/dev/null");
+            cmd.current_dir(dir)
+                .arg("-c")
+                .arg("core.hooksPath=/dev/null");
             for arg in args {
                 cmd.arg(arg);
             }
@@ -2510,7 +2561,11 @@ impl Worker {
         )
         .await?;
         if self
-            .git_run(dir, &["checkout", "--quiet", "--detach", "FETCH_HEAD"], &env)
+            .git_run(
+                dir,
+                &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+                &env,
+            )
             .await
             .is_err()
         {
@@ -2541,7 +2596,13 @@ impl Worker {
         .await?;
         self.git_run(
             dir,
-            &["push", "--quiet", "--no-verify", "origin", &format!("HEAD:refs/heads/{branch}")],
+            &[
+                "push",
+                "--quiet",
+                "--no-verify",
+                "origin",
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
             &env,
         )
         .await?;

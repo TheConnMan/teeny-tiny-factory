@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -1155,8 +1155,7 @@ impl Outside {
 
     async fn fetch_repo_tar_b64(&self, base: &str) -> Result<String> {
         let env = self.git_env_config().await?;
-        let dir =
-            tempfile::tempdir().map_err(|_| Error("failed to create temp dir".into()))?;
+        let dir = tempfile::tempdir().map_err(|_| Error("failed to create temp dir".into()))?;
         let repo_url = format!("{}/{}.git", self.inner.github_git, self.inner.repo);
         self.run_git(dir.path(), &["init", "--quiet"], &env, None)
             .await?;
@@ -1618,20 +1617,20 @@ impl Outside {
         };
 
         let watch_res = watch.await;
-        let _ = timeout(Duration::from_secs(3), async {
+        let _ = timeout(Duration::from_secs(10), async {
             let _ = agent_task.await;
             let _ = collector_task.await;
         })
         .await;
         let mut agent_stream = agent_stream;
         let mut collector_stream = collector_stream;
-        if timeout(Duration::from_secs(3), &mut agent_stream)
+        if timeout(Duration::from_secs(10), &mut agent_stream)
             .await
             .is_err()
         {
             agent_stream.abort();
         }
-        if timeout(Duration::from_secs(3), &mut collector_stream)
+        if timeout(Duration::from_secs(10), &mut collector_stream)
             .await
             .is_err()
         {
@@ -1663,8 +1662,118 @@ impl Outside {
         }
     }
 
+    async fn secret_values(&self) -> Vec<String> {
+        let mut secrets: Vec<String> = Vec::new();
+        let mut push = |s: &str| {
+            let s = s.trim();
+            if s.len() >= 4 && !secrets.iter().any(|x| x == s) {
+                secrets.push(s.to_string());
+            }
+        };
+        if let Some(obj) = self.inner.config.as_object() {
+            for (k, v) in obj {
+                let ku = k.to_ascii_uppercase();
+                let sensitive = ku.contains("TOKEN")
+                    || ku.contains("SECRET")
+                    || ku.contains("PASSWORD")
+                    || ku.contains("PASSWD")
+                    || ku.contains("AUTH")
+                    || ku.contains("CREDENTIAL")
+                    || ku.contains("API_KEY")
+                    || ku.contains("APIKEY")
+                    || ku.contains("PRIVATE");
+                if sensitive {
+                    if let Some(s) = v.as_str() {
+                        push(s);
+                    }
+                }
+            }
+        }
+        for (k, v) in std::env::vars() {
+            let ku = k.to_ascii_uppercase();
+            if ku.contains("TOKEN")
+                || ku.contains("SECRET")
+                || ku.contains("PASSWORD")
+                || ku.contains("PASSWD")
+                || ku.contains("API_KEY")
+                || ku.contains("APIKEY")
+            {
+                push(&v);
+            }
+        }
+        if let Ok(tok) = self.github_token().await {
+            push(&tok);
+            push(
+                &base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{tok}")),
+            );
+        }
+        if let Ok(Some(tok)) = self.slack_token().await {
+            push(&tok);
+        }
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets
+    }
+
     async fn emit_init_container_logs(&self, name: &str, tx: &mpsc::Sender<Feed>) {
-        for container in ["setup", "clone"] {
+        let secrets = self.secret_values().await;
+        if let Ok(pods) = self
+            .kubectl(
+                &[
+                    "get".into(),
+                    "pods".into(),
+                    "-l".into(),
+                    format!("job-name={name}"),
+                    "-o".into(),
+                    "json".into(),
+                ],
+                None,
+            )
+            .await
+        {
+            let items = pods
+                .get("items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for pod in &items {
+                for field in ["initContainerStatuses", "containerStatuses"] {
+                    if let Some(list) = pod
+                        .get("status")
+                        .and_then(|s| s.get(field))
+                        .and_then(|v| v.as_array())
+                    {
+                        for c in list {
+                            let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                            let term = c.get("state").and_then(|s| s.get("terminated"));
+                            let reason =
+                                term.and_then(|t| t.get("reason")).and_then(|v| v.as_str());
+                            let exit = term
+                                .and_then(|t| t.get("exitCode"))
+                                .and_then(|v| v.as_i64());
+                            let text = match (reason, exit) {
+                                (Some(r), Some(e)) => format!(
+                                    "container {cname}: state.terminated.reason={r} exitCode={e}"
+                                ),
+                                (Some(r), None) => {
+                                    format!("container {cname}: state.terminated.reason={r}")
+                                }
+                                (None, Some(e)) => {
+                                    format!("container {cname}: exitCode={e}")
+                                }
+                                (None, None) => format!("container {cname}: no terminated state"),
+                            };
+                            let _ = tx
+                                .send(Feed::Output {
+                                    kind: "raw".into(),
+                                    text: redact_log_text(&text, &secrets),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+        for (container, tail) in [("setup", 20), ("clone", 20), ("meter", 30), ("agent", 30)] {
             let mut args = match self.kubectl_prefix() {
                 Ok(p) => p,
                 Err(_) => return,
@@ -1674,7 +1783,7 @@ impl Outside {
                 format!("job/{name}"),
                 "-c".into(),
                 container.into(),
-                "--tail=20".into(),
+                format!("--tail={tail}"),
             ]);
             let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             if let Ok(out) = run_command_checked("kubectl", &refs, None, 30).await {
@@ -1683,7 +1792,7 @@ impl Outside {
                         let _ = tx
                             .send(Feed::Output {
                                 kind: "raw".into(),
-                                text: line.to_string(),
+                                text: redact_log_text(line, &secrets),
                             })
                             .await;
                     }
@@ -1875,8 +1984,7 @@ fn redact_scheme_tokens(text: &str) -> String {
     for marker in ["basic ", "bearer "] {
         let mut from = 0usize;
         while let Some(pos) = find_ascii_ci(&out, marker, from) {
-            let boundary = pos == 0
-                || !out.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let boundary = pos == 0 || !out.as_bytes()[pos - 1].is_ascii_alphanumeric();
             let start = pos + marker.len();
             if !boundary {
                 from = start;
@@ -1950,7 +2058,10 @@ fn redact_authorization_headers(text: &str) -> String {
         }
         let first = out[i..first_end].to_ascii_lowercase();
         let mut end = first_end;
-        if matches!(first.as_str(), "basic" | "bearer" | "digest" | "token" | "negotiate") {
+        if matches!(
+            first.as_str(),
+            "basic" | "bearer" | "digest" | "token" | "negotiate"
+        ) {
             let mut j = first_end;
             while j < out.len() && matches!(out.as_bytes()[j], b' ' | b'\t') {
                 j += 1;
@@ -2068,6 +2179,53 @@ fn sanitize_git_stderr(stderr: &[u8], env: &[(String, String)]) -> String {
     text = redact_url_userinfo(&text);
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.chars().take(240).collect()
+}
+
+fn redact_log_text(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for s in secrets {
+        if s.len() >= 4 {
+            out = out.replace(s.as_str(), "[REDACTED]");
+            out = out.replace(
+                &base64::engine::general_purpose::STANDARD.encode(s),
+                "[REDACTED]",
+            );
+        }
+    }
+    out = redact_authorization_headers(&out);
+    out = redact_marker_values(&out, "x-access-token:");
+    for marker in [
+        "access_token=",
+        "x-access-token=",
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "api_key=",
+        "apikey=",
+        "authorization=",
+    ] {
+        out = redact_marker_values(&out, marker);
+    }
+    out = redact_scheme_tokens(&out);
+    out = redact_url_userinfo(&out);
+    out
+}
+
+fn stream_retry_backoff(retries: u32) -> Duration {
+    let ms = 100u64.saturating_mul(1u64 << retries.min(2));
+    Duration::from_millis(ms.min(500))
+}
+
+fn is_container_not_started(stderr: &str, emitted: usize, success: bool) -> bool {
+    if emitted > 0 || success {
+        return false;
+    }
+    stderr.contains("PodInitializing")
+        || stderr.contains("ContainerCreating")
+        || stderr.contains("pod is waiting")
+        || stderr.is_empty()
+        || !success
 }
 
 fn urlencode(s: &str) -> String {
@@ -2337,37 +2495,59 @@ async fn stream_logs(
         cmd.args(["logs", "-f", &format!("job/{name}"), "-c", container])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(_) => {
                 retries = retries.saturating_add(1);
-                let backoff = Duration::from_millis(500u64.saturating_mul(1u64 << retries.min(4)));
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return Ok(());
                 }
-                tokio::time::sleep(backoff.min(remaining)).await;
+                tokio::time::sleep(stream_retry_backoff(retries).min(remaining)).await;
                 continue;
             }
         };
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_task = child.stderr.take().map(|err| {
+            let buf = stderr_buf.clone();
+            tokio::spawn(async move {
+                let mut r = BufReader::new(err);
+                let mut l = String::new();
+                loop {
+                    l.clear();
+                    match r.read_line(&mut l).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let mut g = buf.lock().await;
+                            if g.len() < 8192 {
+                                g.push_str(&l);
+                            }
+                        }
+                    }
+                }
+            })
+        });
         let stdout = match child.stdout.take() {
             Some(s) => s,
             None => {
                 let _ = child.kill().await;
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
                 retries = retries.saturating_add(1);
-                let backoff = Duration::from_millis(500u64.saturating_mul(1u64 << retries.min(4)));
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return Ok(());
                 }
-                tokio::time::sleep(backoff.min(remaining)).await;
+                tokio::time::sleep(stream_retry_backoff(retries).min(remaining)).await;
                 continue;
             }
         };
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
+        let mut emitted: usize = 0;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -2382,6 +2562,7 @@ async fn stream_logs(
                 }
                 Ok(Ok(0)) => break,
                 Ok(Ok(_)) => {
+                    emitted += 1;
                     if tx.send(line.clone()).await.is_err() {
                         let _ = child.kill().await;
                         return Ok(());
@@ -2391,16 +2572,23 @@ async fn stream_logs(
             }
         }
         let status = child.wait().await;
-        if status.map(|s| s.success()).unwrap_or(false) {
+        let success = status.map(|s| s.success()).unwrap_or(false);
+        if let Some(t) = stderr_task {
+            let _ = t.await;
+        }
+        let stderr_text = stderr_buf.lock().await.clone();
+        if success || emitted > 0 {
+            return Ok(());
+        }
+        if !is_container_not_started(&stderr_text, emitted, success) {
             return Ok(());
         }
         retries = retries.saturating_add(1);
-        let backoff = Duration::from_millis(500u64.saturating_mul(1u64 << retries.min(4)));
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Ok(());
         }
-        tokio::time::sleep(backoff.min(remaining)).await;
+        tokio::time::sleep(stream_retry_backoff(retries).min(remaining)).await;
     }
 }
 
@@ -2721,6 +2909,24 @@ mod tests {
         let entries = parse_raw_diff_z(raw).unwrap();
         assert_eq!(entries[0].0, "f.txt");
         assert_eq!(entries[0].3, 'M');
+    }
+
+    #[test]
+    fn log_redaction_and_stream_retries() {
+        let secrets = vec!["supersecrettoken123".to_string()];
+        let out = redact_log_text(
+            "failed token=supersecrettoken123 Authorization: Basic abcdefghij",
+            &secrets,
+        );
+        assert!(!out.contains("supersecrettoken123"), "{out}");
+        assert!(!out.contains("abcdefghij"), "{out}");
+        assert!(stream_retry_backoff(0) >= Duration::from_millis(100));
+        assert!(stream_retry_backoff(9) <= Duration::from_millis(500));
+        assert!(is_container_not_started("error: PodInitializing", 0, false));
+        assert!(is_container_not_started("ContainerCreating", 0, false));
+        assert!(is_container_not_started("", 0, false));
+        assert!(!is_container_not_started("", 1, false));
+        assert!(!is_container_not_started("", 0, true));
     }
 
     #[tokio::test]

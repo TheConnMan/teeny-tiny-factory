@@ -32,6 +32,7 @@ spec:
             - {name: GITHUB_TOKEN_CMD, value: ${WORKER_HOME}/.local/state/tiny-factory/token.sh}
             - {name: HOME, value: ${WORKER_HOME}}
             - {name: ENABLE_SLACK, value: '${ENABLE_SLACK}'}
+            - {name: MAX_CONCURRENT, value: '${MAX_CONCURRENT}'}
           volumeMounts:
             - {name: github, mountPath: ${WORKER_HOME}/.local/state/tiny-factory, readOnly: true}
             - {name: slack, mountPath: /run/slack, readOnly: true}

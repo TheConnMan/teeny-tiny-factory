@@ -138,10 +138,7 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::raw_sql(DDL)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        sqlx::raw_sql(DDL).execute(&mut *tx).await.map_err(db_err)?;
 
         let defaults_text = serde_json::to_string(&defaults).map_err(json_err)?;
         sqlx::query(
@@ -204,14 +201,12 @@ impl Store {
         sid: &str,
         now: i64,
     ) -> Result<Option<(String, String)>> {
-        let row = sqlx::query(
-            "SELECT login, csrf FROM sessions WHERE sid = $1 AND expires > $2",
-        )
-        .bind(sid)
-        .bind(now)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        let row = sqlx::query("SELECT login, csrf FROM sessions WHERE sid = $1 AND expires > $2")
+            .bind(sid)
+            .bind(now)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
         match row {
             Some(r) => {
                 let login: String = r.try_get("login").map_err(db_err)?;
@@ -246,7 +241,10 @@ impl Store {
                 let sid = args.get("sid").and_then(|v| v.as_str()).unwrap_or("");
                 let login = args.get("login").and_then(|v| v.as_str()).unwrap_or("");
                 let csrf = args.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
-                let expires = args.get("expires").and_then(|v| v.as_i64()).unwrap_or(now + 86400);
+                let expires = args
+                    .get("expires")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(now + 86400);
                 let mut tx = self.pool.begin().await.map_err(db_err)?;
                 sqlx::query(
                     "INSERT INTO sessions (sid, login, csrf, expires) VALUES ($1,$2,$3,$4)
@@ -277,7 +275,10 @@ impl Store {
             }
             "oauth_put" => {
                 let state = args.get("state").and_then(|v| v.as_str()).unwrap_or("");
-                let expires = args.get("expires").and_then(|v| v.as_i64()).unwrap_or(now + 600);
+                let expires = args
+                    .get("expires")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(now + 600);
                 let mut tx = self.pool.begin().await.map_err(db_err)?;
                 sqlx::query(
                     "INSERT INTO oauth_states (state, expires) VALUES ($1,$2)
@@ -385,9 +386,7 @@ impl Store {
                 tx.commit().await.map_err(db_err)?;
                 Ok(json!({"lines": lines, "next": last}))
             }
-            "stop" | "retry" | "dismiss" | "run_ci" => {
-                self.web_ticket_op(op, &args, now).await
-            }
+            "stop" | "retry" | "dismiss" | "run_ci" => self.web_ticket_op(op, &args, now).await,
             "pause" | "resume" => self.web_pause_op(op, &args, now).await,
             "save_settings" => self.web_save_settings(&args, now).await,
             _ => Err(err("The operation is not supported.")),
@@ -455,7 +454,10 @@ impl Store {
 
         let mut fields = serde_json::Map::new();
         let cur_repo = current.get("repo").and_then(|v| v.as_str()).unwrap_or("");
-        let new_repo = incoming.get("repo").and_then(|v| v.as_str()).unwrap_or(cur_repo);
+        let new_repo = incoming
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .unwrap_or(cur_repo);
         if !cur_repo.is_empty() && new_repo != cur_repo {
             fields.insert(
                 "repo".to_string(),
@@ -536,8 +538,7 @@ impl Store {
         let status: String = row.try_get("status").map_err(db_err)?;
         let revision: i64 = row.try_get("revision").map_err(db_err)?;
         let current_run: i64 = row.try_get("current_run").map_err(db_err)?;
-        let _dismissed_revision: Option<i64> =
-            row.try_get("dismissed_revision").map_err(db_err)?;
+        let _dismissed_revision: Option<i64> = row.try_get("dismissed_revision").map_err(db_err)?;
 
         let mut reject: Option<(&str, &str)> = None;
         match op {
@@ -585,10 +586,11 @@ impl Store {
                     if ci != "not_run" {
                         reject = Some(("ticket", "Continuous integration was already requested."));
                     } else {
-                        let settings: V = sqlx::query_scalar("SELECT settings FROM control WHERE id = 1")
-                            .fetch_one(&mut *tx)
-                            .await
-                            .map_err(db_err)?;
+                        let settings: V =
+                            sqlx::query_scalar("SELECT settings FROM control WHERE id = 1")
+                                .fetch_one(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
                         let allowed = settings
                             .get("people")
                             .and_then(|p| p.as_array())
@@ -602,11 +604,16 @@ impl Store {
                             })
                             .unwrap_or(false);
                         if !allowed {
-                            reject = Some(("ticket", "Continuous integration was not permitted for this account."));
+                            reject = Some((
+                                "ticket",
+                                "Continuous integration was not permitted for this account.",
+                            ));
                         } else {
                             let data: V = row.try_get("data").map_err(db_err)?;
-                            let pr_number = data.get("pr_number").and_then(|v| v.as_i64()).unwrap_or(0);
-                            let pr_head = data.get("pr_head").and_then(|v| v.as_str()).unwrap_or("");
+                            let pr_number =
+                                data.get("pr_number").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let pr_head =
+                                data.get("pr_head").and_then(|v| v.as_str()).unwrap_or("");
                             if pr_number <= 0 || pr_head.is_empty() {
                                 reject = Some(("ticket", "This ticket has no open pull request."));
                             }
@@ -630,12 +637,14 @@ impl Store {
 
         match op {
             "stop" => {
-                sqlx::query("UPDATE tickets SET status = 'stopped', updated_at = $2 WHERE number = $1")
-                    .bind(ticket)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+                sqlx::query(
+                    "UPDATE tickets SET status = 'stopped', updated_at = $2 WHERE number = $1",
+                )
+                .bind(ticket)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
                 sqlx::query(
                     "UPDATE runs SET status = 'stopped', ended_at = $3 WHERE number = $1 AND run = $2 AND status = 'running'",
                 )
@@ -645,14 +654,13 @@ impl Store {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
-                let run_job: Option<String> = sqlx::query_scalar(
-                    "SELECT job FROM runs WHERE number = $1 AND run = $2",
-                )
-                .bind(ticket)
-                .bind(current_run)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                let run_job: Option<String> =
+                    sqlx::query_scalar("SELECT job FROM runs WHERE number = $1 AND run = $2")
+                        .bind(ticket)
+                        .bind(current_run)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
                 let job = run_job
                     .filter(|j| !j.is_empty())
                     .unwrap_or_else(|| format!("ttf-{ticket}-{current_run}"));
@@ -708,6 +716,22 @@ impl Store {
             }
             _ => {}
         }
+
+        let timeline_text = match op {
+            "stop" => "Stopped by you. No pull request was opened.",
+            "retry" => "Retry queued by you.",
+            "dismiss" => "Cleared by you.",
+            "run_ci" => "CI requested by you.",
+            _ => "Ticket updated.",
+        };
+        sqlx::query("INSERT INTO timeline (number, run, at, text) VALUES ($1,$2,$3,$4)")
+            .bind(ticket)
+            .bind(current_run)
+            .bind(now)
+            .bind(timeline_text)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
 
         Self::notify(&mut tx, "ttf_state").await?;
         tx.commit().await.map_err(db_err)?;
@@ -782,13 +806,12 @@ impl Store {
                 None => (0, String::new(), 0, 0, false, V::Null),
             };
 
-            let cost: Option<f64> = sqlx::query_scalar(
-                "SELECT SUM(cost_usd)::float8 FROM runs WHERE number = $1",
-            )
-            .bind(number)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db_err)?;
+            let cost: Option<f64> =
+                sqlx::query_scalar("SELECT SUM(cost_usd)::float8 FROM runs WHERE number = $1")
+                    .bind(number)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
 
             let stage_rows = sqlx::query(
                 "SELECT stage, started_at FROM stages WHERE number = $1 AND run = $2 ORDER BY CASE stage WHEN 'planning' THEN 0 WHEN 'working' THEN 1 WHEN 'checking' THEN 2 ELSE 3 END, started_at ASC",
@@ -805,13 +828,12 @@ impl Store {
                 stages.push(json!({"stage": st, "started_at": sa}));
             }
 
-            let tl_rows = sqlx::query(
-                "SELECT at, text FROM timeline WHERE number = $1 ORDER BY id ASC",
-            )
-            .bind(number)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(db_err)?;
+            let tl_rows =
+                sqlx::query("SELECT at, text FROM timeline WHERE number = $1 ORDER BY id ASC")
+                    .bind(number)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
             let mut timeline = Vec::new();
             for t in tl_rows {
                 let at: i64 = t.try_get("at").map_err(db_err)?;
@@ -832,13 +854,15 @@ impl Store {
                     .unwrap_or_default()
             };
 
-            let dismissed = dismissed_revision
-                .map(|dr| dr >= revision)
-                .unwrap_or(false);
+            let dismissed = dismissed_revision.map(|dr| dr >= revision).unwrap_or(false);
 
             let group = if dismissed {
                 "done"
-            } else if status == "question" || status == "failed" || status == "no_pr" || status == "pr_open" {
+            } else if status == "question"
+                || status == "failed"
+                || status == "no_pr"
+                || status == "pr_open"
+            {
                 "needs"
             } else if status == "queued" || status == "running" {
                 "working"
@@ -846,10 +870,7 @@ impl Store {
                 "done"
             };
 
-            let pr_number = data
-                .get("pr_number")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
+            let pr_number = data.get("pr_number").and_then(|v| v.as_i64()).unwrap_or(0);
             let pr_url = get_str("pr_url");
             let ticket_url = get_str("ticket_url");
             let thread_url = get_str("thread_url");
@@ -980,7 +1001,18 @@ impl Store {
         .map_err(db_err)?;
 
         let data_opt = change.get("data").cloned();
-        let text_opt = change.get("text").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let text_opt = change
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| match op {
+                "queue" => Some("Ticket queued.".to_string()),
+                "rerun" => Some("Ticket queued again.".to_string()),
+                "stop" => Some("Ticket stopped.".to_string()),
+                "closed" => Some("Ticket closed.".to_string()),
+                "merged" => Some("Pull request merged.".to_string()),
+                _ => None,
+            });
 
         if existing.is_none() {
             let data = data_opt.clone().unwrap_or_else(|| json!({}));
@@ -1020,8 +1052,7 @@ impl Store {
         let status: String = row.try_get("status").map_err(db_err)?;
         let current_run: i64 = row.try_get("current_run").map_err(db_err)?;
         let revision: i64 = row.try_get("revision").map_err(db_err)?;
-        let dismissed_revision: Option<i64> =
-            row.try_get("dismissed_revision").map_err(db_err)?;
+        let dismissed_revision: Option<i64> = row.try_get("dismissed_revision").map_err(db_err)?;
         let old_data: V = row.try_get("data").map_err(db_err)?;
 
         if matches!(op, "stop" | "closed") && status == "running" {
@@ -1046,7 +1077,10 @@ impl Store {
         }
 
         let mut new_data = old_data.clone();
-        if let (Some(obj), Some(inc)) = (new_data.as_object_mut(), data_opt.as_ref().and_then(|v| v.as_object())) {
+        if let (Some(obj), Some(inc)) = (
+            new_data.as_object_mut(),
+            data_opt.as_ref().and_then(|v| v.as_object()),
+        ) {
             for (k, v) in inc {
                 obj.insert(k.clone(), v.clone());
             }
@@ -1204,12 +1238,10 @@ impl Store {
             .filter(|v| *v > 0)
             .unwrap_or(1);
 
-        let running: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM runs WHERE status = 'running'",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE status = 'running'")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
         if running >= max_concurrent {
             tx.commit().await.map_err(db_err)?;
             return Ok(None);
@@ -1262,6 +1294,15 @@ impl Store {
         sqlx::query("DELETE FROM stages WHERE number = $1 AND run = $2")
             .bind(number)
             .bind(run)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        sqlx::query("INSERT INTO timeline (number, run, at, text) VALUES ($1,$2,$3,$4)")
+            .bind(number)
+            .bind(run)
+            .bind(now)
+            .bind(format!("Started run {run}."))
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -1332,12 +1373,13 @@ impl Store {
                 "checking" => 2,
                 _ => 3,
             };
-            let rows = sqlx::query("SELECT stage, started_at FROM stages WHERE number = $1 AND run = $2")
-                .bind(number)
-                .bind(run)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            let rows =
+                sqlx::query("SELECT stage, started_at FROM stages WHERE number = $1 AND run = $2")
+                    .bind(number)
+                    .bind(run)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
             let mut backwards = false;
             for r in &rows {
                 let existing: String = r.try_get("stage").map_err(db_err)?;
@@ -1357,14 +1399,20 @@ impl Store {
 
         if op == "ci_allowed" {
             if let Some(want) = change.get("pr_number").and_then(|v| v.as_i64()) {
-                let bound = data.get("ci_pr_number").and_then(|v| v.as_i64()).unwrap_or(0);
+                let bound = data
+                    .get("ci_pr_number")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
                 if bound != 0 && bound != want {
                     tx.commit().await.map_err(db_err)?;
                     return Ok(false);
                 }
             }
             if let Some(want) = change.get("pr_head").and_then(|v| v.as_str()) {
-                let bound = data.get("ci_pr_head").and_then(|v| v.as_str()).unwrap_or("");
+                let bound = data
+                    .get("ci_pr_head")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 if !bound.is_empty() && bound != want {
                     tx.commit().await.map_err(db_err)?;
                     return Ok(false);
@@ -1422,7 +1470,10 @@ impl Store {
                 .map_err(db_err)?;
             }
             "finish" => {
-                let new_status = change.get("status").and_then(|v| v.as_str()).unwrap_or("failed");
+                let new_status = change
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("failed");
                 let result = change.get("data").cloned().unwrap_or_else(|| json!({}));
                 let cost = result.get("cost_usd").and_then(|v| v.as_f64());
                 let result_text = serde_json::to_string(&result).map_err(json_err)?;
@@ -1498,14 +1549,13 @@ impl Store {
                     .and_then(|v| v.as_i64())
                     .map(|n| n > 0)
                     .unwrap_or(false);
-                let run_status: Option<String> = sqlx::query_scalar(
-                    "SELECT status FROM runs WHERE number = $1 AND run = $2",
-                )
-                .bind(number)
-                .bind(run)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                let run_status: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM runs WHERE number = $1 AND run = $2")
+                        .bind(number)
+                        .bind(run)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
                 let target = if has_pr && run_status.as_deref() != Some("running") {
                     "pr_open"
                 } else if status == "pr_open" && run_status.as_deref() == Some("running") {
@@ -1536,7 +1586,21 @@ impl Store {
             _ => {}
         }
 
-        if let Some(text) = change.get("text").and_then(|v| v.as_str()) {
+        let finish_default = if op == "finish" {
+            match change.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                "pr_open" => Some("Pull request opened."),
+                "question" => Some("Question asked."),
+                "no_pr" => Some("No pull request was created."),
+                _ => Some("Run failed."),
+            }
+        } else {
+            None
+        };
+        if let Some(text) = change
+            .get("text")
+            .and_then(|v| v.as_str())
+            .or(finish_default)
+        {
             sqlx::query("INSERT INTO timeline (number, run, at, text) VALUES ($1,$2,$3,$4)")
                 .bind(number)
                 .bind(run)
@@ -1599,13 +1663,12 @@ impl Store {
             .await
             .map_err(db_err)?;
 
-        let row = sqlx::query(
-            "SELECT status, current_run FROM tickets WHERE number = $1 FOR UPDATE",
-        )
-        .bind(number)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let row =
+            sqlx::query("SELECT status, current_run FROM tickets WHERE number = $1 FOR UPDATE")
+                .bind(number)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
         let Some(row) = row else {
             tx.commit().await.map_err(db_err)?;
             return Ok(None);
@@ -1617,26 +1680,24 @@ impl Store {
             return Ok(None);
         }
 
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT seq FROM output WHERE number = $1 AND source_key = $2",
-        )
-        .bind(number)
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let existing: Option<i64> =
+            sqlx::query_scalar("SELECT seq FROM output WHERE number = $1 AND source_key = $2")
+                .bind(number)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
         if let Some(seq) = existing {
             tx.commit().await.map_err(db_err)?;
             return Ok(Some(seq));
         }
 
-        let next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM output WHERE number = $1",
-        )
-        .bind(number)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let next_seq: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM output WHERE number = $1")
+                .bind(number)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
 
         sqlx::query(
             "INSERT INTO output (number, seq, run, at, kind, text, source_key) VALUES ($1,$2,$3,$4,$5,$6,$7)",
@@ -1689,12 +1750,11 @@ impl Store {
             }));
         }
 
-        let effects = sqlx::query(
-            "SELECT key, payload FROM effects WHERE receipt IS NULL ORDER BY at ASC",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let effects =
+            sqlx::query("SELECT key, payload FROM effects WHERE receipt IS NULL ORDER BY at ASC")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
         for r in effects {
             let key: String = r.try_get("key").map_err(db_err)?;
             let payload: V = r.try_get("payload").map_err(db_err)?;
@@ -1810,13 +1870,12 @@ impl Store {
 
     pub async fn begin_publishing(&self, number: i64, run: i64) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let row = sqlx::query(
-            "SELECT status, current_run FROM tickets WHERE number = $1 FOR UPDATE",
-        )
-        .bind(number)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let row =
+            sqlx::query("SELECT status, current_run FROM tickets WHERE number = $1 FOR UPDATE")
+                .bind(number)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
         let Some(row) = row else {
             tx.commit().await.map_err(db_err)?;
             return Ok(false);
@@ -1907,11 +1966,12 @@ impl Store {
             }
         }
 
-        let existing = sqlx::query_scalar::<_, Option<V>>("SELECT receipt FROM effects WHERE key = $1")
-            .bind(dedup_key)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        let existing =
+            sqlx::query_scalar::<_, Option<V>>("SELECT receipt FROM effects WHERE key = $1")
+                .bind(dedup_key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
         if let Some(Some(_)) = existing {
             tx.commit().await.map_err(db_err)?;
             return Ok(false);
@@ -1999,7 +2059,6 @@ impl Store {
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
-
 }
 
 #[cfg(test)]
@@ -2020,7 +2079,9 @@ mod tests {
     }
 
     fn test_url() -> Option<String> {
-        std::env::var("TEST_DATABASE_URL").ok().filter(|s| !s.is_empty())
+        std::env::var("TEST_DATABASE_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
     }
 
     #[test]
