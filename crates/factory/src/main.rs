@@ -46,11 +46,14 @@ fn parse<T: std::str::FromStr>(keys: &[&str], default: T) -> T {
 }
 
 fn read_secret(dir: &Path, name: &str) -> Option<String> {
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(dir.join(name))
-        .ok()?;
+    // Secret volumes present files as symlinks into a sibling data dir, so
+    // follow links but require the target to stay under the secrets dir.
+    let root = std::fs::canonicalize(dir).ok()?;
+    let resolved = std::fs::canonicalize(dir.join(name)).ok()?;
+    if !resolved.starts_with(&root) {
+        return None;
+    }
+    let mut f = std::fs::File::open(&resolved).ok()?;
     let mut s = String::new();
     f.by_ref().take(1 << 20).read_to_string(&mut s).ok()?;
     Some(s.trim().to_string())
