@@ -1,0 +1,162 @@
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub type PortResult<T> = Result<T, String>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelEvent {
+    pub id: u64,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub author: String,
+    pub created_at: i64,
+    pub label_event: Option<LabelEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: u64,
+    pub author: String,
+    pub is_bot: bool,
+    pub body: String,
+    pub created_at: i64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub number: u64,
+    pub url: String,
+    pub state: PrState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishOutcome {
+    Pushed,
+    NoChanges,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "reason", rename_all = "lowercase")]
+pub enum JobStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Failed(String),
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskComment {
+    pub author: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub run: u64,
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub comments: Vec<TaskComment>,
+    pub planner_model: String,
+    pub implementer_model: String,
+    pub gate_url: String,
+    pub proxy_url: String,
+    pub scripted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentResult {
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub recommendation: String,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub tested: Vec<String>,
+    #[serde(default)]
+    pub untested: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub unfinished: bool,
+}
+
+#[async_trait]
+pub trait Forge: Send + Sync {
+    /// Open issues carrying the label, each with the newest `labeled` event for it.
+    async fn list_labelled_issues(&self, label: &str) -> PortResult<Vec<Issue>>;
+    async fn comments(&self, number: u64) -> PortResult<Vec<Comment>>;
+    /// Find a comment carrying `marker` that was posted by the bot. Only bot-authored comments count as our own.
+    async fn find_comment(&self, number: u64, marker: &str) -> PortResult<Option<Comment>>;
+    async fn post_comment(&self, number: u64, body: &str) -> PortResult<Comment>;
+    /// Clone the repo into repo_dir using the private git_dir; returns base sha.
+    async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> PortResult<String>;
+    async fn publish(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        base: &str,
+        message: &str,
+    ) -> PortResult<PublishOutcome>;
+    async fn find_pr(&self, branch: &str) -> PortResult<Option<PullRequest>>;
+    async fn open_pr(&self, branch: &str, title: &str, body: &str) -> PortResult<PullRequest>;
+    async fn pr_state(&self, number: u64) -> PortResult<PrState>;
+    async fn run_ci(&self, branch: &str) -> PortResult<()>;
+}
+
+#[async_trait]
+pub trait Cluster: Send + Sync {
+    /// Idempotent by job name derived from run.
+    async fn start_job(&self, run: u64, token: &str) -> PortResult<()>;
+    async fn job_status(&self, run: u64) -> PortResult<JobStatus>;
+    /// Lines strictly after `since` (a line index), safe to reread after restart.
+    async fn logs(&self, run: u64, since: u64) -> PortResult<Vec<String>>;
+    async fn delete_job(&self, run: u64) -> PortResult<()>;
+}
+
+#[async_trait]
+pub trait Gate: Send + Sync {
+    /// Returns a per-run token; same run returns the same token.
+    async fn issue(&self, run: u64, cap_usd: f64) -> PortResult<String>;
+    async fn spent(&self, run: u64) -> PortResult<f64>;
+    async fn revoke(&self, run: u64) -> PortResult<()>;
+}
+
+#[async_trait]
+pub trait Workspace: Send + Sync {
+    async fn write_task(&self, run: u64, task: &Task) -> PortResult<()>;
+    /// Untrusted result.json; None when absent or unreadable.
+    async fn read_result(&self, run: u64) -> PortResult<Option<AgentResult>>;
+    async fn remove(&self, run: u64) -> PortResult<()>;
+}
