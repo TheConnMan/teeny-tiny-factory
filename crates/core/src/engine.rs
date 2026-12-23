@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, oneshot, watch};
 
 pub const DEFAULT_TIME_LIMIT_SECS: i64 = 30 * 60;
 const PORT_ERROR_DEADLINE_SECS: i64 = 15 * 60;
@@ -190,6 +190,7 @@ pub fn plain_reason(raw: &str) -> String {
     s
 }
 
+#[derive(Clone)]
 pub struct Engine {
     store: Store,
     forge: Arc<dyn Forge>,
@@ -198,10 +199,14 @@ pub struct Engine {
     workspace: Arc<dyn Workspace>,
     tickets_tx: broadcast::Sender<Vec<Ticket>>,
     output_tx: broadcast::Sender<OutputEvent>,
-    lock: Mutex<()>,
-    cancels: StdMutex<HashMap<u64, watch::Sender<bool>>>,
+    lock: Arc<Mutex<()>>,
+    cancels: Arc<StdMutex<HashMap<u64, watch::Sender<bool>>>>,
+    inflight: Arc<StdMutex<HashSet<String>>>,
+    pending_bg: Arc<StdMutex<Vec<oneshot::Receiver<()>>>>,
     time_limit_secs: i64,
     retry_base_secs: i64,
+    cleanup_delay_secs: i64,
+    bg_wait_ms: u64,
     data_dir: PathBuf,
     gate_url: String,
     proxy_url: String,
@@ -226,10 +231,14 @@ impl Engine {
             workspace,
             tickets_tx,
             output_tx,
-            lock: Mutex::new(()),
-            cancels: StdMutex::new(HashMap::new()),
+            lock: Arc::new(Mutex::new(())),
+            inflight: Arc::new(StdMutex::new(HashSet::new())),
+            pending_bg: Arc::new(StdMutex::new(Vec::new())),
+            cancels: Arc::new(StdMutex::new(HashMap::new())),
             time_limit_secs: DEFAULT_TIME_LIMIT_SECS,
             retry_base_secs: 5,
+            cleanup_delay_secs: 0,
+            bg_wait_ms: 100,
             data_dir: PathBuf::from("/data"),
             gate_url: String::new(),
             proxy_url: String::new(),
@@ -250,6 +259,64 @@ impl Engine {
     pub fn with_retry_base(mut self, secs: i64) -> Self {
         self.retry_base_secs = secs;
         self
+    }
+
+    pub fn with_cleanup_delay(mut self, secs: i64) -> Self {
+        self.cleanup_delay_secs = secs;
+        self
+    }
+
+    pub fn with_bg_wait(mut self, ms: u64) -> Self {
+        self.bg_wait_ms = ms;
+        self
+    }
+
+    fn claim(&self, key: &str) -> bool {
+        self.inflight.lock().unwrap().insert(key.to_string())
+    }
+
+    fn release(&self, key: &str) {
+        self.inflight.lock().unwrap().remove(key);
+    }
+
+    fn spawn_keyed<F, Fut>(&self, key: String, f: F)
+    where
+        F: FnOnce(Engine) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if !self.claim(&key) {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            f(engine.clone()).await;
+            engine.release(&key);
+            let _ = tx.send(());
+        });
+        self.pending_bg.lock().unwrap().push(rx);
+    }
+
+    fn announce(&self, ticket: u64) {
+        if let Some(t) = self.ticket(ticket) {
+            let _ = self.tickets_tx.send(vec![t]);
+        }
+    }
+
+    async fn wait_background(&self) {
+        let receivers: Vec<_> = self.pending_bg.lock().unwrap().drain(..).collect();
+        if receivers.is_empty() {
+            return;
+        }
+        let wait = Duration::from_millis(self.bg_wait_ms);
+        let _ = tokio::time::timeout(wait, async {
+            for rx in receivers {
+                if rx.await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 
     pub fn with_agent_urls(mut self, gate_url: impl Into<String>, proxy_url: impl Into<String>, scripted: bool) -> Self {
@@ -562,19 +629,22 @@ impl Engine {
         let settings = self.store.get_settings();
         let paused = self.store.paused();
 
-        self.poll_issues(&settings, now, !paused).await;
+        self.poll_issues(&settings, now, !paused);
         if !paused {
-            self.poll_answers(&settings, now).await;
-            self.start_queued(&settings, now).await;
+            self.poll_answers(&settings, now);
+            self.wait_background().await;
+            self.start_queued(&settings, now);
         }
-        self.advance_running(now).await;
-        self.advance_publishing(now).await;
-        self.poll_prs(now).await;
+        self.advance_running(now);
+        self.advance_publishing(now);
+        self.poll_prs(now);
         if !paused {
-            self.maybe_ci(now).await;
+            self.maybe_ci(now);
         }
-        self.retry_pending_failure_comments().await;
+        self.retry_pending_failure_comments();
         self.retry_pending_job_deletes().await;
+        self.wait_background().await;
+        self.cleanup_ended(now).await;
 
         self.emit_diff(before);
         Ok(())
@@ -586,8 +656,8 @@ impl Engine {
         let _guard = self.lock.lock().await;
         let before = self.tickets();
         let now = now_unix();
-        self.advance_running(now).await;
-        self.advance_publishing(now).await;
+        self.advance_running(now);
+        self.advance_publishing(now);
         self.emit_diff(before);
         Ok(())
     }
@@ -651,30 +721,33 @@ impl Engine {
         }
     }
 
-    async fn poll_issues(&self, settings: &Settings, now: i64, accept_new: bool) {
+    fn poll_issues(&self, settings: &Settings, now: i64, accept_new: bool) {
         let next_retry: i64 = self.store.get_meta("poll_next_retry").parse().unwrap_or(0);
         if now < next_retry {
             return;
         }
-        match self.forge.list_labelled_issues(&settings.label).await {
-            Ok(issues) => {
-                self.clear_global_error();
-                let present: HashSet<u64> = issues.iter().map(|i| i.number).collect();
-                if accept_new {
-                    for issue in issues {
-                        self.accept_issue(settings, issue, now);
+        let settings = settings.clone();
+        self.spawn_keyed("poll".into(), move |e| async move {
+            match e.forge.list_labelled_issues(&settings.label).await {
+                Ok(issues) => {
+                    e.clear_global_error();
+                    let present: HashSet<u64> = issues.iter().map(|i| i.number).collect();
+                    if accept_new {
+                        for issue in issues {
+                            e.accept_issue(&settings, issue, now);
+                        }
                     }
-                }
-                if let Ok(active) = self.store.active_runs() {
-                    for run in active {
-                        if !present.contains(&run.ticket) {
-                            let _ = self.stop_ticket(run.ticket, "Label removed or ticket closed.").await;
+                    if let Ok(active) = e.store.active_runs() {
+                        for run in active {
+                            if !present.contains(&run.ticket) {
+                                let _ = e.stop_ticket(run.ticket, "Label removed or ticket closed.").await;
+                            }
                         }
                     }
                 }
+                Err(err) => e.note_global_error(&err, now),
             }
-            Err(e) => self.note_global_error(&e, now),
-        }
+        });
     }
 
     fn accept_issue(&self, settings: &Settings, issue: Issue, now: i64) {
@@ -713,7 +786,7 @@ impl Engine {
         }
     }
 
-    async fn poll_answers(&self, settings: &Settings, now: i64) {
+    fn poll_answers(&self, settings: &Settings, now: i64) {
         let tickets = match self.store.all_tickets() {
             Ok(t) => t,
             Err(_) => return,
@@ -729,57 +802,68 @@ impl Engine {
             if latest.state != "question" && !no_pr {
                 continue;
             }
-            match self.forge.comments(t.number).await {
-                Ok(comments) => {
-                    let no_pr_marker = format!("<!-- tf:run:{}:no_pr -->", latest.id);
-                    let no_pr_floor = comments
-                        .iter()
-                        .filter(|c| c.is_bot && c.body.contains(&no_pr_marker))
-                        .map(|c| c.id)
-                        .max()
-                        .unwrap_or(0);
-                    let chosen = comments.into_iter().find(|c| {
-                        if c.is_bot || c.body.contains("<!-- tf:") {
-                            return false;
-                        }
-                        if !is_allowed(settings, &c.author) {
-                            return false;
-                        }
-                        if no_pr {
-                            c.id > no_pr_floor
-                        } else if latest.question_comment_id > 0 {
-                            c.id > latest.question_comment_id
-                        } else {
-                            c.created_at > latest.question_at
-                        }
-                    });
-                    if let Some(c) = chosen {
-                        let trigger = format!("answer:{}", c.id);
-                        if let Ok(Some(run_id)) = self.store.create_run(
-                            t.number,
-                            &trigger,
-                            "queued",
-                            now,
-                            &settings.planner_model,
-                            &settings.implementer_model,
-                        ) {
-                            let _ = self.store.add_timeline(
-                                t.number,
-                                run_id,
+            let settings = settings.clone();
+            let ticket = t.number;
+            self.spawn_keyed(format!("answer:{ticket}"), move |e| async move {
+                let outcome = match e.forge.comments(ticket).await {
+                    Ok(comments) => {
+                        let no_pr_marker = format!("<!-- tf:run:{}:no_pr -->", latest.id);
+                        let no_pr_floor = comments
+                            .iter()
+                            .filter(|c| c.is_bot && c.body.contains(&no_pr_marker))
+                            .map(|c| c.id)
+                            .max()
+                            .unwrap_or(0);
+                        let chosen = comments.into_iter().find(|c| {
+                            if c.is_bot || c.body.contains("<!-- tf:") {
+                                return false;
+                            }
+                            if !is_allowed(&settings, &c.author) {
+                                return false;
+                            }
+                            if no_pr {
+                                c.id > no_pr_floor
+                            } else if latest.question_comment_id > 0 {
+                                c.id > latest.question_comment_id
+                            } else {
+                                c.created_at > latest.question_at
+                            }
+                        });
+                        if let Some(c) = chosen {
+                            let trigger = format!("answer:{}", c.id);
+                            if let Ok(Some(run_id)) = e.store.create_run(
+                                ticket,
+                                &trigger,
+                                "queued",
                                 now,
-                                &format!("Answer from @{} received.", c.author),
-                            );
-                            let _ = self.store.touch_ticket(t.number, now);
+                                &settings.planner_model,
+                                &settings.implementer_model,
+                            ) {
+                                let _ = e.store.add_timeline(
+                                    ticket,
+                                    run_id,
+                                    now,
+                                    &format!("Answer from @{} received.", c.author),
+                                );
+                                let _ = e.store.touch_ticket(ticket, now);
+                            }
                         }
+                        e.clear_ticket_error(ticket, now);
+                        true
                     }
-                    self.clear_ticket_error(t.number, now);
+                    Err(err) => {
+                        e.note_ticket_error(ticket, &err, now);
+                        false
+                    }
+                };
+                if outcome {
+                    e.announce(ticket);
                 }
-                Err(e) => self.note_ticket_error(t.number, &e, now),
-            }
+            });
         }
     }
 
-    async fn start_queued(&self, settings: &Settings, now: i64) {
+    fn start_queued(&self, settings: &Settings, now: i64) {
         let active = match self.store.active_runs() {
             Ok(r) => r,
             Err(_) => return,
@@ -803,67 +887,6 @@ impl Engine {
             if self.is_cancelled(run.id) {
                 continue;
             }
-            let since = run.created_at;
-            let Some(comments_res) = self.cancellable(run.id, self.forge.comments(run.ticket)).await else {
-                continue;
-            };
-            let comments = match comments_res {
-                Ok(c) => c,
-                Err(e) => {
-                    self.handle_state_error(run, &e, now, since).await;
-                    continue;
-                }
-            };
-            if self.is_cancelled(run.id) {
-                continue;
-            }
-            let Some(token_res) = self.cancellable(run.id, self.gate.issue(run.id, settings.spend_limit_usd)).await else {
-                continue;
-            };
-            let token = match token_res {
-                Ok(t) => t,
-                Err(e) => {
-                    self.handle_state_error(run, &e, now, since).await;
-                    continue;
-                }
-            };
-            if self.is_cancelled(run.id) {
-                let _ = self.gate.revoke(run.id).await;
-                continue;
-            }
-            run.gate_token = token.clone();
-            let _ = self.store.save_run(&run);
-            let task = Task {
-                run: run.id,
-                number: run.ticket,
-                title: t.title.clone(),
-                body: t.body.clone(),
-                comments: comments
-                    .into_iter()
-                    .map(|c| TaskComment {
-                        author: if c.is_bot { "ours".to_string() } else { c.author },
-                        text: c.body,
-                    })
-                    .collect(),
-                planner_model: run.planner_model.clone(),
-                implementer_model: run.implementer_model.clone(),
-                gate_url: self.gate_url.clone(),
-                proxy_url: self.proxy_url.clone(),
-                scripted: self.scripted,
-            };
-            let Some(write_res) = self.cancellable(run.id, self.workspace.write_task(run.id, &task)).await else {
-                let _ = self.gate.revoke(run.id).await;
-                continue;
-            };
-            if let Err(e) = write_res {
-                self.handle_state_error(run, &e, now, since).await;
-                continue;
-            }
-            if self.is_cancelled(run.id) {
-                let _ = self.gate.revoke(run.id).await;
-                let _ = self.workspace.remove(run.id).await;
-                continue;
-            }
             run.state = "running".into();
             run.started_at = Some(now);
             run.job_started_at = now;
@@ -873,72 +896,156 @@ impl Engine {
             let _ = self.store.add_stage(run.id, "planning", now);
             let _ = self.store.add_timeline(run.ticket, run.id, now, &format!("Run {} started.", run.id));
             let _ = self.store.touch_ticket(run.ticket, now);
-            let start_res = self.cancellable(run.id, self.cluster.start_job(run.id, &token)).await;
-            match start_res {
-                None => {
-                    let _ = self.cluster.delete_job(run.id).await;
-                    let _ = self.gate.revoke(run.id).await;
-                    continue;
-                }
-                Some(Err(e)) => self.note_ticket_error(run.ticket, &e, now),
-                Some(Ok(())) => {
-                    if self.is_cancelled(run.id) {
-                        let _ = self.cluster.delete_job(run.id).await;
-                        let _ = self.gate.revoke(run.id).await;
-                        continue;
-                    }
-                    self.clear_ticket_error(run.ticket, now);
-                }
-            }
+            let cap = settings.spend_limit_usd;
+            let ticket = run.ticket;
+            let run_id = run.id;
+            self.spawn_keyed(format!("run:{run_id}"), move |e| async move {
+                e.start_run_job(run_id, cap, now).await;
+                e.announce(ticket);
+            });
             running += 1;
         }
     }
 
-    fn process_log_line(&self, run: &RunRow, line: &str, now: i64) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    async fn start_run_job(&self, run_id: u64, cap_usd: f64, now: i64) {
+        let Ok(Some(mut run)) = self.store.run(run_id) else {
+            return;
+        };
+        if run.state != "running" || self.is_cancelled(run_id) {
             return;
         }
-        let parsed: Option<serde_json::Value> = serde_json::from_str(trimmed).ok();
+        let since = run.created_at;
+        let token = if !run.gate_token.is_empty() {
+            run.gate_token.clone()
+        } else {
+            let Some(token_res) = self.cancellable(run_id, self.gate.issue(run_id, cap_usd)).await else {
+                return;
+            };
+            match token_res {
+                Ok(t) => {
+                    run.gate_token = t.clone();
+                    run.updated_at = now;
+                    let _ = self.store.save_run(&run);
+                    t
+                }
+                Err(e) => {
+                    self.handle_state_error(run, &e, now, since).await;
+                    return;
+                }
+            }
+        };
+        if self.is_cancelled(run_id) {
+            let _ = self.gate.revoke(run_id).await;
+            return;
+        }
+        let Some(comments_res) = self.cancellable(run_id, self.forge.comments(run.ticket)).await else {
+            let _ = self.gate.revoke(run_id).await;
+            return;
+        };
+        let comments = match comments_res {
+            Ok(c) => c,
+            Err(e) => {
+                self.handle_state_error(run, &e, now, since).await;
+                return;
+            }
+        };
+        if self.is_cancelled(run_id) {
+            let _ = self.gate.revoke(run_id).await;
+            return;
+        }
+        let Ok(Some(t)) = self.store.ticket(run.ticket) else {
+            return;
+        };
+        let task = Task {
+            run: run.id,
+            number: run.ticket,
+            title: t.title.clone(),
+            body: t.body.clone(),
+            comments: comments
+                .into_iter()
+                .map(|c| TaskComment {
+                    author: if c.is_bot { "ours".to_string() } else { c.author },
+                    text: c.body,
+                })
+                .collect(),
+            planner_model: run.planner_model.clone(),
+            implementer_model: run.implementer_model.clone(),
+            gate_url: self.gate_url.clone(),
+            proxy_url: self.proxy_url.clone(),
+            scripted: self.scripted,
+        };
+        let Some(write_res) = self.cancellable(run_id, self.workspace.write_task(run_id, &task)).await else {
+            let _ = self.gate.revoke(run_id).await;
+            return;
+        };
+        if let Err(e) = write_res {
+            self.handle_state_error(run, &e, now, since).await;
+            return;
+        }
+        if self.is_cancelled(run_id) {
+            let _ = self.gate.revoke(run_id).await;
+            let _ = self.workspace.remove(run_id).await;
+            return;
+        }
+        let start_res = self.cancellable(run_id, self.cluster.start_job(run.id, &token)).await;
+        match start_res {
+            None => {
+                let _ = self.cluster.delete_job(run.id).await;
+                let _ = self.gate.revoke(run_id).await;
+            }
+            Some(Err(e)) => self.note_ticket_error(run.ticket, &e, now),
+            Some(Ok(())) => {
+                if self.is_cancelled(run_id) {
+                    let _ = self.cluster.delete_job(run.id).await;
+                    let _ = self.gate.revoke(run_id).await;
+                    return;
+                }
+                self.clear_ticket_error(run.ticket, now);
+            }
+        }
+    }
+
+    fn process_log_line(&self, run: &RunRow, line: &str, idx: u64, now: i64) {
+        let parsed: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
         let at = parsed
             .as_ref()
             .and_then(|v| v.get("_ts"))
             .and_then(|v| v.as_i64())
             .filter(|ts| *ts > 0)
             .unwrap_or(now);
-        if let Some(v) = parsed {
+        let mut stage: Option<&str> = None;
+        let mut output: Option<(&str, &str)> = None;
+        let raw_storage;
+        if let Some(v) = parsed.as_ref() {
             match v.get("type").and_then(|t| t.as_str()) {
                 Some("stage") => {
-                    let stage = v.get("stage").and_then(|s| s.as_str()).unwrap_or("");
-                    if matches!(stage, "planning" | "working" | "checking") {
-                        let _ = self.store.add_stage(run.id, stage, at);
+                    let st = v.get("stage").and_then(|x| x.as_str()).unwrap_or("");
+                    if matches!(st, "planning" | "working" | "checking") {
+                        stage = Some(st);
                     }
-                    return;
                 }
                 Some("out") => {
-                    let raw_kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("raw");
-                    let kind = if matches!(raw_kind, "read" | "plan" | "edit" | "run" | "say" | "raw") {
-                        raw_kind
-                    } else {
-                        "raw"
-                    };
-                    let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                    if let Ok(out) = self.store.add_output(run.ticket, run.id, at, kind, text) {
-                        let _ = self.output_tx.send(OutputEvent {
-                            ticket: run.ticket,
-                            line: out,
-                        });
-                    }
-                    return;
+                    let k = v.get("kind").and_then(|x| x.as_str()).unwrap_or("raw");
+                    let kind = if matches!(k, "read" | "plan" | "edit" | "run" | "say" | "raw") { k } else { "raw" };
+                    output = Some((kind, v.get("text").and_then(|x| x.as_str()).unwrap_or("")));
                 }
-                _ => {}
+                _ => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        raw_storage = trimmed.to_string();
+                        output = Some(("raw", raw_storage.as_str()));
+                    }
+                }
+            }
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                raw_storage = trimmed.to_string();
+                output = Some(("raw", raw_storage.as_str()));
             }
         }
-        if let Ok(out) = self.store.add_output(run.ticket, run.id, at, "raw", trimmed) {
-            let _ = self.output_tx.send(OutputEvent {
-                ticket: run.ticket,
-                line: out,
-            });
+        if let Ok(Some(out)) = self.store.record_log_line(run.ticket, run.id, idx, line, at, stage, output) {
+            let _ = self.output_tx.send(OutputEvent { ticket: run.ticket, line: out });
         }
     }
 
@@ -967,8 +1074,31 @@ impl Engine {
         let _ = self.store.save_run(run);
         self.delete_job(run.id, None).await;
         let _ = self.gate.revoke(run.id).await;
-        let _ = self.workspace.remove(run.id).await;
         let _ = self.store.clear_ticket_error(run.ticket, now);
+    }
+
+    async fn cleanup_ended(&self, now: i64) {
+        let cutoff = now - self.cleanup_delay_secs.max(0);
+        let ids = match self.store.ended_runs_before(cutoff) {
+            Ok(ids) => ids,
+            Err(_) => return,
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let mut cleaned: Vec<u64> =
+            serde_json::from_str(&self.store.get_meta("cleaned_runs")).unwrap_or_default();
+        for id in ids {
+            if cleaned.contains(&id) {
+                continue;
+            }
+            let _ = self.workspace.remove(id).await;
+            cleaned.push(id);
+            let _ = self.store.set_meta(
+                "cleaned_runs",
+                &serde_json::to_string(&cleaned).unwrap_or_default(),
+            );
+        }
     }
 
     async fn ensure_comment(
@@ -1008,7 +1138,7 @@ impl Engine {
         }
     }
 
-    async fn retry_pending_failure_comments(&self) {
+    fn retry_pending_failure_comments(&self) {
         for id in self.pending_failure_comments() {
             let Ok(Some(run)) = self.store.run(id) else {
                 self.remove_pending_failure_comment(id);
@@ -1018,15 +1148,21 @@ impl Engine {
                 self.remove_pending_failure_comment(id);
                 continue;
             }
+            if self.inflight.lock().unwrap().contains(&format!("run:{id}")) {
+                continue;
+            }
             let body = if run.failure.trim().is_empty() {
                 "The run failed.".to_string()
             } else {
                 run.failure.clone()
             };
-            match self.ensure_comment(run.ticket, run.id, "failed", &body).await {
-                Ok(_) => self.remove_pending_failure_comment(id),
-                Err(_) => {}
-            }
+            let ticket = run.ticket;
+            self.spawn_keyed(format!("comment:{id}"), move |e| async move {
+                if e.ensure_comment(ticket, id, "failed", &body).await.is_ok() {
+                    e.remove_pending_failure_comment(id);
+                    e.announce(ticket);
+                }
+            });
         }
     }
 
@@ -1038,7 +1174,7 @@ impl Engine {
         }
     }
 
-    async fn advance_running(&self, now: i64) {
+    fn advance_running(&self, now: i64) {
         let runs = match self.store.runs_in_state("running") {
             Ok(r) => r,
             Err(_) => return,
@@ -1047,85 +1183,85 @@ impl Engine {
             if self.is_cancelled(run.id) {
                 continue;
             }
-            if let Ok(Some(t)) = self.store.ticket(run.ticket) {
-                if now < t.next_retry_at {
-                    continue;
+            let ticket = run.ticket;
+            let run_id = run.id;
+            self.spawn_keyed(format!("run:{run_id}"), move |e| async move {
+                e.advance_running_run(run, now).await;
+                e.announce(ticket);
+            });
+        }
+    }
+
+    async fn advance_running_run(&self, mut run: RunRow, now: i64) {
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        if let Ok(Some(t)) = self.store.ticket(run.ticket) {
+            if now < t.next_retry_at {
+                return;
+            }
+        }
+        if let Some(started) = run.started_at {
+            if now - started >= self.time_limit_secs {
+                self.fail_run(run, "The run took too long and was stopped.", now).await;
+                return;
+            }
+        }
+        let since = self.store.max_log_index(run.id).unwrap_or(0);
+        let Some(logs_res) = self.cancellable(run.id, self.cluster.logs(run.id, since)).await else {
+            return;
+        };
+        match logs_res {
+            Ok(lines) => {
+                let mut idx = since;
+                for line in lines {
+                    idx += 1;
+                    self.process_log_line(&run, &line, idx, now);
                 }
             }
-            if let Some(started) = run.started_at {
-                if now - started >= self.time_limit_secs {
-                    self.fail_run(run, "The run took too long and was stopped.", now).await;
-                    continue;
-                }
+            Err(e) => {
+                self.note_ticket_error(run.ticket, &e, now);
+                return;
             }
-            let since = self.store.max_log_index(run.id).unwrap_or(0);
-            let Some(logs_res) = self.cancellable(run.id, self.cluster.logs(run.id, since)).await else {
-                continue;
-            };
-            match logs_res {
-                Ok(lines) => {
-                    let mut idx = since;
-                    for line in lines {
-                        idx += 1;
-                        if self.store.add_log_line(run.id, idx, &line).unwrap_or(false) {
-                            self.process_log_line(&run, &line, now);
-                        }
+        }
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let Some(status_res) = self.cancellable(run.id, self.cluster.job_status(run.id)).await else {
+            return;
+        };
+        let status = match status_res {
+            Ok(s) => s,
+            Err(e) => {
+                self.note_ticket_error(run.ticket, &e, now);
+                return;
+            }
+        };
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        match status {
+            JobStatus::Pending | JobStatus::Running => {
+                self.refresh_cost(&mut run, now).await;
+                if self.is_cancelled(run.id) {
+                    return;
+                }
+                self.clear_ticket_error(run.ticket, now);
+                if let Some(started) = run.started_at {
+                    if now - started >= self.time_limit_secs {
+                        self.fail_run(run, "The run took too long and was stopped.", now).await;
                     }
                 }
-                Err(e) => {
-                    self.note_ticket_error(run.ticket, &e, now);
-                    continue;
-                }
             }
-            if self.is_cancelled(run.id) {
-                continue;
+            JobStatus::Missing => {
+                let cap = self.store.get_settings().spend_limit_usd;
+                self.start_run_job(run.id, cap, now).await;
             }
-            let Some(status_res) = self.cancellable(run.id, self.cluster.job_status(run.id)).await else {
-                continue;
-            };
-            let status = match status_res {
-                Ok(s) => s,
-                Err(e) => {
-                    self.note_ticket_error(run.ticket, &e, now);
-                    continue;
-                }
-            };
-            if self.is_cancelled(run.id) {
-                continue;
+            JobStatus::Failed(reason) => {
+                let plain = plain_reason(&reason);
+                self.fail_run(run, &plain, now).await;
             }
-            match status {
-                JobStatus::Pending | JobStatus::Running => {
-                    let mut run = run;
-                    self.refresh_cost(&mut run, now).await;
-                    if self.is_cancelled(run.id) {
-                        continue;
-                    }
-                    self.clear_ticket_error(run.ticket, now);
-                    if let Some(started) = run.started_at {
-                        if now - started >= self.time_limit_secs {
-                            self.fail_run(run, "The run took too long and was stopped.", now).await;
-                        }
-                    }
-                }
-                JobStatus::Missing => {
-                    let started = self.cancellable(run.id, self.cluster.start_job(run.id, &run.gate_token)).await;
-                    match started {
-                        None => continue,
-                        Some(Err(e)) => self.note_ticket_error(run.ticket, &e, now),
-                        Some(Ok(())) => {
-                            if self.is_cancelled(run.id) {
-                                let _ = self.cluster.delete_job(run.id).await;
-                                let _ = self.gate.revoke(run.id).await;
-                            }
-                        }
-                    }
-                }
-                JobStatus::Failed(reason) => {
-                    let plain = plain_reason(&reason);
-                    self.fail_run(run, &plain, now).await;
-                }
-                JobStatus::Succeeded => self.finish_run(run, now).await,
-            }
+            JobStatus::Succeeded => self.finish_run(run, now).await,
         }
     }
 
@@ -1135,6 +1271,7 @@ impl Engine {
         }
         let plain = plain_reason(reason);
         run.failure = plain.clone();
+        self.add_pending_failure_comment(run.id);
         self.save_ending(&mut run, "failed", now).await;
         let _ = self.store.add_timeline(
             run.ticket,
@@ -1150,7 +1287,7 @@ impl Engine {
         match res {
             None => {}
             Some(Ok(_)) => self.remove_pending_failure_comment(run.id),
-            Some(Err(_)) => self.add_pending_failure_comment(run.id),
+            Some(Err(_)) => {}
         }
     }
 
@@ -1283,7 +1420,7 @@ impl Engine {
         }
     }
 
-    async fn advance_publishing(&self, now: i64) {
+    fn advance_publishing(&self, now: i64) {
         let runs = match self.store.runs_in_state("publishing") {
             Ok(r) => r,
             Err(_) => return,
@@ -1294,7 +1431,12 @@ impl Engine {
                     continue;
                 }
             }
-            self.advance_publishing_run(run, now).await;
+            let ticket = run.ticket;
+            let run_id = run.id;
+            self.spawn_keyed(format!("run:{run_id}"), move |e| async move {
+                e.advance_publishing_run(run, now).await;
+                e.announce(ticket);
+            });
         }
     }
 
@@ -1463,12 +1605,12 @@ impl Engine {
         }
     }
 
-    async fn poll_prs(&self, now: i64) {
+    fn poll_prs(&self, now: i64) {
         let runs = match self.store.runs_in_state("pr_open") {
             Ok(r) => r,
             Err(_) => return,
         };
-        for mut run in runs {
+        for run in runs {
             if let Ok(Some(t)) = self.store.ticket(run.ticket) {
                 if now < t.next_retry_at {
                     continue;
@@ -1477,35 +1619,41 @@ impl Engine {
             if run.pr_number == 0 {
                 continue;
             }
-            match self.forge.pr_state(run.pr_number).await {
-                Err(e) => self.note_ticket_error(run.ticket, &e, now),
-                Ok(PrState::Open) => self.clear_ticket_error(run.ticket, now),
-                Ok(PrState::Merged) => {
-                    self.save_ending(&mut run, "merged", now).await;
-                    let _ = self.store.add_timeline(
-                        run.ticket,
-                        run.id,
-                        now,
-                        &format!("Pull request #{} merged.", run.pr_number),
-                    );
-                    let _ = self.store.touch_ticket(run.ticket, now);
-                }
-                Ok(PrState::Closed) => {
-                    let reason = "The pull request was closed without merging.";
-                    if let Err(e) = self.ensure_comment(run.ticket, run.id, "failed", reason).await {
-                        self.note_ticket_error(run.ticket, &e, now);
-                        continue;
+            let ticket = run.ticket;
+            let run_id = run.id;
+            self.spawn_keyed(format!("pr:{run_id}"), move |e| async move {
+                let mut run = run;
+                match e.forge.pr_state(run.pr_number).await {
+                    Err(err) => e.note_ticket_error(run.ticket, &err, now),
+                    Ok(PrState::Open) => e.clear_ticket_error(run.ticket, now),
+                    Ok(PrState::Merged) => {
+                        e.save_ending(&mut run, "merged", now).await;
+                        let _ = e.store.add_timeline(
+                            run.ticket,
+                            run.id,
+                            now,
+                            &format!("Pull request #{} merged.", run.pr_number),
+                        );
+                        let _ = e.store.touch_ticket(run.ticket, now);
                     }
-                    run.failure = reason.into();
-                    self.save_ending(&mut run, "failed", now).await;
-                    let _ = self.store.add_timeline(run.ticket, run.id, now, reason);
-                    let _ = self.store.touch_ticket(run.ticket, now);
+                    Ok(PrState::Closed) => {
+                        let reason = "The pull request was closed without merging.";
+                        if let Err(err) = e.ensure_comment(run.ticket, run.id, "failed", reason).await {
+                            e.note_ticket_error(run.ticket, &err, now);
+                        } else {
+                            run.failure = reason.into();
+                            e.save_ending(&mut run, "failed", now).await;
+                            let _ = e.store.add_timeline(run.ticket, run.id, now, reason);
+                            let _ = e.store.touch_ticket(run.ticket, now);
+                        }
+                    }
                 }
-            }
+                e.announce(ticket);
+            });
         }
     }
 
-    async fn maybe_ci(&self, now: i64) {
+    fn maybe_ci(&self, now: i64) {
         let tickets = match self.store.all_tickets() {
             Ok(t) => t,
             Err(_) => return,
@@ -1528,14 +1676,20 @@ impl Engine {
             if active {
                 continue;
             }
-            match self.forge.run_ci(&latest.branch).await {
-                Ok(()) => {
-                    let _ = self.store.set_ci(t.number, true, true, now);
-                    let _ = self.store.add_timeline(t.number, latest.id, now, "CI allowed.");
-                    self.clear_ticket_error(t.number, now);
+            let ticket = t.number;
+            let branch = latest.branch.clone();
+            let run_id = latest.id;
+            self.spawn_keyed(format!("ci:{ticket}"), move |e| async move {
+                match e.forge.run_ci(&branch).await {
+                    Ok(()) => {
+                        let _ = e.store.set_ci(ticket, true, true, now);
+                        let _ = e.store.add_timeline(ticket, run_id, now, "CI allowed.");
+                        e.clear_ticket_error(ticket, now);
+                    }
+                    Err(err) => e.note_ci_error(ticket, &err, now),
                 }
-                Err(e) => self.note_ci_error(t.number, &e, now),
-            }
+                e.announce(ticket);
+            });
         }
     }
 
@@ -1601,7 +1755,6 @@ impl Engine {
         let _ = self.store.add_timeline(ticket, run.id, now, &text);
         let _ = self.store.touch_ticket(ticket, now);
         let _ = self.gate.revoke(run.id).await;
-        let _ = self.workspace.remove(run.id).await;
         self.emit_diff(before);
         self.delete_job(run.id, Some(Duration::from_millis(500))).await;
         Ok(())
@@ -1766,7 +1919,8 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::fakes::{FakeCluster, FakeForge, FakeGate, FakeWorkspace};
-    use crate::ports::{AgentResult, Issue, JobStatus, LabelEvent, PrState};
+    use crate::ports::{AgentResult, Comment, Issue, JobStatus, LabelEvent, PrState, PublishOutcome, PullRequest};
+    use std::path::Path;
     use crate::view::{Person, Settings};
 
     struct Fx {
@@ -2327,4 +2481,168 @@ mod tests {
         assert!(runs[2].trigger.starts_with("answer:"));
         assert_eq!(f.engine.ticket(62).unwrap().status, "running");
     }
+
+
+    struct HangForge {
+        inner: Arc<FakeForge>,
+        hang_checkout: bool,
+        hang_publish: bool,
+        entered_checkout: std::sync::atomic::AtomicBool,
+        entered_publish: std::sync::atomic::AtomicBool,
+        publish_completed: std::sync::atomic::AtomicBool,
+    }
+
+    impl HangForge {
+        fn new(inner: Arc<FakeForge>, hang_checkout: bool, hang_publish: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                hang_checkout,
+                hang_publish,
+                entered_checkout: std::sync::atomic::AtomicBool::new(false),
+                entered_publish: std::sync::atomic::AtomicBool::new(false),
+                publish_completed: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Forge for HangForge {
+        async fn list_labelled_issues(&self, label: &str) -> Result<Vec<Issue>, String> {
+            self.inner.list_labelled_issues(label).await
+        }
+        async fn comments(&self, number: u64) -> Result<Vec<Comment>, String> {
+            self.inner.comments(number).await
+        }
+        async fn find_comment(&self, number: u64, marker: &str) -> Result<Option<Comment>, String> {
+            self.inner.find_comment(number, marker).await
+        }
+        async fn post_comment(&self, number: u64, body: &str) -> Result<Comment, String> {
+            self.inner.post_comment(number, body).await
+        }
+        async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> Result<String, String> {
+            if self.hang_checkout {
+                self.entered_checkout.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            self.inner.checkout(repo_dir, git_dir).await
+        }
+        async fn publish(
+            &self,
+            repo_dir: &Path,
+            git_dir: &Path,
+            branch: &str,
+            base: &str,
+            message: &str,
+        ) -> Result<PublishOutcome, String> {
+            if self.hang_publish {
+                self.entered_publish.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            let out = self.inner.publish(repo_dir, git_dir, branch, base, message).await?;
+            self.publish_completed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(out)
+        }
+        async fn find_pr(&self, branch: &str) -> Result<Option<PullRequest>, String> {
+            self.inner.find_pr(branch).await
+        }
+        async fn open_pr(&self, branch: &str, title: &str, body: &str) -> Result<PullRequest, String> {
+            self.inner.open_pr(branch, title, body).await
+        }
+        async fn pr_state(&self, number: u64) -> Result<PrState, String> {
+            self.inner.pr_state(number).await
+        }
+        async fn run_ci(&self, branch: &str) -> Result<(), String> {
+            self.inner.run_ci(branch).await
+        }
+    }
+
+    fn hang_engine(hang_checkout: bool, hang_publish: bool) -> (Engine, Arc<HangForge>, Arc<FakeForge>, Arc<FakeCluster>, Arc<FakeWorkspace>, Store) {
+        let store = Store::open_memory().unwrap();
+        let settings = Settings {
+            repo: "owner/repo".into(),
+            label: "teeny-tiny".into(),
+            channel: "dev".into(),
+            planner_model: "planner-a".into(),
+            implementer_model: "impl-b".into(),
+            spend_limit_usd: 5.0,
+            max_concurrent: 2,
+            people: vec![Person { github: "alice".into(), chat: "alice".into() }],
+        };
+        store.save_settings(&settings).unwrap();
+        let inner = Arc::new(FakeForge::new());
+        let forge = HangForge::new(inner.clone(), hang_checkout, hang_publish);
+        let cluster = Arc::new(FakeCluster::new());
+        let gate = Arc::new(FakeGate::new());
+        let workspace = Arc::new(FakeWorkspace::new());
+        let dir = std::env::temp_dir().join(format!(
+            "tf-core-hang-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let engine = Engine::new(store.clone(), forge.clone(), cluster.clone(), gate, workspace.clone())
+            .with_data_dir(dir)
+            .with_agent_urls("http://gate:8081/v1", "http://proxy:8082", false)
+            .with_bg_wait(5000);
+        (engine, forge, inner, cluster, workspace, store)
+    }
+
+    async fn wait_for_flag(flag: &std::sync::atomic::AtomicBool) {
+        for _ in 0..200 {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("hanging port was never entered");
+    }
+
+    async fn run_to_publishing(engine: &Engine, cluster: &Arc<FakeCluster>, workspace: &Arc<FakeWorkspace>, store: &Store) -> u64 {
+        engine.tick().await.unwrap();
+        let run = store.runs_for_ticket(41).unwrap().last().unwrap().id;
+        cluster.set_status(run, JobStatus::Succeeded);
+        workspace.set_result(run, pr_result());
+        engine.tick().await.unwrap();
+        run
+    }
+
+    #[tokio::test]
+    async fn stop_during_hanging_checkout_posts_nothing() {
+        let (engine, forge, inner, cluster, workspace, store) = hang_engine(true, false);
+        inner.push_issue(issue(41, "alice", 1));
+        let run = run_to_publishing(&engine, &cluster, &workspace, &store).await;
+        wait_for_flag(&forge.entered_checkout).await;
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), engine.stop(41)).await;
+        assert!(stopped.is_ok(), "stop blocked behind hanging checkout");
+        stopped.unwrap().unwrap();
+        engine.tick().await.unwrap();
+        engine.tick_fast().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let latest = store.latest_run(41).unwrap().unwrap();
+        assert_eq!(latest.id, run);
+        assert_eq!(latest.state, "stopped");
+        assert!(inner.prs().is_empty(), "no PR may be opened after stop");
+        assert!(inner.published.lock().unwrap().is_empty());
+        assert!(inner.comments_for(41).is_empty(), "nothing may be posted after stop: {:?}", inner.comments_for(41));
+    }
+
+    #[tokio::test]
+    async fn stop_during_hanging_publish_posts_nothing() {
+        let (engine, forge, inner, cluster, workspace, store) = hang_engine(false, true);
+        inner.push_issue(issue(41, "alice", 1));
+        let run = run_to_publishing(&engine, &cluster, &workspace, &store).await;
+        wait_for_flag(&forge.entered_publish).await;
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), engine.stop(41)).await;
+        assert!(stopped.is_ok(), "stop blocked behind hanging publish");
+        stopped.unwrap().unwrap();
+        engine.tick().await.unwrap();
+        engine.tick_fast().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let latest = store.latest_run(41).unwrap().unwrap();
+        assert_eq!(latest.id, run);
+        assert_eq!(latest.state, "stopped");
+        assert!(!forge.publish_completed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(inner.prs().is_empty(), "no PR may be opened after stop");
+        assert!(inner.published.lock().unwrap().is_empty());
+        assert!(inner.comments_for(41).is_empty(), "nothing may be posted after stop: {:?}", inner.comments_for(41));
+    }
+
 }

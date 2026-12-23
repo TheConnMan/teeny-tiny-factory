@@ -625,4 +625,66 @@ impl Store {
             Ok(n > 0)
         })
     }
+
+    pub fn record_log_line(
+        &self,
+        ticket: u64,
+        run: u64,
+        idx: u64,
+        line: &str,
+        at: i64,
+        stage: Option<&str>,
+        output: Option<(&str, &str)>,
+    ) -> rusqlite::Result<Option<OutputLine>> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO logs(run,idx,line) VALUES(?1,?2,?3)",
+                params![run, idx, line],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if let Some(stage) = stage {
+                tx.execute(
+                    "INSERT OR IGNORE INTO stages(run,stage,started_at) VALUES(?1,?2,?3)",
+                    params![run, stage, at],
+                )?;
+            }
+            let out = if let Some((kind, text)) = output {
+                let seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq),0)+1 FROM outputs WHERE ticket=?1",
+                    params![ticket],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO outputs(ticket,run,seq,at,kind,text) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![ticket, run, seq, at, kind, text],
+                )?;
+                Some(OutputLine {
+                    seq: seq as u64,
+                    at,
+                    kind: kind.to_string(),
+                    text: text.to_string(),
+                })
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    pub fn ended_runs_before(&self, cutoff: i64) -> rusqlite::Result<Vec<u64>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id FROM runs
+                 WHERE state NOT IN ('queued','running','publishing')
+                   AND ended_at > 0 AND ended_at <= ?1
+                 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![cutoff], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
 }

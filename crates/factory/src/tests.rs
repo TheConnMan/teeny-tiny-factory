@@ -336,6 +336,7 @@ fn ticket(state: &Value, n: u64) -> Option<Value> {
 
 #[tokio::test]
 async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
+    let _g = crate::TEST_LOCK.lock().unwrap();
     let root = std::env::temp_dir().join(format!(
         "tf-factory-test-{}",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()

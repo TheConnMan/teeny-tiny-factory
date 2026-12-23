@@ -76,6 +76,7 @@ struct Config {
     namespace: String,
     agent_image: String,
     poll_secs: u64,
+    run_retention_secs: i64,
     web_port: u16,
     gate_port: u16,
     proxy_port: u16,
@@ -123,6 +124,7 @@ impl Config {
             namespace,
             agent_image: env_or(&["TF_AGENT_IMAGE", "AGENT_IMAGE"], "factory:latest"),
             poll_secs: parse(&["TF_POLL_SECS"], 15).max(1),
+            run_retention_secs: parse(&["TF_RUN_RETENTION_SECS"], 600).max(0),
             web_port: parse(&["TF_WEB_PORT", "WEB_PORT"], 8080),
             gate_port: parse(&["TF_GATE_PORT", "GATE_PORT"], 8081),
             proxy_port: parse(&["TF_PROXY_PORT", "PROXY_PORT"], 8082),
@@ -194,7 +196,7 @@ impl ForgeAdapter {
         let cfg = match (pem, app_id) {
             (Some(pem), Some(app_id)) if !owner.is_empty() && !name.is_empty() => Some(ForgeCfg {
                 api: env_or(&["TF_GITHUB_API"], "https://api.github.com"),
-                git_base: env(&["TF_GITHUB_GIT_BASE"]),
+                git_base: env(&["TF_GIT_BASE", "TF_GITHUB_GIT_BASE"]),
                 owner,
                 name,
                 app_id,
@@ -332,7 +334,11 @@ impl Forge for ForgeAdapter {
     }
 
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> PortResult<String> {
-        if dir_nonempty(repo_dir) {
+        let done = repo_dir
+            .parent()
+            .map(|p| p.join("checkout.done").exists())
+            .unwrap_or(true);
+        if done && dir_nonempty(repo_dir) {
             if let Some(sha) = git_head_sha(git_dir) {
                 return Ok(sha);
             }
@@ -443,10 +449,16 @@ struct ClusterAdapter {
 impl Cluster for ClusterAdapter {
     async fn start_job(&self, run: u64, token: &str) -> PortResult<()> {
         let kube = self.kube.as_ref().ok_or("Kubernetes is not available.")?;
-        let repo_dir = self.data_dir.join("runs").join(run.to_string()).join("repo");
-        if !dir_nonempty(&repo_dir) {
+        let run_dir = self.data_dir.join("runs").join(run.to_string());
+        let marker = run_dir.join("checkout.done");
+        if !marker.exists() {
+            let repo_dir = run_dir.join("repo");
             let git_dir = self.data_dir.join("git").join(run.to_string());
             self.forge.checkout(&repo_dir, &git_dir).await?;
+            std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+            let tmp = run_dir.join("checkout.done.tmp");
+            std::fs::write(&tmp, b"ok").map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &marker).map_err(|e| e.to_string())?;
         }
         kube.start_job(&run.to_string(), token, self.scripted)
             .await
@@ -584,11 +596,9 @@ impl Workspace for WorkspaceAdapter {
 
     async fn remove(&self, run: u64) -> PortResult<()> {
         let dir = self.run_dir(run);
-        let _ = std::fs::remove_file(dir.join("task.json"));
-        let _ = std::fs::remove_file(dir.join("result.json"));
-        let _ = std::fs::remove_file(dir.join("opencode.json"));
-        let _ = std::fs::remove_file(dir.join("plan.json"));
-        let _ = std::fs::remove_file(dir.join("implement.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let git_dir = self.data_dir.join("git").join(run.to_string());
+        let _ = std::fs::remove_dir_all(&git_dir);
         Ok(())
     }
 }
@@ -841,6 +851,7 @@ async fn main() {
     let engine = Arc::new(
         Engine::new(store, forge.clone(), cluster, gate, workspace)
             .with_data_dir(cfg.data_dir.clone())
+            .with_cleanup_delay(cfg.run_retention_secs)
             .with_agent_urls(cfg.gate_url(), cfg.proxy_url(), cfg.scripted),
     );
 
@@ -1000,6 +1011,7 @@ async fn main() {
     });
 
     eprintln!(
+
         "factory: repo={} label={} scripted={} gate={} namespace={}",
         cfg.repo, cfg.label, cfg.scripted, cfg.gate_url(), cfg.namespace
     );
@@ -1016,7 +1028,13 @@ async fn main() {
 
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod restart_tests;
 
 #[cfg(test)]
 mod talk_tests {
@@ -1229,6 +1247,7 @@ mod talk_tests {
             namespace: "default".into(),
             agent_image: "x".into(),
             poll_secs: 15,
+            run_retention_secs: 600,
             web_port: 0,
             gate_port: 0,
             proxy_port: 0,
@@ -1253,6 +1272,7 @@ mod talk_tests {
 
     #[tokio::test]
     async fn joined_question_no_pr_and_answers_through_github() {
+        let _g = crate::TEST_LOCK.lock().unwrap();
         let _env = ENV_LOCK.lock().unwrap();
         let root = temp_dir("joined");
         let data_dir = root.join("data");
