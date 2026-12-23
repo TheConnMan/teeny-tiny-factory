@@ -154,6 +154,7 @@ impl Config {
 
 struct ForgeCfg {
     api: String,
+    git_base: Option<String>,
     owner: String,
     name: String,
     app_id: u64,
@@ -193,6 +194,7 @@ impl ForgeAdapter {
         let cfg = match (pem, app_id) {
             (Some(pem), Some(app_id)) if !owner.is_empty() && !name.is_empty() => Some(ForgeCfg {
                 api: env_or(&["TF_GITHUB_API"], "https://api.github.com"),
+                git_base: env(&["TF_GITHUB_GIT_BASE"]),
                 owner,
                 name,
                 app_id,
@@ -215,8 +217,11 @@ impl ForgeAdapter {
                 return Ok(gh.clone());
             }
         }
-        let gh = tf_github::GitHub::new(&cfg.api, &cfg.owner, &cfg.name, label, cfg.app_id, &cfg.pem)
+        let mut gh = tf_github::GitHub::new(&cfg.api, &cfg.owner, &cfg.name, label, cfg.app_id, &cfg.pem)
             .map_err(|e| e.to_string())?;
+        if let Some(base) = &cfg.git_base {
+            gh = gh.with_git_base(base.clone());
+        }
         let arc = Arc::new(gh);
         *cur = Some((label.to_string(), arc.clone()));
         Ok(arc)
@@ -278,12 +283,16 @@ impl Forge for ForgeAdapter {
     async fn comments(&self, number: u64) -> PortResult<Vec<tf_core::Comment>> {
         let gh = self.gh(&self.configured_label())?;
         let cs = gh.comments(number).await.map_err(|e| e.to_string())?;
+        let bot_login = self.cfg.as_ref().and_then(|c| c.bot_login.clone());
         Ok(cs
             .into_iter()
             .map(|c| tf_core::Comment {
                 id: c.id,
+                is_bot: c.is_bot
+                    || bot_login
+                        .as_deref()
+                        .is_some_and(|b| c.author.eq_ignore_ascii_case(b)),
                 author: c.author,
-                is_bot: c.is_bot,
                 body: c.body,
                 created_at: c.created_at,
                 url: c.url,
@@ -378,6 +387,44 @@ impl Forge for ForgeAdapter {
     }
 }
 
+fn rfc3339_to_epoch(s: &str) -> Option<i64> {
+    let (date, time) = s.split_once('T')?;
+    let mut dparts = date.split('-');
+    let year: i64 = dparts.next()?.parse().ok()?;
+    let month: u32 = dparts.next()?.parse().ok()?;
+    let day: u32 = dparts.next()?.parse().ok()?;
+    // Days since Unix epoch for a civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+    let t = time.trim_end_matches('Z');
+    let (hms, frac) = match t.split_once('.') {
+        Some((h, f)) => (h, f),
+        None => (t, ""),
+    };
+    let offset: i64 = if let Some(sign) = hms.find(['+', '-']) {
+        let (base, off) = hms.split_at(sign);
+        let digits: String = off.chars().filter(|c| c.is_ascii_digit()).collect();
+        let hours: i64 = digits.get(0..2).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mins: i64 = digits.get(2..4).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let total = hours * 3600 + mins * 60;
+        let _ = base;
+        if off.starts_with('-') { total } else { -total }
+    } else {
+        0
+    };
+    let mut it = hms.split(':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next().unwrap_or("0").parse().unwrap_or(0);
+    let sec: i64 = it.next().unwrap_or("0").chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+    let _ = frac;
+    Some(days * 86400 + h * 3600 + m * 60 + sec + offset)
+}
+
 fn extract_marker(body: &str) -> Option<String> {
     let start = body.find("<!-- tf:")?;
     let rest = &body[start..];
@@ -424,7 +471,23 @@ impl Cluster for ClusterAdapter {
             .logs(&run.to_string(), None, Some(since as usize))
             .await
             .map_err(|e| e.to_string())?;
-        Ok(lines.into_iter().map(|l| l.line).collect())
+        Ok(lines
+            .into_iter()
+            .map(|l| {
+                if l.timestamp.is_empty() {
+                    return l.line;
+                }
+                match serde_json::from_str::<Value>(&l.line) {
+                    Ok(mut v) if v.is_object() => {
+                        if let Some(ts) = rfc3339_to_epoch(&l.timestamp) {
+                            v["_ts"] = json!(ts);
+                        }
+                        v.to_string()
+                    }
+                    _ => l.line,
+                }
+            })
+            .collect())
     }
 
     async fn delete_job(&self, run: u64) -> PortResult<()> {
@@ -498,7 +561,25 @@ impl Workspace for WorkspaceAdapter {
         if f.by_ref().take(MAX_RESULT_BYTES).read_to_string(&mut s).is_err() {
             return Ok(None);
         }
-        Ok(serde_json::from_str::<AgentResult>(&s).ok())
+        let Ok(mut v) = serde_json::from_str::<Value>(&s) else {
+            return Ok(None);
+        };
+        for field in ["title", "summary", "question", "recommendation", "evidence", "reason", "plan"] {
+            if let Some(Value::Array(items)) = v.get(field).cloned() {
+                let text = items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(t) => t.trim().to_string(),
+                        other => other.to_string().trim().to_string(),
+                    })
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!("- {t}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                v[field] = Value::String(text);
+            }
+        }
+        Ok(serde_json::from_value::<AgentResult>(v).ok())
     }
 
     async fn remove(&self, run: u64) -> PortResult<()> {
@@ -592,20 +673,34 @@ impl Backend for BackendAdapter {
                 .collect(),
             None => cur.people.clone(),
         };
+        let spend_limit_usd = match fields.get("spend_limit_usd") {
+            Some(raw) => match raw.trim().parse::<f64>() {
+                Ok(v) if v > 0.0 && v.is_finite() => v,
+                _ => {
+                    return Err(UserError::new("The spending limit must be above zero.")
+                        .field("spend_limit_usd", "Enter an amount above zero."));
+                }
+            },
+            None => cur.spend_limit_usd,
+        };
+        let max_concurrent = match fields.get("max_concurrent") {
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(v) if v > 0 => v,
+                _ => {
+                    return Err(UserError::new("At least one run must be allowed at once.")
+                        .field("max_concurrent", "Enter a whole number of at least one."));
+                }
+            },
+            None => cur.max_concurrent,
+        };
         let input = SettingsInput {
             repo: get("repo", cur.repo.clone()),
             label: get("label", cur.label.clone()),
             channel: get("channel", cur.channel.clone()),
             planner_model: get("planner_model", cur.planner_model.clone()),
             implementer_model: get("implementer_model", cur.implementer_model.clone()),
-            spend_limit_usd: fields
-                .get("spend_limit_usd")
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(cur.spend_limit_usd),
-            max_concurrent: fields
-                .get("max_concurrent")
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(cur.max_concurrent),
+            spend_limit_usd,
+            max_concurrent,
             people,
         };
         self.engine.update_settings(input).await.map_err(engine_err)
@@ -764,6 +859,19 @@ async fn main() {
             }
         }
     });
+    let engine_fast = engine.clone();
+    let stop_fast = stop.clone();
+    let fast_task = tokio::spawn(async move {
+        loop {
+            if let Err(e) = engine_fast.tick_fast().await {
+                eprintln!("factory: fast tick error: {e}");
+            }
+            tokio::select! {
+                _ = stop_fast.notified() => break,
+                _ = sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    });
 
     // Web.
     let backend = BackendAdapter::new(engine.clone());
@@ -901,7 +1009,403 @@ async fn main() {
     stop.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(10), web_task).await;
     tick_task.abort();
+    fast_task.abort();
     gate_task.abort();
     proxy_task.abort();
 }
 
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod talk_tests {
+    use super::*;
+    use axum::extract::{Path as AxPath, Query, State};
+    use axum::http::{HeaderValue, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tf_core::JobStatus;
+    use tf_gate::MemoryLedger;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Standin {
+        issues: Mutex<Vec<Value>>,
+        comments: Mutex<HashMap<u64, Vec<Value>>>,
+        next_id: AtomicU64,
+    }
+
+    impl Standin {
+        fn new() -> Self {
+            Self {
+                issues: Mutex::new(Vec::new()),
+                comments: Mutex::new(HashMap::new()),
+                next_id: AtomicU64::new(100),
+            }
+        }
+        fn add_issue(&self, number: u64, body: &str) {
+            self.issues.lock().unwrap().push(json!({
+                "number": number,
+                "title": format!("Ticket {number}"),
+                "body": body,
+                "html_url": format!("https://github.com/o/r/issues/{number}"),
+                "user": {"login": "reporter", "type": "User"},
+                "created_at": "2026-01-01T00:00:00Z",
+                "labels": [{"name": "teeny-tiny"}]
+            }));
+        }
+        fn add_comment(&self, number: u64, login: &str, kind: &str, body: &str) -> u64 {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let c = json!({
+                "id": id,
+                "body": body,
+                "created_at": "2026-01-01T00:00:01Z",
+                "html_url": format!("https://github.com/o/r/issues/{number}#issuecomment-{id}"),
+                "user": {"login": login, "type": kind}
+            });
+            self.comments.lock().unwrap().entry(number).or_default().push(c);
+            id
+        }
+        fn edit_comment(&self, number: u64, id: u64, body: &str) {
+            let mut map = self.comments.lock().unwrap();
+            for c in map.entry(number).or_default().iter_mut() {
+                if c.get("id").and_then(Value::as_u64) == Some(id) {
+                    c["body"] = json!(body);
+                }
+            }
+        }
+        fn comments_for(&self, number: u64) -> Vec<Value> {
+            self.comments.lock().unwrap().get(&number).cloned().unwrap_or_default()
+        }
+    }
+
+    async fn installation() -> Json<Value> {
+        Json(json!({"id": 42}))
+    }
+    async fn access_token() -> Json<Value> {
+        Json(json!({"token": "tok-secret", "expires_at": "2099-01-01T00:00:00Z"}))
+    }
+    async fn user() -> Json<Value> {
+        Json(json!({"login": "tf-bot[bot]", "id": 999, "type": "Bot"}))
+    }
+    async fn repo() -> Json<Value> {
+        Json(json!({"default_branch": "main"}))
+    }
+    async fn issues(State(st): State<Arc<Standin>>) -> Json<Value> {
+        Json(Value::Array(st.issues.lock().unwrap().clone()))
+    }
+    async fn events(AxPath((_o, _r, number)): AxPath<(String, String, u64)>) -> Json<Value> {
+        Json(json!([{
+            "id": number * 10,
+            "event": "labeled",
+            "created_at": "2026-01-02T00:00:00Z",
+            "actor": {"login": "alice"},
+            "label": {"name": "teeny-tiny"}
+        }]))
+    }
+    async fn comments(
+        State(st): State<Arc<Standin>>,
+        AxPath((_o, _r, number)): AxPath<(String, String, u64)>,
+        Query(q): Query<HashMap<String, String>>,
+    ) -> Response {
+        let all = st.comments_for(number);
+        let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1).max(1);
+        let per = 2usize;
+        let start = (page - 1) * per;
+        let slice: Vec<Value> = all.iter().skip(start).take(per).cloned().collect();
+        let mut resp = Json(Value::Array(slice)).into_response();
+        if start + per < all.len() {
+            let link = format!(
+                "</repos/o/r/issues/{number}/comments?per_page=100&page={}>; rel=\"next\"",
+                page + 1
+            );
+            resp.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).unwrap());
+        }
+        resp
+    }
+    async fn post_comment(
+        State(st): State<Arc<Standin>>,
+        AxPath((_o, _r, number)): AxPath<(String, String, u64)>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let text = body.get("body").and_then(Value::as_str).unwrap_or("").to_string();
+        let id = st.add_comment(number, "tf-bot[bot]", "Bot", &text);
+        let c = st
+            .comments_for(number)
+            .into_iter()
+            .find(|c| c.get("id").and_then(Value::as_u64) == Some(id))
+            .unwrap();
+        Json(c)
+    }
+
+    async fn spawn_standin(st: Arc<Standin>) -> String {
+        let app = Router::new()
+            .route("/repos/{o}/{r}/installation", get(installation))
+            .route("/app/installations/{id}/access_tokens", post(access_token))
+            .route("/user", get(user))
+            .route("/repos/{o}/{r}", get(repo))
+            .route("/repos/{o}/{r}/issues", get(issues))
+            .route("/repos/{o}/{r}/issues/{number}/events", get(events))
+            .route(
+                "/repos/{o}/{r}/issues/{number}/comments",
+                get(comments).post(post_comment),
+            )
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    struct TestCluster {
+        jobs: Mutex<HashMap<u64, JobStatus>>,
+    }
+
+    impl TestCluster {
+        fn new() -> Self {
+            Self { jobs: Mutex::new(HashMap::new()) }
+        }
+        fn set_status(&self, run: u64, status: JobStatus) {
+            self.jobs.lock().unwrap().insert(run, status);
+        }
+    }
+
+    #[async_trait]
+    impl Cluster for TestCluster {
+        async fn start_job(&self, run: u64, _token: &str) -> PortResult<()> {
+            self.jobs.lock().unwrap().entry(run).or_insert(JobStatus::Pending);
+            Ok(())
+        }
+        async fn job_status(&self, run: u64) -> PortResult<JobStatus> {
+            Ok(self.jobs.lock().unwrap().get(&run).cloned().unwrap_or(JobStatus::Missing))
+        }
+        async fn logs(&self, _run: u64, _since: u64) -> PortResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn delete_job(&self, run: u64) -> PortResult<()> {
+            self.jobs.lock().unwrap().remove(&run);
+            Ok(())
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tf-factory-{name}-{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_pem() -> String {
+        let out = std::process::Command::new("openssl")
+            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+            .output()
+            .expect("openssl genpkey");
+        assert!(out.status.success(), "openssl genpkey failed");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn config(data_dir: PathBuf, secrets_dir: PathBuf) -> Config {
+        Config {
+            data_dir,
+            secrets_dir,
+            scripted: true,
+            repo: "o/r".into(),
+            label: "teeny-tiny".into(),
+            planner_model: "planner-a".into(),
+            implementer_model: "impl-b".into(),
+            spend_limit_usd: 5.0,
+            max_concurrent: 2,
+            allowed: vec!["alice".into(), "bob".into()],
+            channel: String::new(),
+            gate_ip: "127.0.0.1".into(),
+            namespace: "default".into(),
+            agent_image: "x".into(),
+            poll_secs: 15,
+            web_port: 0,
+            gate_port: 0,
+            proxy_port: 0,
+        }
+    }
+
+    fn make_engine(
+        cfg: &Config,
+        store: tf_core::Store,
+        forge: Arc<ForgeAdapter>,
+        cluster: Arc<TestCluster>,
+        workspace: Arc<WorkspaceAdapter>,
+    ) -> Engine {
+        let gate = Arc::new(GateAdapter {
+            ledger: Arc::new(MemoryLedger::new()) as Arc<dyn Ledger>,
+            tokens: Mutex::new(HashMap::new()),
+        });
+        Engine::new(store, forge, cluster, gate, workspace)
+            .with_data_dir(cfg.data_dir.clone())
+            .with_agent_urls(cfg.gate_url(), cfg.proxy_url(), cfg.scripted)
+    }
+
+    #[tokio::test]
+    async fn joined_question_no_pr_and_answers_through_github() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let root = temp_dir("joined");
+        let data_dir = root.join("data");
+        let secrets = root.join("secrets");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("app.pem"), test_pem()).unwrap();
+        std::fs::write(
+            secrets.join("app.json"),
+            r#"{"id":12345,"slug":"tf-bot"}"#,
+        )
+        .unwrap();
+        let st = Arc::new(Standin::new());
+        st.add_issue(41, "Please answer this.\nscripted: question");
+        st.add_comment(41, "mallory", "User", "old stranger comment");
+        let old_allowed = st.add_comment(41, "alice", "User", "old allowed comment");
+        let base = spawn_standin(st.clone()).await;
+        unsafe {
+            std::env::set_var("TF_GITHUB_API", &base);
+        }
+        let cfg = config(data_dir.clone(), secrets);
+        let forge = Arc::new(ForgeAdapter::new(cfg.clone()));
+        let store = tf_core::Store::open_memory().unwrap();
+        store.save_settings(&cfg.settings()).unwrap();
+        let cluster = Arc::new(TestCluster::new());
+        let workspace = Arc::new(WorkspaceAdapter { data_dir: data_dir.clone() });
+        let engine = make_engine(&cfg, store.clone(), forge, cluster.clone(), workspace.clone());
+
+        // First poll starts a run; the scripted agent asks a question.
+        engine.tick().await.unwrap();
+        let run1 = store.runs_for_ticket(41).unwrap().last().unwrap().id;
+        assert_eq!(engine.ticket(41).unwrap().status, "running");
+        cluster.set_status(run1, JobStatus::Succeeded);
+        let run1_dir = data_dir.join("runs").join(run1.to_string());
+        assert_eq!(tf_agent::run_in(&run1_dir).await, 0);
+        engine.tick().await.unwrap();
+
+        let view = engine.ticket(41).unwrap();
+        assert_eq!(view.status, "question");
+        assert_eq!(view.group, "needs");
+        assert!(!view.question.is_empty());
+        assert!(!view.recommendation.is_empty());
+        assert!(!view.evidence.is_empty());
+        assert_eq!(view.next.action, "answer");
+        assert_eq!(view.ticket_url, "https://github.com/o/r/issues/41");
+        let bot_comments: Vec<Value> = st
+            .comments_for(41)
+            .into_iter()
+            .filter(|c| c["user"]["type"] == "Bot")
+            .collect();
+        assert_eq!(bot_comments.len(), 1, "exactly one question comment");
+        let qbody = bot_comments[0]["body"].as_str().unwrap();
+        assert!(qbody.contains("<!-- tf:run:"));
+        assert!(qbody.contains(&view.question));
+        assert!(qbody.contains("Recommendation:"));
+        assert!(qbody.contains(&view.recommendation));
+        assert!(qbody.contains("Evidence:"));
+        assert!(qbody.contains(&view.evidence));
+        let question_comment_id = bot_comments[0]["id"].as_u64().unwrap();
+
+        // Stranger, bot's own comment, and editing an old comment do not start a run.
+        st.add_comment(41, "mallory", "User", "Use PST");
+        st.add_comment(41, "tf-bot[bot]", "Bot", "A note from the bot");
+        st.edit_comment(41, old_allowed, "edited old allowed comment");
+        engine.tick().await.unwrap();
+        assert_eq!(store.runs_for_ticket(41).unwrap().len(), 1);
+        assert_eq!(engine.ticket(41).unwrap().status, "question");
+
+        // Two quick allowed answers while the service was down; a restarted
+        // engine starts one run in a single poll whose task has both answers.
+        st.add_comment(41, "bob", "User", "Use UTC please");
+        st.add_comment(41, "alice", "User", "Also ISO dates");
+        let forge2 = Arc::new(ForgeAdapter::new(cfg.clone()));
+        let engine2 = make_engine(&cfg, store.clone(), forge2, cluster.clone(), workspace.clone());
+        engine2.tick().await.unwrap();
+        let runs = store.runs_for_ticket(41).unwrap();
+        assert_eq!(runs.len(), 2, "one run for two quick answers");
+        let run2 = runs[1].id;
+        assert_eq!(engine2.ticket(41).unwrap().status, "running");
+        let task: tf_core::Task = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("runs").join(run2.to_string()).join("task.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(task.comments.iter().any(|c| c.author == "ours" && c.text.contains(&view.question)));
+        assert!(task.comments.iter().any(|c| c.author == "mallory" && c.text == "old stranger comment"));
+        assert!(task.comments.iter().any(|c| c.author == "alice" && c.text == "edited old allowed comment"));
+        assert!(task.comments.iter().any(|c| c.author == "bob" && c.text == "Use UTC please"));
+        assert!(task.comments.iter().any(|c| c.author == "alice" && c.text == "Also ISO dates"));
+        assert!(task.comments.iter().all(|c| c.text != "old allowed comment"));
+        assert!(task.comments.iter().any(|c| c.author == "ours" && c.text.contains(&format!("<!-- tf:run:{}", run1))));
+        assert!(question_comment_id > 0);
+
+        // no_pr on a second ticket: one comment with reason and evidence, page shows both.
+        st.add_issue(42, "Please decline this.\nscripted: no_pr");
+        let old42 = st.add_comment(42, "alice", "User", "old comment on 42");
+        engine2.tick().await.unwrap();
+        let run3 = store.runs_for_ticket(42).unwrap().last().unwrap().id;
+        cluster.set_status(run3, JobStatus::Succeeded);
+        let run3_dir = data_dir.join("runs").join(run3.to_string());
+        assert_eq!(tf_agent::run_in(&run3_dir).await, 0);
+        engine2.tick().await.unwrap();
+        let view42 = engine2.ticket(42).unwrap();
+        assert_eq!(view42.status, "no_pr");
+        assert!(!view42.evidence.is_empty());
+        let reason_text = view42.evidence.split("\n\n").next().unwrap_or("").to_string();
+        assert!(!reason_text.is_empty());
+        assert_eq!(view42.next.action, "retry");
+        assert!(view42.can_retry);
+        let bot42: Vec<Value> = st
+            .comments_for(42)
+            .into_iter()
+            .filter(|c| c["user"]["type"] == "Bot")
+            .collect();
+        assert_eq!(bot42.len(), 1, "exactly one no_pr comment");
+        let nbody = bot42[0]["body"].as_str().unwrap();
+        assert!(nbody.contains("<!-- tf:run:"));
+        assert!(nbody.contains(&reason_text));
+        assert!(nbody.contains("Evidence:"));
+        if let Some(ev_part) = view42.evidence.split("\n\n").nth(1) {
+            assert!(nbody.contains(ev_part));
+        }
+
+        // Old comment and stranger comment do not start work; allowed comment does.
+        engine2.tick().await.unwrap();
+        assert_eq!(store.runs_for_ticket(42).unwrap().len(), 1);
+        st.edit_comment(42, old42, "edited old comment on 42");
+        st.add_comment(42, "mallory", "User", "Please retry");
+        engine2.tick().await.unwrap();
+        assert_eq!(store.runs_for_ticket(42).unwrap().len(), 1);
+        st.add_comment(42, "bob", "User", "Try again with X");
+        engine2.tick().await.unwrap();
+        let runs42 = store.runs_for_ticket(42).unwrap();
+        assert_eq!(runs42.len(), 2);
+        let run4 = runs42[1].id;
+        assert_eq!(engine2.ticket(42).unwrap().status, "running");
+        let task4: tf_core::Task = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("runs").join(run4.to_string()).join("task.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(task4.comments.iter().any(|c| c.author == "bob" && c.text == "Try again with X"));
+        assert!(task4.comments.iter().any(|c| c.author == "ours" && c.text.contains(&reason_text)));
+
+        // Finish the second no_pr run, then Retry starts the next run too.
+        cluster.set_status(run4, JobStatus::Succeeded);
+        let run4_dir = data_dir.join("runs").join(run4.to_string());
+        assert_eq!(tf_agent::run_in(&run4_dir).await, 0);
+        engine2.tick().await.unwrap();
+        assert_eq!(engine2.ticket(42).unwrap().status, "no_pr");
+        engine2.retry(42).await.unwrap();
+        engine2.tick().await.unwrap();
+        assert_eq!(store.runs_for_ticket(42).unwrap().len(), 3);
+        assert_eq!(engine2.ticket(42).unwrap().status, "running");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

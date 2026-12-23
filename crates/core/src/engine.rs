@@ -7,17 +7,18 @@ use crate::view::{
     EngineError, Next, OutputEvent, OutputLine, Settings, SettingsInput, StageEntry, Ticket,
     TimelineEntry,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, broadcast};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, broadcast, watch};
 
 pub const DEFAULT_TIME_LIMIT_SECS: i64 = 30 * 60;
 const PORT_ERROR_DEADLINE_SECS: i64 = 15 * 60;
 const PR_TITLE_MAX: usize = 200;
 const PR_BODY_MAX: usize = 60_000;
 const PENDING_FAILURE_COMMENTS: &str = "pending_failure_comments";
+const PENDING_JOB_DELETES: &str = "pending_job_deletes";
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -198,6 +199,7 @@ pub struct Engine {
     tickets_tx: broadcast::Sender<Vec<Ticket>>,
     output_tx: broadcast::Sender<OutputEvent>,
     lock: Mutex<()>,
+    cancels: StdMutex<HashMap<u64, watch::Sender<bool>>>,
     time_limit_secs: i64,
     retry_base_secs: i64,
     data_dir: PathBuf,
@@ -225,6 +227,7 @@ impl Engine {
             tickets_tx,
             output_tx,
             lock: Mutex::new(()),
+            cancels: StdMutex::new(HashMap::new()),
             time_limit_secs: DEFAULT_TIME_LIMIT_SECS,
             retry_base_secs: 5,
             data_dir: PathBuf::from("/data"),
@@ -266,6 +269,71 @@ impl Engine {
 
     pub fn subscribe_output(&self) -> broadcast::Receiver<OutputEvent> {
         self.output_tx.subscribe()
+    }
+
+    fn cancel_tx(&self, run: u64) -> watch::Sender<bool> {
+        let mut map = self.cancels.lock().unwrap();
+        map.entry(run).or_insert_with(|| watch::channel(false).0).clone()
+    }
+
+    fn cancel_run(&self, run: u64) {
+        let _ = self.cancel_tx(run).send(true);
+    }
+
+    fn is_cancelled(&self, run: u64) -> bool {
+        *self.cancel_tx(run).borrow()
+    }
+
+    async fn cancellable<T>(&self, run: u64, fut: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut rx = self.cancel_tx(run).subscribe();
+        if *rx.borrow() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = rx.changed() => None,
+            out = fut => Some(out),
+        }
+    }
+
+    fn pending_job_deletes(&self) -> Vec<u64> {
+        serde_json::from_str(&self.store.get_meta(PENDING_JOB_DELETES)).unwrap_or_default()
+    }
+
+    fn add_pending_job_delete(&self, run: u64) {
+        let mut ids = self.pending_job_deletes();
+        if !ids.contains(&run) {
+            ids.push(run);
+            let _ = self.store.set_meta(PENDING_JOB_DELETES, &serde_json::to_string(&ids).unwrap_or_default());
+        }
+    }
+
+    fn remove_pending_job_delete(&self, run: u64) {
+        let mut ids = self.pending_job_deletes();
+        if ids.contains(&run) {
+            ids.retain(|id| *id != run);
+            let _ = self.store.set_meta(PENDING_JOB_DELETES, &serde_json::to_string(&ids).unwrap_or_default());
+        }
+    }
+
+    async fn delete_job(&self, run: u64, timeout: Option<Duration>) {
+        let res = match timeout {
+            Some(d) => match tokio::time::timeout(d, self.cluster.delete_job(run)).await {
+                Ok(r) => r,
+                Err(_) => Err("The job delete timed out.".to_string()),
+            },
+            None => self.cluster.delete_job(run).await,
+        };
+        match res {
+            Ok(()) => self.remove_pending_job_delete(run),
+            Err(_) => self.add_pending_job_delete(run),
+        }
+    }
+
+    async fn retry_pending_job_deletes(&self) {
+        for run in self.pending_job_deletes() {
+            self.delete_job(run, None).await;
+        }
     }
 
     pub fn settings(&self) -> Settings {
@@ -400,10 +468,10 @@ impl Engine {
                 },
                 "no_pr" => Next {
                     text: {
-                        let s = if !latest.summary.is_empty() {
-                            latest.summary.clone()
-                        } else if !latest.result_reason.is_empty() {
+                        let s = if !latest.result_reason.is_empty() {
                             latest.result_reason.clone()
+                        } else if !latest.summary.is_empty() {
+                            latest.summary.clone()
                         } else {
                             "No pull request was opened.".into()
                         };
@@ -428,12 +496,28 @@ impl Engine {
                 },
             }
         };
+        if latest.state == "pr_open" && t.ci_requested && !t.ci_allowed && !t.last_error.is_empty() {
+            next.text = format!("CI push failed: {}. Retrying.", one_line(&t.last_error));
+        }
         if active && t.error_count >= 3 && !t.last_error.is_empty() {
             next.text = format!("Retrying after an error: {}", one_line(&t.last_error));
         }
         let can_stop = active;
         let can_retry = !active && !t.dismissed && matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr");
         let can_dismiss = group == "needs" && !t.dismissed;
+        let evidence = if latest.state == "no_pr" {
+            let reason = latest.result_reason.trim();
+            let ev = latest.evidence.trim();
+            if reason.is_empty() {
+                latest.evidence.clone()
+            } else if ev.is_empty() {
+                latest.result_reason.clone()
+            } else {
+                format!("{reason}\n\n{ev}")
+            }
+        } else {
+            latest.evidence.clone()
+        };
         Ok(Some(Ticket {
             number: t.number,
             title: t.title,
@@ -453,7 +537,7 @@ impl Engine {
             summary: latest.summary.clone(),
             question: latest.question.clone(),
             recommendation: latest.recommendation.clone(),
-            evidence: latest.evidence.clone(),
+            evidence: evidence.clone(),
             failure,
             plan: latest.plan.clone(),
             tested: latest.tested.clone(),
@@ -478,19 +562,32 @@ impl Engine {
         let settings = self.store.get_settings();
         let paused = self.store.paused();
 
+        self.poll_issues(&settings, now, !paused).await;
         if !paused {
-            self.poll_issues(&settings, now).await;
-        }
-        self.poll_answers(&settings, now).await;
-        if !paused {
+            self.poll_answers(&settings, now).await;
             self.start_queued(&settings, now).await;
         }
         self.advance_running(now).await;
         self.advance_publishing(now).await;
         self.poll_prs(now).await;
-        self.maybe_ci(now).await;
+        if !paused {
+            self.maybe_ci(now).await;
+        }
         self.retry_pending_failure_comments().await;
+        self.retry_pending_job_deletes().await;
 
+        self.emit_diff(before);
+        Ok(())
+    }
+
+    /// Fast path for the factory's separate loop: pull new pod log lines and
+    /// job status about once a second, without the GitHub polls in tick().
+    pub async fn tick_fast(&self) -> Result<(), String> {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        self.advance_running(now).await;
+        self.advance_publishing(now).await;
         self.emit_diff(before);
         Ok(())
     }
@@ -535,6 +632,17 @@ impl Engine {
         }
     }
 
+    fn note_ci_error(&self, ticket: u64, err: &str, now: i64) {
+        let Ok(Some(t)) = self.store.ticket(ticket) else {
+            return;
+        };
+        let count = t.error_count + 1;
+        let plain = plain_reason(err);
+        let _ = self.store.set_ticket_error(ticket, count, now, &plain, now);
+        let run = self.store.latest_run(ticket).ok().flatten().map(|r| r.id).unwrap_or(0);
+        let _ = self.store.add_timeline(ticket, run, now, &format!("CI push failed: {plain}. Retrying."));
+    }
+
     fn clear_ticket_error(&self, ticket: u64, now: i64) {
         if let Ok(Some(t)) = self.store.ticket(ticket) {
             if t.error_count != 0 || !t.last_error.is_empty() {
@@ -543,7 +651,7 @@ impl Engine {
         }
     }
 
-    async fn poll_issues(&self, settings: &Settings, now: i64) {
+    async fn poll_issues(&self, settings: &Settings, now: i64, accept_new: bool) {
         let next_retry: i64 = self.store.get_meta("poll_next_retry").parse().unwrap_or(0);
         if now < next_retry {
             return;
@@ -551,8 +659,18 @@ impl Engine {
         match self.forge.list_labelled_issues(&settings.label).await {
             Ok(issues) => {
                 self.clear_global_error();
-                for issue in issues {
-                    self.accept_issue(settings, issue, now);
+                let present: HashSet<u64> = issues.iter().map(|i| i.number).collect();
+                if accept_new {
+                    for issue in issues {
+                        self.accept_issue(settings, issue, now);
+                    }
+                }
+                if let Ok(active) = self.store.active_runs() {
+                    for run in active {
+                        if !present.contains(&run.ticket) {
+                            let _ = self.stop_ticket(run.ticket, "Label removed or ticket closed.").await;
+                        }
+                    }
                 }
             }
             Err(e) => self.note_global_error(&e, now),
@@ -682,21 +800,37 @@ impl Engine {
             if t.error_count > 0 && now < t.next_retry_at {
                 continue;
             }
+            if self.is_cancelled(run.id) {
+                continue;
+            }
             let since = run.created_at;
-            let comments = match self.forge.comments(run.ticket).await {
+            let Some(comments_res) = self.cancellable(run.id, self.forge.comments(run.ticket)).await else {
+                continue;
+            };
+            let comments = match comments_res {
                 Ok(c) => c,
                 Err(e) => {
                     self.handle_state_error(run, &e, now, since).await;
                     continue;
                 }
             };
-            let token = match self.gate.issue(run.id, settings.spend_limit_usd).await {
+            if self.is_cancelled(run.id) {
+                continue;
+            }
+            let Some(token_res) = self.cancellable(run.id, self.gate.issue(run.id, settings.spend_limit_usd)).await else {
+                continue;
+            };
+            let token = match token_res {
                 Ok(t) => t,
                 Err(e) => {
                     self.handle_state_error(run, &e, now, since).await;
                     continue;
                 }
             };
+            if self.is_cancelled(run.id) {
+                let _ = self.gate.revoke(run.id).await;
+                continue;
+            }
             run.gate_token = token.clone();
             let _ = self.store.save_run(&run);
             let task = Task {
@@ -707,7 +841,7 @@ impl Engine {
                 comments: comments
                     .into_iter()
                     .map(|c| TaskComment {
-                        author: c.author,
+                        author: if c.is_bot { "ours".to_string() } else { c.author },
                         text: c.body,
                     })
                     .collect(),
@@ -717,8 +851,17 @@ impl Engine {
                 proxy_url: self.proxy_url.clone(),
                 scripted: self.scripted,
             };
-            if let Err(e) = self.workspace.write_task(run.id, &task).await {
+            let Some(write_res) = self.cancellable(run.id, self.workspace.write_task(run.id, &task)).await else {
+                let _ = self.gate.revoke(run.id).await;
+                continue;
+            };
+            if let Err(e) = write_res {
                 self.handle_state_error(run, &e, now, since).await;
+                continue;
+            }
+            if self.is_cancelled(run.id) {
+                let _ = self.gate.revoke(run.id).await;
+                let _ = self.workspace.remove(run.id).await;
                 continue;
             }
             run.state = "running".into();
@@ -730,10 +873,22 @@ impl Engine {
             let _ = self.store.add_stage(run.id, "planning", now);
             let _ = self.store.add_timeline(run.ticket, run.id, now, &format!("Run {} started.", run.id));
             let _ = self.store.touch_ticket(run.ticket, now);
-            if let Err(e) = self.cluster.start_job(run.id, &token).await {
-                self.note_ticket_error(run.ticket, &e, now);
-            } else {
-                self.clear_ticket_error(run.ticket, now);
+            let start_res = self.cancellable(run.id, self.cluster.start_job(run.id, &token)).await;
+            match start_res {
+                None => {
+                    let _ = self.cluster.delete_job(run.id).await;
+                    let _ = self.gate.revoke(run.id).await;
+                    continue;
+                }
+                Some(Err(e)) => self.note_ticket_error(run.ticket, &e, now),
+                Some(Ok(())) => {
+                    if self.is_cancelled(run.id) {
+                        let _ = self.cluster.delete_job(run.id).await;
+                        let _ = self.gate.revoke(run.id).await;
+                        continue;
+                    }
+                    self.clear_ticket_error(run.ticket, now);
+                }
             }
             running += 1;
         }
@@ -745,12 +900,18 @@ impl Engine {
             return;
         }
         let parsed: Option<serde_json::Value> = serde_json::from_str(trimmed).ok();
+        let at = parsed
+            .as_ref()
+            .and_then(|v| v.get("_ts"))
+            .and_then(|v| v.as_i64())
+            .filter(|ts| *ts > 0)
+            .unwrap_or(now);
         if let Some(v) = parsed {
             match v.get("type").and_then(|t| t.as_str()) {
                 Some("stage") => {
                     let stage = v.get("stage").and_then(|s| s.as_str()).unwrap_or("");
                     if matches!(stage, "planning" | "working" | "checking") {
-                        let _ = self.store.add_stage(run.id, stage, now);
+                        let _ = self.store.add_stage(run.id, stage, at);
                     }
                     return;
                 }
@@ -762,7 +923,7 @@ impl Engine {
                         "raw"
                     };
                     let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                    if let Ok(out) = self.store.add_output(run.ticket, run.id, now, kind, text) {
+                    if let Ok(out) = self.store.add_output(run.ticket, run.id, at, kind, text) {
                         let _ = self.output_tx.send(OutputEvent {
                             ticket: run.ticket,
                             line: out,
@@ -773,7 +934,7 @@ impl Engine {
                 _ => {}
             }
         }
-        if let Ok(out) = self.store.add_output(run.ticket, run.id, now, "raw", trimmed) {
+        if let Ok(out) = self.store.add_output(run.ticket, run.id, at, "raw", trimmed) {
             let _ = self.output_tx.send(OutputEvent {
                 ticket: run.ticket,
                 line: out,
@@ -804,7 +965,7 @@ impl Engine {
             run.cost_usd = Some(s);
         }
         let _ = self.store.save_run(run);
-        let _ = self.cluster.delete_job(run.id).await;
+        self.delete_job(run.id, None).await;
         let _ = self.gate.revoke(run.id).await;
         let _ = self.workspace.remove(run.id).await;
         let _ = self.store.clear_ticket_error(run.ticket, now);
@@ -883,6 +1044,9 @@ impl Engine {
             Err(_) => return,
         };
         for run in runs {
+            if self.is_cancelled(run.id) {
+                continue;
+            }
             if let Ok(Some(t)) = self.store.ticket(run.ticket) {
                 if now < t.next_retry_at {
                     continue;
@@ -895,7 +1059,10 @@ impl Engine {
                 }
             }
             let since = self.store.max_log_index(run.id).unwrap_or(0);
-            match self.cluster.logs(run.id, since).await {
+            let Some(logs_res) = self.cancellable(run.id, self.cluster.logs(run.id, since)).await else {
+                continue;
+            };
+            match logs_res {
                 Ok(lines) => {
                     let mut idx = since;
                     for line in lines {
@@ -910,17 +1077,29 @@ impl Engine {
                     continue;
                 }
             }
-            let status = match self.cluster.job_status(run.id).await {
+            if self.is_cancelled(run.id) {
+                continue;
+            }
+            let Some(status_res) = self.cancellable(run.id, self.cluster.job_status(run.id)).await else {
+                continue;
+            };
+            let status = match status_res {
                 Ok(s) => s,
                 Err(e) => {
                     self.note_ticket_error(run.ticket, &e, now);
                     continue;
                 }
             };
+            if self.is_cancelled(run.id) {
+                continue;
+            }
             match status {
                 JobStatus::Pending | JobStatus::Running => {
                     let mut run = run;
                     self.refresh_cost(&mut run, now).await;
+                    if self.is_cancelled(run.id) {
+                        continue;
+                    }
                     self.clear_ticket_error(run.ticket, now);
                     if let Some(started) = run.started_at {
                         if now - started >= self.time_limit_secs {
@@ -929,8 +1108,16 @@ impl Engine {
                     }
                 }
                 JobStatus::Missing => {
-                    if let Err(e) = self.cluster.start_job(run.id, &run.gate_token).await {
-                        self.note_ticket_error(run.ticket, &e, now);
+                    let started = self.cancellable(run.id, self.cluster.start_job(run.id, &run.gate_token)).await;
+                    match started {
+                        None => continue,
+                        Some(Err(e)) => self.note_ticket_error(run.ticket, &e, now),
+                        Some(Ok(())) => {
+                            if self.is_cancelled(run.id) {
+                                let _ = self.cluster.delete_job(run.id).await;
+                                let _ = self.gate.revoke(run.id).await;
+                            }
+                        }
                     }
                 }
                 JobStatus::Failed(reason) => {
@@ -943,6 +1130,9 @@ impl Engine {
     }
 
     async fn fail_run(&self, mut run: RunRow, reason: &str, now: i64) {
+        if self.is_cancelled(run.id) {
+            return;
+        }
         let plain = plain_reason(reason);
         run.failure = plain.clone();
         self.save_ending(&mut run, "failed", now).await;
@@ -953,24 +1143,41 @@ impl Engine {
             &format!("Run failed: {plain}"),
         );
         let _ = self.store.touch_ticket(run.ticket, now);
-        match self.ensure_comment(run.ticket, run.id, "failed", &plain).await {
-            Ok(_) => self.remove_pending_failure_comment(run.id),
-            Err(_) => self.add_pending_failure_comment(run.id),
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let res = self.cancellable(run.id, self.ensure_comment(run.ticket, run.id, "failed", &plain)).await;
+        match res {
+            None => {}
+            Some(Ok(_)) => self.remove_pending_failure_comment(run.id),
+            Some(Err(_)) => self.add_pending_failure_comment(run.id),
         }
     }
 
     async fn finish_run(&self, mut run: RunRow, now: i64) {
-        let result = match self.workspace.read_result(run.id).await {
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let Some(result) = self.cancellable(run.id, self.workspace.read_result(run.id)).await else {
+            return;
+        };
+        let result = match result {
             Ok(r) => r,
             Err(e) => {
                 self.note_ticket_error(run.ticket, &e, now);
                 return;
             }
         };
+        if self.is_cancelled(run.id) {
+            return;
+        }
         let Some(res) = result else {
             self.fail_run(run, "The agent finished without a usable result.", now).await;
             return;
         };
+        if self.is_cancelled(run.id) {
+            return;
+        }
         self.store.apply_result(&mut run, &res);
         run.updated_at = now;
         let _ = self.store.save_run(&run);
@@ -983,27 +1190,36 @@ impl Engine {
                 self.advance_publishing_run(run, now).await;
             }
             "question" => {
-                let question = if res.question.trim().is_empty() {
-                    if res.summary.trim().is_empty() {
-                        "Could you clarify what you want here?".to_string()
-                    } else {
-                        res.summary.trim().to_string()
-                    }
-                } else {
-                    res.question.trim().to_string()
-                };
+                let question = res.question.trim().to_string();
+                if question.is_empty() {
+                    self.fail_run(run, "The agent asked a question without a question.", now).await;
+                    return;
+                }
                 let mut body = question.clone();
                 if !res.recommendation.trim().is_empty() {
                     body.push_str("\n\nRecommendation: ");
                     body.push_str(res.recommendation.trim());
                 }
-                let comment = match self.ensure_comment(run.ticket, run.id, "question", &body).await {
+                if !res.evidence.trim().is_empty() {
+                    body.push_str("\n\nEvidence: ");
+                    body.push_str(res.evidence.trim());
+                }
+                if self.is_cancelled(run.id) {
+                    return;
+                }
+                let Some(comment_res) = self.cancellable(run.id, self.ensure_comment(run.ticket, run.id, "question", &body)).await else {
+                    return;
+                };
+                let comment = match comment_res {
                     Ok(c) => c,
                     Err(e) => {
                         self.note_ticket_error(run.ticket, &e, now);
                         return;
                     }
                 };
+                if self.is_cancelled(run.id) {
+                    return;
+                }
                 run.question = question;
                 run.question_comment_id = comment.id;
                 run.question_at = if comment.created_at > 0 { comment.created_at } else { now };
@@ -1012,20 +1228,33 @@ impl Engine {
                 let _ = self.store.touch_ticket(run.ticket, now);
             }
             "no_pr" => {
-                let reason = if !res.reason.trim().is_empty() {
-                    one_line(&res.reason)
-                } else if !res.summary.trim().is_empty() {
-                    one_line(&res.summary)
-                } else {
-                    "No pull request was opened.".to_string()
-                };
+                let raw = res.reason.trim();
+                if raw.is_empty() {
+                    self.fail_run(run, "The agent declined without a reason.", now).await;
+                    return;
+                }
+                let reason = one_line(raw);
                 let reason = if reason.ends_with('.') || reason.ends_with('!') || reason.ends_with('?') {
                     reason
                 } else {
                     format!("{reason}.")
                 };
-                if let Err(e) = self.ensure_comment(run.ticket, run.id, "no_pr", &reason).await {
+                let mut body = reason.clone();
+                if !res.evidence.trim().is_empty() {
+                    body.push_str("\n\nEvidence: ");
+                    body.push_str(res.evidence.trim());
+                }
+                if self.is_cancelled(run.id) {
+                    return;
+                }
+                let Some(comment_res) = self.cancellable(run.id, self.ensure_comment(run.ticket, run.id, "no_pr", &body)).await else {
+                    return;
+                };
+                if let Err(e) = comment_res {
                     self.note_ticket_error(run.ticket, &e, now);
+                    return;
+                }
+                if self.is_cancelled(run.id) {
                     return;
                 }
                 run.result_reason = reason.clone();
@@ -1070,16 +1299,25 @@ impl Engine {
     }
 
     async fn advance_publishing_run(&self, mut run: RunRow, now: i64) {
+        if self.is_cancelled(run.id) {
+            return;
+        }
         if run.branch.is_empty() {
             run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
         }
         let since = if run.updated_at > 0 { run.updated_at } else { run.created_at };
-        match self.forge.find_pr(&run.branch).await {
+        let Some(pr_res) = self.cancellable(run.id, self.forge.find_pr(&run.branch)).await else {
+            return;
+        };
+        match pr_res {
             Err(e) => {
                 self.handle_state_error(run, &e, now, since).await;
                 return;
             }
             Ok(Some(pr)) => {
+                if self.is_cancelled(run.id) {
+                    return;
+                }
                 run.pr_number = pr.number;
                 run.pr_url = pr.url.clone();
                 match pr.state {
@@ -1112,10 +1350,16 @@ impl Engine {
             }
             Ok(None) => {}
         }
+        if self.is_cancelled(run.id) {
+            return;
+        }
         let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
         let git_dir = self.data_dir.join("git").join(run.id.to_string());
         if run.base_sha.is_empty() {
-            match self.forge.checkout(&repo_dir, &git_dir).await {
+            let Some(checkout_res) = self.cancellable(run.id, self.forge.checkout(&repo_dir, &git_dir)).await else {
+                return;
+            };
+            match checkout_res {
                 Ok(sha) => {
                     run.base_sha = sha;
                     let _ = self.store.save_run(&run);
@@ -1137,19 +1381,30 @@ impl Engine {
                 .unwrap_or_else(|| format!("Fix #{}", run.ticket))
         };
         let title = cap_chars(&title, PR_TITLE_MAX);
-        match self
-            .forge
-            .publish(&repo_dir, &git_dir, &run.branch, &run.base_sha, &title)
-            .await
-        {
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let Some(pub_res) = self.cancellable(run.id, self.forge.publish(&repo_dir, &git_dir, &run.branch, &run.base_sha, &title)).await else {
+            return;
+        };
+        match pub_res {
             Err(e) => {
                 self.handle_state_error(run, &e, now, since).await;
                 return;
             }
             Ok(PublishOutcome::NoChanges) => {
                 let reason = "The agent made no changes to the repository.";
-                if let Err(e) = self.ensure_comment(run.ticket, run.id, "no_pr", reason).await {
+                if self.is_cancelled(run.id) {
+                    return;
+                }
+                let Some(comment_res) = self.cancellable(run.id, self.ensure_comment(run.ticket, run.id, "no_pr", reason)).await else {
+                    return;
+                };
+                if let Err(e) = comment_res {
                     self.note_ticket_error(run.ticket, &e, now);
+                    return;
+                }
+                if self.is_cancelled(run.id) {
                     return;
                 }
                 run.result_reason = reason.into();
@@ -1158,18 +1413,40 @@ impl Engine {
                 let _ = self.store.touch_ticket(run.ticket, now);
             }
             Ok(PublishOutcome::Pushed) => {
-                let body = if run.summary.trim().is_empty() {
+                if self.is_cancelled(run.id) {
+                    return;
+                }
+                let mut body = if run.summary.trim().is_empty() {
                     format!("Closes #{}", run.ticket)
                 } else {
                     format!("Closes #{}\n\n{}", run.ticket, run.summary.trim())
                 };
+                if !run.tested.is_empty() {
+                    body.push_str("\n\nTested:\n");
+                    for t in &run.tested {
+                        body.push_str(&format!("- {t}\n"));
+                    }
+                }
+                if !run.untested.is_empty() {
+                    body.push_str("\nNot tested:\n");
+                    for t in &run.untested {
+                        body.push_str(&format!("- {t}\n"));
+                    }
+                }
+                let body = body.trim_end();
                 let body = cap_chars(&body, PR_BODY_MAX);
-                match self.forge.open_pr(&run.branch, &title, &body).await {
+                let Some(open_res) = self.cancellable(run.id, self.forge.open_pr(&run.branch, &title, &body)).await else {
+                    return;
+                };
+                match open_res {
                     Err(e) => {
                         self.handle_state_error(run, &e, now, since).await;
                         return;
                     }
                     Ok(pr) => {
+                        if self.is_cancelled(run.id) {
+                            return;
+                        }
                         run.pr_number = pr.number;
                         run.pr_url = pr.url.clone();
                         self.save_ending(&mut run, "pr_open", now).await;
@@ -1254,23 +1531,59 @@ impl Engine {
             match self.forge.run_ci(&latest.branch).await {
                 Ok(()) => {
                     let _ = self.store.set_ci(t.number, true, true, now);
-                    let _ = self.store.add_timeline(t.number, latest.id, now, "CI requested.");
+                    let _ = self.store.add_timeline(t.number, latest.id, now, "CI allowed.");
                     self.clear_ticket_error(t.number, now);
                 }
-                Err(e) => self.note_ticket_error(t.number, &e, now),
+                Err(e) => self.note_ci_error(t.number, &e, now),
             }
         }
     }
 
     pub async fn stop(&self, ticket: u64) -> Result<(), EngineError> {
-        let _guard = self.lock.lock().await;
+        self.stop_ticket(ticket, "Run stopped by a person.").await
+    }
+
+    async fn stop_ticket(&self, ticket: u64, reason: &str) -> Result<(), EngineError> {
         let before = self.tickets();
         let now = now_unix();
         let Some(mut run) = self.store.latest_run(ticket).ok().flatten() else {
             return Err(EngineError::plain("This ticket has no run to stop."));
         };
+        if matches!(run.state.as_str(), "pr_open" | "merged") {
+            return Err(EngineError::plain("A pull request already exists for this ticket."));
+        }
         if !matches!(run.state.as_str(), "queued" | "running" | "publishing") {
             return Err(EngineError::plain("This ticket is not running."));
+        }
+        self.cancel_run(run.id);
+        if run.state == "publishing" {
+            if run.branch.is_empty() {
+                run.branch = format!("teeny-tiny/{}-{}", ticket, run.id);
+            }
+            let branch = run.branch.clone();
+            let found = tokio::time::timeout(Duration::from_millis(500), self.forge.find_pr(&branch)).await;
+            if let Ok(Ok(Some(pr))) = found {
+                if matches!(pr.state, PrState::Open | PrState::Merged) {
+                    run.pr_number = pr.number;
+                    run.pr_url = pr.url.clone();
+                    run.state = if pr.state == PrState::Merged { "merged".into() } else { "pr_open".into() };
+                    run.ended_at = now;
+                    run.updated_at = now;
+                    let _ = self.store.save_run(&run);
+                    let _ = self.store.add_timeline(
+                        ticket,
+                        run.id,
+                        now,
+                        &format!("Pull request #{} already exists.", pr.number),
+                    );
+                    let _ = self.store.touch_ticket(ticket, now);
+                    let _ = self.gate.revoke(run.id).await;
+                    let _ = self.workspace.remove(run.id).await;
+                    self.delete_job(run.id, Some(Duration::from_millis(500))).await;
+                    self.emit_diff(before);
+                    return Err(EngineError::plain("A pull request already exists for this ticket."));
+                }
+            }
         }
         if let Ok(s) = self.gate.spent(run.id).await {
             run.cost_usd = Some(s);
@@ -1279,13 +1592,18 @@ impl Engine {
         run.ended_at = now;
         run.updated_at = now;
         let _ = self.store.save_run(&run);
-        let _ = self.cluster.delete_job(run.id).await;
+        let _ = self.store.clear_ticket_error(ticket, now);
+        let text = if reason == "Run stopped by a person." {
+            reason.to_string()
+        } else {
+            format!("Run stopped: {reason}")
+        };
+        let _ = self.store.add_timeline(ticket, run.id, now, &text);
+        let _ = self.store.touch_ticket(ticket, now);
         let _ = self.gate.revoke(run.id).await;
         let _ = self.workspace.remove(run.id).await;
-        let _ = self.store.clear_ticket_error(ticket, now);
-        let _ = self.store.add_timeline(ticket, run.id, now, "Run stopped by a person.");
-        let _ = self.store.touch_ticket(ticket, now);
         self.emit_diff(before);
+        self.delete_job(run.id, Some(Duration::from_millis(500))).await;
         Ok(())
     }
 
@@ -1296,18 +1614,20 @@ impl Engine {
         let Some(latest) = self.store.latest_run(ticket).ok().flatten() else {
             return Err(EngineError::plain("This ticket has no run to retry."));
         };
+        if self.store.ticket(ticket).ok().flatten().is_some_and(|t| t.dismissed) {
+            return Err(EngineError::plain("This ticket was dismissed."));
+        }
         if matches!(latest.state.as_str(), "queued" | "running" | "publishing") {
+            if latest.trigger.starts_with("retry:") {
+                return Ok(());
+            }
             return Err(EngineError::plain("This ticket is still running."));
         }
         if !matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr") {
             return Err(EngineError::plain("This ticket cannot be retried."));
         }
         let settings = self.store.get_settings();
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let trigger = format!("retry:{ticket}:{now}:{stamp}");
+        let trigger = format!("retry:{ticket}:{}", latest.id);
         match self.store.create_run(
             ticket,
             &trigger,
@@ -1318,12 +1638,14 @@ impl Engine {
         ) {
             Ok(Some(run_id)) => {
                 let _ = self.store.set_dismissed(ticket, false, now);
+                let _ = self.store.set_ci(ticket, false, false, now);
+                let _ = self.store.clear_ticket_error(ticket, now);
                 let _ = self.store.add_timeline(ticket, run_id, now, "Retry requested.");
                 let _ = self.store.touch_ticket(ticket, now);
                 self.emit_diff(before);
                 Ok(())
             }
-            Ok(None) => Err(EngineError::plain("This retry was already saved.")),
+            Ok(None) => Ok(()),
             Err(e) => Err(EngineError::plain(format!("Could not save the retry: {e}"))),
         }
     }
@@ -1372,13 +1694,17 @@ impl Engine {
 
     pub async fn pause(&self) -> Result<(), EngineError> {
         let _guard = self.lock.lock().await;
+        let before = self.tickets();
         let _ = self.store.set_paused(true);
+        self.emit_diff(before);
         Ok(())
     }
 
     pub async fn resume(&self) -> Result<(), EngineError> {
         let _guard = self.lock.lock().await;
+        let before = self.tickets();
         let _ = self.store.set_paused(false);
+        self.emit_diff(before);
         Ok(())
     }
 
