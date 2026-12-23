@@ -1,0 +1,15 @@
+[Unit]
+Description=Teeny Tiny Factory web forward
+After=network.target
+
+[Service]
+Type=simple
+Environment=NAMESPACE=__NAMESPACE__
+Environment=KUBECTL_CONTEXT=__KUBECTL_CONTEXT__
+Environment=LOCAL_PORT=__LOCAL_PORT__
+ExecStart=__SCRIPT__
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
