@@ -705,7 +705,7 @@ impl Outside {
                 let _ = si.shutdown().await;
             }
         };
-        let (out, _errbuf, status) = timeout(Duration::from_secs(600), async {
+        let (out, errbuf, status) = timeout(Duration::from_secs(600), async {
             let (o, e, st) = tokio::join!(out_fut, err_fut, async {
                 write_fut.await;
                 child.wait().await
@@ -716,7 +716,11 @@ impl Outside {
         .map_err(|_| Error("git command timed out".into()))?;
         let status = status.map_err(|_| Error("git command failed".into()))?;
         if !status.success() {
-            return err("git command returned a failure status");
+            let detail = sanitize_git_stderr(&errbuf, env);
+            if detail.is_empty() {
+                return err("git command returned a failure status");
+            }
+            return err(format!("git command returned a failure status: {detail}"));
         }
         Ok(out)
     }
@@ -873,11 +877,16 @@ impl Outside {
                 return err("unsupported staged change type");
             }
         }
+        let commit_user = if self.inner.github_bot.trim().is_empty() {
+            "teeny-tiny-factory".to_string()
+        } else {
+            self.inner.github_bot.clone()
+        };
         self.run_git(
             &init_dir,
             &[
                 "-c",
-                &format!("user.name={}", self.inner.github_bot),
+                &format!("user.name={commit_user}"),
                 "-c",
                 "user.email=tiny-factory@users.noreply.github.com",
                 "commit",
@@ -1821,6 +1830,246 @@ fn github_error_message(body: &str) -> String {
     "request rejected".to_string()
 }
 
+fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    haystack
+        .get(from..)?
+        .to_ascii_lowercase()
+        .find(needle)
+        .map(|i| from + i)
+}
+
+fn token_end(text: &str, start: usize, url_style: bool) -> usize {
+    let stop = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')
+            || (url_style && matches!(c, '@' | '/' | '&'))
+    };
+    text[start..]
+        .find(stop)
+        .map(|i| start + i)
+        .unwrap_or(text.len())
+}
+
+fn redact_marker_values(text: &str, marker: &str) -> String {
+    let mut out = text.to_string();
+    let mut from = 0usize;
+    while let Some(pos) = find_ascii_ci(&out, marker, from) {
+        let start = pos + marker.len();
+        if out[start..].starts_with("[REDACTED]") {
+            from = start + "[REDACTED]".len();
+            continue;
+        }
+        let end = token_end(&out, start, true);
+        if end <= start {
+            from = start;
+            continue;
+        }
+        out.replace_range(start..end, "[REDACTED]");
+        from = start + "[REDACTED]".len();
+    }
+    out
+}
+
+fn redact_scheme_tokens(text: &str) -> String {
+    let mut out = text.to_string();
+    for marker in ["basic ", "bearer "] {
+        let mut from = 0usize;
+        while let Some(pos) = find_ascii_ci(&out, marker, from) {
+            let boundary = pos == 0
+                || !out.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let start = pos + marker.len();
+            if !boundary {
+                from = start;
+                continue;
+            }
+            if out[start..].starts_with("[REDACTED]") {
+                from = start + "[REDACTED]".len();
+                continue;
+            }
+            let end = token_end(&out, start, false);
+            if end <= start {
+                from = start;
+                continue;
+            }
+            out.replace_range(start..end, "[REDACTED]");
+            from = start + "[REDACTED]".len();
+        }
+    }
+    out
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut from = 0usize;
+    while let Some(pos) = find_ascii_ci(&out, "://", from) {
+        let start = pos + 3;
+        let Some(rel) = out[start..].find('@') else {
+            break;
+        };
+        let at = start + rel;
+        let segment = &out[start..at];
+        if segment.contains('/')
+            || segment.contains(char::is_whitespace)
+            || segment.contains('"')
+            || segment.contains('\'')
+            || segment.is_empty()
+        {
+            from = at + 1;
+            continue;
+        }
+        out.replace_range(start..at, "[REDACTED]");
+        from = start + "[REDACTED]".len() + 1;
+    }
+    out
+}
+
+fn redact_authorization_headers(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut from = 0usize;
+    while let Some(pos) = find_ascii_ci(&out, "authorization", from) {
+        let mut i = pos + "authorization".len();
+        while i < out.len() && matches!(out.as_bytes()[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= out.len() || out.as_bytes()[i] != b':' {
+            from = pos + "authorization".len();
+            continue;
+        }
+        i += 1;
+        while i < out.len() && matches!(out.as_bytes()[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if out[i..].starts_with("[REDACTED]") {
+            from = i + "[REDACTED]".len();
+            continue;
+        }
+        let first_end = token_end(&out, i, false);
+        if first_end <= i {
+            from = i;
+            continue;
+        }
+        let first = out[i..first_end].to_ascii_lowercase();
+        let mut end = first_end;
+        if matches!(first.as_str(), "basic" | "bearer" | "digest" | "token" | "negotiate") {
+            let mut j = first_end;
+            while j < out.len() && matches!(out.as_bytes()[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let second_end = if out[j..].starts_with("[REDACTED]") {
+                j + "[REDACTED]".len()
+            } else {
+                token_end(&out, j, false)
+            };
+            if second_end > j {
+                end = second_end;
+            }
+        }
+        out.replace_range(i..end, "[REDACTED]");
+        from = i + "[REDACTED]".len();
+    }
+    out
+}
+
+fn sanitize_git_stderr(stderr: &[u8], env: &[(String, String)]) -> String {
+    let mut text = String::from_utf8_lossy(stderr).into_owned();
+    let mut secrets: Vec<String> = Vec::new();
+    fn push_secret(secrets: &mut Vec<String>, s: &str) {
+        let s = s.trim();
+        if matches!(
+            s.to_ascii_lowercase().as_str(),
+            "basic" | "bearer" | "digest" | "token" | "negotiate"
+        ) {
+            return;
+        }
+        if s.len() >= 4 && !secrets.iter().any(|x| x == s) {
+            secrets.push(s.to_string());
+        }
+    }
+    for (k, v) in env {
+        let ku = k.to_ascii_uppercase();
+        let sensitive = ku.contains("TOKEN")
+            || ku.contains("SECRET")
+            || ku.contains("PASSWORD")
+            || ku.contains("PASSWD")
+            || ku.contains("AUTH")
+            || ku.contains("CREDENTIAL")
+            || ku.contains("BASIC")
+            || ku.contains("API_KEY")
+            || ku.contains("APIKEY")
+            || ku.contains("PRIVATE");
+        if sensitive {
+            push_secret(&mut secrets, v);
+        }
+        let lower = v.to_ascii_lowercase();
+        if let Some(pos) = lower.find("authorization:") {
+            let rest = v[pos + "authorization:".len()..].trim();
+            push_secret(&mut secrets, rest);
+            for tok in rest.split_whitespace() {
+                push_secret(&mut secrets, tok);
+            }
+        }
+        if let Some(pos) = lower.find("x-access-token:") {
+            let rest = &v[pos + "x-access-token:".len()..];
+            if let Some(tok) = rest
+                .split(|c: char| c.is_whitespace() || c == '@' || c == '/')
+                .next()
+            {
+                push_secret(&mut secrets, tok);
+            }
+        }
+        for marker in ["basic ", "bearer "] {
+            if let Some(pos) = lower.find(marker) {
+                let rest = &v[pos + marker.len()..];
+                if let Some(tok) = rest.split_whitespace().next() {
+                    push_secret(&mut secrets, tok);
+                }
+            }
+        }
+    }
+    let snapshot = secrets.clone();
+    for s in &snapshot {
+        push_secret(
+            &mut secrets,
+            &base64::engine::general_purpose::STANDARD.encode(s),
+        );
+        push_secret(
+            &mut secrets,
+            &base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{s}")),
+        );
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(s) {
+            if let Ok(d) = String::from_utf8(decoded) {
+                push_secret(&mut secrets, &d);
+                if let Some((_, after)) = d.split_once(':') {
+                    push_secret(&mut secrets, after);
+                }
+            }
+        }
+    }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in &secrets {
+        text = text.replace(s.as_str(), "[REDACTED]");
+    }
+    text = redact_authorization_headers(&text);
+    text = redact_marker_values(&text, "x-access-token:");
+    for marker in [
+        "access_token=",
+        "x-access-token=",
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "api_key=",
+        "apikey=",
+        "authorization=",
+    ] {
+        text = redact_marker_values(&text, marker);
+    }
+    text = redact_scheme_tokens(&text);
+    text = redact_url_userinfo(&text);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(240).collect()
+}
+
 fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -2449,6 +2698,50 @@ mod tests {
         let entries = parse_raw_diff_z(raw).unwrap();
         assert_eq!(entries[0].0, "f.txt");
         assert_eq!(entries[0].3, 'M');
+    }
+
+    #[tokio::test]
+    async fn run_git_surfaces_sanitized_stderr() {
+        let outside = Outside::new(base_config(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let env = vec![
+            (
+                "GIT_CONFIG_VALUE_0".into(),
+                "Authorization: Basic ZGVtbzpTRUNSRVRUT0tFTg==".into(),
+            ),
+            ("MY_TOKEN".into(), "supersecrettoken123".into()),
+        ];
+        let bearer_secret = ["sekret", "bearer", "123"].concat();
+        let alias_template = "!sh -c 'echo \"boom x-access-token:$MY_TOKEN Authorization: Basic ZGVtbzpTRUNSRVRUT0tFTg== https://x-access-token:hunter2hunter2@127.0.0.1/repo.git Basic abcdefghij Bearer BEARERSECRET end\" >&2; exit 1'";
+        let alias = alias_template.replace("BEARERSECRET", &bearer_secret);
+        let r = outside
+            .run_git(
+                dir.path(),
+                &["-c", &format!("alias.ouch={alias}"), "ouch"],
+                &env,
+                None,
+            )
+            .await;
+        let msg = r.unwrap_err().0;
+        assert!(msg.contains("boom"), "{msg}");
+        assert!(msg.contains("[REDACTED]"), "{msg}");
+        assert!(!msg.contains("supersecrettoken123"), "{msg}");
+        assert!(!msg.contains("ZGVtbzpTRUNSRVRUT0tFTg=="), "{msg}");
+        assert!(!msg.contains("hunter2hunter2"), "{msg}");
+        assert!(!msg.contains("abcdefghij"), "{msg}");
+        assert!(!msg.contains("sekretbearer123"), "{msg}");
+        let raw = format!("  spaced   out\n\tAuthorization: Basic ZGVtbzpTRUNSRVRUT0tFTg== token=abcdsecret99 {}\n", "x".repeat(400));
+        let cleaned = sanitize_git_stderr(raw.as_bytes(), &env);
+        assert!(!cleaned.contains('\n'), "{cleaned}");
+        assert!(!cleaned.contains("  "), "{cleaned}");
+        assert!(!cleaned.contains("ZGVtbzpTRUNSRVRUT0tFTg=="), "{cleaned}");
+        assert!(!cleaned.contains("abcdsecret99"), "{cleaned}");
+        assert!(cleaned.chars().count() <= 240, "{cleaned}");
+        assert!(cleaned.starts_with("spaced out"), "{cleaned}");
     }
 
     #[test]
