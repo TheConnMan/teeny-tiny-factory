@@ -155,6 +155,7 @@ struct ForgeCfg {
     name: String,
     app_id: u64,
     pem: String,
+    bot_login: Option<String>,
 }
 
 struct ForgeAdapter {
@@ -179,6 +180,13 @@ impl ForgeAdapter {
             Some((o, n)) => (o.to_string(), n.to_string()),
             None => (String::new(), cfg.repo.clone()),
         };
+        let bot_login = read_secret(&cfg.secrets_dir, "app.json").and_then(|s| {
+            serde_json::from_str::<Value>(&s)
+                .ok()
+                .and_then(|v| v.get("slug").and_then(Value::as_str).map(String::from))
+                .filter(|slug| !slug.is_empty())
+                .map(|slug| format!("{slug}[bot]"))
+        });
         let cfg = match (pem, app_id) {
             (Some(pem), Some(app_id)) if !owner.is_empty() && !name.is_empty() => Some(ForgeCfg {
                 api: env_or(&["TF_GITHUB_API"], "https://api.github.com"),
@@ -186,6 +194,7 @@ impl ForgeAdapter {
                 name,
                 app_id,
                 pem,
+                bot_login,
             }),
             _ => None,
         };
@@ -281,7 +290,16 @@ impl Forge for ForgeAdapter {
 
     async fn find_comment(&self, number: u64, marker: &str) -> PortResult<Option<tf_core::Comment>> {
         let all = self.comments(number).await?;
-        Ok(all.into_iter().find(|c| c.body.contains(marker)))
+        let bot_login = self.cfg.as_ref().and_then(|c| c.bot_login.clone());
+        Ok(all.into_iter().find(|c| {
+            if !c.body.contains(marker) {
+                return false;
+            }
+            match &bot_login {
+                Some(login) => c.author.eq_ignore_ascii_case(login),
+                None => c.is_bot,
+            }
+        }))
     }
 
     async fn post_comment(&self, number: u64, body: &str) -> PortResult<tf_core::Comment> {
@@ -632,8 +650,8 @@ fn login_from_config(cfg: &Config) -> Arc<dyn Login> {
     if let (Some(u), Some(p)) = (env(&["TF_ADMIN_USER"]), env(&["TF_ADMIN_PASSWORD"])) {
         return Arc::new(PasswordLogin::new([(u, p)]));
     }
-    eprintln!("factory: no admin login secret found; using development login admin/admin");
-    Arc::new(PasswordLogin::new([("admin".to_string(), "admin".to_string())]))
+    eprintln!("factory: no admin login secret found; page login is disabled");
+    Arc::new(PasswordLogin::new(Vec::<(String, String)>::new()))
 }
 
 fn stripped_model(m: &str) -> String {
@@ -753,7 +771,12 @@ async fn main() {
         "http://localhost:8080".into(),
     ];
     if let Some(extra) = env(&["TF_ORIGINS"]) {
-        origins.extend(extra.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        origins.extend(
+            extra
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.contains('_')),
+        );
     }
     let web = Web::new(backend, login_from_config(&cfg))
         .origins(origins)
@@ -782,9 +805,6 @@ async fn main() {
     let model_key = read_secret(&cfg.secrets_dir, "model-key")
         .or_else(|| env(&["TF_MODEL_KEY", "MODEL_KEY"]))
         .unwrap_or_default();
-    if model_key.is_empty() {
-        eprintln!("factory: no model key found; model gate upstream disabled");
-    }
     let mut allowed_models: Vec<String> = Vec::new();
     for m in [&cfg.planner_model, &cfg.implementer_model] {
         for v in [m.clone(), stripped_model(m)] {
@@ -800,18 +820,33 @@ async fn main() {
             }
         }
     }
+    // Prices default to a deliberately high estimate (about 7x the model's
+    // published flash rates) so the spending cap binds early; override by env.
+    let upstream = env_or(&["TF_MODEL_UPSTREAM", "MODEL_UPSTREAM"], "");
+    let prices = tf_gate::Prices {
+        input_per_m: parse(&["TF_PRICE_INPUT_PER_M"], 1.0),
+        cached_input_per_m: parse(&["TF_PRICE_CACHED_INPUT_PER_M"], 0.1),
+        output_per_m: parse(&["TF_PRICE_OUTPUT_PER_M"], 2.0),
+    };
+    let max_tokens: u32 = parse(&["TF_MODEL_MAX_TOKENS"], 16384);
+    let gate_ready = !upstream.is_empty()
+        && !upstream.contains('_')
+        && prices.input_per_m > 0.0
+        && prices.cached_input_per_m > 0.0
+        && prices.output_per_m > 0.0
+        && max_tokens > 0
+        && !model_key.is_empty();
+    if !gate_ready {
+        eprintln!("factory: model gate not configured (upstream, positive prices, max tokens, and key are required); refusing model calls");
+    }
     let gate_state = Arc::new(tf_gate::GateState::new(
         ledger,
         tf_gate::ModelGateConfig {
-            upstream_base: env_or(&["TF_MODEL_UPSTREAM", "MODEL_UPSTREAM"], ""),
+            upstream_base: upstream,
             api_key: model_key,
             allowed_models,
-            max_tokens: parse(&["TF_MODEL_MAX_TOKENS"], 0),
-            prices: tf_gate::Prices {
-                input_per_m: parse(&["TF_PRICE_INPUT_PER_M"], 0.0),
-                cached_input_per_m: parse(&["TF_PRICE_CACHED_INPUT_PER_M"], 0.0),
-                output_per_m: parse(&["TF_PRICE_OUTPUT_PER_M"], 0.0),
-            },
+            max_tokens,
+            prices,
             retries: 2,
             backoff_ms: 500,
         },
@@ -820,8 +855,20 @@ async fn main() {
     let gate_task = tokio::spawn(async move {
         match tokio::net::TcpListener::bind(("0.0.0.0", gate_port)).await {
             Ok(listener) => {
-                if let Err(e) = tf_gate::serve_model_gate(listener, gate_state).await {
-                    eprintln!("factory: model gate stopped: {e}");
+                if gate_ready {
+                    if let Err(e) = tf_gate::serve_model_gate(listener, gate_state).await {
+                        eprintln!("factory: model gate stopped: {e}");
+                    }
+                } else {
+                    let refusal = axum::Router::new().fallback(|| async {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "Model gate is not configured.",
+                        )
+                    });
+                    if let Err(e) = axum::serve(listener, refusal).await {
+                        eprintln!("factory: model gate refusal server stopped: {e}");
+                    }
                 }
             }
             Err(e) => eprintln!("factory: model gate bind failed: {e}"),

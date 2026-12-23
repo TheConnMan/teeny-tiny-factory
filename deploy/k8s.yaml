@@ -76,7 +76,6 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-        runAsNonRoot: true
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
@@ -106,6 +105,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: TF_ORIGINS
+              value: __ORIGINS__
+            - name: TF_MODEL_UPSTREAM
+              value: __MODEL_UPSTREAM__
           ports:
             - name: web
               containerPort: 8080
