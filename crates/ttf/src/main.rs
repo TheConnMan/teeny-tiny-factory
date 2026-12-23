@@ -1878,18 +1878,15 @@ impl Worker {
                         }
                         if !completed {
                             completed = true;
-                            for (name, rank) in [("planning", 0), ("working", 1)] {
-                                if rank <= stage_rank {
-                                    continue;
-                                }
-                                stage_rank = rank;
+                            if stage_rank < 2 {
+                                stage_rank = 2;
                                 let _ = worker
                                     .store
                                     .advance(
                                         number,
                                         run,
-                                        &format!("stage:{number}:{run}:{name}"),
-                                        json!({"op": "stage", "stage": name}),
+                                        &format!("stage:{number}:{run}:checking"),
+                                        json!({"op": "stage", "stage": "checking"}),
                                     )
                                     .await;
                                 let _ = worker
@@ -1897,13 +1894,12 @@ impl Worker {
                                     .append(
                                         number,
                                         run,
-                                        &format!("out:{number}:{run}:stage:{name}"),
+                                        &format!("out:{number}:{run}:stage:checking"),
                                         "raw",
-                                        &format!("TFSTAGE {name}"),
+                                        "TFSTAGE checking",
                                     )
                                     .await;
                             }
-                            stage_rank = 2;
                             let w2 = worker.clone();
                             let base2 = base.clone();
                             let data2 = data.clone();
@@ -1929,21 +1925,6 @@ impl Worker {
             }
             if !completed && !abandoned {
                 if let Some(term) = job_terminal_reason.clone() {
-                    for (name, rank) in [("planning", 0), ("working", 1)] {
-                        if rank <= stage_rank {
-                            continue;
-                        }
-                        stage_rank = rank;
-                        let _ = worker
-                            .store
-                            .advance(
-                                number,
-                                run,
-                                &format!("stage:{number}:{run}:{name}"),
-                                json!({"op": "stage", "stage": name}),
-                            )
-                            .await;
-                    }
                     if let Ok(_permit) = worker.sem.clone().acquire_owned().await {
                         let envelope = json!({
                             "exit": 1,

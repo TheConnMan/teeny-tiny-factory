@@ -2406,9 +2406,20 @@ async fn stream_logs(
 
 fn parse_agent_line(line: &str) -> Option<Feed> {
     if let Some(rest) = line.strip_prefix("TFSTAGE ") {
-        let v = rest.trim();
-        if v == "planning" || v == "working" {
-            return Some(Feed::Stage(v.to_string()));
+        let mut it = rest.split_whitespace();
+        let first = it.next().unwrap_or("");
+        if first == "planning" || first == "working" {
+            match it.next() {
+                None => return Some(Feed::Stage(first.to_string())),
+                Some(second)
+                    if !second.is_empty()
+                        && second.bytes().all(|b| b.is_ascii_digit())
+                        && it.next().is_none() =>
+                {
+                    return Some(Feed::Stage(first.to_string()));
+                }
+                _ => return None,
+            }
         }
         return None;
     }
@@ -2665,7 +2676,19 @@ mod tests {
             parse_agent_line("TFSTAGE working"),
             Some(Feed::Stage(_))
         ));
+        assert!(matches!(
+            parse_agent_line("TFSTAGE planning 1798067012"),
+            Some(Feed::Stage(s)) if s == "planning"
+        ));
+        assert!(matches!(
+            parse_agent_line("TFSTAGE working 1798067019"),
+            Some(Feed::Stage(s)) if s == "working"
+        ));
         assert!(parse_agent_line("TFSTAGE checking").is_none());
+        assert!(parse_agent_line("TFSTAGE checking 1798067012").is_none());
+        assert!(parse_agent_line("TFSTAGE planning extra").is_none());
+        assert!(parse_agent_line("TFSTAGE working 12a3").is_none());
+        assert!(parse_agent_line("TFSTAGE planning 1798067012 extra").is_none());
         assert!(matches!(
             parse_agent_line("TFSTEP edit hello"),
             Some(Feed::Output { kind, text }) if kind == "edit" && text == "hello"

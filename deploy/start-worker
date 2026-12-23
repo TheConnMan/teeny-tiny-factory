@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+if [[ ${ENABLE_SLACK:-0} == 1 ]]; then
+  SLACK_CHANNEL="$(< /run/slack/slack-channel)"
+  export SLACK_CHANNEL
+  export SLACK_TOKEN_FILE=/run/slack/slack-token
+fi
+DATABASE_URL="postgres://postgres:$(< /run/db/password)@ttf-postgres:5432/ttf"
+export DATABASE_URL
+exec ttf work

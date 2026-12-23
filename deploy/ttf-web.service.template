@@ -1,0 +1,21 @@
+[Unit]
+Description=Tiny Factory loopback web
+Wants=port-forward.service
+After=port-forward.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=${ROOT}
+Environment=LISTEN=127.0.0.1:${WEB_PORT} REPO=${REPO} LABEL=${LABEL}
+Environment=PASSWORDS_FILE=${STATE_DIR}/passwords
+Environment=STATIC_DIR=${ROOT}/crates/web/static
+EnvironmentFile=${STATE_DIR}/web.env
+UnsetEnvironment=PUBLIC_ORIGIN
+ExecStartPre=/usr/bin/timeout 30 /bin/bash -c 'until exec 3<>/dev/tcp/127.0.0.1/${DB_PORT}; do sleep 1; done'
+ExecStart=${ROOT}/target/release/ttf web
+Restart=always
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target
