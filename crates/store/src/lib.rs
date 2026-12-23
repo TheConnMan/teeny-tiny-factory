@@ -156,6 +156,13 @@ impl Store {
         Ok(Store { pool })
     }
 
+    pub async fn settings(&self) -> Result<V> {
+        sqlx::query_scalar("SELECT settings FROM control WHERE id = 1")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
     pub async fn listen(&self, wakes: broadcast::Sender<()>) -> Result<()> {
         let mut listener = PgListener::connect_with(&self.pool).await.map_err(db_err)?;
         listener
@@ -1377,7 +1384,7 @@ impl Store {
             if op == "base" {
                 let base = change.get("base").and_then(|v| v.as_str()).unwrap_or("");
                 if !base.is_empty() {
-                    sqlx::query("UPDATE runs SET base = $3 WHERE number = $1 AND run = $2")
+                    sqlx::query("UPDATE runs SET base = $3 WHERE number = $1 AND run = $2 AND (base IS NULL OR base = '')")
                         .bind(number)
                         .bind(run)
                         .bind(base)
@@ -1393,7 +1400,7 @@ impl Store {
         match op {
             "base" => {
                 let base = change.get("base").and_then(|v| v.as_str()).unwrap_or("");
-                sqlx::query("UPDATE runs SET base = $3 WHERE number = $1 AND run = $2")
+                sqlx::query("UPDATE runs SET base = $3 WHERE number = $1 AND run = $2 AND (base IS NULL OR base = '')")
                     .bind(number)
                     .bind(run)
                     .bind(base)

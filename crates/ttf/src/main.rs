@@ -88,6 +88,7 @@ struct Cfg {
     git_url: String,
     planner_model: String,
     implementer_model: String,
+    spend_limit_usd: f64,
 }
 
 impl Cfg {
@@ -122,6 +123,7 @@ impl Cfg {
             git_url: env_or("GITHUB_GIT_URL", ""),
             planner_model: env_or("PLANNER_MODEL", ""),
             implementer_model: env_or("IMPLEMENTER_MODEL", ""),
+            spend_limit_usd: spend_from_env().ok().flatten().unwrap_or(1.0),
         }
     }
 
@@ -149,7 +151,8 @@ impl Cfg {
 struct Worker {
     store: ttf_store::Store,
     outside: Outside,
-    cfg: Arc<Cfg>,
+    outside_config: V,
+    cfg: Arc<std::sync::RwLock<Cfg>>,
     sem: Arc<Semaphore>,
     followed: Arc<Mutex<HashSet<(i64, i64)>>>,
     pr_inflight: Arc<Mutex<HashSet<String>>>,
@@ -235,13 +238,15 @@ async fn run_work() -> Result<(), String> {
             put("KUBE_CONTEXT", V::String(value));
         }
     }
+    let outside_config = V::Object(config.clone());
     let outside =
-        Outside::new(V::Object(config)).map_err(|error| error.to_string())?;
+        Outside::new(outside_config.clone()).map_err(|error| error.to_string())?;
 
     let worker = Arc::new(Worker {
         store: store.clone(),
         outside,
-        cfg: cfg.clone(),
+        outside_config,
+        cfg: Arc::new(std::sync::RwLock::new((*cfg).clone())),
         sem: Arc::new(Semaphore::new(8)),
         followed: Arc::new(Mutex::new(HashSet::new())),
         pr_inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -487,7 +492,92 @@ fn slack_marker_ts(body: &str) -> Option<String> {
 }
 
 impl Worker {
+    fn cfg_snapshot(&self) -> Cfg {
+        self.cfg
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    async fn reload_settings(&self) {
+        let settings = match self.store.settings().await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!("settings reload failed: {error}");
+                return;
+            }
+        };
+        let mut next = self.cfg_snapshot();
+        if let Some(value) = settings.get("label").and_then(|v| v.as_str()) {
+            next.label = value.to_string();
+        }
+        if let Some(value) = settings.get("channel").and_then(|v| v.as_str()) {
+            next.channel = value.to_string();
+        }
+        if let Some(value) = settings.get("planner_model").and_then(|v| v.as_str()) {
+            next.planner_model = value.to_string();
+        }
+        if let Some(value) = settings
+            .get("implementer_model")
+            .and_then(|v| v.as_str())
+        {
+            next.implementer_model = value.to_string();
+        }
+        if let Some(value) = settings.get("spend_limit_usd").and_then(|v| v.as_f64()) {
+            if value.is_finite() && value > 0.0 {
+                next.spend_limit_usd = value;
+            }
+        }
+        if let Some(people) = settings.get("people").and_then(|v| v.as_array()) {
+            next.people = people
+                .iter()
+                .filter_map(|entry| {
+                    let login = entry
+                        .get("github")
+                        .or_else(|| entry.get("login"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if login.is_empty() {
+                        return None;
+                    }
+                    let chat = entry
+                        .get("chat")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    Some((login, chat))
+                })
+                .collect();
+        }
+        *self
+            .cfg
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = next;
+    }
+
+    fn launch_outside(&self) -> Outside {
+        let cfg = self.cfg_snapshot();
+        let mut config = self.outside_config.clone();
+        if let Some(obj) = config.as_object_mut() {
+            obj.insert(
+                "PLANNER_MODEL".to_string(),
+                V::String(cfg.planner_model.clone()),
+            );
+            obj.insert(
+                "IMPLEMENTER_MODEL".to_string(),
+                V::String(cfg.implementer_model.clone()),
+            );
+            obj.insert("SPEND_LIMIT_USD".to_string(), json!(cfg.spend_limit_usd));
+            obj.insert("SLACK_CHANNEL".to_string(), V::String(cfg.channel.clone()));
+        }
+        Outside::new(config).unwrap_or_else(|_| self.outside.clone())
+    }
+
     async fn pass(self: &Arc<Self>, st: &mut PollState) {
+        self.reload_settings().await;
         let pending = match self.store.pending().await {
             Ok(p) => p,
             Err(error) => {
@@ -506,11 +596,11 @@ impl Worker {
             }
         }
         self.sweep_stopped(&tickets).await;
+        self.finish_publication(&pending, &tickets).await;
+        self.process_effects().await;
         self.poll_github(st, &tickets).await;
         self.poll_slack(st, &tickets).await;
         self.sweep_stopped(&tickets).await;
-        self.finish_publication(&pending, &tickets).await;
-        self.process_effects().await;
         self.claim_and_launch(st).await;
         self.recover_running(st, &tickets).await;
         self.process_ci(st).await;
@@ -650,6 +740,7 @@ impl Worker {
     }
 
     async fn poll_github(&self, st: &mut PollState, tickets: &HashMap<i64, V>) {
+        let cfg = self.cfg_snapshot();
         let issues_v = match self
             .outside
             .github("GET", "/issues", json!({"state": "all"}))
@@ -717,20 +808,20 @@ impl Worker {
             }
             let labelled = arr(issue, "labels")
                 .iter()
-                .any(|label| s(label, "name") == self.cfg.label);
+                .any(|label| s(label, "name") == cfg.label);
             let is_open = s(issue, "state") == "open";
             let was_labelled = st.labelled.get(&n).copied().unwrap_or(false);
             let events = events_by_issue.get(&n).cloned().unwrap_or_default();
 
             for event in &events {
-                if s(event, "event") != "labeled" || s(field(event, "label"), "name") != self.cfg.label
+                if s(event, "event") != "labeled" || s(field(event, "label"), "name") != cfg.label
                 {
                     continue;
                 }
                 let eid = event.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let actor = s(field(event, "actor"), "login");
                 let key = format!("gh-label:{eid}");
-                if self.cfg.is_bot(&actor) {
+                if cfg.is_bot(&actor) {
                     let mut authorized = false;
                     let mut extra = json!({});
                     if let Some(ts) = slack_marker_ts(&s(issue, "body")) {
@@ -741,7 +832,7 @@ impl Worker {
                         {
                             let payload = row.get("payload").cloned().unwrap_or(V::Null);
                             let user = s(&payload, "user");
-                            if self.cfg.login_for_chat(&user).is_some() {
+                            if cfg.login_for_chat(&user).is_some() {
                                 authorized = true;
                                 extra = json!({
                                     "thread_ts": s(&payload, "thread_ts"),
@@ -781,7 +872,7 @@ impl Worker {
                     } else {
                         self.reserve_refusal(&key, n, eid).await;
                     }
-                } else if self.cfg.allowed_login(&actor) {
+                } else if cfg.allowed_login(&actor) {
                     match self
                         .store
                         .ingest(&key, n, json!({"op": "queue", "data": issue_data(issue)}))
@@ -875,7 +966,7 @@ impl Worker {
                     continue;
                 }
                 let login = s(field(comment, "user"), "login");
-                if self.cfg.is_bot(&login) || !self.cfg.allowed_login(&login) {
+                if cfg.is_bot(&login) || !cfg.allowed_login(&login) {
                     self.mark_seen(&format!("answer:gh:{cid}"), json!({"number": n}))
                         .await;
                     continue;
@@ -916,11 +1007,12 @@ fn branch_ticket(branch: &str) -> Option<i64> {
 
 impl Worker {
     async fn slack_replies(&self, thread_ts: &str) -> Vec<V> {
+        let channel = self.cfg_snapshot().channel;
         match self
             .outside
             .slack(
                 "conversations.replies",
-                json!({"channel": self.cfg.channel, "ts": thread_ts}),
+                json!({"channel": channel, "ts": thread_ts}),
             )
             .await
         {
@@ -937,14 +1029,15 @@ impl Worker {
     }
 
     async fn poll_slack(&self, st: &mut PollState, tickets: &HashMap<i64, V>) {
-        if !self.cfg.slack_enabled || self.cfg.channel.is_empty() {
+        let cfg = self.cfg_snapshot();
+        if !cfg.slack_enabled || cfg.channel.is_empty() {
             return;
         }
         let history = match self
             .outside
             .slack(
                 "conversations.history",
-                json!({"channel": self.cfg.channel}),
+                json!({"channel": cfg.channel}),
             )
             .await
         {
@@ -969,7 +1062,7 @@ impl Worker {
         for msg in &history {
             let user = s(msg, "user");
             let ts = s(msg, "ts");
-            if ts.is_empty() || user == self.cfg.slack_bot {
+            if ts.is_empty() || user == cfg.slack_bot {
                 continue;
             }
             let thread_ts = s(msg, "thread_ts");
@@ -977,8 +1070,8 @@ impl Worker {
                 continue;
             }
             let text = s(msg, "text");
-            let mentioned = self.cfg.slack_bot.is_empty()
-                || text.contains(&format!("<@{}>", self.cfg.slack_bot));
+            let mentioned = cfg.slack_bot.is_empty()
+                || text.contains(&format!("<@{}>", cfg.slack_bot));
             if !mentioned {
                 continue;
             }
@@ -1007,7 +1100,7 @@ impl Worker {
                 continue;
             }
             let stored = row.get("payload").cloned().unwrap_or(payload);
-            let login = self.cfg.login_for_chat(&s(&stored, "user"));
+            let login = cfg.login_for_chat(&s(&stored, "user"));
             if login.is_none() {
                 let refuse_key = format!("slack-refuse:{ts}");
                 let text = "This request was not started because it did not come from an authorized person.";
@@ -1045,7 +1138,7 @@ impl Worker {
                 Some(n) => Some(n),
                 None => {
                     let clean: String = text
-                        .replace(&format!("<@{}>", self.cfg.slack_bot), "")
+                        .replace(&format!("<@{}>", cfg.slack_bot), "")
                         .trim()
                         .to_string();
                     let mut title: String = clean.lines().next().unwrap_or("").trim().to_string();
@@ -1061,7 +1154,7 @@ impl Worker {
                         .github(
                             "POST",
                             "/issues",
-                            json!({"title": title, "body": body, "labels": [self.cfg.label.clone()]}),
+                            json!({"title": title, "body": body, "labels": [cfg.label.clone()]}),
                         )
                         .await
                     {
@@ -1083,7 +1176,7 @@ impl Worker {
                 )
                 .await;
             let clean_title: String = text
-                .replace(&format!("<@{}>", self.cfg.slack_bot), "")
+                .replace(&format!("<@{}>", cfg.slack_bot), "")
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -1092,7 +1185,7 @@ impl Worker {
             let data = json!({
                 "title": clean_title,
                 "thread_ts": ts,
-                "ticket_url": format!("{}/issues/{n}", self.cfg.repo),
+                "ticket_url": format!("{}/issues/{n}", cfg.repo),
             });
             let mut data_obj = data;
             if let Ok(created) = self
@@ -1137,10 +1230,10 @@ impl Worker {
             for reply in self.slack_replies(&thread_ts).await {
                 let rts = s(&reply, "ts");
                 let user = s(&reply, "user");
-                if rts.is_empty() || rts == thread_ts || user == self.cfg.slack_bot {
+                if rts.is_empty() || rts == thread_ts || user == cfg.slack_bot {
                     continue;
                 }
-                if self.cfg.login_for_chat(&user).is_none() {
+                if cfg.login_for_chat(&user).is_none() {
                     self.mark_seen(&format!("answer:slack:{rts}"), json!({"number": n}))
                         .await;
                     continue;
@@ -1180,7 +1273,7 @@ impl Worker {
             if let Some(list) = comments.as_array() {
                 for comment in list {
                     let login = s(field(comment, "user"), "login");
-                    if self.cfg.is_bot(&login) && s(comment, "body").contains(&marker) {
+                    if self.cfg_snapshot().is_bot(&login) && s(comment, "body").contains(&marker) {
                         let _ = self
                             .store
                             .ack(key, json!({"comment_id": comment.get("id").cloned().unwrap_or(V::Null)}))
@@ -1256,7 +1349,7 @@ impl Worker {
     }
 
     async fn find_pull(&self, branch: &str) -> Result<Option<V>, String> {
-        let head_filter = match self.cfg.repo.split_once('/') {
+        let head_filter = match self.cfg_snapshot().repo.split_once('/') {
             Some((owner, _)) if !owner.is_empty() => format!("{owner}:{branch}"),
             _ => branch.to_string(),
         };
@@ -1354,25 +1447,7 @@ impl Worker {
                 .await
             {
                 Ok(_) => {}
-                Err(error) => {
-                    let default_branch = self.default_branch().await;
-                    let fresh = self.outside.base(&default_branch).await.ok();
-                    let Some(fresh) = fresh.filter(|f| f != &base) else {
-                        return Err(error.to_string());
-                    };
-                    if run > 0 {
-                        let _ = self.store.advance(
-                            number,
-                            run,
-                            &format!("base:{number}:{run}:pr:{fresh}"),
-                            json!({"op": "base", "base": fresh}),
-                        ).await;
-                    }
-                    self.outside
-                        .publish(&fresh, &branch, patch_text.as_bytes(), &paths, &title)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
+                Err(error) => return Err(error.to_string()),
             }
         }
         if run > 0 {
@@ -1413,7 +1488,7 @@ impl Worker {
         let thread_ts = s(payload, "thread_ts");
         let marker = format!("<!-- {key} -->");
         for reply in self.slack_replies(&thread_ts).await {
-            if s(&reply, "user") == self.cfg.slack_bot && s(&reply, "text").contains(&marker) {
+            if s(&reply, "user") == self.cfg_snapshot().slack_bot && s(&reply, "text").contains(&marker) {
                 let _ = self.store.ack(key, json!({"ts": s(&reply, "ts")})).await;
                 return Ok(());
             }
@@ -1426,7 +1501,7 @@ impl Worker {
             .outside
             .slack(
                 "chat.postMessage",
-                json!({"channel": self.cfg.channel, "thread_ts": thread_ts, "text": text}),
+                json!({"channel": self.cfg_snapshot().channel, "thread_ts": thread_ts, "text": text}),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -1633,7 +1708,7 @@ impl Worker {
             files.insert("implementer.md".to_string(), IMPLEMENTER_PROMPT.to_string());
             files.insert("tiny-factory.yaml".to_string(), yaml);
             files.insert("base".to_string(), base.clone());
-            match self.outside.launch(&job, &base, &files).await {
+            match self.launch_outside().launch(&job, &base, &files).await {
                 Ok(()) => {
                     self.spawn_follow(n, run, job.clone(), base.clone(), data.clone());
                 }
@@ -1674,7 +1749,7 @@ impl Worker {
                 }
             };
             let mut base = s(entry, "run_base");
-            {
+            if base.len() != 40 {
                 let branch = self.default_branch().await;
                 match self.outside.base(&branch).await {
                     Ok(resolved) => {
@@ -1691,11 +1766,9 @@ impl Worker {
                     }
                     Err(error) => {
                         tracing::warn!("base lookup failed: {error}");
-                        if base.len() != 40 {
-                            st.recover_at
-                                .insert((n, run), Instant::now() + Duration::from_secs(2));
-                            continue;
-                        }
+                        st.recover_at
+                            .insert((n, run), Instant::now() + Duration::from_secs(2));
+                        continue;
                     }
                 }
             }
@@ -1710,7 +1783,7 @@ impl Worker {
             files.insert("implementer.md".to_string(), IMPLEMENTER_PROMPT.to_string());
             files.insert("tiny-factory.yaml".to_string(), yaml);
             files.insert("base".to_string(), base.clone());
-            match self.outside.launch(&job, &base, &files).await {
+            match self.launch_outside().launch(&job, &base, &files).await {
                 Ok(()) => {
                     self.spawn_follow(n, run, job, base, data);
                 }
@@ -1746,6 +1819,13 @@ impl Worker {
             let mut completed = false;
             let mut abandoned = false;
             let mut job_terminal_reason: Option<String> = None;
+            let mut stage_rank: i32 = -1;
+            let rank_of = |stage: &str| match stage {
+                "planning" => 0,
+                "working" => 1,
+                "checking" => 2,
+                _ => 3,
+            };
             while let Some(feed) = rx.recv().await {
                 match feed {
                     Feed::Stage(stage) => {
@@ -1754,6 +1834,11 @@ impl Worker {
                             let _ = worker.outside.delete(&job_name).await;
                             break;
                         }
+                        let rank = rank_of(&stage);
+                        if rank <= stage_rank {
+                            continue;
+                        }
+                        stage_rank = rank;
                         let _ = worker
                             .store
                             .advance(
@@ -1793,6 +1878,32 @@ impl Worker {
                         }
                         if !completed {
                             completed = true;
+                            for (name, rank) in [("planning", 0), ("working", 1)] {
+                                if rank <= stage_rank {
+                                    continue;
+                                }
+                                stage_rank = rank;
+                                let _ = worker
+                                    .store
+                                    .advance(
+                                        number,
+                                        run,
+                                        &format!("stage:{number}:{run}:{name}"),
+                                        json!({"op": "stage", "stage": name}),
+                                    )
+                                    .await;
+                                let _ = worker
+                                    .store
+                                    .append(
+                                        number,
+                                        run,
+                                        &format!("out:{number}:{run}:stage:{name}"),
+                                        "raw",
+                                        &format!("TFSTAGE {name}"),
+                                    )
+                                    .await;
+                            }
+                            stage_rank = 2;
                             let w2 = worker.clone();
                             let base2 = base.clone();
                             let data2 = data.clone();
@@ -1818,6 +1929,21 @@ impl Worker {
             }
             if !completed && !abandoned {
                 if let Some(term) = job_terminal_reason.clone() {
+                    for (name, rank) in [("planning", 0), ("working", 1)] {
+                        if rank <= stage_rank {
+                            continue;
+                        }
+                        stage_rank = rank;
+                        let _ = worker
+                            .store
+                            .advance(
+                                number,
+                                run,
+                                &format!("stage:{number}:{run}:{name}"),
+                                json!({"op": "stage", "stage": name}),
+                            )
+                            .await;
+                    }
                     if let Ok(_permit) = worker.sem.clone().acquire_owned().await {
                         let envelope = json!({
                             "exit": 1,
@@ -1930,6 +2056,7 @@ impl Worker {
             }
         };
 
+        let cfg = self.cfg_snapshot();
         let make_pr = |title: String, unfinished: bool, obj: Option<&V>| -> (String, String) {
             let (summary, plan, tested, untested, decisions, models, cost) =
                 match obj {
@@ -1958,7 +2085,7 @@ impl Worker {
                 summary
             };
             let mut model_parts: Vec<String> = models.clone();
-            for m in [&self.cfg.planner_model, &self.cfg.implementer_model] {
+            for m in [&cfg.planner_model, &cfg.implementer_model] {
                 if !m.is_empty()
                     && !model_parts
                         .iter()
@@ -2221,6 +2348,7 @@ impl Worker {
         match finished {
             Ok(true) => {}
             Ok(false) => {
+                self.mark_done(&format!("finished:{number}:{run}")).await;
                 tracing::info!("late completion ignored for ticket {number} run {run}");
                 return;
             }
@@ -2305,7 +2433,8 @@ impl Worker {
     }
 
     async fn git_token_env(&self) -> Vec<(String, String)> {
-        let parts: Vec<&str> = self.cfg.token_cmd.split_whitespace().collect();
+        let cfg = self.cfg_snapshot();
+        let parts: Vec<&str> = cfg.token_cmd.split_whitespace().collect();
         let mut env: Vec<(String, String)> = vec![
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
             ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
@@ -2383,7 +2512,8 @@ impl Worker {
         title: &str,
     ) -> Result<(), String> {
         let env = self.git_token_env().await;
-        let remote = format!("{}/{}.git", self.cfg.git_url.trim_end_matches('/'), self.cfg.repo);
+        let cfg = self.cfg_snapshot();
+        let remote = format!("{}/{}.git", cfg.git_url.trim_end_matches('/'), cfg.repo);
         self.git_run(dir, &["init", "--quiet"], &env).await?;
         self.git_run(dir, &["remote", "add", "origin", &remote], &env)
             .await?;
@@ -2415,7 +2545,7 @@ impl Worker {
             dir,
             &[
                 "-c",
-                &format!("user.name={}", self.cfg.bot),
+                &format!("user.name={}", cfg.bot),
                 "-c",
                 "user.email=tiny-factory@users.noreply.github.com",
                 "commit",

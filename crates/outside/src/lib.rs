@@ -81,6 +81,25 @@ fn valid_rel_path(s: &str) -> bool {
     s.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
+const REGISTRY_IPS: [&str; 16] = [
+    "151.101.0.223",
+    "151.101.64.223",
+    "151.101.128.223",
+    "151.101.192.223",
+    "104.16.0.34",
+    "104.16.1.34",
+    "104.16.2.34",
+    "104.16.3.34",
+    "104.16.4.34",
+    "104.16.5.34",
+    "104.16.6.34",
+    "104.16.7.34",
+    "104.16.8.34",
+    "104.16.9.34",
+    "104.16.10.34",
+    "104.16.11.34",
+];
+
 fn safe_local_suffix(path: &str) -> bool {
     if !path.starts_with('/') {
         return false;
@@ -728,8 +747,8 @@ impl Outside {
             }
             path_set.insert(p.clone());
         }
-        let tmp =
-            tempfile::tempdir().map_err(|_| Error("failed to create temporary directory".into()))?;
+        let tmp = tempfile::tempdir()
+            .map_err(|_| Error("failed to create temporary directory".into()))?;
         let dir = tmp.path();
         let env = self.git_env_config().await?;
         let remote = format!("{}/{}.git", self.inner.github_git, self.inner.repo);
@@ -950,8 +969,7 @@ impl Outside {
                         .ok()
                         .and_then(|b| String::from_utf8(b).ok())
                         .map(|s| s.trim().to_string());
-                    if rparent.as_deref() == Some(base) && rtree.as_deref() == Some(tree.as_str())
-                    {
+                    if rparent.as_deref() == Some(base) && rtree.as_deref() == Some(tree.as_str()) {
                         return Ok(commit);
                     }
                 }
@@ -966,8 +984,8 @@ impl Outside {
                 None,
             )
             .await?;
-        let remote_sha = String::from_utf8(remote_sha)
-            .map_err(|_| Error("invalid git output".into()))?;
+        let remote_sha =
+            String::from_utf8(remote_sha).map_err(|_| Error("invalid git output".into()))?;
         let first = remote_sha.split_whitespace().next().unwrap_or("");
         if first != commit {
             return err("remote branch SHA does not match commit");
@@ -991,6 +1009,118 @@ impl Outside {
         }
     }
 
+    fn network_policy_enabled(&self) -> Result<bool> {
+        fn truthy_str(s: &str) -> bool {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        }
+        fn truthy_value(v: &V) -> bool {
+            match v {
+                V::Bool(b) => *b,
+                V::String(s) => truthy_str(s),
+                V::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+                _ => false,
+            }
+        }
+        if self
+            .inner
+            .config
+            .get("APPLY_NETWORK_POLICY")
+            .is_some_and(truthy_value)
+        {
+            return Ok(true);
+        }
+        if std::env::var("APPLY_NETWORK_POLICY").is_ok_and(|s| truthy_str(&s)) {
+            return Ok(true);
+        }
+        if self.kube_context()?.is_some() {
+            return Ok(true);
+        }
+        Ok(std::env::var("KUBE_CONTEXT").is_ok_and(|s| !s.trim().is_empty()))
+    }
+
+    pub async fn ensure_network_policy(
+        &self,
+        name: &str,
+        base: &str,
+        model_cidrs: &[String],
+        model_port: u16,
+    ) -> Result<()> {
+        if !valid_name(name) {
+            return err("invalid job name");
+        }
+        if !valid_sha(base) {
+            return err("invalid base SHA");
+        }
+        let model_to: Vec<V> = model_cidrs
+            .iter()
+            .map(|cidr| json!({"ipBlock": {"cidr": cidr}}))
+            .collect();
+        let registry_to: Vec<V> = REGISTRY_IPS
+            .iter()
+            .map(|ip| json!({"ipBlock": {"cidr": format!("{ip}/32")}}))
+            .collect();
+        let mut egress = vec![json!({
+            "to": [
+                {"ipBlock": {"cidr": "127.0.0.0/8"}},
+                {"ipBlock": {"cidr": "::1/128"}}
+            ]
+        })];
+        if !model_to.is_empty() {
+            egress.push(json!({
+                "to": model_to,
+                "ports": [{"port": model_port, "protocol": "TCP"}]
+            }));
+        }
+        egress.push(json!({
+            "to": registry_to,
+            "ports": [{"port": 443, "protocol": "TCP"}]
+        }));
+        let network_policy = json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {
+                "name": format!("tf-{name}-egress"),
+                "labels": {"tiny-factory/job": name, "tiny-factory/base": base}
+            },
+            "spec": {
+                "podSelector": {"matchLabels": {"tiny-factory/job": name}},
+                "policyTypes": ["Egress"],
+                "egress": egress
+            }
+        });
+        let np_bytes = serde_json::to_vec(&network_policy)
+            .map_err(|_| Error("failed to serialize NetworkPolicy".into()))?;
+        let np_create = self
+            .kubectl(
+                &[
+                    "create".into(),
+                    "-f".into(),
+                    "-".into(),
+                    "-o".into(),
+                    "json".into(),
+                ],
+                Some(np_bytes.clone()),
+            )
+            .await;
+        if np_create.is_err() {
+            self.kubectl(
+                &[
+                    "apply".into(),
+                    "-f".into(),
+                    "-".into(),
+                    "-o".into(),
+                    "json".into(),
+                ],
+                Some(np_bytes),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     fn kubectl_prefix(&self) -> Result<Vec<String>> {
         let mut full: Vec<String> = Vec::new();
         if let Some(context) = self.kube_context()? {
@@ -1010,8 +1140,7 @@ impl Outside {
         if out.is_empty() {
             return Ok(V::Null);
         }
-        serde_json::from_slice(&out)
-            .map_err(|_| Error("kubectl returned malformed JSON".into()))
+        serde_json::from_slice(&out).map_err(|_| Error("kubectl returned malformed JSON".into()))
     }
 
     pub async fn launch(
@@ -1026,6 +1155,71 @@ impl Outside {
         if !valid_sha(base) {
             return err("invalid base SHA");
         }
+        let parsed_model = reqwest::Url::parse(&self.inner.model_url)
+            .map_err(|_| Error("MODEL_URL is invalid".into()))?;
+        let model_host = parsed_model
+            .host_str()
+            .ok_or_else(|| Error("MODEL_URL has no host".into()))?
+            .trim_matches(['[', ']'])
+            .to_string();
+        let model_port = parsed_model.port_or_known_default().unwrap_or(443);
+        let mut model_ips: BTreeSet<std::net::IpAddr> = BTreeSet::new();
+        if let Ok(ip) = model_host.parse::<std::net::IpAddr>() {
+            model_ips.insert(ip);
+        } else if let Ok(addrs) = tokio::net::lookup_host((model_host.as_str(), model_port)).await {
+            for addr in addrs {
+                model_ips.insert(addr.ip());
+            }
+        }
+        let model_cidrs: Vec<String> = model_ips
+            .iter()
+            .map(|ip| match ip {
+                std::net::IpAddr::V4(_) => format!("{ip}/32"),
+                std::net::IpAddr::V6(_) => format!("{ip}/128"),
+            })
+            .collect();
+        let mut allowed_checks: Vec<String> = model_ips
+            .iter()
+            .map(|ip| format!("{ip}:{model_port}"))
+            .collect();
+        for ip in REGISTRY_IPS {
+            allowed_checks.push(format!("{ip}:443"));
+        }
+        let mut blocked_checks = vec!["1.1.1.1:443".to_string(), "140.82.113.3:443".to_string()];
+        let db_url = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.inner
+                    .config
+                    .get("DATABASE_URL")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            });
+        let mut postgres_checked = false;
+        if let Some(db) = db_url {
+            if let Ok(u) = reqwest::Url::parse(&db) {
+                if let Some(h) = u.host_str() {
+                    let p = u.port().unwrap_or(5432);
+                    blocked_checks.push(format!("{}:{}", h.trim_matches(['[', ']']), p));
+                    postgres_checked = true;
+                }
+            }
+        }
+        if !postgres_checked {
+            blocked_checks.push("postgres:5432".to_string());
+        }
+        let blocked_env = blocked_checks.join(",");
+        let allowed_env = allowed_checks.join(",");
+        let git_env = self.git_env_config().await?;
+        let active_deadline = self.inner.job_timeout_secs.max(3);
+        let margin = (active_deadline / 10).clamp(2, 60);
+        let agent_timeout = active_deadline.saturating_sub(margin).max(1);
+        let collect_deadline = active_deadline
+            .saturating_sub(margin / 2)
+            .max(agent_timeout + 1)
+            .min(active_deadline - 1);
+
         let cm_name = format!("tf-{name}-in");
         let mut cm_data = serde_json::Map::new();
         for (k, v) in files {
@@ -1040,8 +1234,8 @@ impl Outside {
             "metadata": {"name": cm_name, "labels": {"tiny-factory/job": name, "tiny-factory/base": base}},
             "data": V::Object(cm_data),
         });
-        let cm_bytes = serde_json::to_vec(&cm)
-            .map_err(|_| Error("failed to serialize ConfigMap".into()))?;
+        let cm_bytes =
+            serde_json::to_vec(&cm).map_err(|_| Error("failed to serialize ConfigMap".into()))?;
         let cm_create = self
             .kubectl(
                 &[
@@ -1068,67 +1262,211 @@ impl Outside {
             .await?;
         }
 
+        let net_pol_enabled = self.network_policy_enabled()?;
+        if net_pol_enabled {
+            self.ensure_network_policy(name, base, &model_cidrs, model_port)
+                .await?;
+        }
+
+        let clone_script = r#"set -eu
+mkdir -p /work/repo /work/out /work/in /base/git /tmp
+cd /work/repo
+git -c safe.directory='*' init -q
+git -c safe.directory='*' remote add origin "$REPO_URL"
+if ! git -c safe.directory='*' fetch -q --no-tags origin "$BASE_SHA"; then
+  git -c safe.directory='*' fetch -q --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+fi
+git -c safe.directory='*' checkout -q --detach "$BASE_SHA"
+test "$(git rev-parse HEAD)" = "$BASE_SHA"
+rm -rf /base/git
+cp -a /work/repo/.git /base/git
+python3 - <<'PY'
+import os, socket, sys, time
+def parse(value):
+    out = []
+    for item in value.split(','):
+        item = item.strip()
+        if not item:
+            continue
+        host, _, port = item.rpartition(':')
+        if not host or not port:
+            sys.exit('egress gate: bad target ' + item)
+        out.append((host, int(port)))
+    return out
+blocked = parse(os.environ.get('EGRESS_CHECK_BLOCKED', ''))
+allowed = parse(os.environ.get('EGRESS_CHECK_ALLOWED', ''))
+if not blocked:
+    sys.exit('egress gate: blocked targets missing')
+def reachable(target):
+    try:
+        s = socket.create_connection(target, timeout=2)
+        s.close()
+        return True
+    except OSError:
+        return False
+deadline = time.monotonic() + 90
+while True:
+    bs = [(t, reachable(t)) for t in blocked]
+    ok = [(t, reachable(t)) for t in allowed]
+    if all(not up for _, up in bs) and all(up for _, up in ok):
+        print('egress gate: blocked=' + ','.join('%s:%d' % t for t, _ in bs) + ' allowed=' + ','.join('%s:%d' % t for t, _ in ok), flush=True)
+        break
+    if time.monotonic() >= deadline:
+        sys.stderr.write('egress gate: policy check failed blocked=%s allowed=%s\n' % (bs, ok))
+        sys.exit(1)
+    time.sleep(1)
+PY
+chmod -R a+rwX /work /base
+"#;
+        let repo_url = format!("{}/{}.git", self.inner.github_git, self.inner.repo);
+        let mut clone_env = vec![
+            json!({"name": "HOME", "value": "/tmp"}),
+            json!({"name": "BASE_SHA", "value": base}),
+            json!({"name": "REPO_URL", "value": repo_url}),
+            json!({"name": "EGRESS_CHECK_BLOCKED", "value": blocked_env}),
+            json!({"name": "EGRESS_CHECK_ALLOWED", "value": allowed_env}),
+        ];
+        for (k, v) in &git_env {
+            clone_env.push(json!({"name": k, "value": v}));
+        }
+        let non_root = json!({
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+            "runAsNonRoot": true,
+            "runAsUser": 1000,
+            "seccompProfile": {"type": "RuntimeDefault"}
+        });
+        let agent_security = json!({
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+            "runAsNonRoot": true,
+            "runAsUser": 65534,
+            "seccompProfile": {"type": "RuntimeDefault"}
+        });
+        let clone_container = json!({
+            "name": "clone",
+            "image": self.inner.agent_image,
+            "command": ["/bin/sh", "-c", clone_script],
+            "env": clone_env,
+            "securityContext": non_root,
+            "volumeMounts": [
+                {"name": "in", "mountPath": "/work/in", "readOnly": true},
+                {"name": "work", "mountPath": "/work"},
+                {"name": "repo", "mountPath": "/work/repo"},
+                {"name": "out", "mountPath": "/work/out"},
+                {"name": "base", "mountPath": "/base"}
+            ]
+        });
+        let mut meter_container = json!({
+            "name": "meter",
+            "image": self.inner.agent_image,
+            "restartPolicy": "Always",
+            "command": ["/tools/meter"],
+            "env": [
+                {"name": "HOME", "value": "/tmp"},
+                {"name": "GATEWAY_URL", "value": self.inner.model_url},
+                {"name": "MODEL_URL", "value": self.inner.model_url},
+                {"name": "MODEL_KEY_FILE", "value": "/secret/model-key"},
+                {"name": "MODEL_KEY", "valueFrom": {"secretKeyRef": {"name": self.inner.model_key_secret, "key": "model-key"}}},
+                {"name": "SPEND_LIMIT_USD", "value": self.inner.spend_limit_usd.to_string()},
+                {"name": "PLANNER_MODEL", "value": self.inner.planner_model},
+                {"name": "IMPLEMENTER_MODEL", "value": self.inner.implementer_model},
+                {"name": "METER_PORT", "value": "8787"}
+            ],
+            "securityContext": non_root.clone(),
+            "volumeMounts": [
+                {"name": "model-key", "mountPath": "/secret/model-key", "readOnly": true, "subPath": "model-key"}
+            ]
+        });
+        let agent_container = json!({
+            "name": "agent",
+            "image": self.inner.agent_image,
+            "command": ["/tools/agent"],
+            "env": [
+                {"name": "HOME", "value": "/tmp/agent-home"},
+                {"name": "MODEL_URL", "value": "http://127.0.0.1:8787/v1"},
+                {"name": "PLANNER_MODEL", "value": self.inner.planner_model},
+                {"name": "IMPLEMENTER_MODEL", "value": self.inner.implementer_model},
+                {"name": "AGENT_TIMEOUT", "value": agent_timeout.to_string()},
+                {"name": "BASE_SHA", "value": base}
+            ],
+            "securityContext": agent_security,
+            "volumeMounts": [
+                {"name": "work", "mountPath": "/work"},
+                {"name": "in", "mountPath": "/work/in", "readOnly": true},
+                {"name": "repo", "mountPath": "/work/repo"},
+                {"name": "out", "mountPath": "/work/out"}
+            ]
+        });
+        let collector_container = json!({
+            "name": "collector",
+            "image": self.inner.agent_image,
+            "command": ["/tools/collect"],
+            "env": [
+                {"name": "HOME", "value": "/tmp"},
+                {"name": "TF_COLLECTOR", "value": "1"},
+                {"name": "TF_WORK", "value": "/work"},
+                {"name": "TF_BASE", "value": "/base"},
+                {"name": "COLLECT_DEADLINE", "value": collect_deadline.to_string()},
+                {"name": "TF_AGENT_UID", "value": "65534"}
+            ],
+            "securityContext": non_root,
+            "volumeMounts": [
+                {"name": "work", "mountPath": "/work", "readOnly": true},
+                {"name": "in", "mountPath": "/work/in", "readOnly": true},
+                {"name": "repo", "mountPath": "/work/repo"},
+                {"name": "out", "mountPath": "/work/out"},
+                {"name": "base", "mountPath": "/base", "readOnly": true}
+            ]
+        });
+
+        let mut init_containers = vec![clone_container];
+        let mut containers = vec![agent_container, collector_container];
+        if net_pol_enabled {
+            init_containers.push(meter_container);
+        } else {
+            if let Some(obj) = meter_container.as_object_mut() {
+                obj.remove("restartPolicy");
+            }
+            containers.push(meter_container);
+        }
+
         let job = json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
             "metadata": {"name": name, "labels": {"tiny-factory/job": name, "tiny-factory/base": base}},
             "spec": {
                 "backoffLimit": 0,
-                "activeDeadlineSeconds": self.inner.job_timeout_secs,
+                "activeDeadlineSeconds": active_deadline,
+                "ttlSecondsAfterFinished": 600,
                 "template": {
                     "metadata": {"labels": {"tiny-factory/job": name}},
                     "spec": {
                         "automountServiceAccountToken": false,
+                        "shareProcessNamespace": true,
                         "restartPolicy": "Never",
+                        "terminationGracePeriodSeconds": 10,
+                        "securityContext": {
+                            "fsGroup": 1000,
+                            "runAsNonRoot": true,
+                            "seccompProfile": {"type": "RuntimeDefault"}
+                        },
+                        "initContainers": init_containers,
+                        "containers": containers,
                         "volumes": [
                             {"name": "in", "configMap": {"name": cm_name}},
                             {"name": "out", "emptyDir": {}},
-                            {"name": "repo", "emptyDir": {}}
-                        ],
-                        "containers": [
-                            {
-                                "name": "agent",
-                                "image": self.inner.agent_image,
-                                "env": [
-                                    {"name": "PLANNER_MODEL", "value": self.inner.planner_model},
-                                    {"name": "IMPLEMENTER_MODEL", "value": self.inner.implementer_model},
-                                    {"name": "MODEL_ENDPOINT", "value": self.inner.model_url.clone()},
-                                    {"name": "BASE_SHA", "value": base}
-                                ],
-                                "volumeMounts": [
-                                    {"name": "in", "mountPath": "/work/in", "readOnly": true},
-                                    {"name": "out", "mountPath": "/work/out"},
-                                    {"name": "repo", "mountPath": "/work/repo"}
-                                ]
-                            },
-                            {
-                                "name": "collector",
-                                "image": self.inner.agent_image,
-                                "env": [
-                                    {"name": "TF_COLLECTOR", "value": "1"}
-                                ],
-                                "volumeMounts": [
-                                    {"name": "in", "mountPath": "/work/in", "readOnly": true},
-                                    {"name": "out", "mountPath": "/work/out"},
-                                    {"name": "repo", "mountPath": "/work/repo"}
-                                ]
-                            },
-                            {
-                                "name": "meter",
-                                "image": self.inner.agent_image,
-                                "env": [
-                                    {"name": "MODEL_URL", "value": self.inner.model_url},
-                                    {"name": "SPEND_LIMIT_USD", "value": self.inner.spend_limit_usd.to_string()},
-                                    {"name": "MODEL_KEY", "valueFrom": {"secretKeyRef": {"name": self.inner.model_key_secret, "key": "key"}}}
-                                ]
-                            }
+                            {"name": "repo", "emptyDir": {}},
+                            {"name": "work", "emptyDir": {}},
+                            {"name": "base", "emptyDir": {}},
+                            {"name": "model-key", "secret": {"secretName": self.inner.model_key_secret, "defaultMode": 420}}
                         ]
                     }
                 }
             }
         });
-        let job_bytes = serde_json::to_vec(&job)
-            .map_err(|_| Error("failed to serialize Job".into()))?;
+        let job_bytes =
+            serde_json::to_vec(&job).map_err(|_| Error("failed to serialize Job".into()))?;
         let create = self
             .kubectl(
                 &[
@@ -1186,8 +1524,8 @@ impl Outside {
                         "json".to_string(),
                     ]);
                     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                    let res = stream_watch_objects("kubectl", &refs, watch_tx.clone(), deadline)
-                        .await;
+                    let res =
+                        stream_watch_objects("kubectl", &refs, watch_tx.clone(), deadline).await;
                     match res {
                         Ok(()) => return Ok(()),
                         Err(StreamErr::Deadline) => {
@@ -1249,9 +1587,7 @@ impl Outside {
                                 let _ = tx.send(Feed::Collector(v)).await;
                             }
                             Err(()) => {
-                                let _ = tx
-                                    .send(Feed::Collector(json!({"malformed": rest})))
-                                    .await;
+                                let _ = tx.send(Feed::Collector(json!({"malformed": rest}))).await;
                             }
                         }
                     }
@@ -1267,10 +1603,16 @@ impl Outside {
         .await;
         let mut agent_stream = agent_stream;
         let mut collector_stream = collector_stream;
-        if timeout(Duration::from_secs(3), &mut agent_stream).await.is_err() {
+        if timeout(Duration::from_secs(3), &mut agent_stream)
+            .await
+            .is_err()
+        {
             agent_stream.abort();
         }
-        if timeout(Duration::from_secs(3), &mut collector_stream).await.is_err() {
+        if timeout(Duration::from_secs(3), &mut collector_stream)
+            .await
+            .is_err()
+        {
             collector_stream.abort();
         }
         match watch_res {
@@ -1314,6 +1656,17 @@ impl Outside {
             "name".into(),
         ])
         .await?;
+        if self.network_policy_enabled()? {
+            del(vec![
+                "delete".into(),
+                "networkpolicy".into(),
+                format!("tf-{name}-egress"),
+                "--ignore-not-found".into(),
+                "-o".into(),
+                "name".into(),
+            ])
+            .await?;
+        }
         Ok(())
     }
 }
@@ -1531,7 +1884,11 @@ fn job_is_terminal(v: &V) -> bool {
         None => return false,
     };
     if status.get("failed").and_then(|x| x.as_i64()).unwrap_or(0) > 0
-        || status.get("succeeded").and_then(|x| x.as_i64()).unwrap_or(0) > 0
+        || status
+            .get("succeeded")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            > 0
     {
         return true;
     }
@@ -1647,17 +2004,11 @@ async fn stream_logs(
         let prefix = this.kubectl_prefix()?;
         let mut cmd = Command::new("kubectl");
         cmd.args(&prefix);
-        cmd.args([
-            "logs",
-            "-f",
-            &format!("job/{name}"),
-            "-c",
-            container,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        cmd.args(["logs", "-f", &format!("job/{name}"), "-c", container])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(_) => {
@@ -1831,10 +2182,8 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf).to_string();
                     let line = req.lines().next().unwrap_or("").to_string();
                     let (status, headers, body) = handler(line);
-                    let mut resp = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n",
-                        body.len()
-                    );
+                    let mut resp =
+                        format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n", body.len());
                     for (k, v) in headers {
                         resp.push_str(&format!("{k}: {v}\r\n"));
                     }
