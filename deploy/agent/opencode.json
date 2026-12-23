@@ -1,0 +1,41 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "share": "disabled",
+  "autoupdate": false,
+  "snapshot": false,
+  "lsp": false,
+  "formatter": false,
+  "permission": {
+    "*": "allow",
+    "webfetch": "deny",
+    "websearch": "deny",
+    "external_directory": "deny",
+    "doom_loop": "deny"
+  },
+  "provider": {
+    "cpa": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "CPA gateway",
+      "options": {
+        "baseURL": "{env:MODEL_BASE_URL}"
+      },
+      "models": {
+        "fw-deepseek-v4.1-flash-ultrafast": {
+          "name": "DeepSeek V4.1 Flash Ultrafast",
+          "tool_call": true,
+          "reasoning": false,
+          "attachment": false,
+          "limit": {
+            "context": 1000000,
+            "output": 16384
+          },
+          "options": {
+            "thinking": {
+              "type": "disabled"
+            }
+          }
+        }
+      }
+    }
+  }
+}
