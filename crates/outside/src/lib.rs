@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -1143,6 +1144,68 @@ impl Outside {
         serde_json::from_slice(&out).map_err(|_| Error("kubectl returned malformed JSON".into()))
     }
 
+    async fn fetch_repo_tar_b64(&self, base: &str) -> Result<String> {
+        let env = self.git_env_config().await?;
+        let dir =
+            tempfile::tempdir().map_err(|_| Error("failed to create temp dir".into()))?;
+        let repo_url = format!("{}/{}.git", self.inner.github_git, self.inner.repo);
+        self.run_git(dir.path(), &["init", "--quiet"], &env, None)
+            .await?;
+        self.run_git(
+            dir.path(),
+            &["remote", "add", "origin", &repo_url],
+            &env,
+            None,
+        )
+        .await?;
+        if self
+            .run_git(
+                dir.path(),
+                &["fetch", "--quiet", "--no-tags", "origin", base],
+                &env,
+                None,
+            )
+            .await
+            .is_err()
+        {
+            self.run_git(
+                dir.path(),
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "origin",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+                &env,
+                None,
+            )
+            .await?;
+        }
+        self.run_git(
+            dir.path(),
+            &["checkout", "--quiet", "--detach", base],
+            &env,
+            None,
+        )
+        .await?;
+        let head = self
+            .run_git(dir.path(), &["rev-parse", "HEAD"], &env, None)
+            .await?;
+        if String::from_utf8_lossy(&head).trim() != base {
+            return err("fetched HEAD does not match base SHA");
+        }
+        let root = dir.path().to_string_lossy().to_string();
+        let tar = run_command_checked(
+            "tar",
+            &["-czf", "-", "--exclude=.git", "-C", &root, "."],
+            None,
+            300,
+        )
+        .await?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(tar))
+    }
+
     pub async fn launch(
         &self,
         name: &str,
@@ -1196,22 +1259,22 @@ impl Outside {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
             });
-        let mut postgres_checked = false;
         if let Some(db) = db_url {
             if let Ok(u) = reqwest::Url::parse(&db) {
                 if let Some(h) = u.host_str() {
                     let p = u.port().unwrap_or(5432);
-                    blocked_checks.push(format!("{}:{}", h.trim_matches(['[', ']']), p));
-                    postgres_checked = true;
+                    if let Ok(addrs) =
+                        tokio::net::lookup_host((h.trim_matches(['[', ']']), p)).await
+                    {
+                        for addr in addrs {
+                            blocked_checks.push(format!("{}:{}", addr.ip(), p));
+                        }
+                    }
                 }
             }
         }
-        if !postgres_checked {
-            blocked_checks.push("postgres:5432".to_string());
-        }
         let blocked_env = blocked_checks.join(",");
         let allowed_env = allowed_checks.join(",");
-        let git_env = self.git_env_config().await?;
         let active_deadline = self.inner.job_timeout_secs.max(3);
         let margin = (active_deadline / 10).clamp(2, 60);
         let agent_timeout = active_deadline.saturating_sub(margin).max(1);
@@ -1220,6 +1283,12 @@ impl Outside {
             .max(agent_timeout + 1)
             .min(active_deadline - 1);
 
+        let net_pol_enabled = self.network_policy_enabled()?;
+        let repo_tar_b64 = if net_pol_enabled {
+            Some(self.fetch_repo_tar_b64(base).await?)
+        } else {
+            None
+        };
         let cm_name = format!("tf-{name}-in");
         let mut cm_data = serde_json::Map::new();
         for (k, v) in files {
@@ -1227,6 +1296,9 @@ impl Outside {
                 return err("invalid file name in launch");
             }
             cm_data.insert(k.clone(), V::String(v.clone()));
+        }
+        if let Some(tar_b64) = repo_tar_b64 {
+            cm_data.insert("repo.tar.gz.b64".into(), V::String(tar_b64));
         }
         let cm = json!({
             "apiVersion": "v1",
@@ -1262,73 +1334,11 @@ impl Outside {
             .await?;
         }
 
-        let net_pol_enabled = self.network_policy_enabled()?;
         if net_pol_enabled {
             self.ensure_network_policy(name, base, &model_cidrs, model_port)
                 .await?;
         }
 
-        let clone_script = r#"set -eu
-mkdir -p /work/repo /work/out /work/in /base/git /tmp
-cd /work/repo
-git -c safe.directory='*' init -q
-git -c safe.directory='*' remote add origin "$REPO_URL"
-if ! git -c safe.directory='*' fetch -q --no-tags origin "$BASE_SHA"; then
-  git -c safe.directory='*' fetch -q --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
-fi
-git -c safe.directory='*' checkout -q --detach "$BASE_SHA"
-test "$(git rev-parse HEAD)" = "$BASE_SHA"
-rm -rf /base/git
-cp -a /work/repo/.git /base/git
-python3 - <<'PY'
-import os, socket, sys, time
-def parse(value):
-    out = []
-    for item in value.split(','):
-        item = item.strip()
-        if not item:
-            continue
-        host, _, port = item.rpartition(':')
-        if not host or not port:
-            sys.exit('egress gate: bad target ' + item)
-        out.append((host, int(port)))
-    return out
-blocked = parse(os.environ.get('EGRESS_CHECK_BLOCKED', ''))
-allowed = parse(os.environ.get('EGRESS_CHECK_ALLOWED', ''))
-if not blocked:
-    sys.exit('egress gate: blocked targets missing')
-def reachable(target):
-    try:
-        s = socket.create_connection(target, timeout=2)
-        s.close()
-        return True
-    except OSError:
-        return False
-deadline = time.monotonic() + 90
-while True:
-    bs = [(t, reachable(t)) for t in blocked]
-    ok = [(t, reachable(t)) for t in allowed]
-    if all(not up for _, up in bs) and all(up for _, up in ok):
-        print('egress gate: blocked=' + ','.join('%s:%d' % t for t, _ in bs) + ' allowed=' + ','.join('%s:%d' % t for t, _ in ok), flush=True)
-        break
-    if time.monotonic() >= deadline:
-        sys.stderr.write('egress gate: policy check failed blocked=%s allowed=%s\n' % (bs, ok))
-        sys.exit(1)
-    time.sleep(1)
-PY
-chmod -R a+rwX /work /base
-"#;
-        let repo_url = format!("{}/{}.git", self.inner.github_git, self.inner.repo);
-        let mut clone_env = vec![
-            json!({"name": "HOME", "value": "/tmp"}),
-            json!({"name": "BASE_SHA", "value": base}),
-            json!({"name": "REPO_URL", "value": repo_url}),
-            json!({"name": "EGRESS_CHECK_BLOCKED", "value": blocked_env}),
-            json!({"name": "EGRESS_CHECK_ALLOWED", "value": allowed_env}),
-        ];
-        for (k, v) in &git_env {
-            clone_env.push(json!({"name": k, "value": v}));
-        }
         let non_root = json!({
             "allowPrivilegeEscalation": false,
             "capabilities": {"drop": ["ALL"]},
@@ -1343,36 +1353,45 @@ chmod -R a+rwX /work /base
             "runAsUser": 65534,
             "seccompProfile": {"type": "RuntimeDefault"}
         });
-        let clone_container = json!({
-            "name": "clone",
+        let setup_container = json!({
+            "name": "setup",
             "image": self.inner.agent_image,
-            "command": ["/bin/sh", "-c", clone_script],
-            "env": clone_env,
-            "securityContext": non_root,
+            "imagePullPolicy": "IfNotPresent",
+            "command": ["/tools/setup"],
+            "env": [
+                {"name": "HOME", "value": "/tmp"},
+                {"name": "EGRESS_CHECK_BLOCKED", "value": blocked_env},
+                {"name": "EGRESS_CHECK_ALLOWED", "value": allowed_env}
+            ],
+            "resources": {
+                "limits": {"cpu": "500m", "memory": "512Mi"},
+                "requests": {"cpu": "100m", "memory": "128Mi"}
+            },
+            "securityContext": non_root.clone(),
             "volumeMounts": [
-                {"name": "in", "mountPath": "/work/in", "readOnly": true},
                 {"name": "work", "mountPath": "/work"},
-                {"name": "repo", "mountPath": "/work/repo"},
-                {"name": "out", "mountPath": "/work/out"},
-                {"name": "base", "mountPath": "/base"}
+                {"name": "base", "mountPath": "/base"},
+                {"name": "in", "mountPath": "/in", "readOnly": true}
             ]
         });
-        let mut meter_container = json!({
+        let meter_container = json!({
             "name": "meter",
             "image": self.inner.agent_image,
-            "restartPolicy": "Always",
+            "imagePullPolicy": "IfNotPresent",
             "command": ["/tools/meter"],
             "env": [
                 {"name": "HOME", "value": "/tmp"},
                 {"name": "GATEWAY_URL", "value": self.inner.model_url},
-                {"name": "MODEL_URL", "value": self.inner.model_url},
                 {"name": "MODEL_KEY_FILE", "value": "/secret/model-key"},
-                {"name": "MODEL_KEY", "valueFrom": {"secretKeyRef": {"name": self.inner.model_key_secret, "key": "model-key"}}},
-                {"name": "SPEND_LIMIT_USD", "value": self.inner.spend_limit_usd.to_string()},
+                {"name": "SPEND_LIMIT_USD", "value": format!("{:.2}", self.inner.spend_limit_usd)},
                 {"name": "PLANNER_MODEL", "value": self.inner.planner_model},
                 {"name": "IMPLEMENTER_MODEL", "value": self.inner.implementer_model},
-                {"name": "METER_PORT", "value": "8787"}
+                {"name": "WATCH_AGENT", "value": "1"}
             ],
+            "resources": {
+                "limits": {"cpu": "250m", "memory": "256Mi"},
+                "requests": {"cpu": "50m", "memory": "64Mi"}
+            },
             "securityContext": non_root.clone(),
             "volumeMounts": [
                 {"name": "model-key", "mountPath": "/secret/model-key", "readOnly": true, "subPath": "model-key"}
@@ -1381,56 +1400,67 @@ chmod -R a+rwX /work /base
         let agent_container = json!({
             "name": "agent",
             "image": self.inner.agent_image,
+            "imagePullPolicy": "IfNotPresent",
             "command": ["/tools/agent"],
             "env": [
                 {"name": "HOME", "value": "/tmp/agent-home"},
                 {"name": "MODEL_URL", "value": "http://127.0.0.1:8787/v1"},
                 {"name": "PLANNER_MODEL", "value": self.inner.planner_model},
                 {"name": "IMPLEMENTER_MODEL", "value": self.inner.implementer_model},
-                {"name": "AGENT_TIMEOUT", "value": agent_timeout.to_string()},
-                {"name": "BASE_SHA", "value": base}
+                {"name": "AGENT_TIMEOUT", "value": agent_timeout.to_string()}
             ],
+            "resources": {
+                "limits": {"cpu": "2", "memory": "2Gi"},
+                "requests": {"cpu": "250m", "memory": "512Mi"}
+            },
             "securityContext": agent_security,
             "volumeMounts": [
-                {"name": "work", "mountPath": "/work"},
-                {"name": "in", "mountPath": "/work/in", "readOnly": true},
-                {"name": "repo", "mountPath": "/work/repo"},
-                {"name": "out", "mountPath": "/work/out"}
+                {"name": "work", "mountPath": "/work"}
             ]
         });
         let collector_container = json!({
             "name": "collector",
             "image": self.inner.agent_image,
+            "imagePullPolicy": "IfNotPresent",
             "command": ["/tools/collect"],
             "env": [
                 {"name": "HOME", "value": "/tmp"},
-                {"name": "TF_COLLECTOR", "value": "1"},
-                {"name": "TF_WORK", "value": "/work"},
-                {"name": "TF_BASE", "value": "/base"},
                 {"name": "COLLECT_DEADLINE", "value": collect_deadline.to_string()},
                 {"name": "TF_AGENT_UID", "value": "65534"}
             ],
-            "securityContext": non_root,
+            "resources": {
+                "limits": {"cpu": "250m", "memory": "256Mi"},
+                "requests": {"cpu": "50m", "memory": "64Mi"}
+            },
+            "securityContext": non_root.clone(),
             "volumeMounts": [
                 {"name": "work", "mountPath": "/work", "readOnly": true},
-                {"name": "in", "mountPath": "/work/in", "readOnly": true},
-                {"name": "repo", "mountPath": "/work/repo"},
-                {"name": "out", "mountPath": "/work/out"},
                 {"name": "base", "mountPath": "/base", "readOnly": true}
             ]
         });
 
-        let mut init_containers = vec![clone_container];
-        let mut containers = vec![agent_container, collector_container];
+        let containers = vec![meter_container, agent_container, collector_container];
+        let mut pod_spec = json!({
+                        "automountServiceAccountToken": false,
+                        "shareProcessNamespace": true,
+                        "restartPolicy": "Never",
+                        "terminationGracePeriodSeconds": 10,
+                        "securityContext": {
+                            "fsGroup": 1000,
+                            "runAsNonRoot": true,
+                            "seccompProfile": {"type": "RuntimeDefault"}
+                        },
+                        "containers": containers,
+                        "volumes": [
+                            {"name": "work", "emptyDir": {}},
+                            {"name": "base", "emptyDir": {}},
+                            {"name": "in", "configMap": {"name": cm_name}},
+                            {"name": "model-key", "secret": {"secretName": self.inner.model_key_secret, "defaultMode": 420}}
+                        ]
+        });
         if net_pol_enabled {
-            init_containers.push(meter_container);
-        } else {
-            if let Some(obj) = meter_container.as_object_mut() {
-                obj.remove("restartPolicy");
-            }
-            containers.push(meter_container);
+            pod_spec["initContainers"] = json!([setup_container]);
         }
-
         let job = json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -1441,27 +1471,7 @@ chmod -R a+rwX /work /base
                 "ttlSecondsAfterFinished": 600,
                 "template": {
                     "metadata": {"labels": {"tiny-factory/job": name}},
-                    "spec": {
-                        "automountServiceAccountToken": false,
-                        "shareProcessNamespace": true,
-                        "restartPolicy": "Never",
-                        "terminationGracePeriodSeconds": 10,
-                        "securityContext": {
-                            "fsGroup": 1000,
-                            "runAsNonRoot": true,
-                            "seccompProfile": {"type": "RuntimeDefault"}
-                        },
-                        "initContainers": init_containers,
-                        "containers": containers,
-                        "volumes": [
-                            {"name": "in", "configMap": {"name": cm_name}},
-                            {"name": "out", "emptyDir": {}},
-                            {"name": "repo", "emptyDir": {}},
-                            {"name": "work", "emptyDir": {}},
-                            {"name": "base", "emptyDir": {}},
-                            {"name": "model-key", "secret": {"secretName": self.inner.model_key_secret, "defaultMode": 420}}
-                        ]
-                    }
+                    "spec": pod_spec
                 }
             }
         });
@@ -1575,6 +1585,8 @@ chmod -R a+rwX /work /base
             })
         };
 
+        let collector_seen = Arc::new(AtomicBool::new(false));
+        let collector_seen_task = collector_seen.clone();
         let collector_task = {
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -1582,6 +1594,7 @@ chmod -R a+rwX /work /base
                 while let Some(line) = rx.recv().await {
                     let l = line.trim_end_matches(['\r', '\n']);
                     if let Some(rest) = l.strip_prefix("TF1 ") {
+                        collector_seen_task.store(true, Ordering::SeqCst);
                         match parse_collector_envelope(rest) {
                             Ok(v) => {
                                 let _ = tx.send(Feed::Collector(v)).await;
@@ -1615,10 +1628,58 @@ chmod -R a+rwX /work /base
         {
             collector_stream.abort();
         }
+        let job_failed = match self
+            .kubectl(
+                &[
+                    "get".into(),
+                    "job".into(),
+                    name.to_string(),
+                    "-o".into(),
+                    "json".into(),
+                ],
+                None,
+            )
+            .await
+        {
+            Ok(v) => job_failed(&v),
+            Err(_) => false,
+        };
+        if job_failed || !collector_seen.load(Ordering::SeqCst) {
+            self.emit_init_container_logs(name, &tx).await;
+        }
         match watch_res {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e),
             Err(_) => err("job watch task failed"),
+        }
+    }
+
+    async fn emit_init_container_logs(&self, name: &str, tx: &mpsc::Sender<Feed>) {
+        for container in ["setup", "clone"] {
+            let mut args = match self.kubectl_prefix() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            args.extend([
+                "logs".into(),
+                format!("job/{name}"),
+                "-c".into(),
+                container.into(),
+                "--tail=20".into(),
+            ]);
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            if let Ok(out) = run_command_checked("kubectl", &refs, None, 30).await {
+                for line in String::from_utf8_lossy(&out).lines() {
+                    if !line.trim().is_empty() {
+                        let _ = tx
+                            .send(Feed::Output {
+                                kind: "raw".into(),
+                                text: line.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
         }
     }
 
@@ -1899,6 +1960,26 @@ fn job_is_terminal(v: &V) -> bool {
                     cond.get("type").and_then(|x| x.as_str()),
                     Some("Complete") | Some("Failed")
                 )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn job_failed(v: &V) -> bool {
+    let status = match v.get("status") {
+        Some(s) => s,
+        None => return false,
+    };
+    if status.get("failed").and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+        return true;
+    }
+    if let Some(conds) = status.get("conditions").and_then(|c| c.as_array()) {
+        for cond in conds {
+            if cond.get("type").and_then(|x| x.as_str()) == Some("Failed")
+                && cond.get("status").and_then(|x| x.as_str()) == Some("True")
             {
                 return true;
             }

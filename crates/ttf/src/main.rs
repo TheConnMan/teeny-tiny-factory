@@ -12,7 +12,7 @@ use ttf_outside::{Feed, Outside};
 
 const USAGE: &str = "usage: ttf <work|web|hash-password>";
 const PLANNER_PROMPT: &str = "You are the planner for this ticket.\nRead /work/in/ticket.md and the repository at /work/repo.\nDo not change repository files. Write a short plan to /work/out/plan.md covering whether the ticket is true, the cause, the files to change, how to prove the change, and the risks.\nIf the ticket needs a human decision, write /work/out/result.json with ending question. If no pull request is needed, write ending no_pr with evidence.\n";
-const IMPLEMENTER_PROMPT: &str = "You are the implementer for this ticket.\nRead /work/in/ticket.md and the plan in /work/out/plan.md, then make the change in /work/repo and run the check named in /work/in/tiny-factory.yaml.\nWrite /work/out/result.json with ending pr, question, or no_pr and the fields that ending needs. Note any decision you made alone in decisions.\n";
+const IMPLEMENTER_PROMPT: &str = "You are the implementer for this ticket.\nRead /work/in/ticket.md and the plan in /work/out/plan.md, then make the change in /work/repo and run the check named in /work/in/tiny-factory.yaml.\nWrite /work/out/result.json as valid JSON with keys: ending (\"pr\", \"question\", or \"no_pr\"), title (non-empty string for pr), summary (non-empty plain string for pr), question (non-empty for question), recommendation (non-empty for question), evidence (non-empty for no_pr), tested (string array), untested (string array), decisions (string array), cost_usd (null).\nNote any decision you made alone in decisions.\n";
 
 fn main() -> ExitCode {
     match run() {
