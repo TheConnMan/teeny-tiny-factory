@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" data-look="console">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Sign in · Teeny Tiny Factory</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-body">
+<main class="login-card">
+  <span class="login-brand">Teeny Tiny Factory</span>
+  <h1>Sign in</h1>
+  <p class="form-error" role="alert">{{error}}</p>
+  <div class="login-methods">
+    <form method="post" action="/login">
+      {{hidden}}
+      <label>Username<input name="username" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary">Sign in</button>
+    </form>
+    {{github}}
+  </div>
+</main>
+</body>
+</html>
