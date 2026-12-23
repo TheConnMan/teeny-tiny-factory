@@ -1,7 +1,0 @@
-[package]
-name = "ttf-agent"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-ttf-core.workspace = true
