@@ -873,3 +873,129 @@ fn repair_test_prompt(test_cmd: &str, output: &str, ticket: &str) -> String {
         output.chars().rev().take(4000).collect::<String>().chars().rev().collect::<String>()
     )
 }
+
+fn repair_json_prompt(kind: &str, err: &str, prev: &str, keys: &[&str]) -> String {
+    format!(
+        "Your previous {kind} answer was not valid JSON ({err}). Reply with ONLY the JSON object, no prose or fences, containing keys: {}. Previous answer: {}",
+        keys.join(", "),
+        cut(prev, 1500)
+    )
+}
+
+fn model_id(model: &str) -> String {
+    let m = model.trim();
+    m.rsplit('/').next().unwrap_or(m).trim().to_string()
+}
+
+fn model_arg(model: &str) -> String {
+    let id = model_id(model);
+    if id.is_empty() {
+        String::new()
+    } else {
+        format!("cpa/{id}")
+    }
+}
+
+fn write_opencode_config(task: &Task) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/agent".into());
+    let dir = PathBuf::from(&home).join(".config/opencode");
+    let _ = fs::create_dir_all(&dir);
+    let base_url = if !task.gate_url.trim().is_empty() {
+        task.gate_url.trim().to_string()
+    } else {
+        std::env::var("MODEL_BASE_URL").unwrap_or_default()
+    };
+    let mut models = serde_json::Map::new();
+    for model in [&task.planner_model, &task.implementer_model] {
+        let id = model_id(model);
+        if id.is_empty() {
+            continue;
+        }
+        let name = if id == "fw-deepseek-v4.1-flash-ultrafast" {
+            "DeepSeek V4.1 Flash Ultrafast".to_string()
+        } else {
+            id.clone()
+        };
+        models.entry(id).or_insert_with(|| {
+            json!({
+                "name": name,
+                "tool_call": true,
+                "reasoning": false,
+                "attachment": false,
+                "limit": {"context": 1000000, "output": 16384},
+                "options": {"thinking": {"type": "disabled"}}
+            })
+        });
+    }
+    let key_ref = ["{env:", "MODEL_TOKEN", "}"].concat();
+    let cfg = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "share": "disabled",
+        "autoupdate": false,
+        "snapshot": false,
+        "lsp": false,
+        "formatter": false,
+        "permission": {
+            "*": "allow",
+            "webfetch": "deny",
+            "websearch": "deny",
+            "external_directory": "deny",
+            "doom_loop": "deny"
+        },
+        "provider": {
+            "cpa": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "CPA gateway",
+                "options": {
+                    "baseURL": base_url,
+                    "apiKey": key_ref,
+                },
+                "models": Value::Object(models)
+            }
+        }
+    });
+    let path = dir.join("opencode.json");
+    let _ = fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap_or_default());
+    path
+}
+
+fn read_repo_check(repo: &Path) -> Option<String> {
+    let text = read_untrusted(&repo.join("tiny-factory.yaml"), 65536).ok()?;
+    parse_yaml_check(&text)
+}
+
+fn parse_yaml_check(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_end();
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if let Some(rest) = line.strip_prefix("check:") {
+                let rest = rest.trim();
+                if rest == "|" || rest == ">" || rest == "|-" || rest == ">-" {
+                    let mut parts = Vec::new();
+                    let mut j = i + 1;
+                    while j < lines.len() {
+                        let l = lines[j];
+                        if l.trim().is_empty() {
+                            j += 1;
+                            continue;
+                        }
+                        if !l.starts_with(' ') && !l.starts_with('\t') {
+                            break;
+                        }
+                        parts.push(l.trim());
+                        j += 1;
+                    }
+                    let joined = if rest.starts_with('>') { parts.join(" ") } else { parts.join("\n") };
+                    let cmd = joined.trim().to_string();
+                    if !cmd.is_empty() {
+                        return Some(cmd);
+                    }
+                } else {
+                    let mut v = rest.to_string();
+                    if v.len() >= 2
+                        && ((v.starts_with('"') && v.ends_with('"'))
+                            || (v.starts_with('\'') && v.ends_with('\'')))
+                    {
+                        v = v[1..v.len() - 1].to_string();
