@@ -1,0 +1,914 @@
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxPath, Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, ETAG, ORIGIN, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use futures_util::stream::unfold;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const SESSION_COOKIE: &str = "tf_session";
+const SESSION_TTL: i64 = 12 * 60 * 60;
+
+const APP_HTML: &str = include_str!("../static/app.html");
+const APP_CSS: &str = include_str!("../static/app.css");
+const APP_JS: &str = include_str!("../static/app.js");
+const LOGIN_HTML: &str = include_str!("../static/login.html");
+const FAVICON: &str = include_str!("../static/favicon.svg");
+const FONT: &[u8] = include_bytes!("../static/geist-mono.woff2");
+const OFL: &str = include_str!("../static/OFL.txt");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserError {
+    pub message: String,
+    #[serde(default)]
+    pub fields: HashMap<String, String>,
+}
+
+impl UserError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into(), fields: HashMap::new() }
+    }
+    pub fn field(mut self, name: impl Into<String>, message: impl Into<String>) -> Self {
+        self.fields.insert(name.into(), message.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    TicketsChanged(Vec<Value>),
+    Output { ticket: i64, line: Value },
+}
+
+#[async_trait]
+pub trait Backend: Send + Sync {
+    async fn state(&self) -> Value;
+    async fn settings(&self) -> Value;
+    async fn save_settings(&self, fields: HashMap<String, String>) -> Result<(), UserError>;
+    async fn command(&self, command: &str, ticket: Option<i64>) -> Result<(), UserError>;
+    async fn output(&self, ticket: i64, after: i64) -> Vec<Value>;
+    fn subscribe(&self) -> broadcast::Receiver<Event>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginResult {
+    Ok,
+    Invalid,
+    Throttled,
+}
+
+#[async_trait]
+pub trait Login: Send + Sync {
+    async fn authenticate(&self, username: &str, password: &str) -> LoginResult;
+    fn github_enabled(&self) -> bool {
+        false
+    }
+}
+
+pub struct PasswordLogin {
+    users: HashMap<String, String>,
+    attempts: Mutex<HashMap<String, Attempts>>,
+    max_failures: u32,
+    window_secs: i64,
+    lock_secs: i64,
+}
+
+struct Attempts {
+    failures: u32,
+    first_at: i64,
+    locked_until: i64,
+}
+
+impl PasswordLogin {
+    pub fn new(users: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>) -> Self {
+        Self {
+            users: users.into_iter().map(|(u, p)| (u.into(), p.into())).collect(),
+            attempts: Mutex::new(HashMap::new()),
+            max_failures: 5,
+            window_secs: 600,
+            lock_secs: 60,
+        }
+    }
+    pub fn limits(mut self, max_failures: u32, window_secs: i64, lock_secs: i64) -> Self {
+        self.max_failures = max_failures;
+        self.window_secs = window_secs;
+        self.lock_secs = lock_secs;
+        self
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len().max(b.len());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[async_trait]
+impl Login for PasswordLogin {
+    async fn authenticate(&self, username: &str, password: &str) -> LoginResult {
+        let now = now();
+        {
+            let mut map = self.attempts.lock().unwrap();
+            let entry = map.entry(username.to_string()).or_insert(Attempts {
+                failures: 0,
+                first_at: now,
+                locked_until: 0,
+            });
+            if entry.locked_until > now {
+                return LoginResult::Throttled;
+            }
+            if now - entry.first_at > self.window_secs {
+                entry.failures = 0;
+                entry.first_at = now;
+            }
+        }
+        let expected = self.users.get(username).map(String::as_str).unwrap_or("");
+        let user_ok = self.users.contains_key(username);
+        let pass_ok = ct_eq(expected.as_bytes(), password.as_bytes());
+        let ok = user_ok && pass_ok && !expected.is_empty();
+        let mut map = self.attempts.lock().unwrap();
+        if ok {
+            map.remove(username);
+            return LoginResult::Ok;
+        }
+        let entry = map.entry(username.to_string()).or_insert(Attempts {
+            failures: 0,
+            first_at: now,
+            locked_until: 0,
+        });
+        entry.failures += 1;
+        if entry.failures >= self.max_failures {
+            entry.locked_until = now + self.lock_secs;
+            entry.failures = 0;
+            entry.first_at = now;
+        }
+        LoginResult::Invalid
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    let mut out = String::with_capacity(bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Session {
+    token: String,
+    username: String,
+    csrf: String,
+    expires_at: i64,
+}
+
+#[derive(Default)]
+struct SessionStore {
+    sessions: HashMap<String, Session>,
+    file: Option<PathBuf>,
+}
+
+impl SessionStore {
+    fn load(file: Option<PathBuf>) -> Self {
+        let mut store = Self { sessions: HashMap::new(), file };
+        if let Some(path) = &store.file {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(list) = serde_json::from_str::<Vec<Session>>(&text) {
+                    let t = now();
+                    for s in list {
+                        if s.expires_at > t {
+                            store.sessions.insert(s.token.clone(), s);
+                        }
+                    }
+                }
+            }
+        }
+        store
+    }
+    fn persist(&self) {
+        if let Some(path) = &self.file {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let list: Vec<&Session> = self.sessions.values().collect();
+            if let Ok(text) = serde_json::to_string(&list) {
+                let tmp = path.with_extension("tmp");
+                if std::fs::write(&tmp, text).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                }
+            }
+        }
+    }
+    fn prune(&mut self) {
+        let t = now();
+        let before = self.sessions.len();
+        self.sessions.retain(|_, s| s.expires_at > t);
+        if self.sessions.len() != before {
+            self.persist();
+        }
+    }
+    fn create(&mut self, username: &str) -> Session {
+        self.prune();
+        let s = Session {
+            token: random_hex(32),
+            username: username.to_string(),
+            csrf: random_hex(16),
+            expires_at: now() + SESSION_TTL,
+        };
+        self.sessions.insert(s.token.clone(), s.clone());
+        self.persist();
+        s
+    }
+    fn get(&mut self, token: &str) -> Option<Session> {
+        self.prune();
+        self.sessions.get(token).cloned()
+    }
+    fn remove(&mut self, token: &str) {
+        if self.sessions.remove(token).is_some() {
+            self.persist();
+        }
+    }
+}
+
+pub struct Web {
+    backend: Arc<dyn Backend>,
+    login: Arc<dyn Login>,
+    origins: Vec<String>,
+    session_file: Option<PathBuf>,
+    max_streams: usize,
+    keepalive_secs: u64,
+}
+
+impl Web {
+    pub fn new(backend: Arc<dyn Backend>, login: Arc<dyn Login>) -> Self {
+        Self {
+            backend,
+            login,
+            origins: Vec::new(),
+            session_file: None,
+            max_streams: 20,
+            keepalive_secs: 15,
+        }
+    }
+    pub fn origins(mut self, origins: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.origins = origins.into_iter().map(|o| normalize_origin(&o.into())).collect();
+        self
+    }
+    pub fn session_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.session_file = Some(path.into());
+        self
+    }
+    pub fn max_streams(mut self, n: usize) -> Self {
+        self.max_streams = n;
+        self
+    }
+    pub fn keepalive_secs(mut self, n: u64) -> Self {
+        self.keepalive_secs = n;
+        self
+    }
+    pub fn into_router(self) -> Router {
+        let store = SessionStore::load(self.session_file);
+        let state = AppState {
+            backend: self.backend,
+            login: self.login,
+            sessions: Arc::new(Mutex::new(store)),
+            origins: Arc::new(self.origins),
+            streams: Arc::new(AtomicUsize::new(0)),
+            max_streams: self.max_streams,
+            keepalive_secs: self.keepalive_secs,
+        };
+        Router::new()
+            .route("/healthz", get(healthz))
+            .route("/", get(page))
+            .route("/t/{n}", get(page))
+            .route("/admin", get(page))
+            .route("/login", get(login_get).post(login_post))
+            .route("/logout", post(logout))
+            .route("/auth/github", get(github_start))
+            .route("/favicon.ico", get(favicon))
+            .route("/static/{file}", get(static_file))
+            .route("/api/state", get(api_state))
+            .route("/api/settings", get(api_settings_get).post(api_settings_post))
+            .route("/api/stop", post(cmd_stop))
+            .route("/api/retry", post(cmd_retry))
+            .route("/api/pause", post(cmd_pause))
+            .route("/api/resume", post(cmd_resume))
+            .route("/tickets/{n}/dismiss", post(cmd_dismiss))
+            .route("/tickets/{n}/run-ci", post(cmd_run_ci))
+            .route("/api/output", get(api_output))
+            .route("/api/stream", get(api_stream))
+            .with_state(state)
+            .layer(middleware::from_fn(security_headers))
+    }
+}
+
+fn normalize_origin(o: &str) -> String {
+    o.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+#[derive(Clone)]
+struct AppState {
+    backend: Arc<dyn Backend>,
+    login: Arc<dyn Login>,
+    sessions: Arc<Mutex<SessionStore>>,
+    origins: Arc<Vec<String>>,
+    streams: Arc<AtomicUsize>,
+    max_streams: usize,
+    keepalive_secs: u64,
+}
+
+async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn json_resp(status: StatusCode, v: Value) -> Response {
+    let body = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = status;
+    res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    json_resp(status, json!({"ok": false, "error": message}))
+}
+
+fn html_resp(status: StatusCode, body: String) -> Response {
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = status;
+    res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    res
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(COOKIE) {
+        let text = value.to_str().ok()?;
+        for part in text.split(';') {
+            let part = part.trim();
+            if let Some((name, val)) = part.split_once('=') {
+                if name.trim() == SESSION_COOKIE {
+                    return Some(val.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn auth(st: &AppState, headers: &HeaderMap) -> Option<Session> {
+    let token = cookie_token(headers)?;
+    st.sessions.lock().unwrap().get(&token)
+}
+
+fn session_valid(sessions: &Arc<Mutex<SessionStore>>, token: &str) -> bool {
+    sessions.lock().unwrap().get(token).is_some()
+}
+
+fn origin_ok(st: &AppState, headers: &HeaderMap) -> bool {
+    match headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(o) => st.origins.iter().any(|allowed| allowed == &normalize_origin(o)),
+        None => false,
+    }
+}
+
+fn origin_allowed_if_present(st: &AppState, headers: &HeaderMap) -> bool {
+    match headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(o) => st.origins.iter().any(|allowed| allowed == &normalize_origin(o)),
+        None => true,
+    }
+}
+
+fn is_https(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        if proto.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+    if let Some(o) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        if o.to_ascii_lowercase().starts_with("https://") {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_form(bytes: &Bytes) -> HashMap<String, String> {
+    form_urlencoded::parse(bytes).into_owned().collect()
+}
+
+fn check_post(st: &AppState, headers: &HeaderMap, fields: &HashMap<String, String>) -> Result<Session, Response> {
+    let sess = auth(st, headers).ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "Sign in required."))?;
+    if !origin_ok(st, headers) {
+        return Err(json_error(StatusCode::FORBIDDEN, "Cross-site request refused."));
+    }
+    let csrf = fields.get("csrf").map(String::as_str).unwrap_or("");
+    if !ct_eq(csrf.as_bytes(), sess.csrf.as_bytes()) {
+        return Err(json_error(StatusCode::FORBIDDEN, "Invalid form token."));
+    }
+    Ok(sess)
+}
+
+fn hash_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers.get("if-none-match").and_then(|v| v.to_str().ok()) else { return false };
+    raw.split(',').any(|part| {
+        let p = part.trim().trim_start_matches("W/").trim();
+        p == etag || p == "*"
+    })
+}
+
+async fn healthz() -> Response {
+    let mut res = Response::new(Body::from("ok\n"));
+    res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    res
+}
+
+async fn page(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if auth(&st, &headers).is_none() {
+        return redirect("/login");
+    }
+    html_resp(StatusCode::OK, APP_HTML.to_string())
+}
+
+fn redirect(location: &str) -> Response {
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::SEE_OTHER;
+    if let Ok(v) = HeaderValue::from_str(location) {
+        res.headers_mut().insert("location", v);
+    }
+    res
+}
+
+async fn favicon() -> Response {
+    let mut res = Response::new(Body::from(FAVICON.to_string()));
+    res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"));
+    res
+}
+
+async fn static_file(AxPath(file): AxPath<String>) -> Response {
+    match file.as_str() {
+        "app.css" => text_file(APP_CSS, "text/css; charset=utf-8"),
+        "app.js" => text_file(APP_JS, "text/javascript; charset=utf-8"),
+        "favicon.svg" => text_file(FAVICON, "image/svg+xml"),
+        "OFL.txt" => text_file(OFL, "text/plain; charset=utf-8"),
+        "geist-mono.woff2" => {
+            let mut res = Response::new(Body::from(FONT.to_vec()));
+            res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("font/woff2"));
+            res
+        }
+        _ => html_resp(StatusCode::NOT_FOUND, "Not found".to_string()),
+    }
+}
+
+fn text_file(text: &str, content_type: &'static str) -> Response {
+    let mut res = Response::new(Body::from(text.to_string()));
+    res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap());
+    res
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn login_page(st: &AppState, error: Option<&str>) -> String {
+    let error_html = error.map(escape_html).unwrap_or_default();
+    let github = if st.login.github_enabled() {
+        r#"<a class="btn" href="/auth/github">Continue with GitHub</a>"#
+    } else {
+        ""
+    };
+    LOGIN_HTML
+        .replace("{{error}}", &error_html)
+        .replace("{{hidden}}", "")
+        .replace("{{github}}", github)
+}
+
+async fn login_get(State(st): State<AppState>) -> Response {
+    html_resp(StatusCode::OK, login_page(&st, None))
+}
+
+async fn login_post(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !origin_allowed_if_present(&st, &headers) {
+        return html_resp(StatusCode::FORBIDDEN, login_page(&st, Some("Cross-site sign-in refused.")));
+    }
+    let fields = parse_form(&body);
+    let username = fields.get("username").map(String::as_str).unwrap_or("").trim();
+    let password = fields.get("password").map(String::as_str).unwrap_or("");
+    match st.login.authenticate(username, password).await {
+        LoginResult::Ok => {
+            let sess = st.sessions.lock().unwrap().create(username);
+            let mut cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}", SESSION_COOKIE, sess.token, SESSION_TTL);
+            if is_https(&headers) {
+                cookie.push_str("; Secure");
+            }
+            let mut res = redirect("/");
+            res.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+            res
+        }
+        LoginResult::Invalid => html_resp(StatusCode::UNAUTHORIZED, login_page(&st, Some("Wrong username or password."))),
+        LoginResult::Throttled => html_resp(StatusCode::TOO_MANY_REQUESTS, login_page(&st, Some("Too many attempts. Try again later."))),
+    }
+}
+
+async fn logout(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let fields = parse_form(&body);
+    let Some(sess) = auth(&st, &headers) else {
+        return redirect("/login");
+    };
+    if !origin_ok(&st, &headers) {
+        return json_error(StatusCode::FORBIDDEN, "Cross-site request refused.");
+    }
+    let csrf = fields.get("csrf").map(String::as_str).unwrap_or("");
+    if !ct_eq(csrf.as_bytes(), sess.csrf.as_bytes()) {
+        return json_error(StatusCode::FORBIDDEN, "Invalid form token.");
+    }
+    st.sessions.lock().unwrap().remove(&sess.token);
+    let mut res = redirect("/login");
+    let cookie = format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0", SESSION_COOKIE);
+    res.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    res
+}
+
+async fn github_start(State(st): State<AppState>) -> Response {
+    if !st.login.github_enabled() {
+        return html_resp(StatusCode::NOT_FOUND, "GitHub login is not enabled.".to_string());
+    }
+    html_resp(StatusCode::OK, "GitHub login is not configured.".to_string())
+}
+
+async fn api_state(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(sess) = auth(&st, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in required.");
+    };
+    let mut v = st.backend.state().await;
+    if !v.is_object() {
+        v = json!({});
+    }
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("me".into(), json!(sess.username));
+        obj.insert("csrf".into(), json!(sess.csrf));
+        if !obj.contains_key("now") || obj.get("now").and_then(Value::as_i64).unwrap_or(0) == 0 {
+            obj.insert("now".into(), json!(now()));
+        }
+    }
+    let body = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
+    let etag = format!("\"{}\"", hash_hex(&body));
+    if etag_matches(&headers, &etag) {
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::NOT_MODIFIED;
+        res.headers_mut().insert(ETAG, HeaderValue::from_str(&etag).unwrap());
+        return res;
+    }
+    let mut res = Response::new(Body::from(body));
+    res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res.headers_mut().insert(ETAG, HeaderValue::from_str(&etag).unwrap());
+    res
+}
+
+async fn api_settings_get(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if auth(&st, &headers).is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in required.");
+    }
+    json_resp(StatusCode::OK, st.backend.settings().await)
+}
+
+async fn api_settings_post(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let mut fields = parse_form(&body);
+    if let Err(res) = check_post(&st, &headers, &fields) {
+        return res;
+    }
+    fields.remove("csrf");
+    let current = st.backend.settings().await;
+    let current_repo = current.get("repo").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Some(repo) = fields.get("repo") {
+        if repo.trim() != current_repo {
+            let err = UserError::new("The repository cannot be changed here.")
+                .field("repo", "The repository is set at install and cannot be changed here.");
+            return settings_error(err);
+        }
+    }
+    if let Some(limit) = fields.get("spend_limit_usd") {
+        let parsed = limit.trim().parse::<f64>();
+        if !matches!(parsed, Ok(v) if v > 0.0 && v.is_finite()) {
+            let err = UserError::new("The spending limit must be above zero.")
+                .field("spend_limit_usd", "Enter an amount above zero.");
+            return settings_error(err);
+        }
+    }
+    if let Some(max) = fields.get("max_concurrent") {
+        let parsed = max.trim().parse::<usize>();
+        if !matches!(parsed, Ok(v) if v > 0) {
+            let err = UserError::new("At least one run must be allowed at once.")
+                .field("max_concurrent", "Enter a whole number of at least one.");
+            return settings_error(err);
+        }
+    }
+    match st.backend.save_settings(fields).await {
+        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true})),
+        Err(err) => settings_error(err),
+    }
+}
+
+fn settings_error(err: UserError) -> Response {
+    json_resp(StatusCode::OK, json!({"ok": false, "error": err.message, "fields": err.fields}))
+}
+
+fn user_result(res: Result<(), UserError>) -> Response {
+    match res {
+        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true})),
+        Err(err) => json_resp(StatusCode::OK, json!({"ok": false, "error": err.message, "fields": err.fields})),
+    }
+}
+
+fn parse_ticket(s: &str) -> Option<i64> {
+    let n = s.trim().parse::<i64>().ok()?;
+    if n > 0 { Some(n) } else { None }
+}
+
+async fn run_command(st: &AppState, headers: &HeaderMap, body: &Bytes, cmd: &str, ticket: Option<i64>) -> Response {
+    let fields = parse_form(body);
+    if let Err(res) = check_post(st, headers, &fields) {
+        return res;
+    }
+    user_result(st.backend.command(cmd, ticket).await)
+}
+
+async fn cmd_stop(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    run_command(&st, &headers, &body, "stop", Some(t)).await
+}
+
+async fn cmd_retry(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    run_command(&st, &headers, &body, "retry", Some(t)).await
+}
+
+async fn cmd_pause(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    run_command(&st, &headers, &body, "pause", None).await
+}
+
+async fn cmd_resume(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    run_command(&st, &headers, &body, "resume", None).await
+}
+
+async fn cmd_dismiss(State(st): State<AppState>, AxPath(n): AxPath<String>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(t) = parse_ticket(&n) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    run_command(&st, &headers, &body, "dismiss", Some(t)).await
+}
+
+async fn cmd_run_ci(State(st): State<AppState>, AxPath(n): AxPath<String>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(t) = parse_ticket(&n) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    run_command(&st, &headers, &body, "run_ci", Some(t)).await
+}
+
+async fn api_output(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if auth(&st, &headers).is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in required.");
+    }
+    let Some(ticket) = q.get("ticket").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    let after = q.get("after").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0);
+    let lines = st.backend.output(ticket, after).await;
+    let next = lines
+        .iter()
+        .filter_map(|l| l.get("seq").and_then(Value::as_i64))
+        .max()
+        .unwrap_or(after);
+    json_resp(StatusCode::OK, json!({"lines": lines, "next": next}))
+}
+
+struct StreamGuard(Arc<AtomicUsize>);
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire(counter: &AtomicUsize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(c) => cur = c,
+        }
+    }
+}
+
+struct StreamState {
+    backend: Arc<dyn Backend>,
+    rx: broadcast::Receiver<Event>,
+    ticket: Option<i64>,
+    last_seq: i64,
+    pending: VecDeque<SseEvent>,
+    sessions: Arc<Mutex<SessionStore>>,
+    token: String,
+    keepalive: Duration,
+    last_comment: Instant,
+    last_auth: Instant,
+    _guard: StreamGuard,
+}
+
+fn output_event(line: &Value) -> SseEvent {
+    let seq = line.get("seq").and_then(Value::as_i64).unwrap_or(0);
+    let data = serde_json::to_string(line).unwrap_or_else(|_| "{}".to_string());
+    SseEvent::default().event("output").id(seq.to_string()).data(data)
+}
+
+fn tickets_event(tickets: Value) -> SseEvent {
+    let data = serde_json::to_string(&tickets).unwrap_or_else(|_| "[]".to_string());
+    SseEvent::default().event("tickets").data(data)
+}
+
+async fn api_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(sess) = auth(&st, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in required.");
+    };
+    if !origin_allowed_if_present(&st, &headers) {
+        return json_error(StatusCode::FORBIDDEN, "Cross-site request refused.");
+    }
+    let ticket = match q.get("ticket") {
+        Some(s) => match parse_ticket(s) {
+            Some(t) => Some(t),
+            None => return json_error(StatusCode::BAD_REQUEST, "A valid ticket number is required."),
+        },
+        None => None,
+    };
+    if !try_acquire(&st.streams, st.max_streams) {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Too many open streams. Try again shortly.");
+    }
+    let guard = StreamGuard(st.streams.clone());
+    let rx = st.backend.subscribe();
+    let mut pending = VecDeque::new();
+    let mut last_seq = 0i64;
+    if let Some(t) = ticket {
+        let after = headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let lines = st.backend.output(t, after).await;
+        last_seq = after;
+        for line in lines {
+            let seq = line.get("seq").and_then(Value::as_i64).unwrap_or(0);
+            if seq > last_seq {
+                last_seq = seq;
+                pending.push_back(output_event(&line));
+            }
+        }
+    } else {
+        let state = st.backend.state().await;
+        let tickets = state.get("tickets").cloned().unwrap_or_else(|| json!([]));
+        pending.push_back(tickets_event(tickets));
+    }
+    let keepalive = Duration::from_secs(st.keepalive_secs.max(1));
+    let initial = StreamState {
+        backend: st.backend.clone(),
+        rx,
+        ticket,
+        last_seq,
+        pending,
+        sessions: st.sessions.clone(),
+        token: sess.token,
+        keepalive,
+        last_comment: Instant::now(),
+        last_auth: Instant::now(),
+        _guard: guard,
+    };
+    let stream = unfold(initial, |mut s| async move {
+        loop {
+            if let Some(ev) = s.pending.pop_front() {
+                return Some((Ok::<SseEvent, Infallible>(ev), s));
+            }
+            if s.last_auth.elapsed() >= Duration::from_secs(1) {
+                s.last_auth = Instant::now();
+                if !session_valid(&s.sessions, &s.token) {
+                    return None;
+                }
+            }
+            if s.last_comment.elapsed() >= s.keepalive {
+                s.last_comment = Instant::now();
+                return Some((Ok(SseEvent::default().comment("keepalive")), s));
+            }
+            let until_auth = Duration::from_secs(1).saturating_sub(s.last_auth.elapsed());
+            let until_comment = s.keepalive.saturating_sub(s.last_comment.elapsed());
+            let wait = until_auth.min(until_comment).max(Duration::from_millis(1));
+            match tokio::time::timeout(wait, s.rx.recv()).await {
+                Ok(Ok(Event::TicketsChanged(list))) => {
+                    s.pending.push_back(tickets_event(Value::Array(list)));
+                }
+                Ok(Ok(Event::Output { ticket, line })) => {
+                    if Some(ticket) == s.ticket {
+                        let seq = line.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                        if seq > s.last_seq {
+                            if seq == s.last_seq + 1 {
+                                s.last_seq = seq;
+                                s.pending.push_back(output_event(&line));
+                            } else {
+                                let lines = s.backend.output(ticket, s.last_seq).await;
+                                let mut reached = s.last_seq;
+                                for l in lines {
+                                    let lseq = l.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                                    if lseq > reached {
+                                        reached = lseq;
+                                        s.pending.push_back(output_event(&l));
+                                    }
+                                }
+                                if seq > reached {
+                                    s.last_seq = seq;
+                                    s.pending.push_back(output_event(&line));
+                                } else {
+                                    s.last_seq = reached;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    if let Some(t) = s.ticket {
+                        let lines = s.backend.output(t, s.last_seq).await;
+                        for l in lines {
+                            let lseq = l.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                            if lseq > s.last_seq {
+                                s.last_seq = lseq;
+                                s.pending.push_back(output_event(&l));
+                            }
+                        }
+                    } else {
+                        let state = s.backend.state().await;
+                        let tickets = state.get("tickets").cloned().unwrap_or_else(|| json!([]));
+                        s.pending.push_back(tickets_event(tickets));
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => return None,
+                Err(_) => {}
+            }
+        }
+    });
+    Sse::new(stream).into_response()
+}

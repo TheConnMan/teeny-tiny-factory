@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-look="console">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Decision inbox · Teeny Tiny Factory</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<div class="shell" id="app">
+  <header class="topbar">
+    <a class="brand" href="/" data-go="inbox">Teeny Tiny Factory</a>
+    <nav class="nav" aria-label="Views">
+      <button class="nav-i" data-nav-filter="all">Inbox</button>
+      <button class="nav-i" data-nav-filter="working">Working</button>
+      <button class="nav-i" data-nav-filter="done">Done</button>
+      <a class="nav-i" href="/admin" data-go="admin">Admin</a>
+    </nav>
+    <span class="pill" role="status">Connecting</span>
+    <button class="btn" data-action="pause" disabled>Pause</button>
+  </header>
+  <p class="connection" role="status" hidden></p>
+  <main class="main" id="main" tabindex="-1">
+    <div id="view" aria-live="off"></div>
+    <form class="logout-form" method="post" action="/logout" hidden>
+      <input type="hidden" name="csrf">
+      <button class="btn">Sign out</button>
+    </form>
+  </main>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden>
+  <span class="toast-text"></span>
+  <button class="icon-btn" type="button" data-toast-close aria-label="Dismiss message">
+    <svg class="ico" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+  </button>
+</div>
+<div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
+<div id="sr-alert" class="sr-only" role="alert" aria-live="assertive"></div>
+
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>
