@@ -129,27 +129,13 @@ def test_confirmations_dismiss_on_outside_click_and_escape(system, tmp_path):
         try:
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/t/7")
-            close = page.locator('[data-focus="close-7"]')
             merge = page.locator('[data-focus="merge-7"]')
-            expect(close).to_have_attribute("data-action", "arm-close")
             expect(merge).to_have_attribute("data-action", "arm-merge")
-
-            close.click()
-            expect(close).to_have_attribute("data-action", "confirm-close")
-            page.locator(".thread-title").click()
-            expect(close).to_have_attribute("data-action", "arm-close")
 
             merge.click()
             expect(merge).to_have_attribute("data-action", "confirm-merge")
             page.locator(".thread-title").click()
             expect(merge).to_have_attribute("data-action", "arm-merge")
-
-            close.click()
-            expect(close).to_have_attribute("data-action", "confirm-close")
-            page.evaluate("document.activeElement?.blur()")
-            page.keyboard.press("Escape")
-            expect(close).to_have_attribute("data-action", "arm-close")
-            expect(close).to_be_focused()
 
             merge.click()
             expect(merge).to_have_attribute("data-action", "confirm-merge")
@@ -157,6 +143,21 @@ def test_confirmations_dismiss_on_outside_click_and_escape(system, tmp_path):
             page.keyboard.press("Escape")
             expect(merge).to_have_attribute("data-action", "arm-merge")
             expect(merge).to_be_focused()
+
+            save_ticket(node, 7, ci="failed")
+            close = page.locator('[data-focus="close-7"]')
+            expect(close).to_have_attribute("data-action", "arm-close", timeout=10000)
+            close.click()
+            expect(close).to_have_attribute("data-action", "confirm-close")
+            page.locator(".thread-title").click()
+            expect(close).to_have_attribute("data-action", "arm-close")
+
+            close.click()
+            expect(close).to_have_attribute("data-action", "confirm-close")
+            page.evaluate("document.activeElement?.blur()")
+            page.keyboard.press("Escape")
+            expect(close).to_have_attribute("data-action", "arm-close")
+            expect(close).to_be_focused()
             assert not errors
         finally:
             browser.close()
@@ -918,7 +919,7 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
             pane = page.locator(".detail-pane")
             pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
             expect(page.locator(".chat-latest")).to_be_visible()
-            box = pane.locator("textarea.composer-input")
+            box = page.locator("textarea.composer-input")
             box.fill("Keep this reply")
             expect(box).to_be_focused()
             save_ticket(node, 70, title="Live refreshed title")

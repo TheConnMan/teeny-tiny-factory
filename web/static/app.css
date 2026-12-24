@@ -975,7 +975,7 @@ dialog.quick-overlay{
 .admin-wrap .form-sec-head .sec-label{margin:0; font:600 16px/1.3 var(--font-data); color:var(--fg)}
 .admin-wrap .form-sec-head p{font-size:13px; line-height:1.5; color:var(--muted)}
 .admin-wrap .form-grid{display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:20px 24px}
-.admin-wrap .field label,.admin-wrap .col-label{display:block; margin-bottom:7px; font:500 13px/1.35 var(--font-data); color:var(--fg)}
+.admin-wrap .field label:not(.switch-row),.admin-wrap .col-label{display:block; margin-bottom:7px; font:500 13px/1.35 var(--font-data); color:var(--fg)}
 .admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .people-foot .hint{font-family:var(--font-data); font-size:12.5px; line-height:1.5; margin-top:7px; color:var(--muted)}
 .admin-wrap .in{min-height:42px; padding:9px 11px; font-size:var(--fs-base); line-height:1.45}
 .admin-wrap .input-wrap .prefix{left:11px}
