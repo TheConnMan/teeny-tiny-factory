@@ -361,7 +361,9 @@ impl Kube {
         if let Some(cond) = job
             .pointer("/status/conditions")
             .and_then(|v| v.as_array())
-            .and_then(|a| a.iter().find(|c| c.get("status").and_then(|s| s.as_str()) == Some("True")))
+            .and_then(|a| a.iter().find(|c| {
+                c["status"] == "True" && matches!(c["type"].as_str(), Some("Failed" | "Complete"))
+            }))
         {
             if cond.get("type").and_then(|v| v.as_str()) == Some("Failed") {
                 return Ok(job_failed_reason(cond));
@@ -824,6 +826,15 @@ mod tests {
         .await;
         let kube = Kube::with_base_url(&srv.base, cfg()).unwrap();
         kube.status("r1").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn deleted_pod_with_interim_condition_is_recoverable() {
+        let job = json!({"status":{"conditions":[
+            {"type":"FailureTarget","status":"True","reason":"BackoffLimitExceeded"},
+            {"type":"Failed","status":"True","reason":"BackoffLimitExceeded"}
+        ]}});
+        assert_eq!(status_with(Some(job), None).await, Status::Failed("crashed".into()));
     }
 
     #[tokio::test]
