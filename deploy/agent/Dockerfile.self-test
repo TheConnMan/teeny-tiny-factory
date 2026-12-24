@@ -14,6 +14,8 @@ COPY tests/requirements.txt /tmp/tests-requirements.txt
 RUN ldconfig \
  && python3 -c 'import sys; assert sys.version_info[:2] == (3, 12)' \
  && python3 -m pip install --no-cache-dir -r /tmp/requirements.txt -r /tmp/tests-requirements.txt \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
  && python3 -m playwright install --with-deps chromium --only-shell \
  && chmod -R a+rX /opt/ms-playwright \
  && rm -rf /tmp/requirements.txt /tmp/tests-requirements.txt /root/.cache /var/lib/apt/lists/*

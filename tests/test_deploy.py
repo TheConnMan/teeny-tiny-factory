@@ -126,7 +126,10 @@ def test_optional_self_test_image_builds_from_trusted_worker_with_pins():
     runs = " ".join(step for step in steps if step.startswith("RUN "))
     assert "python3 -m pip install" in runs
     assert "-r /tmp/requirements.txt -r /tmp/tests-requirements.txt" in runs
-    assert "python3 -m playwright install --with-deps chromium --only-shell" in runs
+    play = next(step for step in steps if "python3 -m playwright install --with-deps chromium --only-shell" in step)
+    before, after = play.split("python3 -m playwright install --with-deps chromium --only-shell", 1)
+    assert before.index("apt-get update") < before.index("apt-get install -y --no-install-recommends libatomic1")
+    assert "rm -rf" in after and "/var/lib/apt/lists/*" in after
     assert "chmod -R a+rX /opt/ms-playwright" in runs
     standard = instructions(ROOT / "deploy/agent/Dockerfile")
     assert [step for step in standard if step.startswith("FROM ")] == ["FROM debian:bookworm-slim"]
