@@ -2,9 +2,12 @@
 
 import base64
 import hashlib
+import http.client
 import json
 import math
 import re
+import socket
+import ssl
 import time
 
 import httpx
@@ -56,7 +59,17 @@ def model_id(raw):
     return value[4:] if value.startswith("cpa/") else value
 
 
-def create_gate(db, config):
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port, ip, timeout):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._ip = ip
+
+    def connect(self):
+        raw = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def create_gate(db, config, providers=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
     key = config.get("TF_MODEL_KEY", "")
@@ -78,18 +91,22 @@ def create_gate(db, config):
     def error(exc):
         return {"error": "Request rejected"}, exc.code if isinstance(exc, HTTPException) else 500
 
+    def model_provider():
+        return providers.model() if providers else None
+
     @app.before_request
     def authorize():
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token or len(token) > 512:
             abort(401)
         g.digest = hashlib.sha256(token.encode()).hexdigest()
-        g.secrets = sorted(filter(None, (key, token)), key=len, reverse=True)
         fields = "source" if request.endpoint == "source" else "task, checkpoint, deadline"
         with db.connection() as conn:
             g.job = conn.execute(f"SELECT {fields} FROM jobs WHERE {LIVE}", (g.digest,)).fetchone()
         if not g.job:
             abort(401)
+        g.provider = model_provider()
+        g.secrets = sorted(filter(None, (key, token, g.provider["key"] if g.provider else "")), key=len, reverse=True)
 
     def write(change, params=(), condition="", extra=(), conflict=409, log=None):
         with db.connection() as conn, conn.transaction():
@@ -177,7 +194,10 @@ def create_gate(db, config):
                    for step in [*task["steps"], {}]}
         if not isinstance(model, str) or model not in allowed:
             abort(403)
-        if not key or not base:
+        provider = getattr(g, "provider", None)
+        up_key = provider["key"] if provider else key
+        up_base = provider["base_url"].rstrip("/") if provider else base
+        if not up_key or not up_base:
             abort(503)
         messages = data.get("messages")
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
@@ -210,7 +230,9 @@ def create_gate(db, config):
             )
             if k in data
         }
-        payload.update(max_tokens=tokens, thinking={"type": "disabled"})
+        payload.update(max_tokens=tokens)
+        if not provider:
+            payload["thinking"] = {"type": "disabled"}
         stream = data.get("stream") is True
         if stream:
             payload.update(stream=True, stream_options={"include_usage": True})
@@ -225,7 +247,8 @@ def create_gate(db, config):
         reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
         write(", task=task-'budget_blocked', spent=spent+%s", (reserve,), "AND spent+%s<=%s", (reserve, cap), 402)
         try:
-            raw = upstream(base, key, encoded, g.job["deadline"])
+            raw = upstream_public(providers, up_base, up_key, encoded, g.job["deadline"]) if provider else upstream(
+                up_base, up_key, encoded, g.job["deadline"])
             if stream:
                 chunks = [
                     json.loads(s[5:])
@@ -281,3 +304,54 @@ def upstream(base, key, encoded, deadline):
                 abort(502)
             raw.extend(chunk)
         return bytes(raw)
+
+
+def upstream_public(provider, base, key, encoded, deadline):
+    try:
+        host, port, path = provider.model_target(base)
+        ips = provider.model_addresses(host, port)
+    except provider.invalid:
+        abort(502)
+    end = min(time.time() + 120, deadline)
+    remaining = end - time.time()
+    if remaining <= 0:
+        abort(401)
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    conn = None
+    try:
+        for ip in ips:
+            candidate = PinnedHTTPSConnection(host, port, ip, remaining)
+            try:
+                candidate.connect()
+                conn = candidate
+                break
+            except (OSError, ssl.SSLError):
+                candidate.close()
+        if conn is None:
+            abort(502)
+        conn.request("POST", path, body=encoded, headers=headers)
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            abort(429 if response.status == 429 else 502)
+        raw = bytearray()
+        while True:
+            if time.time() >= end or len(raw) > MAX_BODY:
+                abort(502)
+            if conn.sock:
+                conn.sock.settimeout(max(0.001, end - time.time()))
+            chunk = response.read1(65536)
+            if not chunk:
+                break
+            if len(raw) + len(chunk) > MAX_BODY:
+                abort(502)
+            raw.extend(chunk)
+        return bytes(raw)
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+        abort(502)
+    finally:
+        if conn is not None:
+            conn.close()

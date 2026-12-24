@@ -101,6 +101,8 @@ def validate_settings(fields, repo):
 def create_app(engine, db, config, providers=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+    if providers is not None:
+        engine.providers = providers
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
     users = accounts(config, directory)
     origins = {s.strip().rstrip("/").lower() for s in config.get("TF_ORIGINS", "").split(",")

@@ -53,7 +53,9 @@ def provider_store(pool, config, secret):
     def linear(v):
         return Linear(v["key"], v["team"], json.loads(v["users"]))
 
-    return Providers(pool, secret("provider-key") or config["TF_WORKER_SECRET"], defaults, github, linear)
+    key = config.get("TF_PROVIDER_KEY") or secret("provider-key") or config["TF_WORKER_SECRET"]
+    config["TF_PROVIDER_KEY"] = key
+    return Providers(pool, key, defaults, github, linear)
 
 
 class Disconnected:
@@ -62,6 +64,7 @@ class Disconnected:
 
 
 def refresh_providers(engine, providers, public_url=""):
+    engine.providers = providers
     version, changes = providers.read()
     if version == getattr(engine, "provider_version", None):
         return
@@ -151,7 +154,7 @@ def main():
 
     for step, delay in ((sync, 2), (tick, 1), (prune, 3600), (listen, 2), (deliver, 1)):
         Thread(target=loop, args=(step, delay), daemon=True).start()
-    gate = create_gate(pool, config)
+    gate = create_gate(pool, config, providers)
     Thread(target=serve, args=(gate,), kwargs=dict(port=8081, threads=12), daemon=True).start()
     serve(app, port=8080, threads=144, connection_limit=512, expose_tracebacks=False)
 
