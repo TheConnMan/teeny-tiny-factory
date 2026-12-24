@@ -640,7 +640,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         forge: forge.clone(),
         data_dir: data_dir.clone(),
     });
-    let ledger = Arc::new(tf_gate::MemoryLedger::new());
+    let ledger = Arc::new(tf_gate::SqliteLedger::open(":memory:").unwrap());
     let ledger_dyn: Arc<dyn Ledger> = ledger.clone();
     let gate = Arc::new(GateAdapter {
         ledger: ledger_dyn,

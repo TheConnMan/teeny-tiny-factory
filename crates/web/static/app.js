@@ -1,63 +1,24 @@
 /* Teeny Tiny Factory app · plain module, no library, no outside requests */
 
 const THEMES = [
-  { id: 'orbit', name: 'Orbit', group: 'Current', light: true },
-  { id: 'dusk', name: 'Dusk', group: 'Current', light: true },
-  { id: 'meridian', name: 'Meridian', group: 'Current', light: true },
-  { id: 'folio', name: 'Folio', group: 'Current', light: true },
-  { id: 'console', name: 'Console', group: 'Current', light: false },
-  { id: 'kiln', name: 'Kiln', group: 'Various', light: true },
-  { id: 'verdigris', name: 'Verdigris', group: 'Various', light: true },
-  { id: 'solari', name: 'Solari', group: 'Various', light: true },
-  { id: 'ledger', name: 'Ledger', group: 'Various', light: true },
-  { id: 'tracer', name: 'Tracer', group: 'Various', light: false },
-  { id: 'diode', name: 'Diode', group: 'Various', light: true },
-  { id: 'nightdrive', name: 'Nightdrive', group: 'Photos', light: false },
-  { id: 'overlook', name: 'Overlook', group: 'Photos', light: false },
-  { id: 'strata', name: 'Strata', group: 'Photos', light: false },
-  { id: 'tuft', name: 'Tuft', group: 'Photos', light: false },
-  { id: 'beacon', name: 'Beacon', group: 'Photos', light: false },
-  { id: 'schooner', name: 'Schooner', group: 'Photos', light: false },
-  { id: 'thermal', name: 'Thermal', group: 'Photos', light: false },
-  { id: 'darksky', name: 'Darksky', group: 'Photos', light: false },
-  { id: 'focal', name: 'Focal', group: 'Photos', light: true }
-];
-const THEME_KEY = 'ttf.look.v2';
-const MODE_KEY = 'ttf.mode.v1';
-const LOOK_LIGHT_KEY = 'ttf.look.light.v1';
-const LOOK_DARK_KEY = 'ttf.look.dark.v1';
-function themeStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
-function themeStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
-function themeByIdStatic(id) { return THEMES.find((t) => t.id === id) || null; }
-function lookSupportsMode(id, mode) {
-  const t = themeByIdStatic(id);
-  if (!t) return false;
-  if (mode === 'light') return !!t.light;
-  return true;
-}
-function partnerLookId(currentId, targetMode) {
-  const cur = themeByIdStatic(currentId);
-  const stored = themeStorageGet(targetMode === 'light' ? LOOK_LIGHT_KEY : LOOK_DARK_KEY);
-  if (stored && lookSupportsMode(stored, targetMode)) return stored;
-  const family = cur ? THEMES.filter((t) => t.group === cur.group && lookSupportsMode(t.id, targetMode)) : [];
-  if (family.length) return family[0].id;
-  const fallback = targetMode === 'light' ? THEMES.find((t) => t.light) : THEMES[0];
-  return (fallback || THEMES[0]).id;
-}
-(function initThemeAtStart() {
-  const saved = themeStorageGet(THEME_KEY);
-  let look = THEMES.some((t) => t.id === saved) ? saved : 'console';
-  let mode = themeStorageGet(MODE_KEY);
-  if (mode !== 'light' && mode !== 'dark') {
-    mode = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
-  }
-  if (!lookSupportsMode(look, mode)) {
-    look = partnerLookId(look, mode);
-    themeStorageSet(THEME_KEY, look);
-  }
-  document.documentElement.setAttribute('data-look', look);
-  document.documentElement.setAttribute('data-mode', mode);
-})();
+  ['orbit', 'Orbit', 'Current', 1], ['dusk', 'Dusk', 'Current', 1],
+  ['meridian', 'Meridian', 'Current', 1], ['folio', 'Folio', 'Current', 1],
+  ['console', 'Console', 'Current', 0], ['kiln', 'Kiln', 'Various', 1],
+  ['verdigris', 'Verdigris', 'Various', 1], ['solari', 'Solari', 'Various', 1],
+  ['ledger', 'Ledger', 'Various', 1], ['tracer', 'Tracer', 'Various', 0],
+  ['diode', 'Diode', 'Various', 1], ['nightdrive', 'Nightdrive', 'Photos', 0],
+  ['overlook', 'Overlook', 'Photos', 0], ['strata', 'Strata', 'Photos', 0],
+  ['tuft', 'Tuft', 'Photos', 0], ['beacon', 'Beacon', 'Photos', 0],
+  ['schooner', 'Schooner', 'Photos', 0], ['thermal', 'Thermal', 'Photos', 0],
+  ['darksky', 'Darksky', 'Photos', 0], ['focal', 'Focal', 'Photos', 1]
+].map(([id, name, group, light]) => ({ id, name, group, light: !!light }));
+
+const KEYS = {
+  theme: 'ttf.look.v2', mode: 'ttf.mode.v1', light: 'ttf.look.light.v1', dark: 'ttf.look.dark.v1',
+  shelfW: 'ttf.shelf.working', shelfM: 'ttf.shelf.merging', shelfC: 'ttf.shelf.ci',
+  sidebarW: 'ttf.sidebar.w', sidebarH: 'ttf.sidebar.hidden',
+  folds: 'ttf.folds.v1', tab: 'ttf.tab.v2', mine: 'ttf.mine.v1', workOpen: 'ttf.workopen.v1'
+};
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
@@ -89,471 +50,823 @@ const ICONS = {
   queued: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M8 4.8V8l2.2 1.4'],
   running: 'M8 2.5a5.5 5.5 0 1 1-5.5 5.5',
   steps: 'M3 4.5h10M3 8h10M3 11.5h6',
-  plan: ['M4 2.5h8v11H4z', 'M6 5.5h4M6 8h4M6 10.5h2'],
   read: ['M4 2.5h5l3 3v8H4z', 'M9 2.5v3h3'],
   run: ['M3 4l4 4-4 4M8.5 12h4.5'],
   edit: ['M3.5 12.5l.7-3 6.8-6.8 2.3 2.3-6.8 6.8z', 'M9.8 3.9l2.3 2.3'],
-  history: ['M8 2.5a5.5 5.5 0 1 0 5.2 7.2', 'M8 2.5v2.2M8 2.5 6.1 3.6', 'M8 5v3l2 1.2'],
-  evidence: ['M4 2.5h5l3 3v8H4z', 'M9 2.5v3h3', 'M6 8h4M6 10.5h4'],
   ticket: ['M2.5 4.5h11v2a1.5 1.5 0 0 0 0 3v2h-11v-2a1.5 1.5 0 0 0 0-3z', 'M6.5 4.5v1M6.5 7.5v1M6.5 10.5v1'],
   cost: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M9.4 6.1c-.4-.4-1-.6-1.6-.6-1 0-1.7.5-1.7 1.3 0 .7.5 1 1.7 1.3 1.2.3 1.7.6 1.7 1.3 0 .8-.7 1.3-1.7 1.3-.7 0-1.3-.2-1.8-.7'],
   inbox: ['M2.5 9.5 4 4h8l1.5 5.5v3h-11z', 'M2.5 9.5h3.2l.8 1.5h3l.8-1.5h3.2'],
   theme: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M8 2.5v11', 'M8 5.5h3M8 8h4.5M8 10.5h3'],
-  gear: ['M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8z', 'M8 2.3v1.5M8 12.2v1.5M2.3 8h1.5M12.2 8h1.5M4 4l1.1 1.1M10.9 10.9 12 12M12 4l-1.1 1.1M5.1 10.9 4 12'],
   logout: ['M6 2.5H3.5v11H6', 'M9.5 5 12.5 8l-3 3', 'M6 8h6.5']
 };
-const GROUPS = [
-  { key: 'needs', label: 'Needs you' },
-  { key: 'merging', label: 'Merging' },
-  { key: 'ci', label: 'Waiting on CI' },
-  { key: 'working', label: 'Working' },
-  { key: 'done', label: 'Done' }
-];
+
+const GROUPS = ['needs', 'merging', 'ci', 'working', 'done'];
 const STATUS_WORD = {
   queued: 'queued', running: 'running', question: 'question', no_pr: 'no pr',
-  pr_open: 'pr open', waiting_ci: 'waiting for CI', merged: 'merged', closed: 'closed', failed: 'failed', stopped: 'stopped'
+  pr_open: 'pr open', waiting_ci: 'waiting for CI', merged: 'merged',
+  closed: 'closed', failed: 'failed', stopped: 'stopped'
 };
+const ROW_FALLBACK = {
+  question: 'Question', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined',
+  merged: 'Merged', closed: 'Closed', running: 'Working', queued: 'Queued', pr_open: 'PR open'
+};
+const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
+const ROW_PITCH = 51;
+const MOBILE_MQ = '(max-width: 859px)';
+
 const S = {
-  data: null,
-  settings: null,
-  settingsError: null,
-  route: 'inbox',
-  selected: null,
-  missingTicket: null,
-  detailOpen: false,
-  filter: 'all',
-  pending: new Set(),
-  pausePending: false,
-  saving: false,
-  adminDirty: false,
-  returnTicket: null,
-  discardTarget: null,
-  etag: null,
-  canGoBack: false,
-  query: '',
-  searchOpen: false,
-  workingOpen: null,
-  mergingOpen: null,
-  ciOpen: null,
-  doneOpen: false,
-  rowSections: new Map(),
-  rowCounts: new Map(),
-  mergeCancelPending: new Set(),
-  mergeNextTicket: null,
-  closeConfirm: null,
-  closePending: new Set(),
-  closeErrors: new Map(),
-  shelfExpanded: null,
-  tabSelected: 'chat',
-  currentTab: null,
-  tabTicket: null,
-  tabScroll: {},
-  chatAtBottom: true,
-  mineOnly: false,
-  listScroll: 0,
-  clockOffset: 0,
-  output: { ticket: null, lines: [], lastSeq: 0, rawOpen: false, autoFollow: true, scrollTop: 0, capped: false, finished: true, finishedFetched: false, streamState: 'idle', newSincePause: false },
+  data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
+  detailOpen: false, filter: 'all', pending: new Set(), pausePending: false, saving: false,
+  adminDirty: false, returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
+  shelves: { merging: true, ci: true, working: true }, shelfExpanded: null, rowSections: new Map(),
+  tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
+  chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0,
+  output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
-  liveFlushPending: false,
-  toastTimer: null,
-  lastClear: null,
-  clearBatch: null,
-  hiddenCleared: new Set(),
-  rowErrors: new Map(),
-  clearAnimTimer: null,
-  rowSig: new Map(),
-  justLanded: new Set(),
-  justCleared: new Set(),
-  kpiPrev: null,
-  kpiToken: 0,
-  trackFillKey: null,
-  settleDone: false,
-  foldState: {},
-  workOpen: {},
-  workRawOpen: {},
-  themeCurrent: 'console',
-  themeMode: 'dark',
-  themePreview: null,
-  themeMenuOpen: false,
-  themeToastTimer: null,
-  themeTransition: null,
-  themeFadeTimer: null,
+  liveFlushPending: false, toastTimer: null, clearBatch: null, clearAnimTimer: null,
+  hiddenCleared: new Set(), rowErrors: new Map(), foldState: {}, workOpen: {}, workRawOpen: {},
+  theme: 'console', mode: 'dark', themeMenuOpen: false, themeToastTimer: null,
+  themeTransition: null, themeFadeTimer: null,
   quick: { open: false, mode: 'tickets', query: '', active: 0, items: [], returnFocus: null },
-  answerSending: new Set(),
-  answerErrors: new Map(),
-  answerIds: new Map(),
-  focusAnswerPending: null,
-  mergeConfirm: null,
-  mergeTimer: null,
-  mergeErrors: new Map(),
-  mergeButtons: new Map(),
-  mergeCheckSeen: new Map(),
-  mergeFadeFor: null,
-  trackers: new Map(),
-  statusIcons: new Map(),
-  mergePending: new Set(),
-  mergeMoment: null,
-  mergeError: null,
-  branchChangedFor: null
+  answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
+  mergeConfirm: null, closeConfirm: null, mergeErrors: new Map(), mergeCheckSeen: new Map(),
+  mergeFadeFor: null, mergePending: new Set(), mergeCancelPending: new Set(),
+  closePending: new Set(), mergeMoment: null, trackerPrev: {}
 };
 
-function reducedMotion() {
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
+/* ---------- core helpers ---------- */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const storeGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const storeSet = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch {} };
+const storeJson = (k) => { try { const v = JSON.parse(storeGet(k) || 'null'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } };
+const storeSetJson = (k, v) => storeSet(k, JSON.stringify(v || {}));
+const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const isMobile = () => window.matchMedia(MOBILE_MQ).matches;
+const isViewer = () => S.data?.role === 'viewer';
+const nowSec = () => Date.now() / 1000 + S.clockOffset;
+const normText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const sameText = (a, b) => { const x = normText(a), y = normText(b); return !!x && x === y; };
+const cloneTicket = (t) => (t ? JSON.parse(JSON.stringify(t)) : null);
+const stripAnsi = (s) => String(s ?? '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g, '');
+const workKey = (n, run) => `${n}:${run}`;
+const ordinal = (n) => {
+  const v = Math.max(1, Number(n) || 1);
+  return v + (['th', 'st', 'nd', 'rd'][(v % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][v % 100] || 'th');
+};
+
+const btn = (attrs, ...kids) => h('button', { type: 'button', ...attrs }, ...kids);
+const extLink = (href, attrs, ...kids) => h('a', { href, target: '_blank', rel: 'noopener noreferrer', ...attrs }, ...kids);
+
 function animateEl(el, frames, opts) {
   if (!el || reducedMotion() || typeof el.animate !== 'function') return null;
   try { return el.animate(frames, opts); } catch { return null; }
 }
-function cloneTicket(t) {
-  return t ? JSON.parse(JSON.stringify(t)) : null;
+
+function appendKids(el, kids) {
+  for (const kid of kids) {
+    if (kid == null || kid === false) continue;
+    if (Array.isArray(kid)) appendKids(el, kid);
+    else el.appendChild(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
 }
 
-function themeById(id) {
-  return THEMES.find((t) => t.id === id) || THEMES.find((t) => t.id === 'console');
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  appendKids(el, kids);
+  return el;
 }
-function updateThemeButton() {
-  const t = themeById(S.themeCurrent);
-  const name = document.querySelector('[data-theme-name]');
+
+const nodeKey = (n) => (n && n.nodeType === 1)
+  ? ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-timeline-key', 'data-ticket']
+    .map((a) => n.getAttribute(a)).find(Boolean) || null
+  : null;
+
+function patchChildren(existing, desired) {
+  const oldKids = Array.from(existing.childNodes);
+  const newKids = Array.from(desired.childNodes);
+  const keyed = new Map();
+  for (const k of oldKids) { const key = nodeKey(k); if (key && !keyed.has(key)) keyed.set(key, k); }
+  const used = new Set();
+  const out = newKids.map((want, i) => {
+    const key = nodeKey(want);
+    let pick = (key && !used.has(keyed.get(key))) ? keyed.get(key) : null;
+    const byPos = oldKids[i];
+    if (!pick && byPos && !used.has(byPos) && !nodeKey(byPos) && !key && byPos.nodeType === want.nodeType
+      && (byPos.nodeType !== 1 || byPos.tagName === want.tagName)) pick = byPos;
+    if (!pick) return want;
+    used.add(pick);
+    patchNode(pick, want);
+    return pick;
+  });
+  for (const k of oldKids) if (!used.has(k) && !out.includes(k) && k.parentNode === existing) existing.removeChild(k);
+  out.forEach((node, i) => { if (existing.childNodes[i] !== node) existing.insertBefore(node, existing.childNodes[i] || null); });
+}
+
+function patchNode(existing, desired) {
+  if (!existing || !desired) return existing || desired;
+  if (existing.nodeType !== desired.nodeType || (existing.nodeType === 1 && existing.tagName !== desired.tagName)) {
+    if (existing.parentNode) existing.replaceWith(desired);
+    return desired;
+  }
+  if (existing.nodeType !== 1) {
+    if (existing.nodeValue !== desired.nodeValue) existing.nodeValue = desired.nodeValue;
+    return existing;
+  }
+  const tag = existing.tagName;
+  const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const focused = document.activeElement === existing;
+  const isDetails = tag === 'DETAILS';
+  const skip = (name) => (isDetails && name === 'open') || (focused && isField && (name === 'value' || name === 'checked'));
+  for (const a of Array.from(existing.attributes)) if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name);
+  for (const a of Array.from(desired.attributes)) {
+    if (!skip(a.name) && existing.getAttribute(a.name) !== a.value) existing.setAttribute(a.name, a.value);
+  }
+  if (isDetails && existing.open !== desired.hasAttribute('open')) existing.open = desired.hasAttribute('open');
+  if (isField && !focused) {
+    if (tag === 'INPUT' && (existing.type === 'checkbox' || existing.type === 'radio')) existing.checked = desired.checked;
+    else if (existing.value !== desired.value) existing.value = desired.value;
+  }
+  patchChildren(existing, desired);
+  return existing;
+}
+
+function icon(name, size = 14) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  for (const [k, v] of [['class', 'ico'], ['viewBox', '0 0 16 16'], ['width', size], ['height', size], ['aria-hidden', 'true'], ['focusable', 'false']]) {
+    svg.setAttribute(k, String(v));
+  }
+  const raw = ICONS[name];
+  for (const d of (Array.isArray(raw) ? raw : [raw || ''])) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    for (const [k, v] of [['d', d], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.45'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) {
+      p.setAttribute(k, v);
+    }
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+function setSr(text) {
+  const el = $('#sr-status');
+  if (!el) return;
+  el.textContent = '';
+  setTimeout(() => { el.textContent = text; }, 40);
+}
+const setAlert = (text) => { const el = $('#sr-alert'); if (el) el.textContent = text || ''; };
+function hideToast() { const el = $('#toast'); if (el) el.hidden = true; clearTimeout(S.toastTimer); }
+function showToast(msg, kind = 'info') {
+  const el = $('#toast');
+  if (!el) return;
+  const txt = $('.toast-text', el);
+  if (txt) txt.textContent = msg;
+  el.classList.toggle('error', kind === 'error');
+  el.hidden = false;
+  if (kind === 'error') setAlert(msg);
+  clearTimeout(S.toastTimer);
+  S.toastTimer = setTimeout(hideToast, kind === 'error' ? 8000 : 4000);
+}
+
+/* ---------- themes ---------- */
+
+const findTheme = (id) => THEMES.find((t) => t.id === id) || null;
+const themeById = (id) => findTheme(id) || findTheme('console');
+const lookSupportsMode = (id, mode) => { const t = findTheme(id); return !!t && (mode !== 'light' || t.light); };
+
+function partnerLookId(currentId, targetMode) {
+  const stored = storeGet(targetMode === 'light' ? KEYS.light : KEYS.dark);
+  if (stored && lookSupportsMode(stored, targetMode)) return stored;
+  const cur = findTheme(currentId);
+  const fam = cur && THEMES.find((t) => t.group === cur.group && lookSupportsMode(t.id, targetMode));
+  return (fam || (targetMode === 'light' ? THEMES.find((t) => t.light) : THEMES[0]) || THEMES[0]).id;
+}
+
+(function initThemeAtStart() {
+  const saved = storeGet(KEYS.theme);
+  let look = findTheme(saved) ? saved : 'console';
+  let mode = storeGet(KEYS.mode);
+  if (mode !== 'light' && mode !== 'dark') {
+    mode = window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  if (!lookSupportsMode(look, mode)) { look = partnerLookId(look, mode); storeSet(KEYS.theme, look); }
+  document.documentElement.setAttribute('data-look', look);
+  document.documentElement.setAttribute('data-mode', mode);
+})();
+
+function themeDots(look, cls = 'theme-dots') {
+  return h('span', { class: cls, 'data-look': look, 'aria-hidden': 'true' },
+    h('span', { class: 'td td-bg' }), h('span', { class: 'td td-accent' }), h('span', { class: 'td td-fg' }));
+}
+
+function syncThemeUI() {
+  const t = themeById(S.theme);
+  const name = $('[data-theme-name]');
   if (name) name.textContent = t.name;
-  const dots = document.querySelector('[data-theme-btn-dots]');
-  if (dots) dots.setAttribute('data-look', t.id);
-  const btn = document.querySelector('[data-theme-toggle]');
-  if (btn) btn.setAttribute('aria-label', 'Theme: ' + t.name);
-  updateDayNightButton();
-}
-function updateDayNightButton() {
-  const btn = document.querySelector('[data-theme-mode-toggle]');
-  if (!btn) return;
-  const dark = S.themeMode !== 'light';
-  const label = dark ? 'Switch to light' : 'Switch to dark';
-  btn.title = label;
-  btn.setAttribute('aria-label', label);
-  btn.replaceChildren(icon(dark ? 'moon' : 'sun', 16));
-}
-function updateThemeChecks() {
-  document.querySelectorAll('[data-theme-item]').forEach((el) => {
-    el.setAttribute('aria-checked', String(el.dataset.themeItem === S.themeCurrent && el.dataset.themeGroupMode === S.themeMode));
+  $('[data-theme-btn-dots]')?.setAttribute('data-look', t.id);
+  $('[data-theme-toggle]')?.setAttribute('aria-label', 'Theme: ' + t.name);
+  const modeBtn = $('[data-theme-mode-toggle]');
+  if (modeBtn) {
+    const dark = S.mode !== 'light';
+    const label = dark ? 'Switch to light' : 'Switch to dark';
+    modeBtn.title = label;
+    modeBtn.setAttribute('aria-label', label);
+    modeBtn.replaceChildren(icon(dark ? 'moon' : 'sun', 16));
+  }
+  $$('[data-theme-item]').forEach((el) => {
+    el.setAttribute('aria-checked', String(el.dataset.themeItem === S.theme && el.dataset.themeGroupMode === S.mode));
   });
 }
-function updateThemeModeUI(lookId) {
-  const t = themeById(lookId || S.themeCurrent);
-  const wrap = document.querySelector('[data-theme-mode-wrap]');
-  if (wrap) wrap.classList.toggle('is-disabled', !t.light);
-  document.querySelectorAll('[data-theme-mode]').forEach((btn) => {
-    btn.setAttribute('aria-pressed', String(btn.dataset.themeMode === S.themeMode));
-    btn.disabled = !t.light;
-    btn.title = t.light ? '' : 'This look is dark only';
-  });
-}
+
 function applyLookAttribute(look) {
   const root = document.documentElement;
   if (root.getAttribute('data-look') === look) return;
-  if (S.themeTransition && typeof S.themeTransition.skipTransition === 'function') {
-    try { S.themeTransition.skipTransition(); } catch {}
-  }
+  try { S.themeTransition?.skipTransition?.(); } catch {}
   S.themeTransition = null;
-  if (S.themeFadeTimer) { clearTimeout(S.themeFadeTimer); S.themeFadeTimer = null; }
+  clearTimeout(S.themeFadeTimer);
   root.classList.remove('theme-fade');
   const set = () => root.setAttribute('data-look', look);
-  if (reducedMotion()) { set(); return; }
+  if (reducedMotion()) return set();
   if (typeof document.startViewTransition === 'function') {
     try {
       const tr = document.startViewTransition(set);
       S.themeTransition = tr;
-      if (tr && tr.finished && typeof tr.finished.finally === 'function') {
-        tr.finished.finally(() => { if (S.themeTransition === tr) S.themeTransition = null; }).catch(() => {});
-      }
+      tr?.finished?.finally(() => { if (S.themeTransition === tr) S.themeTransition = null; }).catch(() => {});
       return;
     } catch {}
   }
   root.classList.add('theme-fade');
   set();
-  S.themeFadeTimer = window.setTimeout(() => {
-    S.themeFadeTimer = null;
-    root.classList.remove('theme-fade');
-  }, 200);
+  S.themeFadeTimer = setTimeout(() => { S.themeFadeTimer = null; root.classList.remove('theme-fade'); }, 200);
 }
+
 function setThemeLook(id, opts = {}) {
   const t = themeById(id);
-  let mode = S.themeMode;
-  if (opts.mode === 'light' || opts.mode === 'dark') mode = opts.mode;
+  let mode = (opts.mode === 'light' || opts.mode === 'dark') ? opts.mode : S.mode;
   if (!lookSupportsMode(t.id, mode)) mode = mode === 'light' ? 'dark' : 'light';
-  S.themeMode = mode;
+  S.mode = mode;
+  S.theme = t.id;
   document.documentElement.setAttribute('data-mode', mode);
-  if (opts.save !== false) themeStorageSet(MODE_KEY, mode);
-  themeStorageSet(mode === 'light' ? LOOK_LIGHT_KEY : LOOK_DARK_KEY, t.id);
-  S.themeCurrent = t.id;
+  if (opts.save !== false) { storeSet(KEYS.mode, mode); storeSet(KEYS.theme, t.id); }
+  storeSet(mode === 'light' ? KEYS.light : KEYS.dark, t.id);
   applyLookAttribute(t.id);
-  if (opts.save !== false) themeStorageSet(THEME_KEY, t.id);
-  updateThemeButton();
-  updateThemeChecks();
-  updateThemeModeUI(t.id);
-  updateDayNightButton();
+  syncThemeUI();
 }
+
 function setThemeMode(mode, save = true) {
   if (mode !== 'light' && mode !== 'dark') return;
-  S.themeMode = mode;
+  S.mode = mode;
   document.documentElement.setAttribute('data-mode', mode);
-  if (save) {
-    themeStorageSet(MODE_KEY, mode);
-    themeStorageSet(mode === 'light' ? LOOK_LIGHT_KEY : LOOK_DARK_KEY, S.themeCurrent);
-  }
-  updateThemeModeUI(S.themeCurrent);
-  updateDayNightButton();
+  if (save) { storeSet(KEYS.mode, mode); storeSet(mode === 'light' ? KEYS.light : KEYS.dark, S.theme); }
+  syncThemeUI();
 }
+
 function toggleThemeMode() {
-  const target = S.themeMode === 'light' ? 'dark' : 'light';
-  const cur = themeById(S.themeCurrent);
-  let nextId = cur.id;
-  if (!lookSupportsMode(cur.id, target)) nextId = partnerLookId(cur.id, target);
-  if (nextId !== cur.id) {
-    setThemeLook(nextId, { save: true, mode: target });
-  } else {
-    setThemeMode(target, true);
-  }
-  showThemeToast(themeById(S.themeCurrent).name);
+  const target = S.mode === 'light' ? 'dark' : 'light';
+  const cur = themeById(S.theme);
+  const nextId = lookSupportsMode(cur.id, target) ? cur.id : partnerLookId(cur.id, target);
+  if (nextId !== cur.id) setThemeLook(nextId, { save: true, mode: target });
+  else setThemeMode(target, true);
+  showThemeToast(themeById(S.theme).name);
 }
+
 function showThemeToast(name) {
-  const el = document.getElementById('theme-toast');
+  const el = $('#theme-toast');
   if (!el) return;
   el.textContent = name;
   el.hidden = false;
-  window.clearTimeout(S.themeToastTimer);
-  S.themeToastTimer = window.setTimeout(() => { el.hidden = true; }, 1000);
+  clearTimeout(S.themeToastTimer);
+  S.themeToastTimer = setTimeout(() => { el.hidden = true; }, 1000);
 }
+
 function stepTheme(delta) {
-  const idx = THEMES.findIndex((t) => t.id === S.themeCurrent);
+  const idx = THEMES.findIndex((t) => t.id === S.theme);
   const next = THEMES[(idx + delta + THEMES.length) % THEMES.length];
   setThemeLook(next.id, { save: true });
   showThemeToast(next.name);
 }
-function buildThemeMenu() {
-  const menu = document.querySelector('[data-theme-menu]');
-  if (!menu || menu.children.length) return;
-  const frag = document.createDocumentFragment();
-  const groups = [
-    { key: 'light', label: 'Light', items: THEMES.filter((t) => t.light) },
-    { key: 'dark', label: 'Dark', items: THEMES.slice() }
-  ];
-  for (const group of groups) {
-    const g = h('div', { class: 'theme-group', role: 'group', 'aria-label': group.label },
-      h('div', { class: 'theme-group-k', text: group.label })
-    );
-    for (const t of group.items) {
-      const item = h('button', {
-        class: 'theme-item', type: 'button', role: 'menuitemradio',
-        'aria-checked': String(t.id === S.themeCurrent && group.key === S.themeMode), 'data-theme-item': t.id,
-        'data-theme-group-mode': group.key,
-        'data-focus': 'theme-' + group.key + '-' + t.id
-      },
-        h('span', { class: 'theme-item-name', text: t.name }),
-        h('span', { class: 'theme-dots', 'data-look': t.id, 'aria-hidden': 'true' },
-          h('span', { class: 'td td-bg' }), h('span', { class: 'td td-accent' }), h('span', { class: 'td td-fg' })
-        )
-      );
-      item.addEventListener('click', () => { setThemeLook(t.id, { save: true, mode: group.key }); });
-      g.appendChild(item);
-    }
-    frag.appendChild(g);
-  }
-  menu.replaceChildren(frag);
-  menu.addEventListener('keydown', (e) => {
-    const items = Array.from(menu.querySelectorAll('[data-theme-item]'));
-    const cur = items.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (!items.length) return;
-      const d = e.key === 'ArrowDown' ? 1 : -1;
-      const ni = cur < 0 ? 0 : (cur + d + items.length) % items.length;
-      items[ni].focus();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      if (items.length) items[0].focus();
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      if (items.length) items[items.length - 1].focus();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      closeThemeMenu();
-      const btn = document.querySelector('[data-theme-toggle]');
-      if (btn) btn.focus();
-    }
-  });
-  menu.addEventListener('click', (e) => {
-    const mb = e.target.closest('[data-theme-mode]');
-    if (!mb || mb.disabled) return;
-    e.preventDefault();
-    setThemeMode(mb.dataset.themeMode, true);
-  });
+
+function closeThemeMenu(restore) {
+  S.themeMenuOpen = false;
+  const menu = $('[data-theme-menu]');
+  const btn = $('[data-theme-toggle]');
+  if (menu) menu.hidden = true;
+  btn?.setAttribute('aria-expanded', 'false');
+  if (restore) btn?.focus();
 }
+
 function openThemeMenu() {
-  const menu = document.querySelector('[data-theme-menu]');
-  const btn = document.querySelector('[data-theme-toggle]');
+  const menu = $('[data-theme-menu]');
+  const btn = $('[data-theme-toggle]');
   if (!menu || !btn) return;
   S.themeMenuOpen = true;
   menu.hidden = false;
   btn.setAttribute('aria-expanded', 'true');
-  updateThemeModeUI(S.themeCurrent);
-  const cur = menu.querySelector('[data-theme-item="' + S.themeCurrent + '"]');
-  if (cur) cur.focus({ preventScroll: true });
+  $(`[data-theme-item="${S.theme}"]`, menu)?.focus({ preventScroll: true });
 }
-function closeThemeMenu() {
-  const menu = document.querySelector('[data-theme-menu]');
-  const btn = document.querySelector('[data-theme-toggle]');
-  S.themeMenuOpen = false;
-  if (menu) menu.hidden = true;
-  if (btn) btn.setAttribute('aria-expanded', 'false');
-}
+
 function initThemeUI() {
-  S.themeCurrent = themeById(document.documentElement.getAttribute('data-look') || 'console').id;
-  S.themeMode = document.documentElement.getAttribute('data-mode') === 'light' ? 'light' : 'dark';
-  buildThemeMenu();
-  const modeBtn = document.querySelector('[data-theme-mode-toggle]');
-  if (modeBtn) modeBtn.addEventListener('click', (e) => { e.preventDefault(); toggleThemeMode(); });
-  updateThemeButton();
-  updateThemeChecks();
-  updateThemeModeUI(S.themeCurrent);
-  const mq = window.matchMedia('(prefers-color-scheme: light)');
-  if (mq && mq.addEventListener) {
-    mq.addEventListener('change', (e) => {
-      if (!themeStorageGet(MODE_KEY)) setThemeMode(e.matches ? 'light' : 'dark', false);
+  S.theme = themeById(document.documentElement.getAttribute('data-look') || 'console').id;
+  S.mode = document.documentElement.getAttribute('data-mode') === 'light' ? 'light' : 'dark';
+  const menu = $('[data-theme-menu]');
+  if (menu && !menu.children.length) {
+    const groups = [
+      ['light', 'Light', THEMES.filter((t) => t.light)],
+      ['dark', 'Dark', THEMES]
+    ];
+    const frag = document.createDocumentFragment();
+    for (const [key, label, list] of groups) {
+      const g = h('div', { class: 'theme-group', role: 'group', 'aria-label': label },
+        h('div', { class: 'theme-group-k', text: label }));
+      for (const t of list) {
+        const item = h('button', {
+          class: 'theme-item', type: 'button', role: 'menuitemradio',
+          'aria-checked': String(t.id === S.theme && key === S.mode),
+          'data-theme-item': t.id, 'data-theme-group-mode': key, 'data-focus': `theme-${key}-${t.id}`
+        }, h('span', { class: 'theme-item-name', text: t.name }), themeDots(t.id));
+        item.addEventListener('click', () => setThemeLook(t.id, { save: true, mode: key }));
+        g.appendChild(item);
+      }
+      frag.appendChild(g);
+    }
+    menu.replaceChildren(frag);
+    menu.addEventListener('keydown', (e) => {
+      const items = $$('[data-theme-item]', menu);
+      const cur = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (items.length) items[cur < 0 ? 0 : (cur + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        if (items.length) items[e.key === 'Home' ? 0 : items.length - 1].focus();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeThemeMenu(true);
+      }
     });
   }
+  $('[data-theme-mode-toggle]')?.addEventListener('click', (e) => { e.preventDefault(); toggleThemeMode(); });
+  syncThemeUI();
+  window.matchMedia('(prefers-color-scheme: light)')?.addEventListener?.('change', (e) => {
+    if (!storeGet(KEYS.mode)) setThemeMode(e.matches ? 'light' : 'dark', false);
+  });
 }
 
-function quickIsMac() {
-  return /Mac|iPhone|iPad|iPod/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || ''));
-}
-function quickHintText() { return quickIsMac() ? '⌘K' : 'Ctrl K'; }
-function quickInputEl() { return document.getElementById('quick-input'); }
-function quickOverlayEl() { return document.querySelector('[data-quick-overlay]'); }
+/* ---------- formatting and markdown ---------- */
 
-function quickFuzzy(query, text) {
-  const q = String(query || '').toLowerCase();
-  const src = String(text || '');
-  const s = src.toLowerCase();
-  if (!q) return { score: 0, indices: [] };
-  let qi = 0;
-  let score = 0;
-  let last = -1;
-  const indices = [];
-  for (let i = 0; i < s.length && qi < q.length; i++) {
-    if (s[i] === q[qi]) {
-      indices.push(i);
-      score += 1;
-      if (i === last + 1) score += 2;
-      if (i === 0) score += 3;
-      if (i > 0 && /[\s#\-_\/]/.test(s[i - 1])) score += 2;
-      last = i;
-      qi++;
-    }
-  }
-  if (qi < q.length) return null;
-  score -= (s.length - q.length) * 0.01;
-  score -= indices[0] * 0.05;
-  return { score, indices };
+function safeUrl(u) {
+  if (typeof u !== 'string') return null;
+  const s = u.trim();
+  if (!/^https?:\/\//i.test(s)) return null;
+  try { const p = new URL(s); return (p.protocol === 'http:' || p.protocol === 'https:') ? p.href : null; } catch { return null; }
 }
 
-function quickHighlight(text, indices) {
+function placeName(url) {
+  if (!url) return '';
+  try {
+    const host = new URL(url).hostname.replace(/^www\./i, '');
+    return /(^|\.)github\.com$/i.test(host) ? 'GitHub' : /(^|\.)slack\.com$/i.test(host) ? '' : host;
+  } catch { return ''; }
+}
+
+const fmtCost = (n) => '$' + Number(n).toFixed(2);
+const fmtTime = (ts) => (ts ? new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '');
+const fmtFull = (ts) => (ts ? new Date(ts * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '');
+const fmtAge = (ts) => {
+  if (!ts) return '';
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  return d < 60 ? 'now' : d < 3600 ? Math.floor(d / 60) + 'm' : d < 86400 ? Math.floor(d / 3600) + 'h' : Math.floor(d / 86400) + 'd';
+};
+const fmtClock = (sec) => {
+  const s = Math.max(0, Math.floor(sec)), m = Math.floor(s / 60), ss = String(s % 60).padStart(2, '0');
+  return m < 60 ? `${m}:${ss}` : `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${ss}`;
+};
+const fmtDuration = (sec) => {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm' + String(s % 60).padStart(2, '0') + 's';
+  return Math.floor(s / 3600) + 'h' + String(Math.floor((s % 3600) / 60)).padStart(2, '0') + 'm';
+};
+
+function stripStaleConflict(text) {
+  if (typeof text !== 'string') return '';
+  const out = text.replace(STALE_CONFLICT_RE, '').replace(/\s+/g, ' ').trim();
+  return /^(Update failed|Conflict fix failed|Conflict failed):?$/i.test(out) ? '' : out;
+}
+
+function mdInline(text, opts = {}) {
+  const depth = opts.depth || 0, allowLinks = opts.allowLinks !== false;
   const frag = document.createDocumentFragment();
-  const set = new Set(indices || []);
-  let buf = '';
+  const src = String(text ?? '');
+  if (depth > 6) { frag.appendChild(document.createTextNode(src)); return frag; }
+  let i = 0, buf = '';
   const flush = () => { if (buf) { frag.appendChild(document.createTextNode(buf)); buf = ''; } };
-  for (let i = 0; i < text.length; i++) {
-    if (set.has(i)) {
-      flush();
-      frag.appendChild(h('span', { class: 'quick-hl', text: text[i] }));
-    } else {
-      buf += text[i];
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '`') {
+      const end = src.indexOf('`', i + 1);
+      if (end !== -1) { flush(); frag.appendChild(h('code', { class: 'md-ic', text: src.slice(i + 1, end) })); i = end + 1; continue; }
     }
+    if (src.startsWith('**', i) || src.startsWith('__', i)) {
+      const end = src.indexOf(src.slice(i, i + 2), i + 2);
+      if (end > i + 2) {
+        flush();
+        frag.appendChild(h('strong', null, mdInline(src.slice(i + 2, end), { ...opts, depth: depth + 1 })));
+        i = end + 2;
+        continue;
+      }
+    }
+    if (ch === '*' || ch === '_') {
+      const wordUnder = ch === '_' && /[A-Za-z0-9]/.test(src[i - 1] || ' ') && /[A-Za-z0-9]/.test(src[i + 1] || ' ');
+      const end = src.indexOf(ch, i + 1);
+      if (!wordUnder && end > i + 1 && src[end + 1] !== ch) {
+        flush();
+        frag.appendChild(h('em', null, mdInline(src.slice(i + 1, end), { ...opts, depth: depth + 1 })));
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === '[') {
+      const close = src.indexOf(']', i + 1);
+      const endP = close !== -1 && src[close + 1] === '(' ? src.indexOf(')', close + 2) : -1;
+      if (endP !== -1) {
+        const label = src.slice(i + 1, close), rawUrl = src.slice(close + 2, endP).trim();
+        const href = safeUrl(rawUrl);
+        flush();
+        const inner = mdInline(label, { ...opts, depth: depth + 1 });
+        if (allowLinks && href) frag.appendChild(h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, inner));
+        else { frag.appendChild(inner); frag.appendChild(document.createTextNode(` (${rawUrl})`)); }
+        i = endP + 1;
+        continue;
+      }
+    }
+    buf += ch;
+    i++;
   }
   flush();
   return frag;
 }
 
-function quickTicketsEmpty() {
-  const all = S.data ? S.data.tickets.filter((t) => !isClearedHidden(t.number)) : [];
-  const seen = new Set();
-  const out = [];
-  const add = (arr) => {
-    for (const t of arr) {
-      if (seen.has(t.number)) continue;
-      seen.add(t.number);
-      out.push(t);
-    }
+function mdBlocks(text, depth = 0) {
+  const frag = document.createDocumentFragment();
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  let i = 0, para = [];
+  const flushPara = () => {
+    if (!para.length) return;
+    const p = document.createElement('p');
+    para.forEach((line, idx) => { if (idx) p.appendChild(document.createElement('br')); p.appendChild(mdInline(line)); });
+    frag.appendChild(p);
+    para = [];
   };
-  add(all.filter((t) => displayGroup(t) === 'needs'));
-  add(all.filter((t) => displayGroup(t) === 'merging')
-    .sort((a, b) => (Number(a.queue_position || 9999) - Number(b.queue_position || 9999)) || ((a.queued_at || 0) - (b.queued_at || 0))));
-  add(all.filter((t) => displayGroup(t) === 'ci')
-    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0)));
-  const runRank = (st) => st === 'running' ? 0 : st === 'queued' ? 1 : 2;
-  add(all.filter((t) => displayGroup(t) === 'working')
-    .sort((a, b) => (runRank(a.status) - runRank(b.status)) || ((b.updated_at || 0) - (a.updated_at || 0))));
-  add(all.filter((t) => displayGroup(t) === 'done')
-    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
-    .slice(0, 10));
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { flushPara(); i++; continue; }
+    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/);
+    if (fence) {
+      flushPara();
+      const body = [];
+      for (i++; i < lines.length; i++) {
+        const c = lines[i].match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (c && c[1][0] === fence[1][0] && c[1].length >= fence[1].length) { i++; break; }
+        body.push(lines[i]);
+      }
+      frag.appendChild(h('pre', { class: 'md-pre' }, h('code', { 'data-lang': fence[2] || null, text: body.join('\n') })));
+      continue;
+    }
+    const hd = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if (hd) {
+      flushPara();
+      frag.appendChild(h('h' + Math.min(4, Math.max(1, hd[1].length)), { class: 'md-h' }, mdInline(hd[2].replace(/\s+#+\s*$/, ''))));
+      i++; continue;
+    }
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); frag.appendChild(document.createElement('hr')); i++; continue; }
+    if (/^\s{0,3}>\s?/.test(line)) {
+      flushPara();
+      const q = [];
+      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) q.push(lines[i++].replace(/^\s{0,3}>\s?/, ''));
+      frag.appendChild(h('blockquote', null, depth >= 4 ? h('p', null, mdInline(q.join(' '))) : mdBlocks(q.join('\n'), depth + 1)));
+      continue;
+    }
+    if (/^(\s*)([-*+]|\d+[.)])\s+(.*)$/.test(line)) {
+      flushPara();
+      const raw = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        if (m) raw.push({ indent: Math.min(m[1].length, 12), ordered: /\d/.test(m[2]), text: m[3] });
+        else if (!lines[i].trim()) break;
+        else if (/^\s+/.test(lines[i])) raw.push({ cont: true, indent: Math.min(lines[i].match(/^\s*/)[0].length, 12), line: lines[i] });
+        else break;
+        i++;
+      }
+      const buildList = (start, base, d) => {
+        const el = document.createElement(raw[start].ordered ? 'ol' : 'ul');
+        let k = start;
+        while (k < raw.length) {
+          const it = raw[k];
+          if (it.cont) { k++; continue; }
+          if (it.indent < base) break;
+          if (it.indent > base) {
+            if (d < 5 && el.lastChild) { const sub = buildList(k, it.indent, d + 1); el.lastChild.appendChild(sub.el); k = sub.next; }
+            else k++;
+            continue;
+          }
+          let txt = it.text;
+          for (k++; k < raw.length && raw[k].cont && raw[k].indent > base; k++) txt += ' ' + raw[k].line.trim();
+          el.appendChild(h('li', null, mdInline(txt)));
+        }
+        return { el, next: k };
+      };
+      frag.appendChild(buildList(0, raw[0].indent, 0).el);
+      continue;
+    }
+    para.push(line.trim());
+    i++;
+  }
+  flushPara();
+  return frag;
+}
+
+const mdEl = (tag, cls, text, block) => h(tag, { class: cls || null }, block ? mdBlocks(text) : mdInline(text));
+
+/* ---------- domain helpers ---------- */
+
+const baseBranch = () => (S.settings?.base_branch?.trim?.() || S.data?.base_branch || 'main');
+const findTicket = (n) => (S.data && n != null ? S.data.tickets.find((t) => t.number === Number(n)) || null : null);
+const isClearedHidden = (n) => S.hiddenCleared.has(Number(n));
+const hasStartedBy = () => !!S.data?.tickets.some((t) => !!t.started_by);
+const mineActive = () => S.mineOnly && !!S.data?.me && hasStartedBy();
+const matchesMine = (t) => !mineActive() || String(t.started_by || '').toLowerCase() === S.data.me.toLowerCase();
+const isActiveTicket = (t) => !!t && (t.status === 'running' || t.status === 'queued');
+const isMergeStatus = (t) => !!t && (t.status === 'pr_open' || t.status === 'waiting_ci');
+const mergeShaReady = (t) => !!(t && typeof t.head_sha === 'string' && t.head_sha.trim());
+const hasOpenPr = (t) => !!t && (Number(t.pr_number || 0) > 0 || !!t.pr_url || ['pr_open', 'waiting_ci', 'merging'].includes(t.status));
+const visibleMergeNote = (t) => stripStaleConflict(typeof t?.merge_note === 'string' ? t.merge_note : '');
+const isStillCheckingNote = (t) => /still checking/i.test(visibleMergeNote(t));
+const isMergingQueue = (t) => !!t && (t.status === 'merging' || t.group === 'merging' || Number(t.queue_position || 0) > 0);
+const queueStepLabel = (t) => (t?.queue_step === 'waiting_ci' ? 'Waiting for CI' : 'Merging');
+const isFixingCi = (t) => !!t && (t.status === 'running' || t.status === 'queued') && (Number(t.ci_attempt || 0) > 0 || t.ci === 'failed');
+const isWaitingCi = (t) => !!t && !isFixingCi(t) && (t.status === 'waiting_ci' || t.group === 'ci' || (t.status === 'pr_open' && (t.ci === 'running' || t.ci === 'requested')));
+const ciSince = (t) => {
+  if (!t) return 0;
+  for (const k of ['ci_started_at', 'ci_since', 'ci_at', 'ci_updated_at']) if (Number(t[k]) > 0) return Number(t[k]);
+  return 0;
+};
+
+function hasMergeConflict(t) {
+  if (!t) return false;
+  if (typeof t.conflict === 'boolean') return t.conflict;
+  const note = visibleMergeNote(t);
+  return /onflict/i.test(note) && !/checking for conflicts/i.test(note);
+}
+
+function stillCheckingInfo(t, nowMs = Date.now()) {
+  if (!t || t.status !== 'pr_open' || !mergeShaReady(t) || t.can_merge !== false || !isStillCheckingNote(t)) {
+    return { active: false, grace: false };
+  }
+  let rec = S.mergeCheckSeen.get(t.number);
+  if (!rec || rec.sha !== t.head_sha) {
+    if (rec?.timer) clearTimeout(rec.timer);
+    rec = { sha: t.head_sha, since: nowMs, timer: setTimeout(() => { if (S.route === 'inbox' && S.data) renderInbox({ preserve: true }); }, 20050) };
+    S.mergeCheckSeen.set(t.number, rec);
+  }
+  return { active: true, grace: nowMs - rec.since < 20000 };
+}
+
+function mergeChecking(t) {
+  if (!t || !isMergeStatus(t) || t.can_merge === true || t.conflict === true) return false;
+  const note = visibleMergeNote(t);
+  if (/checking for conflicts/i.test(note)) return true;
+  if (isStillCheckingNote(t)) return !stillCheckingInfo(t).grace;
+  return mergeShaReady(t) && t.can_merge === false && !hasMergeConflict(t) && !note && t.conflict == null;
+}
+
+const mergeCanArm = (t) => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_merge !== false || stillCheckingInfo(t).grace);
+
+function ciEffective(t) {
+  const raw = t?.ci ? String(t.ci) : 'none';
+  const checkPending = !!t?.check?.pending;
+  const waiting = t?.status === 'waiting_ci';
+  let state = 'none';
+  if (waiting || checkPending || raw === 'running' || raw === 'requested') state = 'running';
+  else if (raw === 'passed' || raw === 'failed' || raw === 'not_run') state = raw;
+  const labels = {
+    none: 'No CI in this repo', no_ci: 'No CI in this repo', not_run: 'CI has not run',
+    requested: 'CI requested', running: 'CI running', passed: 'CI passed',
+    failed: 'CI failed', unknown: 'CI status unknown'
+  };
+  const label = state === 'running'
+    ? (raw === 'requested' && !waiting && !checkPending ? 'CI requested' : 'CI running')
+    : (labels[state] || labels[raw] || '');
+  return { raw, state, checkPending, waiting, label };
+}
+
+function displayGroup(t) {
+  if (isMergingQueue(t)) return 'merging';
+  if (isWaitingCi(t)) return 'ci';
+  return (t && ['needs', 'working', 'done'].includes(t.group)) ? t.group : (t?.group || 'needs');
+}
+
+function groupRows(tickets, key) {
+  const list = tickets.filter((t) => displayGroup(t) === key);
+  if (key === 'merging') return list.sort((a, b) => (Number(a.queue_position || 9999) - Number(b.queue_position || 9999)) || ((a.queued_at || 0) - (b.queued_at || 0)));
+  if (key === 'working') {
+    const rank = (s) => (s === 'running' ? 0 : s === 'queued' ? 1 : 2);
+    return list.sort((a, b) => (rank(a.status) - rank(b.status)) || ((b.updated_at || 0) - (a.updated_at || 0)));
+  }
+  if (key === 'ci' || key === 'done') return list.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+  return list;
+}
+
+function counts(tickets) {
+  const c = { needs: 0, merging: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
+  for (const t of tickets) {
+    const g = displayGroup(t);
+    if (c[g] !== undefined) c[g]++;
+    if (t.status === 'running') c.running++;
+    if (t.status === 'queued') c.queued++;
+    if (isWaitingCi(t)) c.waiting++;
+  }
+  return c;
+}
+
+function visibleTickets() {
+  if (!S.data) return [];
+  const all = S.data.tickets.filter((t) => !isClearedHidden(t.number) && matchesMine(t));
+  const out = [];
+  for (const g of GROUPS) for (const t of all) if (displayGroup(t) === g) out.push(t);
+  for (const t of all) if (!GROUPS.includes(displayGroup(t))) out.push(t);
   return out;
 }
 
-function quickCommandsList() {
-  const cmds = [];
-  cmds.push({ id: 'cmd-inbox', label: 'Inbox', icon: 'inbox', run: () => navigateInbox() });
-  cmds.push({ id: 'cmd-merging', label: 'Merging', icon: 'merged', run: () => setFilter('merging') });
-  cmds.push({ id: 'cmd-ci', label: 'Waiting on CI', icon: 'prOpen', run: () => setFilter('ci') });
-  cmds.push({ id: 'cmd-working', label: 'Working', icon: 'play', run: () => setFilter('working') });
-  cmds.push({ id: 'cmd-done', label: 'Done', icon: 'check', run: () => setFilter('done') });
-  if (S.data && S.data.role === 'admin') cmds.push({ id: 'cmd-admin', label: 'Admin', icon: 'sliders', run: () => navigateAdmin() });
-  if (!isViewer()) cmds.push({ id: 'cmd-clear-finished', label: 'Clear finished', icon: 'checkAll', run: () => clearFinished() });
-  const paused = !!(S.data && S.data.paused);
-  if (S.data && S.data.role === 'admin') cmds.push({ id: 'cmd-pause', label: paused ? 'Resume' : 'Pause', icon: paused ? 'play' : 'pause', run: () => doPauseToggle() });
-  if (hasStartedBy()) {
-    cmds.push({ id: 'cmd-mine', label: S.mineOnly ? 'Show all' : 'Show mine', icon: 'ticket', run: () => {
-      S.mineOnly = !S.mineOnly;
-      themeStorageSet(MINE_KEY, S.mineOnly ? '1' : '0');
-      renderInbox({ preserve: true });
-    } });
+function pickDefault() {
+  const all = S.data ? S.data.tickets.filter((t) => !isClearedHidden(t.number)) : [];
+  return (all.find((t) => displayGroup(t) === 'needs') || all[0])?.number ?? null;
+}
+
+function changeCounts(t) {
+  if (!t || t.additions == null || t.deletions == null) return null;
+  const add = Number(t.additions), del = Number(t.deletions);
+  return Number.isFinite(add) && Number.isFinite(del) ? { add, del } : null;
+}
+
+const buildCiMark = (state) => h('span', { class: 'ci-mark is-' + state, 'aria-hidden': 'true' });
+
+function statusIconName(status) {
+  if (status === 'pr_open' || status === 'waiting_ci') return 'prOpen';
+  if (status === 'merged' || status === 'merging') return 'merged';
+  if (status === 'closed') return 'closedPr';
+  if (status === 'no_pr') return 'noPr';
+  return ICONS[status] ? status : 'question';
+}
+
+function statusIcon(t, withHidden) {
+  const updating = t.updating === true;
+  const conflict = hasMergeConflict(t) && !updating;
+  const fixing = isFixingCi(t) && !updating && !conflict;
+  const attempt = Number(t.ci_attempt || 0);
+  const ci = ciEffective(t);
+  const showCi = !updating && !conflict && !fixing && isMergeStatus(t) && ['running', 'passed', 'failed'].includes(ci.state);
+  const branch = baseBranch();
+  let word = STATUS_WORD[t.status] || t.status || 'unknown';
+  if (updating) word = 'Updating with ' + branch;
+  else if (conflict) word = 'Conflicts with ' + branch;
+  else if (isMergingQueue(t)) word = 'Merging · ' + ordinal(t.queue_position) + ' in line';
+  else if (fixing) word = 'Fixing CI' + (attempt > 1 ? ', try ' + attempt : '');
+  else if (t.status === 'waiting_ci') word = 'Waiting for CI';
+  else if (t.status === 'pr_open') {
+    word = 'PR open' + (t.unfinished ? ', unfinished' : '') + (showCi && ci.label ? ', ' + ci.label : '') + (t.behind === true ? ', Behind ' + branch : '');
   }
-  cmds.push({ id: 'cmd-theme-mode', label: S.themeMode === 'light' ? 'Switch to dark' : 'Switch to light', icon: S.themeMode === 'light' ? 'moon' : 'sun', run: () => toggleThemeMode() });
-  cmds.push({ id: 'cmd-theme', label: 'Change theme', icon: 'theme', run: null });
-  const t = S.selected !== null ? findTicket(S.selected) : null;
-  if (t) {
-    const prUrl = safeUrl(t.pr_url) || (t.next && safeUrl(t.next.url));
-    if (t.status === 'pr_open' && prUrl) {
-      cmds.push({ id: 'cmd-review', label: 'Review PR' + (t.pr_number ? ' #' + t.pr_number : ''), icon: 'prOpen', run: () => { try { window.open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} } });
-    }
-    if (t.status === 'pr_open' && mergeShaReady(t) && t.can_merge !== false && !S.mergePending.has(t.number)) {
-      cmds.push({ id: 'cmd-merge', label: 'Merge PR', icon: 'prOpen', run: () => { armMerge(t); const btn = document.querySelector('[data-focus="merge-' + t.number + '"]'); if (btn) btn.focus({ preventScroll: true }); } });
-    }
-    if (t.can_retry) cmds.push({ id: 'cmd-retry', label: 'Retry', icon: 'retry', run: () => doRetry(t.number) });
-    if (t.can_stop) cmds.push({ id: 'cmd-stop', label: 'Stop', icon: 'stop', run: () => doStop(t.number) });
+  const svg = icon(conflict ? 'prOpen' : statusIconName(t.status), 16);
+  svg.classList.add('status-svg');
+  if (t.status === 'running') svg.classList.add('is-spinning');
+  return h('span', {
+    class: 'status-ico' + (conflict ? ' is-conflict' : '') + (updating ? ' is-updating' : '') + (showCi && ci.state === 'failed' ? ' is-ci-failed' : ''),
+    'data-state': conflict ? 'conflict' : t.status, 'data-key': 'status-ico', title: word
+  },
+    svg,
+    conflict && h('span', { class: 'status-mark', 'aria-hidden': 'true' }),
+    updating && h('span', { class: 'status-ring', 'aria-hidden': 'true' }),
+    showCi && buildCiMark(ci.state),
+    withHidden && h('span', { class: 'sr-only', text: word })
+  );
+}
+
+function visibleTimelineItems(t) {
+  if (!Array.isArray(t?.timeline)) return [];
+  return t.timeline
+    .map((ev, i) => ({ ...ev, _i: i, text: stripStaleConflict(ev.text || '') }))
+    .filter((ev) => ev.text)
+    .sort((a, b) => (Number(b.at || 0) - Number(a.at || 0)) || (b._i - a._i));
+}
+
+function mergeQueueFailure(t) {
+  if (!t || t.status !== 'pr_open') return '';
+  const newest = visibleTimelineItems(t)[0];
+  const text = String(newest?.text || '');
+  return text.startsWith('Merge queue: ') ? text.slice(13).trim() : '';
+}
+
+function mergeFailureWords(raw) {
+  const s = String(raw || '');
+  if (/fatal:|MERGE_HEAD/i.test(s)) return { text: "the factory couldn't update this branch with main. Click Merge PR to try again.", raw: s };
+  if (/The branch changed since you looked/i.test(s)) return { text: 'this PR changed after you clicked. Look again, then click Merge PR.', raw: s };
+  return { text: s, raw: s };
+}
+
+/* ---------- quick switcher ---------- */
+
+const quickHintText = () => (/Mac|iPhone|iPad|iPod/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || '')) ? '⌘K' : 'Ctrl K');
+const quickInputEl = () => $('#quick-input');
+const quickOverlayEl = () => $('[data-quick-overlay]');
+const allIndices = (str) => Array.from({ length: String(str).length }, (_, i) => i);
+
+function quickFuzzy(query, text) {
+  const q = String(query || '').toLowerCase(), s = String(text || '').toLowerCase();
+  if (!q) return { score: 0, indices: [] };
+  let qi = 0, score = 0, last = -1;
+  const indices = [];
+  for (let i = 0; i < s.length && qi < q.length; i++) {
+    if (s[i] !== q[qi]) continue;
+    indices.push(i);
+    score += 1 + (i === last + 1 ? 2 : 0) + (i === 0 ? 3 : 0) + (i > 0 && /[\s#\-_/]/.test(s[i - 1]) ? 2 : 0);
+    last = i;
+    qi++;
   }
-  return cmds;
+  return qi < q.length ? null : { score: score - (s.length - q.length) * 0.01 - indices[0] * 0.05, indices };
+}
+
+function quickHighlight(text, indices) {
+  const frag = document.createDocumentFragment(), set = new Set(indices || []);
+  let buf = '';
+  const flush = () => { if (buf) { frag.appendChild(document.createTextNode(buf)); buf = ''; } };
+  for (let i = 0; i < text.length; i++) {
+    if (set.has(i)) { flush(); frag.appendChild(h('span', { class: 'quick-hl', text: text[i] })); }
+    else buf += text[i];
+  }
+  flush();
+  return frag;
 }
 
 function parseGithubRef(input) {
   const raw = String(input || '').trim();
-  if (!raw) return null;
-  if (!/github\.com\//i.test(raw) && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls)\/\d+/i.test(raw)) return null;
-  const s = raw.replace(/^https?:\/\//i, '').replace(/^www\./i, '');
-  const m = s.match(/^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull|pulls)\/(\d+)(?:[/?#].*)?$/i);
-  if (!m) return null;
-  return { repo: m[1], kind: m[2].toLowerCase() === 'issues' ? 'issue' : 'pull', number: Number(m[3]) };
+  if (!raw || (!/github\.com\//i.test(raw) && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls)\/\d+/i.test(raw))) return null;
+  const m = raw.replace(/^https?:\/\//i, '').replace(/^www\./i, '').match(/^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull|pulls)\/(\d+)(?:[/?#].*)?$/i);
+  return m ? { repo: m[1], kind: m[2].toLowerCase() === 'issues' ? 'issue' : 'pull', number: Number(m[3]) } : null;
 }
-function allIndices(str) {
-  return Array.from({ length: String(str).length }, (_, i) => i);
+
+function quickTicketsEmpty() {
+  const all = S.data ? S.data.tickets.filter((t) => !isClearedHidden(t.number)) : [];
+  const seen = new Set(), out = [];
+  for (const g of GROUPS) {
+    const rows = g === 'done' ? groupRows(all, g).slice(0, 10) : groupRows(all, g);
+    for (const t of rows) if (!seen.has(t.number)) { seen.add(t.number); out.push(t); }
+  }
+  return out;
 }
+
+function quickCommandsList() {
+  const cmds = [
+    ['cmd-inbox', 'Inbox', 'inbox', () => navigateInbox()],
+    ['cmd-merging', 'Merging', 'merged', () => setFilter('merging')],
+    ['cmd-ci', 'Waiting on CI', 'prOpen', () => setFilter('ci')],
+    ['cmd-working', 'Working', 'play', () => setFilter('working')],
+    ['cmd-done', 'Done', 'check', () => setFilter('done')]
+  ];
+  if (S.data?.role === 'admin') cmds.push(['cmd-admin', 'Admin', 'sliders', () => navigateAdmin()]);
+  if (!isViewer()) cmds.push(['cmd-clear-finished', 'Clear finished', 'checkAll', () => clearFinished()]);
+  if (S.data?.role === 'admin') cmds.push(['cmd-pause', S.data.paused ? 'Resume' : 'Pause', S.data.paused ? 'play' : 'pause', () => doPauseToggle()]);
+  if (hasStartedBy()) cmds.push(['cmd-mine', S.mineOnly ? 'Show all' : 'Show mine', 'ticket', () => { S.mineOnly = !S.mineOnly; storeSet(KEYS.mine, S.mineOnly ? '1' : '0'); renderInbox({ preserve: true }); }]);
+  cmds.push(['cmd-theme-mode', S.mode === 'light' ? 'Switch to dark' : 'Switch to light', S.mode === 'light' ? 'moon' : 'sun', () => toggleThemeMode()]);
+  cmds.push(['cmd-theme', 'Change theme', 'theme', null]);
+  const t = S.selected != null ? findTicket(S.selected) : null;
+  if (t) {
+    const prUrl = safeUrl(t.pr_url) || safeUrl(t.next?.url);
+    if (t.status === 'pr_open' && prUrl) cmds.push(['cmd-review', 'Review PR' + (t.pr_number ? ' #' + t.pr_number : ''), 'prOpen', () => { try { window.open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} }]);
+    if (t.status === 'pr_open' && mergeShaReady(t) && t.can_merge !== false && !S.mergePending.has(t.number)) {
+      cmds.push(['cmd-merge', 'Merge PR', 'prOpen', () => { armMerge(t); $(`[data-focus="merge-${t.number}"]`)?.focus({ preventScroll: true }); }]);
+    }
+    if (t.can_retry) cmds.push(['cmd-retry', 'Retry', 'retry', () => doRetry(t.number)]);
+    if (t.can_stop) cmds.push(['cmd-stop', 'Stop', 'stop', () => doStop(t.number)]);
+  }
+  return cmds.map(([id, label, ico, run]) => ({ id, label, icon: ico, run }));
+}
+
 function quickMatchTicket(q, t) {
-  const title = t.title || '(untitled)';
-  const num = '#' + t.number;
-  const mt = quickFuzzy(q, title);
-  const mn = quickFuzzy(q, num);
-  let best = null;
-  if (mt) best = { score: mt.score, titleIndices: mt.indices, numIndices: [] };
+  const mt = quickFuzzy(q, t.title || '(untitled)');
+  const mn = quickFuzzy(q, '#' + t.number);
+  let best = mt ? { score: mt.score, titleIndices: mt.indices, numIndices: [] } : null;
   if (mn && (!best || mn.score + 0.5 > best.score)) best = { score: mn.score + 0.5, titleIndices: [], numIndices: mn.indices, prMatch: false };
   if (Number(t.pr_number) > 0) {
-    const prStr = '#' + t.pr_number;
-    const mp = quickFuzzy(q, prStr);
+    const mp = quickFuzzy(q, '#' + t.pr_number);
     if (mp && (!best || mp.score + 0.4 > best.score)) best = { score: mp.score + 0.4, titleIndices: [], numIndices: [], prMatch: true, prIndices: mp.indices };
   }
   return best;
@@ -562,132 +875,72 @@ function quickMatchTicket(q, t) {
 function computeQuickItems() {
   const q = S.quick.query.trim();
   if (S.quick.mode === 'theme') {
-    let list = THEMES.map((t) => ({ kind: 'theme', id: 'theme-' + t.id, label: t.name, theme: t }));
-    if (q) {
-      list = list.map((it) => {
-        const m = quickFuzzy(q, it.label);
-        return m ? { ...it, match: m } : null;
-      }).filter(Boolean).sort((a, b) => b.match.score - a.match.score);
-    }
-    return list;
+    const list = THEMES.map((t) => ({ kind: 'theme', id: 'theme-' + t.id, label: t.name, theme: t }));
+    if (!q) return list;
+    return list.map((it) => { const m = quickFuzzy(q, it.label); return m ? { ...it, match: m } : null; })
+      .filter(Boolean).sort((a, b) => b.match.score - a.match.score);
   }
   const all = S.data ? S.data.tickets.filter((t) => !isClearedHidden(t.number)) : [];
+  const tItem = (t, match, exact) => ({ kind: 'ticket', id: 't-' + t.number, label: t.title || '(untitled)', ticket: t, match, exact });
   if (!q) {
-    const items = [];
-    for (const t of quickTicketsEmpty()) items.push({ kind: 'ticket', id: 't-' + t.number, label: t.title || '(untitled)', ticket: t });
-    for (const c of quickCommandsList()) items.push({ kind: 'command', id: c.id, label: c.label, command: c });
-    return items;
+    return [
+      ...quickTicketsEmpty().map((t) => tItem(t)),
+      ...quickCommandsList().map((c) => ({ kind: 'command', id: c.id, label: c.label, command: c }))
+    ];
   }
-  const urlRef = parseGithubRef(q);
-  if (urlRef) {
-    const repo = String((S.data && S.data.repo) || '').toLowerCase();
-    if (!repo || urlRef.repo.toLowerCase() !== repo) {
-      return [{ kind: 'notice', id: 'notice-other-repo', label: 'Not this repo' }];
-    }
-    let ticket = null;
-    if (urlRef.kind === 'pull') {
-      ticket = all.find((t) => Number(t.pr_number) === urlRef.number) || all.find((t) => Number(t.number) === urlRef.number);
-    } else {
-      ticket = all.find((t) => Number(t.number) === urlRef.number) || all.find((t) => Number(t.pr_number) === urlRef.number);
-    }
+  const ref = parseGithubRef(q);
+  if (ref) {
+    const repo = String(S.data?.repo || '');
+    if (!repo || ref.repo.toLowerCase() !== repo.toLowerCase()) return [{ kind: 'notice', id: 'notice-other-repo', label: 'Not this repo' }];
+    const find = (k) => all.find((t) => Number(t[k]) === ref.number);
+    const ticket = ref.kind === 'pull' ? (find('pr_number') || find('number')) : (find('number') || find('pr_number'));
     if (ticket) {
-      const prMatch = Number(ticket.number) !== urlRef.number && Number(ticket.pr_number) === urlRef.number;
-      const match = prMatch
-        ? { titleIndices: [], numIndices: [], prMatch: true, prIndices: allIndices('#' + ticket.pr_number) }
+      const prMatch = Number(ticket.number) !== ref.number && Number(ticket.pr_number) === ref.number;
+      const match = prMatch ? { titleIndices: [], numIndices: [], prMatch: true, prIndices: allIndices('#' + ticket.pr_number) }
         : { titleIndices: [], numIndices: allIndices('#' + ticket.number), prMatch: false };
-      return [{ kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, match, exact: true }];
+      return [tItem(ticket, match, true)];
     }
-    const repoName = (S.data && S.data.repo) || '';
-    const url = 'https://github.com/' + repoName + '/' + (urlRef.kind === 'pull' ? 'pull' : 'issues') + '/' + urlRef.number;
-    return [{ kind: 'missing', id: 'missing-' + urlRef.number, label: '#' + urlRef.number + " isn't in the factory. Open on GitHub", url }];
+    const url = `https://github.com/${repo}/${ref.kind === 'pull' ? 'pull' : 'issues'}/${ref.number}`;
+    return [{ kind: 'missing', id: 'missing-' + ref.number, label: `#${ref.number} isn't in the factory. Open on GitHub`, url }];
   }
-  const numMatch = q.match(/^#?(\\d+)$/);
+  const numMatch = q.match(/^#?(\d+)$/);
   if (numMatch) {
     const num = Number(numMatch[1]);
-    const exact = [];
-    for (const t of all) {
-      if (Number(t.number) === num) {
-        exact.push({ kind: 'ticket', id: 't-' + t.number, label: t.title || '(untitled)', ticket: t, exact: true, match: { titleIndices: [], numIndices: allIndices('#' + t.number), prMatch: false } });
-      }
-    }
-    for (const t of all) {
-      if (Number(t.pr_number) === num && Number(t.number) !== num) {
-        exact.push({ kind: 'ticket', id: 't-' + t.number, label: t.title || '(untitled)', ticket: t, exact: true, match: { titleIndices: [], numIndices: [], prMatch: true, prIndices: allIndices('#' + t.pr_number) } });
-      }
-    }
+    const exact = [
+      ...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, { titleIndices: [], numIndices: allIndices('#' + t.number), prMatch: false }, true)),
+      ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, { titleIndices: [], numIndices: [], prMatch: true, prIndices: allIndices('#' + t.pr_number) }, true))
+    ];
     if (exact.length) return exact;
   }
-  const items = [];
-  const tMatches = [];
-  for (const t of all) {
-    const m = quickMatchTicket(q, t);
-    if (m) tMatches.push({ kind: 'ticket', id: 't-' + t.number, label: t.title || '(untitled)', ticket: t, match: m });
-  }
-  tMatches.sort((a, b) => b.match.score - a.match.score);
-  items.push(...tMatches);
-  const cMatches = [];
-  for (const c of quickCommandsList()) {
-    const m = quickFuzzy(q, c.label);
-    if (m) cMatches.push({ kind: 'command', id: c.id, label: c.label, command: c, match: m });
-  }
-  cMatches.sort((a, b) => b.match.score - a.match.score);
-  items.push(...cMatches);
-  return items;
+  const tMatches = all.map((t) => { const m = quickMatchTicket(q, t); return m ? tItem(t, m) : null; }).filter(Boolean).sort((a, b) => b.match.score - a.match.score);
+  const cMatches = quickCommandsList().map((c) => { const m = quickFuzzy(q, c.label); return m ? { kind: 'command', id: c.id, label: c.label, command: c, match: m } : null; }).filter(Boolean).sort((a, b) => b.match.score - a.match.score);
+  return [...tMatches, ...cMatches];
 }
 
 function quickItemContent(it) {
   if (it.kind === 'ticket') {
-    const title = it.ticket.title || '(untitled)';
     const numBase = '#' + it.ticket.number;
-    let numText = numBase;
-    let numIndices = it.match && it.match.numIndices ? it.match.numIndices : [];
-    if (it.match && it.match.prMatch && Number(it.ticket.pr_number) > 0) {
+    let numText = numBase, numIdx = it.match?.numIndices || [];
+    if (it.match?.prMatch && Number(it.ticket.pr_number) > 0) {
       const prStr = '#' + it.ticket.pr_number;
-      numText = numBase + ' · PR ' + prStr;
-      const offset = numText.indexOf(prStr, numBase.length);
-      numIndices = (it.match.prIndices || []).map((i) => i + offset);
+      numText = `${numBase} · PR ${prStr}`;
+      const off = numText.indexOf(prStr, numBase.length);
+      numIdx = (it.match.prIndices || []).map((i) => i + off);
     }
-    return [
-      statusIcon(it.ticket, false),
-      h('span', { class: 'quick-item-title' }, quickHighlight(title, it.match ? it.match.titleIndices : [])),
-      h('span', { class: 'quick-item-num' }, quickHighlight(numText, numIndices))
-    ];
+    return [statusIcon(it.ticket, false), h('span', { class: 'quick-item-title' }, quickHighlight(it.ticket.title || '(untitled)', it.match?.titleIndices)), h('span', { class: 'quick-item-num' }, quickHighlight(numText, numIdx))];
   }
-  if (it.kind === 'theme') {
-    const dots = h('span', { class: 'theme-dots quick-dots', 'data-look': it.theme.id, 'aria-hidden': 'true' },
-      h('span', { class: 'td td-bg' }), h('span', { class: 'td td-accent' }), h('span', { class: 'td td-fg' }));
-    return [
-      dots,
-      h('span', { class: 'quick-item-title' }, quickHighlight(it.theme.name, it.match ? it.match.indices : [])),
-      h('span', { class: 'quick-item-num', text: it.theme.light ? 'Light' : 'Dark' })
-    ];
-  }
-  if (it.kind === 'missing') {
-    return [
-      h('span', { class: 'quick-item-ico' }, icon('external', 16)),
-      h('span', { class: 'quick-item-title', text: it.label })
-    ];
-  }
-  if (it.kind === 'notice') {
-    return [
-      h('span', { class: 'quick-item-ico' }, icon('x', 16)),
-      h('span', { class: 'quick-item-title', text: it.label })
-    ];
-  }
-  return [
-    h('span', { class: 'quick-item-ico' }, icon(it.command.icon || 'arrowRight', 16)),
-    h('span', { class: 'quick-item-title' }, quickHighlight(it.label, it.match ? it.match.indices : []))
-  ];
+  if (it.kind === 'theme') return [themeDots(it.theme.id, 'theme-dots quick-dots'), h('span', { class: 'quick-item-title' }, quickHighlight(it.theme.name, it.match?.indices)), h('span', { class: 'quick-item-num', text: it.theme.light ? 'Light' : 'Dark' })];
+  const ico = it.kind === 'missing' ? 'external' : it.kind === 'notice' ? 'x' : (it.command.icon || 'arrowRight');
+  const title = it.kind === 'command' ? quickHighlight(it.label, it.match?.indices) : it.label;
+  return [h('span', { class: 'quick-item-ico' }, icon(ico, 16)), h('span', { class: 'quick-item-title' }, title)];
 }
 
 function renderQuick() {
-  const input = quickInputEl();
-  const list = document.getElementById('quick-list');
+  const input = quickInputEl(), list = $('#quick-list');
   if (!input || !list) return;
   const items = computeQuickItems();
   S.quick.items = items;
-  if (S.quick.active >= items.length) S.quick.active = Math.max(0, items.length - 1);
-  if (S.quick.active < 0) S.quick.active = 0;
+  S.quick.active = Math.max(0, Math.min(S.quick.active, Math.max(0, items.length - 1)));
   list.replaceChildren();
   if (!items.length) {
     list.appendChild(h('div', { class: 'quick-empty', text: 'No matches' }));
@@ -698,8 +951,7 @@ function renderQuick() {
   items.forEach((it, idx) => {
     const opt = h('div', {
       class: 'quick-item' + (idx === S.quick.active ? ' is-active' : '') + (it.exact ? ' is-exact' : '') + (it.kind === 'notice' ? ' is-notice' : ''),
-      id: 'quick-opt-' + idx, role: 'option', 'aria-selected': String(idx === S.quick.active),
-      'data-quick-index': String(idx)
+      id: 'quick-opt-' + idx, role: 'option', 'aria-selected': String(idx === S.quick.active), 'data-quick-index': String(idx)
     }, ...quickItemContent(it));
     opt.addEventListener('mousedown', (e) => e.preventDefault());
     opt.addEventListener('click', () => chooseQuick(idx));
@@ -707,104 +959,58 @@ function renderQuick() {
   });
   list.appendChild(frag);
   input.setAttribute('aria-activedescendant', 'quick-opt-' + S.quick.active);
-  const active = list.querySelector('.quick-item.is-active');
-  if (active) active.scrollIntoView({ block: 'nearest' });
-}
-
-function setQuickActive(idx) {
-  const items = S.quick.items || [];
-  if (!items.length) return;
-  const next = Math.max(0, Math.min(items.length - 1, idx));
-  S.quick.active = next;
-  const list = document.getElementById('quick-list');
-  if (!list) return;
-  list.querySelectorAll('.quick-item').forEach((el, i) => {
-    el.classList.toggle('is-active', i === next);
-    el.setAttribute('aria-selected', String(i === next));
-  });
-  const input = quickInputEl();
-  if (input) input.setAttribute('aria-activedescendant', 'quick-opt-' + next);
-  const active = list.querySelector('.quick-item.is-active');
-  if (active) active.scrollIntoView({ block: 'nearest' });
+  $('.quick-item.is-active', list)?.scrollIntoView({ block: 'nearest' });
 }
 
 function moveQuick(delta) {
-  const n = (S.quick.items || []).length;
+  const n = S.quick.items.length;
   if (!n) return;
-  let next = S.quick.active + delta;
-  if (next < 0) next = n - 1;
-  if (next >= n) next = 0;
-  setQuickActive(next);
+  const next = (S.quick.active + delta + n) % n;
+  S.quick.active = next;
+  const list = $('#quick-list');
+  if (!list) return;
+  $$('.quick-item', list).forEach((el, i) => {
+    el.classList.toggle('is-active', i === next);
+    el.setAttribute('aria-selected', String(i === next));
+  });
+  quickInputEl()?.setAttribute('aria-activedescendant', 'quick-opt-' + next);
+  $('.quick-item.is-active', list)?.scrollIntoView({ block: 'nearest' });
 }
 
 function chooseQuick(idx) {
-  const it = (S.quick.items || [])[idx];
-  if (!it) return;
+  const it = S.quick.items[idx];
+  if (!it || it.kind === 'notice') return;
   if (it.kind === 'command' && it.command.id === 'cmd-theme') {
-    S.quick.mode = 'theme';
-    S.quick.query = '';
-    S.quick.active = 0;
+    Object.assign(S.quick, { mode: 'theme', query: '', active: 0 });
     const input = quickInputEl();
-    if (input) {
-      input.value = '';
-      input.placeholder = 'Change theme';
-    }
+    if (input) { input.value = ''; input.placeholder = 'Change theme'; }
     renderQuick();
-    if (input) input.focus({ preventScroll: true });
+    input?.focus({ preventScroll: true });
     return;
   }
-  if (it.kind === 'notice') return;
   closeQuick();
-  if (it.kind === 'missing') { try { window.open(it.url, '_blank', 'noopener,noreferrer'); } catch {} return; }
-  if (it.kind === 'ticket') {
-    if (S.route !== 'inbox') {
-      S.route = 'inbox';
-      document.querySelector('.main')?.classList.remove('is-admin');
-      updateNav();
-    }
+  if (it.kind === 'missing') { try { window.open(it.url, '_blank', 'noopener,noreferrer'); } catch {} }
+  else if (it.kind === 'ticket') {
+    if (S.route !== 'inbox') { S.route = 'inbox'; $('.main-pane')?.classList.remove('is-admin'); updateNav(); }
     openTicket(it.ticket.number, true);
-    return;
-  }
-  if (it.kind === 'theme') { setThemeLook(it.theme.id, { save: true }); return; }
-  if (it.kind === 'command' && it.command.run) it.command.run();
+  } else if (it.kind === 'theme') setThemeLook(it.theme.id, { save: true });
+  else it.command.run?.();
 }
 
 function handleQuickKey(e) {
-  if (e.key === 'Escape') { e.preventDefault(); closeQuick(); return; }
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const input = quickInputEl();
-    if (input) input.focus({ preventScroll: true });
-    return;
-  }
   const mod = e.ctrlKey || e.metaKey;
-  if (e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'))) {
-    e.preventDefault();
-    moveQuick(1);
-    return;
-  }
-  if (e.key === 'ArrowUp' || (mod && !e.altKey && (e.key === 'p' || e.key === 'P'))) {
-    e.preventDefault();
-    moveQuick(-1);
-    return;
-  }
-  if (e.key === 'Enter') {
-    e.preventDefault();
-    chooseQuick(S.quick.active);
-  }
+  if (e.key === 'Escape') { e.preventDefault(); closeQuick(); }
+  else if (e.key === 'Tab') { e.preventDefault(); quickInputEl()?.focus({ preventScroll: true }); }
+  else if (e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'))) { e.preventDefault(); moveQuick(1); }
+  else if (e.key === 'ArrowUp' || (mod && !e.altKey && (e.key === 'p' || e.key === 'P'))) { e.preventDefault(); moveQuick(-1); }
+  else if (e.key === 'Enter') { e.preventDefault(); chooseQuick(S.quick.active); }
 }
 
 function openQuick() {
   if (S.quick.open) return;
-  S.quick.open = true;
-  S.quick.mode = 'tickets';
-  S.quick.query = '';
-  S.quick.active = 0;
-  S.quick.items = [];
-  S.quick.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  const overlay = quickOverlayEl();
-  const input = quickInputEl();
-  if (!overlay || !input) { S.quick.open = false; return; }
+  const overlay = quickOverlayEl(), input = quickInputEl();
+  if (!overlay || !input) return;
+  Object.assign(S.quick, { open: true, mode: 'tickets', query: '', active: 0, items: [], returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null });
   input.value = '';
   input.placeholder = 'Jump to a ticket or command';
   overlay.hidden = false;
@@ -819,104 +1025,69 @@ function closeQuick(restore = true) {
   if (overlay) overlay.hidden = true;
   const rf = S.quick.returnFocus;
   S.quick.returnFocus = null;
-  if (restore && rf && rf.isConnected && typeof rf.focus === 'function') {
-    try { rf.focus({ preventScroll: true }); } catch {}
-  }
+  if (restore && rf?.isConnected) { try { rf.focus({ preventScroll: true }); } catch {} }
 }
 
 function initQuickUI() {
   const hint = quickHintText();
-  document.querySelectorAll('[data-quick-hint]').forEach((el) => { el.textContent = hint; });
-  const btn = document.querySelector('[data-quick-open]');
-  if (btn) btn.addEventListener('click', (e) => { e.preventDefault(); if (S.route === 'admin') requestLeaveAdmin(); else openQuick(); });
+  $$('[data-quick-hint]').forEach((el) => { el.textContent = hint; });
+  $('[data-quick-open]')?.addEventListener('click', (e) => { e.preventDefault(); if (S.route === 'admin') requestLeaveAdmin(); else openQuick(); });
   const overlay = quickOverlayEl();
-  if (overlay) overlay.addEventListener('click', (e) => { if (e.target === overlay) closeQuick(); });
+  overlay?.addEventListener('click', (e) => { if (e.target === overlay) closeQuick(); });
   const input = quickInputEl();
-  if (input) input.addEventListener('input', () => {
-    S.quick.query = input.value;
-    S.quick.active = 0;
-    renderQuick();
-  });
-  document.addEventListener('focusin', (e) => {
-    if (S.quick.open && !e.target.closest('.quick-panel')) {
-      const inp = quickInputEl();
-      if (inp) inp.focus({ preventScroll: true });
-    }
-  });
+  input?.addEventListener('input', () => { S.quick.query = input.value; S.quick.active = 0; renderQuick(); });
+  document.addEventListener('focusin', (e) => { if (S.quick.open && !e.target.closest?.('.quick-panel')) quickInputEl()?.focus({ preventScroll: true }); });
 }
 
-const SHELF_W_KEY = 'ttf.shelf.working';
-const SHELF_M_KEY = 'ttf.shelf.merging';
-const SHELF_C_KEY = 'ttf.shelf.ci';
-const SHELF_D_KEY = 'ttf.shelf.done';
-const SIDEBAR_W_KEY = 'ttf.sidebar.w';
-const SIDEBAR_HIDDEN_KEY = 'ttf.sidebar.hidden';
+/* ---------- shell and persistence ---------- */
+
 function loadShelfState() {
-  const w = themeStorageGet(SHELF_W_KEY);
-  S.workingOpen = w === '1' ? true : (w === '0' ? false : true);
-  const m = themeStorageGet(SHELF_M_KEY);
-  S.mergingOpen = m === '1' ? true : (m === '0' ? false : true);
-  const c = themeStorageGet(SHELF_C_KEY);
-  S.ciOpen = c === '1' ? true : (c === '0' ? false : true);
-  S.doneOpen = false;
+  for (const [prop, key] of [['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]]) {
+    S.shelves[prop] = storeGet(key) !== '0';
+  }
 }
 function saveShelfState() {
-  if (S.workingOpen === true) themeStorageSet(SHELF_W_KEY, '1');
-  else if (S.workingOpen === false) themeStorageSet(SHELF_W_KEY, '0');
-  if (S.mergingOpen === true) themeStorageSet(SHELF_M_KEY, '1');
-  else if (S.mergingOpen === false) themeStorageSet(SHELF_M_KEY, '0');
-  if (S.ciOpen === true) themeStorageSet(SHELF_C_KEY, '1');
-  else if (S.ciOpen === false) themeStorageSet(SHELF_C_KEY, '0');
-  themeStorageSet(SHELF_D_KEY, S.doneOpen ? '1' : '0');
-}
-function initShellIcons() {
-  const set = (sel, name) => {
-    const el = document.querySelector(sel);
-    if (el) el.replaceChildren(icon(name, 16));
-  };
-  set('[data-icon-admin]', 'sliders');
-  set('[data-icon-search]', 'search');
-  set('[data-icon-logout]', 'logout');
+  for (const [prop, key] of [['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]]) {
+    storeSet(key, S.shelves[prop] ? '1' : '0');
+  }
 }
 function toggleSidebar() {
-  const shell = document.getElementById('app');
+  const shell = $('#app');
   if (!shell) return;
   const hidden = shell.classList.toggle('sidebar-hidden');
-  themeStorageSet(SIDEBAR_HIDDEN_KEY, hidden ? '1' : '0');
-  const btn = document.querySelector('[data-sidebar-toggle]');
+  storeSet(KEYS.sidebarH, hidden ? '1' : '0');
+  const btn = $('[data-sidebar-toggle]');
   if (btn) btn.hidden = !hidden;
 }
 function initShellUI() {
-  const shell = document.getElementById('app');
+  for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']]) {
+    $(sel)?.replaceChildren(icon(name, 16));
+  }
+  const shell = $('#app');
   if (!shell) return;
-  const w = Number(themeStorageGet(SIDEBAR_W_KEY));
+  const w = Number(storeGet(KEYS.sidebarW));
   if (Number.isFinite(w) && w >= 220 && w <= 440) shell.style.setProperty('--sidebar-w', w + 'px');
-  if (themeStorageGet(SIDEBAR_HIDDEN_KEY) === '1') shell.classList.add('sidebar-hidden');
-  const showBtn = document.querySelector('[data-sidebar-toggle]');
+  if (storeGet(KEYS.sidebarH) === '1') shell.classList.add('sidebar-hidden');
+  const showBtn = $('[data-sidebar-toggle]');
   if (showBtn) {
     showBtn.replaceChildren(icon('arrowRight', 16));
     showBtn.hidden = !shell.classList.contains('sidebar-hidden');
     showBtn.addEventListener('click', toggleSidebar);
   }
-  const resizer = document.querySelector('[data-side-resizer]');
+  const resizer = $('[data-side-resizer]');
   if (resizer) {
+    const getW = () => parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-w')) || 280;
+    const setW = (n) => shell.style.setProperty('--sidebar-w', Math.max(220, Math.min(440, n)) + 'px');
     resizer.addEventListener('pointerdown', (e) => {
       if (isMobile()) return;
       e.preventDefault();
-      const startX = e.clientX;
-      const startW = parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-w')) || 280;
+      const sx = e.clientX, sw = getW();
       try { resizer.setPointerCapture(e.pointerId); } catch {}
-      const move = (ev) => {
-        const n = Math.max(220, Math.min(440, startW + ev.clientX - startX));
-        shell.style.setProperty('--sidebar-w', n + 'px');
-      };
+      const move = (ev) => setW(sw + ev.clientX - sx);
       const up = (ev) => {
-        resizer.removeEventListener('pointermove', move);
-        resizer.removeEventListener('pointerup', up);
-        resizer.removeEventListener('pointercancel', up);
+        for (const evName of ['pointermove', 'pointerup', 'pointercancel']) resizer.removeEventListener(evName, evName === 'pointermove' ? move : up);
         try { resizer.releasePointerCapture(ev.pointerId); } catch {}
-        const cur = parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-w')) || 280;
-        themeStorageSet(SIDEBAR_W_KEY, String(Math.round(cur)));
+        storeSet(KEYS.sidebarW, String(Math.round(getW())));
       };
       resizer.addEventListener('pointermove', move);
       resizer.addEventListener('pointerup', up);
@@ -925,710 +1096,153 @@ function initShellUI() {
     resizer.addEventListener('keydown', (e) => {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       e.preventDefault();
-      const cur = parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-w')) || 280;
-      const n = Math.max(220, Math.min(440, cur + (e.key === 'ArrowRight' ? 16 : -16)));
-      shell.style.setProperty('--sidebar-w', n + 'px');
-      themeStorageSet(SIDEBAR_W_KEY, String(n));
+      const n = Math.max(220, Math.min(440, getW() + (e.key === 'ArrowRight' ? 16 : -16)));
+      setW(n);
+      storeSet(KEYS.sidebarW, String(n));
     });
   }
-  const sideMain = document.getElementById('side-main');
-  if (sideMain) sideMain.addEventListener('scroll', () => {
-    if (sideMain.offsetParent !== null) S.listScroll = sideMain.scrollTop;
-  }, { passive: true });
+  const sideMain = $('#side-main');
+  sideMain?.addEventListener('scroll', () => { if (sideMain.offsetParent !== null) S.listScroll = sideMain.scrollTop; }, { passive: true });
 }
 
-const FOLD_KEY = 'ttf.folds.v1';
-const TAB_KEY = 'ttf.tab.v2';
-const MINE_KEY = 'ttf.mine.v1';
-function normText(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
-function sameText(a, b) { const x = normText(a), y = normText(b); return !!x && x === y; }
-function loadFolds() {
-  try {
-    const raw = localStorage.getItem(FOLD_KEY);
-    if (raw) { const o = JSON.parse(raw); if (o && typeof o === 'object') S.foldState = o; }
-  } catch {}
-}
-function saveFolds() {
-  try { localStorage.setItem(FOLD_KEY, JSON.stringify(S.foldState || {})); } catch {}
-}
-const WORK_OPEN_KEY = 'ttf.workopen.v1';
-function loadWorkOpen() {
-  try {
-    const raw = localStorage.getItem(WORK_OPEN_KEY);
-    if (raw) {
-      const o = JSON.parse(raw);
-      if (o && typeof o === 'object') S.workOpen = o;
-    }
-  } catch {}
-}
-function saveWorkOpen() {
-  try { localStorage.setItem(WORK_OPEN_KEY, JSON.stringify(S.workOpen || {})); } catch {}
-}
-function workRunKey(n, run) { return String(n) + ':' + String(run); }
-function getWorkOpen(t, run, isCurrent) {
-  const v = S.workOpen ? S.workOpen[workRunKey(t.number, run)] : undefined;
-  if (v === true || v === false) return v;
-  return !!isCurrent && t.status === 'running';
-}
-function setWorkOpen(n, run, open) {
-  if (!S.workOpen) S.workOpen = {};
-  S.workOpen[workRunKey(n, run)] = !!open;
-  saveWorkOpen();
-}
+const getWorkOpen = (t, run, isCur) => {
+  const v = S.workOpen[workKey(t.number, run)];
+  return typeof v === 'boolean' ? v : (!!isCur && t.status === 'running');
+};
 function applyWorkOpen(n, run, open) {
-  document.querySelectorAll('.work-line').forEach((line) => {
+  $$('.work-line').forEach((line) => {
     if (Number(line.dataset.ticket) !== Number(n) || Number(line.dataset.workRun) !== Number(run)) return;
     line.classList.toggle('is-open', open);
-    const btn = line.querySelector('.work-toggle');
-    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    const body = line.querySelector('.work-body');
+    $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
+    const body = $('.work-body', line), raw = $('.work-raw-toggle', line);
     if (body) body.hidden = !open;
-    const raw = line.querySelector('.work-raw-toggle');
     if (raw) raw.hidden = !open;
   });
 }
-function getRawOpen(n, run) {
-  return !!(S.workRawOpen && S.workRawOpen[workRunKey(n, run)]);
-}
-function setRawOpen(n, run, open) {
-  if (!S.workRawOpen) S.workRawOpen = {};
-  S.workRawOpen[workRunKey(n, run)] = !!open;
-}
-function setFoldOpen(key, open) {
-  if (!S.foldState) S.foldState = {};
-  S.foldState[key] = !!open;
-  saveFolds();
-}
-function h(tag, attrs, ...kids) {
-  const el = document.createElement(tag);
-  if (attrs) {
-    for (const [k, v] of Object.entries(attrs)) {
-      if (v === null || v === undefined || v === false) continue;
-      if (k === 'class') el.className = v;
-      else if (k === 'text') el.textContent = v;
-      else if (k === 'dataset') Object.assign(el.dataset, v);
-      else if (v === true) el.setAttribute(k, '');
-      else el.setAttribute(k, String(v));
-    }
+
+/* ---------- chrome, API and SSE ---------- */
+
+function updateChrome() {
+  const d = S.data;
+  if (!d) return;
+  $$('[data-repo]').forEach((el) => { if (el.textContent !== (d.repo || '')) el.textContent = d.repo || ''; });
+  const brand = $('.brand');
+  if (brand && d.repo && brand.getAttribute('title') !== d.repo) brand.setAttribute('title', d.repo);
+  $$('input[name="csrf"]').forEach((el) => { const v = d.csrf || ''; if (el.value !== v) el.value = v; });
+  updateNav();
+  const pill = $('.pill');
+  if (pill) {
+    const cts = counts(d.tickets), live = cts.running + cts.waiting + cts.merging, disc = !!S.stream.disconnected;
+    const text = d.paused ? 'Paused' : disc ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
+    const others = (d.online || []).filter((name) => name !== d.me);
+    const title = (d.paused ? 'New work waits until you resume' : text) + (others.length ? ' · Online: ' + others.join(', ') : '');
+    const cls = 'pill' + (d.paused ? ' hold' : disc || d.sync_delayed ? ' bad' : live ? ' live' : '');
+    if (pill.textContent !== text) pill.textContent = text;
+    if (pill.title !== title) pill.title = title;
+    if (pill.getAttribute('aria-label') !== title) pill.setAttribute('aria-label', title);
+    if (pill.className !== cls) pill.className = cls;
   }
-  appendKids(el, kids);
-  return el;
+  $$('[data-go="admin"], [data-action="pause"]').forEach((el) => { el.hidden = d.role !== 'admin'; });
+  const pause = $('[data-action="pause"]');
+  if (pause) {
+    if (pause.disabled !== S.pausePending) pause.disabled = S.pausePending;
+    const label = d.paused ? 'Resume' : 'Pause', state = d.paused ? 'resume' : 'pause';
+    if (pause.title !== label) pause.title = label;
+    if (pause.getAttribute('aria-label') !== label) pause.setAttribute('aria-label', label);
+    if (pause.dataset.state !== state) { pause.dataset.state = state; pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16)); }
+  }
+  const lf = $('.logout-form');
+  if (lf && !lf.hidden) lf.hidden = true;
 }
 
-function appendKids(el, kids) {
-  for (const kid of kids) {
-    if (kid === null || kid === undefined || kid === false) continue;
-    if (Array.isArray(kid)) appendKids(el, kid);
-    else if (kid instanceof Node) el.appendChild(kid);
-    else el.appendChild(document.createTextNode(String(kid)));
-  }
-}
-
-function nodeKey(node) {
-  if (!node || node.nodeType !== 1) return null;
-  return node.getAttribute('data-key') || node.getAttribute('data-fold') || node.getAttribute('data-work-run') || node.getAttribute('data-shelf') || node.getAttribute('data-timeline-key') || node.getAttribute('data-ticket') || null;
-}
-function patchChildren(existing, desired) {
-  const oldKids = Array.from(existing.childNodes);
-  const newKids = Array.from(desired.childNodes);
-  const keyed = new Map();
-  for (const k of oldKids) {
-    const key = nodeKey(k);
-    if (key && !keyed.has(key)) keyed.set(key, k);
-  }
-  const used = new Set();
-  const out = [];
-  for (let i = 0; i < newKids.length; i++) {
-    const want = newKids[i];
-    const key = nodeKey(want);
-    let pick = null;
-    if (key && keyed.has(key) && !used.has(keyed.get(key))) pick = keyed.get(key);
-    if (!pick) {
-      const byPos = oldKids[i];
-      if (byPos && !used.has(byPos) && nodeKey(byPos) === null && nodeKey(want) === null && byPos.nodeType === want.nodeType && (byPos.nodeType !== 1 || byPos.tagName === want.tagName)) pick = byPos;
-    }
-    if (pick) {
-      used.add(pick);
-      patchNode(pick, want);
-      out.push(pick);
-    } else {
-      out.push(want);
-    }
-  }
-  for (const k of oldKids) {
-    if (!used.has(k) && !out.includes(k) && k.parentNode === existing) existing.removeChild(k);
-  }
-  out.forEach((node, i) => {
-    const cur = existing.childNodes[i];
-    if (cur !== node) existing.insertBefore(node, cur || null);
+function updateNav() {
+  const onAdmin = S.route !== 'inbox';
+  $$('[data-go="admin"]').forEach((a) => {
+    a.classList.toggle('is-on', onAdmin);
+    if (onAdmin) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
   });
 }
-function patchNode(existing, desired) {
-  if (!existing) return desired;
-  if (!desired) return existing;
-  if (existing.nodeType !== desired.nodeType) {
-    if (existing.parentNode) existing.replaceWith(desired);
-    return desired;
+
+function updateDocTitle() {
+  const t = S.selected != null ? findTicket(S.selected) : null;
+  const title = S.route === 'admin' ? 'Admin · Teeny Tiny Factory'
+    : (S.detailOpen && t) ? `#${t.number} ${t.title || ''} · Teeny Tiny Factory`
+    : 'Decision inbox · Teeny Tiny Factory';
+  if (document.title !== title) document.title = title;
+}
+
+function announceChange(prev, next) {
+  if (S.route !== 'inbox') return;
+  const prevMap = new Map(prev.tickets.map((t) => [t.number, t]));
+  for (const t of next.tickets) {
+    const p = prevMap.get(t.number);
+    if (p && (p.status !== t.status || p.summary !== t.summary || p.run !== t.run || p.title !== t.title)) {
+      return setSr(`Ticket #${t.number} updated: ${STATUS_WORD[t.status] || t.status}. ${t.summary || ''}`);
+    }
   }
-  if (existing.nodeType !== 1) {
-    if (existing.nodeValue !== desired.nodeValue) existing.nodeValue = desired.nodeValue;
-    return existing;
+  if (prev.tickets.length !== next.tickets.length) return setSr(`Inbox updated. ${next.tickets.length} tickets.`);
+  const a = counts(prev.tickets), b = counts(next.tickets);
+  if (GROUPS.some((g) => a[g] !== b[g]) || prev.paused !== next.paused) {
+    setSr(`Inbox updated. ${b.needs} need you, ${b.merging} merging, ${b.ci} waiting on CI, ${b.working} working, ${b.done} done.${next.paused ? ' New work is paused.' : ''}`);
   }
-  if (existing.tagName !== desired.tagName) {
-    if (existing.parentNode) existing.replaceWith(desired);
-    return desired;
-  }
-  const tag = existing.tagName;
-  const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-  const focused = document.activeElement === existing;
-  const isDetails = tag === 'DETAILS';
-  for (const attr of Array.from(existing.attributes)) {
-    if (isDetails && attr.name === 'open') continue;
-    if (focused && isField && (attr.name === 'value' || attr.name === 'checked')) continue;
-    if (!desired.hasAttribute(attr.name)) existing.removeAttribute(attr.name);
-  }
-  for (const attr of Array.from(desired.attributes)) {
-    if (isDetails && attr.name === 'open') continue;
-    if (focused && isField && (attr.name === 'value' || attr.name === 'checked')) continue;
-    if (existing.getAttribute(attr.name) !== attr.value) existing.setAttribute(attr.name, attr.value);
-  }
-  if (isDetails) {
-    const wantOpen = desired.hasAttribute('open');
-    if (existing.open !== wantOpen) existing.open = wantOpen;
-  }
-  if (isField && !focused) {
-    if (tag === 'INPUT') {
-      if (existing.type === 'checkbox' || existing.type === 'radio') {
-        if (existing.checked !== desired.checked) existing.checked = desired.checked;
-      } else if (existing.value !== desired.value) existing.value = desired.value;
-    } else if (tag === 'TEXTAREA') {
-      if (existing.value !== desired.value) existing.value = desired.value;
-    } else if (tag === 'SELECT' && existing.value !== desired.value) existing.value = desired.value;
-  }
-  if (tag === 'TEXTAREA' && !focused) {
-    if (existing.value !== desired.value) existing.value = desired.value;
-  }
-  patchChildren(existing, desired);
-  return existing;
 }
 
-function icon(name, size = 14) {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('class', 'ico');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('width', String(size));
-  svg.setAttribute('height', String(size));
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('focusable', 'false');
-  const raw = ICONS[name];
-  const ds = Array.isArray(raw) ? raw : [raw || ''];
-  for (const d of ds) {
-    const path = document.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', d);
-    path.setAttribute('fill', 'none');
-    path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-width', '1.45');
-    path.setAttribute('stroke-linecap', 'round');
-    path.setAttribute('stroke-linejoin', 'round');
-    svg.appendChild(path);
-  }
-  return svg;
-}
-
-function statusIconName(status) {
-  if (status === 'pr_open' || status === 'waiting_ci') return 'prOpen';
-  if (status === 'merged' || status === 'merging') return 'merged';
-  if (status === 'closed') return 'closedPr';
-  if (status === 'question') return 'question';
-  if (status === 'no_pr') return 'noPr';
-  if (status === 'failed') return 'failed';
-  if (status === 'stopped') return 'stopped';
-  if (status === 'queued') return 'queued';
-  if (status === 'running') return 'running';
-  return 'question';
-}
-
-const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
-
-function stripStaleConflictSentence(text) {
-  if (typeof text !== 'string') return '';
-  let out = text.replace(STALE_CONFLICT_RE, '').replace(/[ \t]+/g, ' ').replace(/\s+/g, ' ').trim();
-  if (/^(Update failed|Conflict fix failed|Conflict failed):?$/i.test(out)) return '';
-  return out;
-}
-
-function visibleMergeNote(t) {
-  return stripStaleConflictSentence(t && typeof t.merge_note === 'string' ? t.merge_note : '');
-}
-
-function hasMergeConflict(t) {
-  if (!t) return false;
-  if (typeof t.conflict === 'boolean') return t.conflict;
-  const note = visibleMergeNote(t);
-  return /onflict/i.test(note) && !/checking for conflicts/i.test(note);
-}
-
-function isStillCheckingNote(t) {
-  const note = visibleMergeNote(t);
-  return /still checking/i.test(note);
-}
-
-function stillCheckingInfo(t, nowMs) {
-  if (!t || t.status !== 'pr_open' || !mergeShaReady(t) || t.can_merge !== false || !isStillCheckingNote(t)) {
-    return { active: false, grace: false };
-  }
-  const now = nowMs === undefined ? Date.now() : nowMs;
-  let rec = S.mergeCheckSeen.get(t.number);
-  if (!rec || rec.sha !== t.head_sha) {
-    if (rec && rec.timer) clearTimeout(rec.timer);
-    rec = { sha: t.head_sha, since: now, timer: null };
-    S.mergeCheckSeen.set(t.number, rec);
-    rec.timer = window.setTimeout(() => {
-      if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
-    }, 20050);
-  }
-  return { active: true, grace: now - rec.since < 20000 };
-}
-
-function mergeChecking(t) {
-  if (!t || !isMergeStatus(t)) return false;
-  if (t.can_merge === true || t.conflict === true) return false;
-  const note = visibleMergeNote(t);
-  if (/checking for conflicts/i.test(note)) return true;
-  if (isStillCheckingNote(t)) return !stillCheckingInfo(t).grace;
-  return mergeShaReady(t) && t.can_merge === false && !hasMergeConflict(t) && !note && (t.conflict === undefined || t.conflict === null);
-}
-
-function isMergeStatus(t) {
-  return !!t && (t.status === 'pr_open' || t.status === 'waiting_ci');
-}
-
-function mergeCanArm(t) {
-  if (!t || !isMergeStatus(t) || !mergeShaReady(t)) return false;
-  if (t.can_merge === false && !stillCheckingInfo(t).grace) return false;
-  return true;
-}
-
-function ciSince(t) {
-  if (!t) return 0;
-  for (const k of ['ci_started_at', 'ci_since', 'ci_at', 'ci_updated_at']) {
-    const v = Number(t[k]);
-    if (v > 0) return v;
-  }
-  return 0;
-}
-
-function isFixingCi(t) {
-  if (!t) return false;
-  if (t.status !== 'running' && t.status !== 'queued') return false;
-  if (Number(t.ci_attempt || 0) > 0) return true;
-  return t.ci === 'failed';
-}
-
-function ciEffective(t) {
-  const raw = t && t.ci ? String(t.ci) : 'none';
-  const checkPending = !!(t && t.check && t.check.pending);
-  const waiting = !!(t && t.status === 'waiting_ci');
-  let state = 'none';
-  if (waiting || checkPending) state = 'running';
-  else if (raw === 'running' || raw === 'requested') state = 'running';
-  else if (raw === 'passed') state = 'passed';
-  else if (raw === 'failed') state = 'failed';
-  else if (raw === 'not_run') state = 'not_run';
-  const labels = {
-    none: 'No CI in this repo', no_ci: 'No CI in this repo', not_run: 'CI has not run',
-    requested: 'CI requested', running: 'CI running', passed: 'CI passed',
-    failed: 'CI failed', unknown: 'CI status unknown'
-  };
-  let label = '';
-  if (state === 'running') label = (raw === 'requested' && !waiting && !checkPending) ? 'CI requested' : 'CI running';
-  else if (state === 'passed') label = 'CI passed';
-  else if (state === 'failed') label = 'CI failed';
-  else if (state === 'not_run') label = 'CI has not run';
-  else label = labels[raw] || '';
-  return { raw, state, checkPending, waiting, label };
-}
-
-function ordinal(n) {
-  const v = Math.max(1, Number(n) || 1);
-  const mod100 = v % 100;
-  const suffix = ['th', 'st', 'nd', 'rd'];
-  return v + (suffix[(mod100 - 20) % 10] || suffix[mod100] || suffix[0]);
-}
-
-function isMergingQueue(t) {
-  return !!(t && (t.status === 'merging' || t.group === 'merging' || Number(t.queue_position || 0) > 0));
-}
-
-function queueStepLabel(t) {
-  const step = t && t.queue_step;
-  if (step === 'waiting_ci') return 'Waiting for CI';
-  return 'Merging';
-}
-
-function isWaitingCi(t) {
-  if (!t) return false;
-  if (isFixingCi(t)) return false;
-  if (t.status === 'waiting_ci' || t.group === 'ci') return true;
-  return t.status === 'pr_open' && (t.ci === 'running' || t.ci === 'requested');
-}
-
-function displayGroup(t) {
-  if (isMergingQueue(t)) return 'merging';
-  if (isWaitingCi(t)) return 'ci';
-  if (t && (t.group === 'needs' || t.group === 'working' || t.group === 'done')) return t.group;
-  return (t && t.group) || 'needs';
-}
-
-function buildCiMark(state) {
-  return h('span', { class: 'ci-mark is-' + state, 'aria-hidden': 'true' });
-}
-
-function statusIcon(t, withHidden, cacheKey) {
-  const updating = t.updating === true;
-  const conflict = hasMergeConflict(t) && !updating;
-  const fixing = isFixingCi(t) && !updating && !conflict;
-  const attempt = Number(t.ci_attempt || 0);
-  const ci = ciEffective(t);
-  const showCiMark = !updating && !conflict && !fixing && (t.status === 'pr_open' || t.status === 'waiting_ci') && (ci.state === 'running' || ci.state === 'passed' || ci.state === 'failed');
-  const ciFailed = showCiMark && ci.state === 'failed';
-  const unfinishedPr = t.status === 'pr_open' && !!t.unfinished;
-  const branch = baseBranch();
-  let word;
-  if (updating) word = 'Updating with ' + branch;
-  else if (conflict) word = 'Conflicts with ' + branch;
-  else if (isMergingQueue(t)) word = 'Merging · ' + ordinal(t.queue_position) + ' in line';
-  else if (fixing) word = 'Fixing CI' + (attempt > 1 ? ', try ' + attempt : '');
-  else if (t.status === 'waiting_ci') word = 'Waiting for CI';
-  else if (t.status === 'pr_open') word = 'PR open' + (unfinishedPr ? ', unfinished' : '') + (showCiMark && ci.label ? ', ' + ci.label : '') + (t.behind === true ? ', Behind ' + branch : '');
-  else if (unfinishedPr) word = 'unfinished pr';
-  else word = STATUS_WORD[t.status] || t.status || 'unknown';
-  const wrap = h('span', { class: 'status-ico' + (conflict ? ' is-conflict' : '') + (updating ? ' is-updating' : '') + (ciFailed ? ' is-ci-failed' : ''), 'data-state': conflict ? 'conflict' : t.status, 'data-key': 'status-ico', title: word });
-  const svg = icon(conflict ? 'prOpen' : statusIconName(t.status), 16);
-  svg.classList.add('status-svg');
-  if (t.status === 'running') svg.classList.add('is-spinning');
-  wrap.appendChild(svg);
-  if (conflict) wrap.appendChild(h('span', { class: 'status-mark', 'aria-hidden': 'true' }));
-  if (updating) wrap.appendChild(h('span', { class: 'status-ring', 'aria-hidden': 'true' }));
-  if (showCiMark) wrap.appendChild(buildCiMark(ci.state));
-  if (withHidden) wrap.appendChild(h('span', { class: 'sr-only', text: word }));
-  return wrap;
-}
-function mark(t) {
-  const unfinishedPr = t.status === 'pr_open' && !!t.unfinished;
-  const word = unfinishedPr ? 'unfinished pr' : (STATUS_WORD[t.status] || t.status || 'unknown');
-  return h('span', { class: 'mark' + (unfinishedPr ? ' unfinished' : ''), 'data-state': t.status, title: word },
-    statusIcon(t, false),
-    h('span', { class: 'mark-w', text: word })
-  );
-}
-
-/* ---------- formatting ---------- */
-
-function safeUrl(u) {
-  if (typeof u !== 'string') return null;
-  const s = u.trim();
-  if (!/^https?:\/\//i.test(s)) return null;
+async function loadState(opts = {}) {
   try {
-    const parsed = new URL(s);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return parsed.href;
+    const headers = (!opts.force && S.etag) ? { 'If-None-Match': S.etag } : {};
+    const res = await fetch('/api/state', { headers, credentials: 'same-origin', cache: 'no-store' });
+    if (res.status === 401) { location.href = '/login'; return false; }
+    if (res.status === 304) return true;
+    if (!res.ok) throw new Error('Server answered ' + res.status);
+    const json = await res.json();
+    const etag = res.headers.get('ETag');
+    if (etag) S.etag = etag;
+    const prev = S.data, prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
+    S.data = json;
+    reconcileMergeState();
+    const nowSel = S.selected != null ? findTicket(S.selected) : null;
+    if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') S.focusAnswerPending = nowSel.number;
+    if (typeof json.now === 'number') S.clockOffset = json.now - Date.now() / 1000;
+    if (prev && !opts.initial) announceChange(prev, json);
+    updateChrome();
+    if (!opts.initial && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true });
+    return true;
   } catch {
-    return null;
+    if (opts.initial && S.route === 'inbox' && !S.data) renderLoadError();
+    return false;
   }
 }
 
-function placeName(url) {
-  if (!url) return '';
+async function postAction(url, params) {
   try {
-    const host = new URL(url).hostname.replace(/^www\./i, '');
-    if (/(^|\.)github\.com$/i.test(host)) return 'GitHub';
-    if (/(^|\.)slack\.com$/i.test(host)) return '';
-    return host;
-  } catch {
-    return '';
-  }
-}
-
-function fmtCost(n) {
-  return '$' + Number(n).toFixed(2);
-}
-
-function fmtTime(ts) {
-  if (!ts) return '';
-  return new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-}
-
-function fmtFull(ts) {
-  if (!ts) return '';
-  return new Date(ts * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-}
-
-function fmtAge(ts) {
-  if (!ts) return '';
-  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  if (diff < 60) return 'now';
-  if (diff < 3600) return Math.floor(diff / 60) + 'm';
-  if (diff < 86400) return Math.floor(diff / 3600) + 'h';
-  return Math.floor(diff / 86400) + 'd';
-}
-
-function mdInline(text, opts) {
-  const options = opts || {};
-  const depth = options.depth || 0;
-  const allowLinks = options.allowLinks !== false;
-  const frag = document.createDocumentFragment();
-  const src = String(text == null ? '' : text);
-  if (depth > 6) { frag.appendChild(document.createTextNode(src)); return frag; }
-  let i = 0;
-  let buf = '';
-  const flush = () => { if (buf) { frag.appendChild(document.createTextNode(buf)); buf = ''; } };
-  while (i < src.length) {
-    if (src[i] === '`') {
-      const end = src.indexOf('`', i + 1);
-      if (end !== -1) {
-        flush();
-        const code = document.createElement('code');
-        code.className = 'md-ic';
-        code.textContent = src.slice(i + 1, end);
-        frag.appendChild(code);
-        i = end + 1;
-        continue;
-      }
-    }
-    if (src.startsWith('**', i) || src.startsWith('__', i)) {
-      const mk = src.slice(i, i + 2);
-      const end = src.indexOf(mk, i + 2);
-      if (end > i + 2) {
-        flush();
-        const strong = document.createElement('strong');
-        appendKids(strong, [mdInline(src.slice(i + 2, end), { ...options, depth: depth + 1 })]);
-        frag.appendChild(strong);
-        i = end + 2;
-        continue;
-      }
-    }
-    if (src[i] === '*' || src[i] === '_') {
-      const mk = src[i];
-      const before = i > 0 ? src[i - 1] : ' ';
-      const after = src[i + 1] || ' ';
-      const wordUnderscore = mk === '_' && /[A-Za-z0-9]/.test(before) && /[A-Za-z0-9]/.test(after);
-      const end = src.indexOf(mk, i + 1);
-      if (!wordUnderscore && end > i + 1 && src[end + 1] !== mk) {
-        flush();
-        const em = document.createElement('em');
-        appendKids(em, [mdInline(src.slice(i + 1, end), { ...options, depth: depth + 1 })]);
-        frag.appendChild(em);
-        i = end + 1;
-        continue;
-      }
-    }
-    if (src[i] === '[') {
-      const close = src.indexOf(']', i + 1);
-      if (close !== -1 && src[close + 1] === '(') {
-        const endParen = src.indexOf(')', close + 2);
-        if (endParen !== -1) {
-          const label = src.slice(i + 1, close);
-          const urlRaw = src.slice(close + 2, endParen).trim();
-          flush();
-          const href = safeUrl(urlRaw);
-          if (allowLinks && href) {
-            const a = document.createElement('a');
-            a.href = href;
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            appendKids(a, [mdInline(label, { ...options, depth: depth + 1 })]);
-            frag.appendChild(a);
-          } else {
-            appendKids(frag, [mdInline(label, { ...options, depth: depth + 1 })]);
-            frag.appendChild(document.createTextNode(' (' + urlRaw + ')'));
-          }
-          i = endParen + 1;
-          continue;
-        }
-      }
-    }
-    buf += src[i];
-    i += 1;
-  }
-  flush();
-  return frag;
-}
-
-function mdBlocks(text, depth) {
-  const level = depth || 0;
-  const frag = document.createDocumentFragment();
-  const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
-  let i = 0;
-  let para = [];
-  const flushPara = () => {
-    if (!para.length) return;
-    const p = document.createElement('p');
-    para.forEach((line, idx) => {
-      if (idx) p.appendChild(document.createElement('br'));
-      appendKids(p, [mdInline(line)]);
+    const body = params || new URLSearchParams();
+    if (!body.has('csrf')) body.set('csrf', S.data?.csrf || '');
+    const res = await fetch(url, {
+      method: 'POST', body, credentials: 'same-origin', headers: { Accept: 'application/json' }
     });
-    frag.appendChild(p);
-    para = [];
-  };
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (trimmed === '') { flushPara(); i += 1; continue; }
-    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/);
-    if (fence) {
-      flushPara();
-      const mk = fence[1][0];
-      const len = fence[1].length;
-      const codeLines = [];
-      i += 1;
-      while (i < lines.length) {
-        const close = lines[i].match(/^\s*(`{3,}|~{3,})\s*$/);
-        if (close && close[1][0] === mk && close[1].length >= len) { i += 1; break; }
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      const pre = document.createElement('pre');
-      pre.className = 'md-pre';
-      const code = document.createElement('code');
-      if (fence[2]) code.dataset.lang = fence[2];
-      code.textContent = codeLines.join('\n');
-      pre.appendChild(code);
-      frag.appendChild(pre);
-      continue;
+    if (res.status === 401) {
+      location.href = '/login';
+      return { ok: false, error: 'Your session ended. Sign in again.' };
     }
-    const hd = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
-    if (hd) {
-      flushPara();
-      const lvl = Math.min(4, Math.max(1, hd[1].length));
-      const el = document.createElement('h' + lvl);
-      el.className = 'md-h';
-      appendKids(el, [mdInline(hd[2].replace(/\s+#+\s*$/, ''))]);
-      frag.appendChild(el);
-      i += 1;
-      continue;
-    }
-    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
-      flushPara();
-      frag.appendChild(document.createElement('hr'));
-      i += 1;
-      continue;
-    }
-    if (/^\s{0,3}>\s?/.test(line)) {
-      flushPara();
-      const quoteLines = [];
-      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
-        i += 1;
-      }
-      const bq = document.createElement('blockquote');
-      if (level >= 4) {
-        const p = document.createElement('p');
-        appendKids(p, [mdInline(quoteLines.join(' '))]);
-        bq.appendChild(p);
-      } else {
-        appendKids(bq, [mdBlocks(quoteLines.join('\n'), level + 1)]);
-      }
-      frag.appendChild(bq);
-      continue;
-    }
-    const liMatch = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-    if (liMatch) {
-      flushPara();
-      const raw = [];
-      let j = i;
-      while (j < lines.length) {
-        const m = lines[j].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-        if (m) {
-          raw.push({ indent: Math.min(m[1].length, 12), ordered: /\d/.test(m[2]), text: m[3] });
-          j += 1;
-          continue;
-        }
-        if (lines[j].trim() === '') break;
-        if (/^\s+/.test(lines[j])) {
-          raw.push({ cont: true, indent: Math.min(lines[j].match(/^\s*/)[0].length, 12), line: lines[j] });
-          j += 1;
-          continue;
-        }
-        break;
-      }
-      i = j;
-      const buildList = (items, startIdx, baseIndent, d) => {
-        const tag = items[startIdx].ordered ? 'ol' : 'ul';
-        const el = document.createElement(tag);
-        let k = startIdx;
-        while (k < items.length) {
-          const it = items[k];
-          if (it.cont) { k += 1; continue; }
-          if (it.indent < baseIndent) break;
-          if (it.indent > baseIndent) {
-            if (d < 5 && el.lastChild) {
-              const nested = buildList(items, k, it.indent, d + 1);
-              el.lastChild.appendChild(nested.el);
-              k = nested.next;
-              continue;
-            }
-            k += 1;
-            continue;
-          }
-          const li = document.createElement('li');
-          let itemText = it.text;
-          k += 1;
-          while (k < items.length && items[k].cont && items[k].indent > baseIndent) {
-            itemText += ' ' + items[k].line.trim();
-            k += 1;
-          }
-          appendKids(li, [mdInline(itemText)]);
-          el.appendChild(li);
-        }
-        return { el, next: k };
-      };
-      const built = buildList(raw, 0, raw[0].indent, 0);
-      frag.appendChild(built.el);
-      continue;
-    }
-    para.push(line.trim());
-    i += 1;
+    const json = await res.json().catch(() => null);
+    return (json && typeof json.ok === 'boolean')
+      ? json
+      : { ok: false, error: 'The server sent an unreadable answer.' };
+  } catch {
+    return { ok: false, error: 'The server did not answer.' };
   }
-  flushPara();
-  return frag;
-}
-
-function mdEl(tag, className, text, block) {
-  const el = document.createElement(tag);
-  if (className) el.className = className;
-  el.appendChild(block ? mdBlocks(text) : mdInline(text));
-  return el;
-}
-
-function stripAnsi(text) {
-  return String(text == null ? '' : text)
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/\x1b[@-_]/g, '');
-}
-
-function isActiveTicket(t) {
-  return !!(t && (t.status === 'running' || t.status === 'queued'));
 }
 
 function blankOutput(ticket, finished) {
-  return {
-    ticket: ticket, lines: [], seen: new Set(), lastSeq: 0, rawOpen: false, autoFollow: true, scrollTop: 0,
-    capped: false, finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false
-  };
+  return { ticket, lines: [], seen: new Set(), lastSeq: 0, rawOpen: false, autoFollow: true, scrollTop: 0, capped: false, finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false };
 }
-
+function stopFallback() { if (S.stream.fallbackTimer) { clearInterval(S.stream.fallbackTimer); S.stream.fallbackTimer = null; } }
 function stopLive() {
-  if (S.stream.es) { try { S.stream.es.close(); } catch {} }
-  if (S.stream.fallbackTimer) clearInterval(S.stream.fallbackTimer);
+  try { S.stream.es?.close(); } catch {}
+  stopFallback();
   S.stream = { ticket: null, es: null, fallbackTimer: null, disconnected: false };
 }
-
-function stopFallback() {
-  if (S.stream.fallbackTimer) { clearInterval(S.stream.fallbackTimer); S.stream.fallbackTimer = null; }
-}
-
 function ensureOutputState(t) {
   const open = !!t && S.route === 'inbox' && (!isMobile() || S.detailOpen);
   const n = open ? t.number : null;
@@ -1642,7 +1256,6 @@ function ensureOutputState(t) {
     S.output.streamState = S.output.finished ? 'finished' : 'idle';
   }
 }
-
 function syncLive() {
   const t = S.route === 'inbox' && S.output.ticket ? findTicket(S.output.ticket) : null;
   const ticket = isActiveTicket(t) ? t.number : null;
@@ -1653,14 +1266,10 @@ function syncLive() {
     fetchOutput(t.number, false);
   }
 }
-
 function mergeOutputLines(raw) {
   const incoming = (raw || []).map((ln) => ({
-    seq: Number(ln && ln.seq) || 0,
-    at: Number(ln && ln.at) || 0,
-    kind: String((ln && ln.kind) || 'raw'),
-    run: Number(ln && ln.run) || 0,
-    text: String(ln && ln.text != null ? ln.text : '')
+    seq: Number(ln?.seq) || 0, at: Number(ln?.at) || 0, kind: String(ln?.kind || 'raw'),
+    run: Number(ln?.run) || 0, text: String(ln?.text ?? '')
   })).sort((a, b) => a.seq - b.seq);
   let changed = false;
   if (!S.output.seen) S.output.seen = new Set();
@@ -1677,90 +1286,64 @@ function mergeOutputLines(raw) {
   if (changed && !S.output.autoFollow) S.output.newSincePause = true;
   return changed;
 }
-
+function scheduleLiveFlush() {
+  if (S.liveFlushPending) return;
+  S.liveFlushPending = true;
+  requestAnimationFrame(() => { S.liveFlushPending = false; tickLive(); updateLivePanelDom(); });
+}
 function handleOutputEvent(data) {
   let ln;
   try { ln = JSON.parse(data); } catch { return; }
   if (!ln) return;
-  const seq = Number(ln.seq) || 0;
-  if (seq > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true, true);
+  if ((Number(ln.seq) || 0) > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true, true);
   if (mergeOutputLines([ln])) scheduleLiveFlush();
 }
-
 function handleTicketsEvent(data) {
   let parsed;
   try { parsed = JSON.parse(data); } catch { return; }
-  let changed = [];
-  if (Array.isArray(parsed)) changed = parsed;
-  else if (parsed && Array.isArray(parsed.tickets)) changed = parsed.tickets;
-  else if (parsed && parsed.number) changed = [parsed];
+  const changed = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.tickets) ? parsed.tickets : parsed?.number ? [parsed] : [];
   if (!changed.length || !S.data) return;
-  let selectedChanged = null;
-  const positions = new Map(S.data.tickets.map((t, i) => [t.number, i]));
+  let selChanged = null;
+  const pos = new Map(S.data.tickets.map((t, i) => [t.number, i]));
   for (const nt of changed) {
-    if (!nt || nt.number === undefined) continue;
-    if (S.mergeMoment && S.mergeMoment.ticket === nt.number) continue;
-
-    const idx = positions.get(nt.number);
+    if (!nt || nt.number === undefined || S.mergeMoment?.ticket === nt.number) continue;
+    const idx = pos.get(nt.number);
     if (idx !== undefined) {
-      if (nt.number === S.selected) selectedChanged = { before: S.data.tickets[idx].status, after: nt.status, number: nt.number, summary: nt.summary, can_answer: nt.can_answer };
+      if (nt.number === S.selected) selChanged = { before: S.data.tickets[idx].status, after: nt.status, number: nt.number, summary: nt.summary, can_answer: nt.can_answer };
       S.data.tickets[idx] = nt;
-    } else {
-      positions.set(nt.number, S.data.tickets.length);
-      S.data.tickets.push(nt);
-    }
+    } else { pos.set(nt.number, S.data.tickets.length); S.data.tickets.push(nt); }
   }
   S.data.now = Math.floor(nowSec());
   reconcileMergeState();
   updateChrome();
   if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-  if (selectedChanged && selectedChanged.before !== selectedChanged.after) {
-    if (selectedChanged.after === 'question' && selectedChanged.can_answer === true) S.focusAnswerPending = selectedChanged.number;
-    setSr('Ticket #' + selectedChanged.number + ' is now ' + (STATUS_WORD[selectedChanged.after] || selectedChanged.after) + '. ' + (selectedChanged.summary || ''));
+  if (selChanged && selChanged.before !== selChanged.after) {
+    if (selChanged.after === 'question' && selChanged.can_answer === true) S.focusAnswerPending = selChanged.number;
+    setSr(`Ticket #${selChanged.number} is now ${STATUS_WORD[selChanged.after] || selChanged.after}. ${selChanged.summary || ''}`);
   }
 }
-
-function scheduleLiveFlush() {
-  if (S.liveFlushPending) return;
-  S.liveFlushPending = true;
-  requestAnimationFrame(() => {
-    S.liveFlushPending = false;
-    tickLive();
-    updateLivePanelDom();
-  });
-}
-
 function openStream(n, reconnect = false) {
   stopLive();
-  const notice = document.querySelector('.connection');
+  const notice = $('.connection');
   if (n) S.output.streamState = 'connecting';
   const es = new EventSource('/api/stream' + (n ? '?ticket=' + n : ''));
   S.stream = { ticket: n, es, fallbackTimer: null, disconnected: reconnect };
   es.onopen = () => {
     if (S.stream.es !== es) return;
     stopFallback();
-    notice.hidden = true;
+    if (notice) notice.hidden = true;
     if (n) S.output.streamState = 'live';
     if (S.stream.disconnected || !S.data) loadState();
     S.stream.disconnected = false;
     updateLivePanelDom();
   };
-  es.addEventListener('output', ev => {
-    if (n && S.stream.es === es) handleOutputEvent(ev.data);
-  });
-  es.addEventListener('online', ev => {
-    if (S.stream.es !== es || !S.data) return;
-    S.data.online = JSON.parse(ev.data);
-    updateChrome();
-  });
-  es.addEventListener('tickets', ev => {
-    if (S.stream.es === es) handleTicketsEvent(ev.data);
-  });
+  es.addEventListener('output', (ev) => { if (n && S.stream.es === es) handleOutputEvent(ev.data); });
+  es.addEventListener('online', (ev) => { if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); } });
+  es.addEventListener('tickets', (ev) => { if (S.stream.es === es) handleTicketsEvent(ev.data); });
   es.onerror = () => {
     if (S.stream.es !== es || S.stream.fallbackTimer) return;
     S.stream.disconnected = true;
-    notice.hidden = false;
-    notice.textContent = 'Disconnected. Checking every 5 seconds.';
+    if (notice) { notice.hidden = false; notice.textContent = 'Disconnected. Checking every 5 seconds.'; }
     if (n) S.output.streamState = 'fallback';
     updateLivePanelDom();
     S.stream.fallbackTimer = setInterval(() => {
@@ -1770,694 +1353,477 @@ function openStream(n, reconnect = false) {
     }, 5000);
   };
 }
-
 async function fetchOutput(n, isFallback, full) {
   try {
     const output = S.output;
-    const after = full ? 0 : S.output.lastSeq;
-    const res = await fetch('/api/output?ticket=' + n + '&after=' + after, { credentials: 'same-origin', cache: 'no-store' });
+    const res = await fetch(`/api/output?ticket=${n}&after=${full ? 0 : output.lastSeq}`, { credentials: 'same-origin', cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
-    const raw = Array.isArray(data) ? data : (data && Array.isArray(data.lines) ? data.lines : (data && Array.isArray(data.output) ? data.output : []));
+    const raw = Array.isArray(data) ? data : (Array.isArray(data?.lines) ? data.lines : (Array.isArray(data?.output) ? data.output : []));
     if (S.output !== output || S.output.ticket !== n) return;
     const firstLoad = !output.lastSeq;
-    const changed = mergeOutputLines(raw);
-    if (!changed) return;
-    if ((S.output.finished && !isFallback) || firstLoad) {
-      renderInbox({ preserve: true });
-    } else {
-      scheduleLiveFlush();
-    }
+    if (!mergeOutputLines(raw)) return;
+    if ((output.finished && !isFallback) || firstLoad) renderInbox({ preserve: true });
+    else scheduleLiveFlush();
   } catch {}
 }
 
-function decodeJsonFragment(txt) {
-  try { return JSON.parse('"' + String(txt) + '"'); } catch {
-    return String(txt).replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\');
-  }
-}
-function jsonPartialField(text, field) {
-  const re = new RegExp('"' + field + '"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)', 'm');
-  const m = String(text || '').match(re);
-  return m ? decodeJsonFragment(m[1]).trim() : '';
-}
+/* ---------- live steps and output panels ---------- */
+
+const stripRepoPrefix = (s) => String(s || '').replace(/\/work\/repo\//g, '').replace(/\/work\/repo$/g, '');
+
 function sayStepText(raw) {
-  const source = String(raw || '');
+  const source = String(raw || ''), trimmed = source.trim();
   const tryJson = (txt) => {
     try {
       const o = JSON.parse(txt);
-      if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
-      if (!('decision' in o) && !('outcome' in o)) return null;
-      return o;
+      return (o && typeof o === 'object' && !Array.isArray(o) && ('decision' in o || 'outcome' in o)) ? o : null;
     } catch { return null; }
   };
-  const pick = (o) => {
-    for (const k of ['summary', 'title', 'question', 'recommendation', 'decision', 'outcome']) {
-      if (typeof o[k] === 'string' && o[k].trim()) return o[k].trim();
-    }
-    return '';
-  };
-  const trimmed = source.trim();
   let picked = tryJson(trimmed);
   if (!picked) {
-    const fenceRe = /```[^\n]*\n?([\s\S]*?)```/g;
-    let match;
-    while ((match = fenceRe.exec(trimmed))) {
-      picked = tryJson(match[1].trim());
-      if (picked) break;
-    }
+    const re = /```[^\n]*\n?([\s\S]*?)```/g;
+    for (let m; (m = re.exec(trimmed));) { picked = tryJson(m[1].trim()); if (picked) break; }
   }
   if (!picked) {
-    const start = trimmed.indexOf('{');
-    const end = trimmed.lastIndexOf('}');
-    if (start >= 0 && end > start) {
-      const inner = trimmed.slice(start, end + 1);
-      if (/"(decision|outcome)"\s*:/.test(inner)) picked = tryJson(inner);
-    }
+    const a = trimmed.indexOf('{'), b = trimmed.lastIndexOf('}');
+    if (a >= 0 && b > a && /"(decision|outcome)"\s*:/.test(trimmed.slice(a, b + 1))) picked = tryJson(trimmed.slice(a, b + 1));
   }
-  let out = picked ? pick(picked) : '';
+  const fields = ['summary', 'title', 'question', 'recommendation', 'decision', 'outcome'];
+  let out = picked ? (fields.map((k) => (typeof picked[k] === 'string' ? picked[k].trim() : '')).find(Boolean) || '') : '';
   if (!out) {
-    out = jsonPartialField(trimmed, 'summary')
-      || jsonPartialField(trimmed, 'title')
-      || jsonPartialField(trimmed, 'question')
-      || jsonPartialField(trimmed, 'recommendation');
-  }
-  if (!out) out = source;
-  out = String(out).trim();
-  if (out && !/[.!?…]$/.test(out)) out += '.';
-  return out;
-}
-
-function buildRawRow(ln) {
-  return h('div', { class: 'raw-line', 'data-key': 'raw-' + ln.seq },
-    h('span', { class: 'raw-at', text: fmtTime(ln.at) }),
-    h('span', { class: 'raw-kind', text: String(ln.kind || 'raw') }),
-    h('span', { class: 'raw-text', text: stripAnsi(ln.text) })
-  );
-}
-
-function fillOneBox(box, items, buildRow, emptyText) {
-  if (!box) return;
-  const seen = box._seenSeqs;
-  if (!seen || !box._seeded || items.length < seen.size) {
-    box.replaceChildren();
-    box._seenSeqs = new Set();
-    if (!items.length) {
-      box.appendChild(h('p', { class: 'live-empty', text: emptyText }));
-    } else {
-      const frag = document.createDocumentFragment();
-      for (const ln of items) { frag.appendChild(buildRow(ln)); box._seenSeqs.add(ln.seq); }
-      box.appendChild(frag);
+    for (const f of fields.slice(0, 4)) {
+      const m = trimmed.match(new RegExp(`"${f}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`, 'm'));
+      if (m) {
+        try { out = JSON.parse('"' + m[1] + '"').trim(); } catch { out = m[1].replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\').trim(); }
+        if (out) break;
+      }
     }
-    box._seeded = true;
-    return;
   }
-  const fresh = items.filter((ln) => !seen.has(ln.seq));
-  if (!fresh.length) return;
-  const placeholder = box.querySelector('.live-empty');
-  if (placeholder) placeholder.remove();
-  const stepMs = fresh.length > 1 ? Math.min(45, 300 / (fresh.length - 1)) : 0;
-  fresh.forEach((ln, i) => {
-    const row = buildRow(ln);
-    seen.add(ln.seq);
-    box.appendChild(row);
-    animateEl(row, [
-      { opacity: 0, transform: 'translateY(5px)' },
-      { opacity: 1, transform: 'translateY(0)' }
-    ], { duration: 160, delay: i * stepMs, easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'backwards' });
-  });
+  out = String(out || source).trim();
+  return out && !/[.!?…]$/.test(out) ? out + '.' : out;
 }
 
-function stripRepoPrefix(text) {
-  return String(text || '').replace(/\/work\/repo\//g, '').replace(/\/work\/repo$/g, '');
-}
-function runCommandText(raw) {
-  let s = String(raw || '').trim().replace(/^Ran\s+/i, '');
-  const cut = s.indexOf(': ');
-  if (cut > 0) s = s.slice(0, cut);
-  return stripRepoPrefix(s).trim();
-}
 function stepActionText(ln) {
-  const kind = String((ln && ln.kind) || '');
-  const raw = stripAnsi(ln && ln.text);
-  if (kind === 'read') {
-    let s = raw.trim().replace(/^Read\s+/i, '');
-    s = stripRepoPrefix(s).trim();
-    if (!s) s = 'repo';
-    return { kind, label: 'Read ' + s, full: 'Read ' + s, icon: 'read' };
-  }
+  const kind = String(ln?.kind || ''), raw = stripAnsi(ln?.text).trim();
+  if (kind === 'read') { const s = stripRepoPrefix(raw.replace(/^Read\s+/i, '')).trim() || 'repo'; return { kind, label: 'Read ' + s, full: 'Read ' + s, icon: 'read' }; }
   if (kind === 'run') {
-    if (/^Running\s+/i.test(raw.trim())) {
-      const running = stripRepoPrefix(raw.trim());
-      return { kind, label: running, full: running, icon: 'run' };
-    }
-    const cmd = runCommandText(raw);
+    if (/^Running\s+/i.test(raw)) { const s = stripRepoPrefix(raw); return { kind, label: s, full: s, icon: 'run' }; }
+    const noPrefix = raw.replace(/^Ran\s+/i, ''), cut = noPrefix.indexOf(': ');
+    const cmd = stripRepoPrefix(cut > 0 ? noPrefix.slice(0, cut) : noPrefix).trim();
     return { kind, label: 'Ran ' + cmd, full: 'Ran ' + cmd, icon: 'run' };
   }
-  if (kind === 'edit') {
-    let s = raw.trim().replace(/^Edited\s+/i, '').replace(/^Edit(?:ed)?\s+/i, '');
-    s = stripRepoPrefix(s).trim();
-    return { kind, label: 'Edited ' + s, full: 'Edited ' + s, icon: 'edit' };
-  }
-  const plain = stripRepoPrefix(raw.trim());
+  if (kind === 'edit') { const s = stripRepoPrefix(raw.replace(/^Edit(?:ed)?\s+/i, '')).trim(); return { kind, label: 'Edited ' + s, full: 'Edited ' + s, icon: 'edit' }; }
+  const plain = stripRepoPrefix(raw);
   return { kind, label: plain, full: plain, icon: 'steps' };
 }
+
 function buildStepItems(t, run, lines, live) {
   const out = [];
   const nonraw = (Array.isArray(lines) ? lines : []).filter((l) => l && l.kind !== 'raw');
-  const stats = runStats(t).get(Number(run));
-  const rStart = stats ? stats.start : 0;
-  const rEnd = stats ? stats.end : 0;
-  let wfSteps = [];
-  if (Array.isArray(t.steps) && t.steps.length) {
-    wfSteps = t.steps
-      .map((st, i) => ({ st, i }))
-      .filter(({ st }) => st && Number(st.started_at) > 0)
-      .filter(({ st }) => !rStart || !rEnd || (Number(st.started_at) >= rStart - 2 && Number(st.started_at) <= rEnd + 2))
-      .sort((a, b) => (Number(a.st.started_at) - Number(b.st.started_at)) || (a.i - b.i))
-      .map(({ st, i }) => ({ key: st.key || ('wf-' + i), name: String(st.name || st.key || ''), started_at: Number(st.started_at) }));
-  }
-  let wfIdx = 0;
-  let group = null;
-  const flushGroup = () => {
+  const st = runStats(t).get(Number(run));
+  const wfSteps = (Array.isArray(t.steps) ? t.steps : [])
+    .map((s, i) => ({ key: s?.key || 'wf-' + i, name: String(s?.name || s?.key || ''), started_at: Number(s?.started_at || 0), i }))
+    .filter((s) => s.started_at > 0 && (!st?.start || !st?.end || (s.started_at >= st.start - 2 && s.started_at <= st.end + 2)))
+    .sort((a, b) => (a.started_at - b.started_at) || (a.i - b.i));
+  let wfIdx = 0, group = null;
+  const flush = () => {
     if (!group) return;
-    const g = group;
-    group = null;
+    const g = group; group = null;
     if (g.lines.length === 1) {
       const a = stepActionText(g.lines[0]);
-      out.push({ type: 'action', key: 'step-' + g.lines[0].seq, kind: a.kind, label: a.label, full: a.full, icon: a.icon });
+      out.push({ type: 'action', key: 'step-' + g.lines[0].seq, ...a });
     } else {
-      const label = g.kind === 'read' ? ('Read ' + g.lines.length + ' files') : ('Ran ' + g.lines.length + ' commands');
-      out.push({ type: 'group', key: 'grp-' + g.kind + '-' + g.lines[0].seq, kind: g.kind, label, lines: g.lines });
-    }
-  };
-  const addHeadings = (at) => {
-    while (wfIdx < wfSteps.length && wfSteps[wfIdx].started_at <= at) {
-      flushGroup();
-      const st = wfSteps[wfIdx++];
-      out.push({ type: 'heading', key: 'wf-head-' + st.key, text: st.name });
+      out.push({ type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind, label: g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`, lines: g.lines });
     }
   };
   for (const ln of nonraw) {
-    const at = Number(ln.at) || 0;
-    if (wfSteps.length) addHeadings(at);
-    const kind = String(ln.kind || '');
-    if (kind === 'say' || kind === 'plan') {
-      flushGroup();
-      out.push({ type: 'say', key: 'step-' + ln.seq, kind, text: sayStepText(ln.text) });
-    } else if (kind === 'read' || kind === 'run') {
-      if (group && group.kind === kind) group.lines.push(ln);
-      else { flushGroup(); group = { kind, lines: [ln] }; }
-    } else if (kind === 'edit') {
-      flushGroup();
-      const a = stepActionText(ln);
-      out.push({ type: 'action', key: 'step-' + ln.seq, kind: a.kind, label: a.label, full: a.full, icon: a.icon });
-    } else {
-      flushGroup();
-      const a = stepActionText(ln);
-      out.push({ type: 'action', key: 'step-' + ln.seq, kind: a.kind, label: a.label, full: a.full, icon: a.icon });
+    while (wfIdx < wfSteps.length && wfSteps[wfIdx].started_at <= (Number(ln.at) || 0)) {
+      flush();
+      const s = wfSteps[wfIdx++];
+      out.push({ type: 'heading', key: 'wf-head-' + s.key, text: s.name });
     }
+    const kind = String(ln.kind || '');
+    if (kind === 'say' || kind === 'plan') { flush(); out.push({ type: 'say', key: 'step-' + ln.seq, kind, text: sayStepText(ln.text) }); }
+    else if (kind === 'read' || kind === 'run') {
+      if (group && group.kind === kind) group.lines.push(ln);
+      else { flush(); group = { kind, lines: [ln] }; }
+    } else { flush(); out.push({ type: 'action', key: 'step-' + ln.seq, ...stepActionText(ln) }); }
   }
-  flushGroup();
+  flush();
   if (live && out.length) out[out.length - 1].newest = true;
   return out;
 }
+
 function renderStepList(box, t, run, lines, live) {
   if (!box) return;
   const items = buildStepItems(t, run, lines, live);
   if (!items.length) {
     const text = lines.length ? 'No readable steps yet. Raw output is behind the toggle.' : 'Waiting for the first step…';
-    patchChildren(box, h('div', null, h('div', { class: 'live-empty', text })));
-    return;
+    return patchChildren(box, h('div', null, h('div', { class: 'live-empty', text })));
   }
   const frag = document.createDocumentFragment();
   for (const it of items) {
-    if (it.type === 'heading') {
-      frag.appendChild(h('div', { class: 'live-wf-head', 'data-key': it.key, text: it.text }));
-    } else if (it.type === 'say') {
-      const node = h('div', { class: 'live-step live-say' + (it.newest ? ' is-newest' : ''), 'data-key': it.key, 'data-kind': it.kind });
-      const body = h('div', { class: 'step-text' });
+    const newest = it.newest ? ' is-newest' : '';
+    if (it.type === 'heading') frag.appendChild(h('div', { class: 'live-wf-head', 'data-key': it.key, text: it.text }));
+    else if (it.type === 'say') {
       const paras = String(it.text || '').split(/\n{2,}/).map((x) => x.trim()).filter(Boolean);
-      for (const p of (paras.length ? paras : [''])) body.appendChild(h('p', { class: 'step-p', text: p }));
-      node.appendChild(body);
-      frag.appendChild(node);
+      frag.appendChild(h('div', { class: 'live-step live-say' + newest, 'data-key': it.key, 'data-kind': it.kind },
+        h('div', { class: 'step-text' }, ...(paras.length ? paras : ['']).map((p) => h('p', { class: 'step-p', text: p })))));
     } else if (it.type === 'action') {
-      frag.appendChild(h('div', { class: 'live-step live-action' + (it.newest ? ' is-newest' : ''), 'data-key': it.key, 'data-kind': it.kind },
+      frag.appendChild(h('div', { class: 'live-step live-action' + newest, 'data-key': it.key, 'data-kind': it.kind },
         h('span', { class: 'step-ico', 'aria-hidden': 'true' }, icon(it.icon || 'steps', 12)),
-        h('span', { class: 'step-text', text: it.label, title: it.full })
-      ));
-    } else if (it.type === 'group') {
-      const det = h('details', { class: 'live-step-group' + (it.newest ? ' is-newest' : ''), 'data-key': it.key, 'data-kind': it.kind },
+        h('span', { class: 'step-text', text: it.label, title: it.full })));
+    } else {
+      const fold = `${workKey(t.number, run)}:${it.key}`;
+      frag.appendChild(h('details', { class: 'live-step-group' + newest, 'data-key': it.key, 'data-kind': it.kind, 'data-fold': fold, open: !!S.foldState[fold] },
         h('summary', null,
           h('span', { class: 'step-ico', 'aria-hidden': 'true' }, icon(it.kind === 'read' ? 'read' : 'run', 12)),
           h('span', { class: 'step-text', text: it.label }),
-          h('span', { class: 'step-group-chevron', 'aria-hidden': 'true' }, icon('chevronRight', 10))
-        )
-      );
-      const body = h('div', { class: 'live-step-group-body' });
-      for (const ln of it.lines) {
-        const a = stepActionText(ln);
-        body.appendChild(h('div', { class: 'live-step live-action', 'data-key': 'step-' + ln.seq, 'data-kind': a.kind },
-          h('span', { class: 'step-ico', 'aria-hidden': 'true' }, icon(a.icon || 'run', 12)),
-          h('span', { class: 'step-text', text: a.label, title: a.full })
-        ));
-      }
-      det.dataset.fold = workRunKey(t.number, run) + ':' + it.key;
-      det.open = !!S.foldState[det.dataset.fold];
-      det.appendChild(body);
-      frag.appendChild(det);
+          h('span', { class: 'step-group-chevron', 'aria-hidden': 'true' }, icon('chevronRight', 10))),
+        h('div', { class: 'live-step-group-body' }, ...it.lines.map((ln) => {
+          const a = stepActionText(ln);
+          return h('div', { class: 'live-step live-action', 'data-key': 'step-' + ln.seq, 'data-kind': a.kind },
+            h('span', { class: 'step-ico', 'aria-hidden': 'true' }, icon(a.icon || 'run', 12)),
+            h('span', { class: 'step-text', text: a.label, title: a.full }));
+        }))));
     }
   }
   patchChildren(box, frag);
 }
 
-function fillLiveBoxes(stepsBox, rawBox, lines, t, run, live) {
-  if (stepsBox) renderStepList(stepsBox, t, run, lines, live);
-  if (rawBox) fillOneBox(rawBox, lines, buildRawRow, lines.length ? 'No raw output.' : 'No output yet.');
+const buildRawRow = (ln) => h('div', { class: 'raw-line', 'data-key': 'raw-' + ln.seq },
+  h('span', { class: 'raw-at', text: fmtTime(ln.at) }),
+  h('span', { class: 'raw-kind', text: String(ln.kind || 'raw') }),
+  h('span', { class: 'raw-text', text: stripAnsi(ln.text) }));
+
+function fillRawBox(box, items, emptyText) {
+  if (!box) return;
+  const seen = box._seenSeqs;
+  if (!seen || !box._seeded || items.length < seen.size) {
+    box._seenSeqs = new Set(items.map((ln) => ln.seq));
+    box._seeded = true;
+    return box.replaceChildren(...(items.length ? items.map(buildRawRow) : [h('p', { class: 'live-empty', text: emptyText })]));
+  }
+  const fresh = items.filter((ln) => !seen.has(ln.seq));
+  if (!fresh.length) return;
+  $('.live-empty', box)?.remove();
+  const stepMs = fresh.length > 1 ? Math.min(45, 300 / (fresh.length - 1)) : 0;
+  fresh.forEach((ln, i) => {
+    const row = buildRawRow(ln);
+    seen.add(ln.seq);
+    box.appendChild(row);
+    animateEl(row, [{ opacity: 0, transform: 'translateY(5px)' }, { opacity: 1, transform: 'translateY(0)' }],
+      { duration: 160, delay: i * stepMs, easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'backwards' });
+  });
 }
 
 function buildLivePanel(t, run, lines) {
   const out = S.output;
   if (out.ticket !== t.number) return null;
-  const r = (run === undefined || run === null) ? Number(t.run) : Number(run);
+  const r = run == null ? Number(t.run) : Number(run);
   const runLines = Array.isArray(lines) ? lines : runOutputLines(t, r);
   const active = isActiveTicket(t) && r === Number(t.run);
   if (!active && !runLines.length) return null;
-  const rawOpen = getRawOpen(t.number, r);
-  const cap = h('div', { class: 'live-cap', hidden: !(out.capped && r === Number(t.run)) },
-    h('span', { class: 'mark', 'data-state': 'stopped' }, h('span', { class: 'mark-g' }), h('span', { class: 'mark-w', text: 'cap' })),
-    h('span', { text: 'Output cap reached. The rest was left out.' })
-  );
+  const rawOpen = !!S.workRawOpen[workKey(t.number, r)];
   const stepsBox = h('div', { class: 'live-steps', hidden: rawOpen });
   const rawBox = h('div', { class: 'live-raw', hidden: !rawOpen });
-  const liveNow = active && t.status === 'running';
-  fillLiveBoxes(stepsBox, rawBox, runLines, t, r, liveNow);
-  const rawLink = h('button', {
-    class: 'work-raw-toggle live-raw-link', type: 'button', 'data-action': 'toggle-raw',
-    'aria-pressed': rawOpen ? 'true' : 'false', 'data-focus': 'raw-toggle'
-  }, h('span', { text: rawOpen ? 'Show steps' : 'Show raw log' }));
-  const viewport = h('div', { class: 'live-viewport', 'data-live-viewport': '' }, stepsBox, rawBox, rawLink);
-  const newest = h('button', {
-    class: 'btn quiet sm live-new', type: 'button', 'data-action': 'live-newest',
-    hidden: !(r === Number(t.run) && out.newSincePause && !out.autoFollow)
-  }, h('span', { text: 'New lines' }));
-  return h('section', {
-    class: 'live-panel work-live', 'data-live-panel': '', 'data-run': String(r), 'data-stream-state': out.streamState, 'aria-label': 'Steps'
-  }, cap, viewport, newest);
+  renderStepList(stepsBox, t, r, runLines, active && t.status === 'running');
+  fillRawBox(rawBox, runLines, runLines.length ? 'No raw output.' : 'No output yet.');
+  return h('section', { class: 'live-panel work-live', 'data-live-panel': '', 'data-run': String(r), 'data-stream-state': out.streamState, 'aria-label': 'Steps' },
+    h('div', { class: 'live-cap', hidden: !(out.capped && r === Number(t.run)) },
+      h('span', { class: 'mark', 'data-state': 'stopped' }, h('span', { class: 'mark-g' }), h('span', { class: 'mark-w', text: 'cap' })),
+      h('span', { text: 'Output cap reached. The rest was left out.' })),
+    h('div', { class: 'live-viewport', 'data-live-viewport': '' }, stepsBox, rawBox,
+      h('button', { class: 'work-raw-toggle live-raw-link', type: 'button', 'data-action': 'toggle-raw', 'aria-pressed': String(rawOpen), 'data-focus': 'raw-toggle' },
+        h('span', { text: rawOpen ? 'Show steps' : 'Show raw log' }))),
+    h('button', { class: 'btn quiet sm live-new', type: 'button', 'data-action': 'live-newest', hidden: !(r === Number(t.run) && out.newSincePause && !out.autoFollow) },
+      h('span', { text: 'New lines' })));
 }
 
 function updateLivePanelDom() {
-  if (!S.output || S.output.ticket === null) return;
   const out = S.output;
-  const panels = Array.from(document.querySelectorAll('[data-live-panel]'));
-  for (const panel of panels) {
+  if (!out || out.ticket === null) return;
+  for (const panel of $$('[data-live-panel]')) {
     const line = panel.closest('.work-line');
     const n = line ? Number(line.dataset.ticket || 0) : Number(out.ticket);
     const run = line ? Number(line.dataset.workRun || 0) : Number(panel.dataset.run || 0);
     const t = findTicket(n);
     if (!t) continue;
     const lines = runOutputLines(t, run);
-    const rawOpen = getRawOpen(n, run);
-    const stepsBox = panel.querySelector('.live-steps');
-    const rawBox = panel.querySelector('.live-raw');
-    const viewport = panel.querySelector('.live-viewport');
-    const oldTop = viewport ? viewport.scrollTop : 0;
-    const wasAtBottom = out.autoFollow;
-    const liveNow = isActiveTicket(t) && run === Number(t.run) && t.status === 'running';
-    fillLiveBoxes(stepsBox, rawBox, lines, t, run, liveNow);
-    if (stepsBox && stepsBox.hidden !== rawOpen) stepsBox.hidden = rawOpen;
-    if (rawBox && rawBox.hidden !== !rawOpen) rawBox.hidden = !rawOpen;
-    const btn = line ? line.querySelector('.work-raw-toggle') : panel.querySelector('.work-raw-toggle');
+    const rawOpen = !!S.workRawOpen[workKey(n, run)];
+    const stepsBox = $('.live-steps', panel), rawBox = $('.live-raw', panel), vp = $('.live-viewport', panel);
+    const oldTop = vp ? vp.scrollTop : 0, wasBottom = out.autoFollow;
+    renderStepList(stepsBox, t, run, lines, isActiveTicket(t) && run === Number(t.run) && t.status === 'running');
+    fillRawBox(rawBox, lines, lines.length ? 'No raw output.' : 'No output yet.');
+    if (stepsBox) stepsBox.hidden = rawOpen;
+    if (rawBox) rawBox.hidden = !rawOpen;
+    const btn = $('.work-raw-toggle', line || panel);
     if (btn) {
-      const pressed = rawOpen ? 'true' : 'false';
-      if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
-      const sp = btn.querySelector('span');
-      const txt = rawOpen ? 'Show steps' : 'Show raw log';
-      if (sp && sp.textContent !== txt) sp.textContent = txt;
-      if (btn.hidden) btn.hidden = false;
+      btn.setAttribute('aria-pressed', String(rawOpen));
+      const sp = $('span', btn);
+      if (sp) sp.textContent = rawOpen ? 'Show steps' : 'Show raw log';
+      btn.hidden = false;
     }
-    const cap = panel.querySelector('.live-cap');
-    const wantCap = out.capped && run === Number(t.run);
-    if (cap && cap.hidden !== !wantCap) cap.hidden = !wantCap;
-    const newest = panel.querySelector('.live-new');
-    const wantNewest = !(run === Number(t.run) && out.newSincePause && !out.autoFollow);
-    if (newest && newest.hidden !== wantNewest) newest.hidden = wantNewest;
+    const cap = $('.live-cap', panel), newest = $('.live-new', panel);
+    if (cap) cap.hidden = !(out.capped && run === Number(t.run));
+    if (newest) newest.hidden = !(run === Number(t.run) && out.newSincePause && !out.autoFollow);
     if (panel.getAttribute('data-stream-state') !== out.streamState) panel.setAttribute('data-stream-state', out.streamState);
-    if (viewport) {
-      viewport.scrollTop = (run === Number(t.run) && wasAtBottom) ? viewport.scrollHeight : oldTop;
-      if (run === Number(t.run)) out.scrollTop = viewport.scrollTop;
-    }
+    if (vp) { vp.scrollTop = (run === Number(t.run) && wasBottom) ? vp.scrollHeight : oldTop; if (run === Number(t.run)) out.scrollTop = vp.scrollTop; }
   }
   const t = findTicket(out.ticket);
-  if (t) {
-    const stats = runStats(t);
-    const wls = Array.from(document.querySelectorAll('.work-line[data-ticket="' + t.number + '"]'));
-    const wantOrder = wls.map((wl) => Number(wl.dataset.workRun || 0))
-      .sort((a, b) => ((stats.get(a) ? stats.get(a).start : 0) - (stats.get(b) ? stats.get(b).start : 0)) || (a - b));
-    if (wls.length > 1 && wls.map((wl) => Number(wl.dataset.workRun || 0)).join(',') !== wantOrder.join(',')) {
-      renderInbox({ preserve: true });
-      return;
+  if (!t) return;
+  const stats = runStats(t), wls = $$(`.work-line[data-ticket="${t.number}"]`);
+  const want = wls.map((wl) => Number(wl.dataset.workRun || 0)).sort((a, b) => ((stats.get(a)?.start || 0) - (stats.get(b)?.start || 0)) || (a - b));
+  if (wls.length > 1 && wls.map((wl) => Number(wl.dataset.workRun || 0)).join(',') !== want.join(',')) return renderInbox({ preserve: true });
+  wls.forEach((wl) => {
+    const r = Number(wl.dataset.workRun || 0), st = stats.get(r), lab = $('.work-label', wl);
+    if (st && lab) { const next = workLineLabel(t, r, r === Number(t.run), st.steps, st); if (lab.textContent !== next) lab.textContent = next; }
+  });
+}
+
+/* ---------- runs and progress tracker ---------- */
+
+function runStats(t) {
+  const stats = new Map();
+  const events = visibleTimelineItems(t).slice().sort((a, b) => a.at - b.at);
+  const msgs = Array.isArray(t.messages) ? t.messages : [];
+  let maxRun = Number(t.run) || 0;
+  for (const m of msgs) if (Number(m.run) > maxRun) maxRun = Number(m.run);
+  for (const ev of events) { const mm = ev.text.match(/^Run (\d+) started\.?$/); if (mm && Number(mm[1]) > maxRun) maxRun = Number(mm[1]); }
+  if (maxRun < 1) return stats;
+
+  const ks = new Array(maxRun + 1).fill(0), knownEnd = new Array(maxRun + 1).fill(0);
+  for (const ev of events) { const mm = ev.text.match(/^Run (\d+) started\.?$/); if (mm && Number(mm[1]) <= maxRun && !ks[mm[1]]) ks[mm[1]] = Number(ev.at) || 0; }
+  for (const m of msgs) {
+    const r = Number(m.run) || 0;
+    if (r >= 1 && r <= maxRun && m.who === 'person' && !ks[r]) ks[r] = Number(m.at) || 0;
+    if (r >= 1 && r <= maxRun && m.who === 'agent' && Number(m.at)) knownEnd[r] = Math.max(knownEnd[r], Number(m.at));
+  }
+  const curRun = Number(t.run) || 0;
+  if (curRun >= 1 && curRun <= maxRun && !ks[curRun]) ks[curRun] = Number(t.started_at || 0);
+
+  const tagged = new Map(), sessions = [];
+  if (S.output?.ticket === t.number && Array.isArray(S.output.lines)) {
+    const untagged = [];
+    for (const l of S.output.lines) {
+      if (!l || l.kind === 'raw') continue;
+      const r = Number(l.run) || 0, at = Number(l.at) || 0;
+      if (r > 0) {
+        const c = tagged.get(r) || { start: at, end: at, steps: 0 };
+        c.steps++; if (at && (!c.start || at < c.start)) c.start = at; if (at > c.end) c.end = at;
+        tagged.set(r, c);
+      } else if (at) untagged.push(l);
     }
-    wls.forEach((wl) => {
-      const r = Number(wl.dataset.workRun || 0);
-      const st = stats.get(r);
-      const lab = wl.querySelector('.work-label');
-      if (!st || !lab) return;
-      const nextLab = workLineLabel(t, r, r === Number(t.run), st.steps, out, st);
-      if (lab.textContent !== nextLab) lab.textContent = nextLab;
-    });
+    untagged.sort((a, b) => (Number(a.at) - Number(b.at)) || ((Number(a.seq) || 0) - (Number(b.seq) || 0)));
+    let cur = null;
+    for (const l of untagged) {
+      const at = Number(l.at);
+      if (!cur || (at - cur.end > 30 && events.some((ev) => ev.at >= cur.end && ev.at <= at))) {
+        cur = { start: at, end: at, steps: 1 }; sessions.push(cur);
+      } else { cur.end = at; cur.steps++; }
+    }
   }
-}
-
-function nowSec() {
-  return Date.now() / 1000 + (S.clockOffset || 0);
-}
-
-function fmtClock(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  const m = Math.floor(s / 60);
-  const ss = String(s % 60).padStart(2, '0');
-  if (m < 60) return m + ':' + ss;
-  return Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0') + ':' + ss;
-}
-
-function fmtDuration(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  if (s < 60) return s + 's';
-  if (s < 3600) return Math.floor(s / 60) + 'm' + String(s % 60).padStart(2, '0') + 's';
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  return h + 'h' + String(m).padStart(2, '0') + 'm';
-}
-
-const STAGE_STEPS = [
-  { key: 'queued', label: 'Queued', short: 'queued' },
-  { key: 'planning', label: 'Planning', short: 'planning' },
-  { key: 'working', label: 'Coding and testing', short: 'coding' },
-  { key: 'checking', label: 'Checking the patch', short: 'checking' }
-];
-const STAGE_ORDER = ['planning', 'working', 'checking'];
-
-function stageMap(t) {
-  const map = {};
-  const present = {};
-  const raw = Array.isArray(t.stages) ? t.stages : [];
-  const list = raw.filter(st => st && st.started_at > 0).sort((a, b) => a.started_at - b.started_at);
-  for (const st of raw) {
-    if (st && st.stage) present[st.stage] = true;
+  const byRun = new Map();
+  if (sessions.length > maxRun) {
+    while (sessions.length > maxRun) {
+      let bi = 1, bg = Infinity;
+      for (let i = 1; i < sessions.length; i++) if (sessions[i].start - sessions[i - 1].end < bg) { bg = sessions[i].start - sessions[i - 1].end; bi = i; }
+      sessions.splice(bi - 1, 2, { start: sessions[bi - 1].start, end: Math.max(sessions[bi - 1].end, sessions[bi].end), steps: sessions[bi - 1].steps + sessions[bi].steps });
+    }
   }
-  for (const st of list) {
-    if (st && st.stage && map[st.stage] === undefined) map[st.stage] = Number(st.started_at);
+  if (sessions.length === maxRun) sessions.forEach((s, i) => byRun.set(i + 1, s));
+  else if (sessions.length) {
+    let si = 0;
+    for (let r = 1; r <= maxRun && si < sessions.length; r++) {
+      const nextStart = r < maxRun ? ks[r + 1] : 0;
+      if (ks[r] && sessions[si].start >= ks[r] - 2 && (!nextStart || sessions[si].start < nextStart)) byRun.set(r, sessions[si++]);
+    }
+    for (let r = 1; r <= maxRun && si < sessions.length; r++) if (!byRun.has(r)) byRun.set(r, sessions[si++]);
   }
-  return { map, list, present };
+  const completionRe = /^(Run failed|Agent replied|Agent finished|Pull request|Fixed a conflict|Update failed|Question asked|Updated with main)/;
+  for (let r = 1; r <= maxRun; r++) {
+    const s = byRun.get(r), tg = tagged.get(r);
+    let start = tg ? tg.start : (s?.start || 0), end = tg ? tg.end : (s?.end || 0), steps = (tg?.steps || 0) + (s?.steps || 0);
+    if (s) { if (s.start && (!start || s.start < start)) start = s.start; if (s.end > end) end = s.end; }
+    if (ks[r] && (!start || ks[r] < start)) start = ks[r];
+    const near = end && events.find((ev) => ev.at >= end && ev.at <= end + 10 && completionRe.test(ev.text));
+    if (near) end = Math.max(end, Number(near.at) || 0);
+    if (knownEnd[r] > end) end = knownEnd[r];
+    if (r === curRun) end = Math.max(end, Number(t.ended_at || 0) || nowSec());
+    if (!start && end) start = end;
+    if (end < start) end = start;
+    const runEvs = events.filter((ev) => ev.at >= start && ev.at <= end);
+    stats.set(r, { start, end, steps, sessionEnd: (tg ? tg.end : s?.end) || start, branchOnly: runEvs.length > 0 && runEvs.every((ev) => /^(Updated with |Restored )/i.test(ev.text)) });
+  }
+  return stats;
+}
+
+function runOutputLines(t, run) {
+  const r = Number(run) || 0;
+  if (S.output?.ticket !== t.number || !Array.isArray(S.output.lines) || !r) return [];
+  const st = runStats(t).get(r);
+  return S.output.lines.filter((l) => {
+    if (!l) return false;
+    const lr = Number(l.run) || 0;
+    return lr > 0 ? lr === r : (!!st?.start && Number(l.at) >= st.start && Number(l.at) <= st.end);
+  });
+}
+
+function workLineLabel(t, run, isCur, steps, bounds) {
+  const b = bounds || runStats(t).get(Number(run)) || { start: 0, end: Infinity };
+  const running = isCur && t.status === 'running', queued = isCur && t.status === 'queued';
+  let dur = '';
+  if (!b.branchOnly && b.start && b.end && Number.isFinite(b.end)) {
+    const secs = Math.max(0, (running ? nowSec() : b.end) - b.start);
+    if (secs > 0) dur = fmtDuration(secs);
+  }
+  const tail = steps ? ` · ${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
+  if (running) return 'Working' + (dur ? ' for ' + dur : '') + tail;
+  if (queued) return 'Queued' + (steps ? ` · ${steps} earlier ${steps === 1 ? 'step' : 'steps'}` : '');
+  return 'Worked' + (dur ? ' for ' + dur : '') + tail;
+}
+
+function buildWorkLine(t, run) {
+  const isCur = Number(run) === Number(t.run), st = runStats(t).get(Number(run));
+  const open = getWorkOpen(t, run, isCur), bodyId = `work-body-${t.number}-${run}`;
+  const panel = buildLivePanel(t, run, runOutputLines(t, run));
+  return h('section', { class: 'work-line' + (isCur && t.status === 'running' ? ' is-running' : '') + (open ? ' is-open' : ''), 'data-work-line': '', 'data-work-run': String(run), 'data-ticket': String(t.number) },
+    h('div', { class: 'work-head' },
+      h('button', { class: 'work-toggle', type: 'button', 'aria-expanded': String(open), 'aria-controls': bodyId, 'data-focus': 'work-' + run },
+        h('span', { class: 'work-chevron', 'aria-hidden': 'true' }, icon('chevronRight', 12)),
+        h('span', { class: 'work-label', text: workLineLabel(t, run, isCur, st?.steps || 0, st) }))),
+    h('div', { class: 'work-body', id: bodyId, hidden: !open }, panel || h('div', { class: 'live-empty', text: 'No output was kept for this run.' })));
 }
 
 function computeTracker(t) {
-  const { map } = stageMap(t);
-  const status = t.status;
-  const running = status === 'running';
-  const queued = status === 'queued';
-  const updating = t.updating === true;
-  const hasPr = Number(t.pr_number || 0) > 0;
-  const created = Number(t.created_at || 0);
-  const startedAt = Number(t.started_at || 0);
-  const ended = Number(t.ended_at || 0);
-  const pick = (...names) => {
-    for (const n of names) if (map[n] !== undefined) return Number(map[n]);
-    return undefined;
-  };
-  const starts = {
-    planning: updating ? pick('merging', 'merge', 'updating', 'planning') : map.planning,
-    working: pick('working', 'coding'),
-    checking: map.checking
-  };
+  const map = {};
+  for (const st of (Array.isArray(t.stages) ? t.stages : []).filter((s) => s?.started_at > 0).sort((a, b) => a.started_at - b.started_at)) {
+    if (st.stage && map[st.stage] === undefined) map[st.stage] = Number(st.started_at);
+  }
+  const { status } = t, running = status === 'running', queued = status === 'queued', active = running || queued;
+  const updating = t.updating === true, hasPr = Number(t.pr_number || 0) > 0;
+  const created = Number(t.created_at || 0), startedAt = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
+  const pick = (...names) => names.map((n) => map[n]).find((v) => v !== undefined);
+  const starts = { planning: updating ? pick('merging', 'merge', 'updating', 'planning') : map.planning, working: pick('working', 'coding'), checking: map.checking };
   const order = ['planning', 'working', 'checking'];
-  const started = order
-    .map((key) => ({ key, at: starts[key] }))
-    .filter((x) => x.at !== undefined && Number.isFinite(Number(x.at)))
-    .sort((a, b) => Number(a.at) - Number(b.at));
-  const lastStarted = started.length ? started[started.length - 1].key : null;
-  const steps = [];
-
-  {
-    let state = 'pending';
-    let tone = 'muted';
-    let sub = '';
-    let liveSince = null;
-    if (queued) {
-      state = 'live'; tone = 'accent'; liveSince = created || null;
-    } else if (created) {
-      state = 'done'; tone = 'ok';
-      const end = startedAt || (started.length ? Number(started[0].at) : 0);
-      if (end && end > created) sub = fmtDuration(end - created);
-    }
-    steps.push({ key: 'queued', label: 'Queued', short: 'queued', state, tone, sub, liveSince, end: '' });
-  }
-
-  const ci = ciEffective(t);
-  const fixingCi = isFixingCi(t);
-  const attempt = Number(t.ci_attempt || 0);
-  const rawCi = t.ci ? String(t.ci) : 'none';
-  const active = queued || running;
-  const workflowSteps = Array.isArray(t.steps) ? t.steps.filter((st) => st && (st.name || st.key)) : [];
-  if (workflowSteps.length) {
-    workflowSteps.forEach((wf, i) => {
-      const rawState = String(wf.state || 'pending');
-      let state = 'pending';
-      let tone = 'muted';
-      let sub = '';
-      let liveSince = null;
-      if (rawState === 'live') {
-        state = 'live'; tone = 'accent';
-        liveSince = Number(wf.started_at || 0) || null;
-      } else if (rawState === 'done') {
-        state = 'done'; tone = 'ok';
-        const st = Number(wf.started_at || 0);
-        const en = Number(wf.ended_at || 0);
-        if (st && en && en > st) sub = fmtDuration(en - st);
-      } else if (rawState === 'failed') {
-        state = 'failed'; tone = 'bad';
-        const st = Number(wf.started_at || 0);
-        const en = Number(wf.ended_at || 0);
-        if (st && en && en > st) sub = fmtDuration(en - st);
-      } else if (rawState === 'not_reported') {
-        state = 'not_reported'; tone = 'muted';
-      }
-      const name = String(wf.name || wf.key || '');
-      steps.push({ key: 'wf_' + String(wf.key || i), label: name, short: name.toLowerCase(), state, tone, sub, liveSince, end: '' });
+  const started = order.map((key) => ({ key, at: starts[key] })).filter((x) => Number.isFinite(x.at)).sort((a, b) => a.at - b.at);
+  const lastStarted = started.at(-1)?.key || null;
+  const step = (key, label, state, tone, extra = {}) => ({ key, label, state, tone, sub: '', liveSince: null, end: '', ...extra });
+  const qEnd = startedAt || (started[0]?.at || 0);
+  const steps = [step('queued', 'Queued', queued ? 'live' : created ? 'done' : 'pending', queued ? 'accent' : created ? 'ok' : 'muted',
+    { liveSince: queued ? (created || null) : null, sub: !queued && created && qEnd > created ? fmtDuration(qEnd - created) : '' })];
+  const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
+  const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
+  if (wfSteps.length) {
+    wfSteps.forEach((wf, i) => {
+      const rs = String(wf.state || 'pending'), st = Number(wf.started_at || 0), en = Number(wf.ended_at || 0);
+      const state = ['live', 'done', 'failed', 'not_reported'].includes(rs) ? rs : 'pending';
+      const tone = rs === 'live' ? 'accent' : rs === 'done' ? 'ok' : rs === 'failed' ? 'bad' : 'muted';
+      steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), state, tone,
+        { liveSince: rs === 'live' ? (st || null) : null, sub: (rs === 'done' || rs === 'failed') && st && en > st ? fmtDuration(en - st) : '' }));
     });
   } else {
-    const labels = {
-      planning: updating ? 'Merging main' : 'Planning',
-      working: 'Coding',
-      checking: 'Checking'
-    };
-    const needed = order.filter((key, idx) => {
-      if (starts[key] !== undefined) return true;
-      if (!active) return false;
-      return !started.some((x) => order.indexOf(x.key) > idx);
-    });
+    const labels = { planning: updating ? 'Merging main' : 'Planning', working: 'Coding', checking: 'Checking' };
     const runSt = runStats(t).get(Number(t.run));
-    needed.forEach((key) => {
+    for (const key of order.filter((k, idx) => starts[k] !== undefined || (active && !started.some((x) => order.indexOf(x.key) > idx)))) {
       const start = starts[key];
-      let state = 'pending';
-      let tone = 'muted';
-      let sub = '';
-      let liveSince = null;
-      if (start !== undefined) {
-        const isLast = key === lastStarted;
-        if (running && isLast && !fixingCi) {
-          state = 'live'; tone = 'accent'; liveSince = start;
-        } else {
-          state = 'done'; tone = 'ok';
-          const idx = order.indexOf(key);
-          const later = started.filter((x) => order.indexOf(x.key) > idx && Number(x.at) >= start);
-          let end = later.length ? Math.min(...later.map((x) => Number(x.at))) : (ended || 0);
-          if (runSt && runSt.branchOnly && start >= runSt.start && end > runSt.sessionEnd) end = Math.max(start, runSt.sessionEnd || start);
-          if (end && end > start) sub = fmtDuration(end - start);
-        }
-      }
-      steps.push({ key, label: labels[key], short: key, state, tone, sub, liveSince, end: '' });
-    });
+      if (start === undefined) { steps.push(step(key, labels[key], 'pending', 'muted')); continue; }
+      if (running && key === lastStarted && !fixingCi) { steps.push(step(key, labels[key], 'live', 'accent', { liveSince: start })); continue; }
+      const later = started.filter((x) => order.indexOf(x.key) > order.indexOf(key) && x.at >= start);
+      let end = later.length ? Math.min(...later.map((x) => x.at)) : (ended || 0);
+      if (runSt?.branchOnly && start >= runSt.start && end > runSt.sessionEnd) end = Math.max(start, runSt.sessionEnd || start);
+      steps.push(step(key, labels[key], 'done', 'ok', { sub: end > start ? fmtDuration(end - start) : '' }));
+    }
   }
-
   const mergingQueue = isMergingQueue(t);
-  const noPrEnding = status === 'question' || status === 'no_pr' || ((status === 'failed' || status === 'stopped') && !hasPr);
-  const noCi = rawCi === 'no_ci' || t.ci_expected === false;
-  const prDone = hasPr || status === 'pr_open' || status === 'waiting_ci' || status === 'merged' || status === 'closed' || mergingQueue || updating || fixingCi;
-  const prConflict = status === 'pr_open' && hasMergeConflict(t);
-  const prStep = prConflict
-    ? { key: 'pr', label: 'Conflicts', short: 'conflicts', state: 'conflict', tone: 'warn', sub: '', liveSince: null, end: 'conflict' }
-    : { key: 'pr', label: 'PR open', short: 'pr', state: prDone ? 'done' : 'pending', tone: prDone ? (t.unfinished ? 'warn' : 'ok') : 'muted', sub: '', title: (prDone && ended) ? ('PR open ' + fmtTime(ended)) : null, liveSince: null, end: prDone ? (t.unfinished ? 'warn' : 'ok') : '' };
-
-  const buildCiStep = () => {
-    if (noCi) {
-      return { key: 'ci', label: 'No CI', short: 'no ci', state: 'off', tone: 'muted', sub: '', liveSince: null, end: '' };
-    }
-    if (noPrEnding) {
-      return { key: 'ci', label: 'CI', short: 'ci', state: 'not_reached', tone: 'muted', sub: '', liveSince: null, end: '' };
-    }
-    let label = 'CI';
-    let short = 'ci';
-    let state = 'pending';
-    let tone = 'muted';
-    let liveSince = null;
-    if (fixingCi) {
-      label = 'Fixing CI';
-      short = 'fixing CI';
-      state = 'live'; tone = 'accent';
-      liveSince = ciSince(t) || startedAt || null;
-    } else if (status === 'waiting_ci' || ci.state === 'running') {
-      label = 'Waiting on CI';
-      short = 'waiting on CI';
-      state = 'live'; tone = 'accent';
-      liveSince = ciSince(t) || null;
-    } else if (ci.state === 'passed') {
-      label = 'CI passed';
-      short = 'CI passed';
-      state = 'done'; tone = 'ok';
-    } else if (ci.state === 'failed') {
-      label = 'CI failed';
-      short = 'CI failed';
-      state = 'failed'; tone = 'bad';
-    }
-    return { key: 'ci', label, short, state, tone, sub: '', liveSince, end: '' };
-  };
-
+  const noPrEnd = status === 'question' || status === 'no_pr' || ((status === 'failed' || status === 'stopped') && !hasPr);
+  const prDone = hasPr || ['pr_open', 'waiting_ci', 'merged', 'closed'].includes(status) || mergingQueue || updating || fixingCi;
+  steps.push(status === 'pr_open' && hasMergeConflict(t)
+    ? step('pr', 'Conflicts', 'conflict', 'warn', { end: 'conflict' })
+    : step('pr', 'PR open', prDone ? 'done' : 'pending', prDone ? (t.unfinished ? 'warn' : 'ok') : 'muted',
+      { title: prDone && ended ? 'PR open ' + fmtTime(ended) : null, end: prDone ? (t.unfinished ? 'warn' : 'ok') : '' }));
   if (mergingQueue) {
-    steps.push(prStep);
-    const qOrder = ['waiting_ci', 'merging'];
-    let qIdx = qOrder.indexOf(t.queue_step || 'waiting_ci');
-    if (qIdx < 0) qIdx = 0;
-    const qLabels = ['CI', 'Merged'];
-    const qKeys = ['queue_ci', 'ending'];
+    const qIdx = Math.max(0, ['waiting_ci', 'merging'].indexOf(t.queue_step || 'waiting_ci'));
     const queuedAt = Number(t.queued_at || t.updated_at || 0) || null;
-    for (let i = 0; i < qOrder.length; i++) {
-      let state = 'pending';
-      let tone = 'muted';
-      let liveSince = null;
-      if (i < qIdx) { state = 'done'; tone = 'ok'; }
-      else if (i === qIdx) {
-        state = 'live'; tone = 'accent';
-        liveSince = qOrder[i] === 'waiting_ci' ? (ciSince(t) || queuedAt) : queuedAt;
-      }
-      const endKind = (i === 1 && state === 'done') ? 'ok' : '';
-      steps.push({ key: qKeys[i], label: qLabels[i], short: qLabels[i].toLowerCase(), state, tone, sub: '', liveSince, end: endKind });
-    }
+    [['queue_ci', 'CI'], ['ending', 'Merged']].forEach(([k, lab], i) => {
+      const state = i < qIdx ? 'done' : i === qIdx ? 'live' : 'pending';
+      steps.push(step(k, lab, state, state === 'done' ? 'ok' : state === 'live' ? 'accent' : 'muted',
+        { liveSince: state === 'live' ? (i === 0 ? (ciSince(t) || queuedAt) : queuedAt) : null, end: i === 1 && state === 'done' ? 'ok' : '' }));
+    });
   } else {
-    steps.push(prStep);
-    steps.push(buildCiStep());
-    if (noPrEnding) {
-      let label = 'Result';
-      let short = 'result';
-      let state = 'done';
-      let tone = 'muted';
-      let endKind = '';
-      if (status === 'question') { label = 'Asked you'; short = 'question'; tone = 'warn'; endKind = 'question'; }
-      else if (status === 'no_pr') { label = 'No PR'; short = 'no pr'; tone = 'ok'; endKind = 'ok'; }
-      else if (status === 'failed') { label = 'Failed'; short = 'failed'; state = 'failed'; tone = 'bad'; endKind = 'bad'; }
-      else if (status === 'stopped') { label = 'Stopped'; short = 'stopped'; state = 'stopped'; tone = 'warn'; endKind = 'warn'; }
-      const sub = ended ? fmtTime(ended) : '';
-      steps.push({ key: 'ending', label, short, state, tone, sub, liveSince: null, end: endKind });
+    if (noCi) steps.push(step('ci', 'No CI', 'off', 'muted'));
+    else if (noPrEnd) steps.push(step('ci', 'CI', 'not_reached', 'muted'));
+    else if (fixingCi) steps.push(step('ci', 'Fixing CI', 'live', 'accent', { liveSince: ciSince(t) || startedAt || null }));
+    else if (status === 'waiting_ci' || ci.state === 'running') steps.push(step('ci', 'Waiting on CI', 'live', 'accent', { liveSince: ciSince(t) || null }));
+    else if (ci.state === 'passed') steps.push(step('ci', 'CI passed', 'done', 'ok'));
+    else if (ci.state === 'failed') steps.push(step('ci', 'CI failed', 'failed', 'bad'));
+    else steps.push(step('ci', 'CI', 'pending', 'muted'));
+    if (noPrEnd) {
+      const ends = { question: ['Asked you', 'done', 'warn', 'question'], no_pr: ['No PR', 'done', 'ok', 'ok'], failed: ['Failed', 'failed', 'bad', 'bad'], stopped: ['Stopped', 'stopped', 'warn', 'warn'] };
+      const [lab, st, tone, end] = ends[status] || ['Result', 'done', 'muted', ''];
+      steps.push(step('ending', lab, st, tone, { sub: ended ? fmtTime(ended) : '', end }));
     } else {
-      const closed = status === 'closed';
-      const merged = status === 'merged';
-      steps.push({
-        key: 'ending',
-        label: closed ? 'Closed' : 'Merged',
-        short: closed ? 'closed' : 'merged',
-        state: (closed || merged) ? 'done' : 'pending',
-        tone: closed ? 'muted' : (merged ? 'ok' : 'muted'),
-        sub: (closed || merged) && ended ? fmtTime(ended) : '',
-        liveSince: null,
-        end: closed ? 'closed' : (merged ? 'ok' : '')
-      });
+      const closed = status === 'closed', merged = status === 'merged';
+      steps.push(step('ending', closed ? 'Closed' : 'Merged', closed || merged ? 'done' : 'pending', closed ? 'muted' : merged ? 'ok' : 'muted',
+        { sub: (closed || merged) && ended ? fmtTime(ended) : '', end: closed ? 'closed' : merged ? 'ok' : '' }));
     }
   }
-
-  const liveStep = steps.find((st) => st.state === 'live') || null;
-  const stepsFailed = Array.isArray(t.steps) && t.steps.some((st) => st && String(st.state || '') === 'failed');
-  const workDone = !mergingQueue && !noPrEnding && !updating && !fixingCi && !t.unfinished
-    && (status === 'pr_open' || status === 'merged')
-    && !hasMergeConflict(t) && !stepsFailed && ci.state !== 'failed'
-    && (noCi || ci.state === 'passed');
-  return { steps, liveStep, workDone };
-}
-
-function trackerTextWidth(el, text) {
-  const labelEl = el.querySelector('.tracker-label');
-  let ctx = trackerTextWidth._ctx;
-  if (!ctx) {
-    const canvas = document.createElement('canvas');
-    ctx = canvas.getContext('2d');
-    trackerTextWidth._ctx = ctx;
-  }
-  if (ctx) {
-    let font = '500 12.5px monospace';
-    if (labelEl) {
-      const cs = getComputedStyle(labelEl);
-      if (cs && cs.fontSize && cs.fontFamily) font = (cs.fontWeight || '500') + ' ' + cs.fontSize + ' ' + cs.fontFamily;
-    }
-    ctx.font = font;
-    return ctx.measureText(String(text || '')).width;
-  }
-  return String(text || '').length * 7.5;
+  const stepsFailed = Array.isArray(t.steps) && t.steps.some((s) => s?.state === 'failed');
+  const workDone = !mergingQueue && !noPrEnd && !updating && !fixingCi && !t.unfinished
+    && (status === 'pr_open' || status === 'merged') && !hasMergeConflict(t) && !stepsFailed && ci.state !== 'failed' && (noCi || ci.state === 'passed');
+  return { steps, workDone };
 }
 
 function layoutTracker(el) {
-  if (!el || !el._info || !el.isConnected) return;
-  const info = el._info;
-  const n = info.steps.length;
-  if (!n) return;
-  const width = el.clientWidth || 700;
-  const col = (width - 3 * (n - 1)) / n;
+  if (!el?._info || !el.isConnected) return;
+  const { steps } = el._info;
+  if (!steps.length) return;
+  const col = ((el.clientWidth || 700) - 3 * (steps.length - 1)) / steps.length;
+  const ctx = (layoutTracker._ctx ||= document.createElement('canvas').getContext('2d'));
+  const labelEl = $('.tracker-label', el);
   let fits = true;
-  for (const st of info.steps) {
-    const time = st.state === 'live' && st.liveSince ? '59s' : (st.sub || '');
-    const text = st.label + (time ? ' ' + time : '');
-    if (trackerTextWidth(el, text) > Math.max(24, col - 2)) { fits = false; break; }
+  for (const st of steps) {
+    const txt = st.label + ((st.state === 'live' && st.liveSince ? '59s' : st.sub) ? ' ' + (st.state === 'live' && st.liveSince ? '59s' : st.sub) : '');
+    let w = txt.length * 7.5;
+    if (ctx) {
+      if (labelEl) { const cs = getComputedStyle(labelEl); if (cs?.fontSize && cs?.fontFamily) ctx.font = `${cs.fontWeight || '500'} ${cs.fontSize} ${cs.fontFamily}`; }
+      else ctx.font = '500 12.5px monospace';
+      w = ctx.measureText(txt).width;
+    }
+    if (w > Math.max(24, col - 2)) { fits = false; break; }
   }
-  const phone = window.matchMedia('(max-width: 859px)').matches;
-  el.classList.toggle('is-compact', phone || !fits);
+  el.classList.toggle('is-compact', isMobile() || !fits);
 }
 
 function buildTracker(t) {
-  const info = computeTracker(t);
-  const prevMap = S.trackerPrevStates || (S.trackerPrevStates = {});
-  const prev = prevMap[t.number] || {};
-  const liveIdx = info.steps.findIndex((st) => st.state === 'live');
+  const info = computeTracker(t), prev = S.trackerPrev[t.number] || {};
+  const liveIdx = info.steps.findIndex((s) => s.state === 'live');
   const focusIdx = liveIdx >= 0 ? liveIdx : info.steps.length - 1;
-  const list = h('ol', { class: 'tracker-steps', 'data-count': String(info.steps.length) });
-  info.steps.forEach((st, idx) => {
-    const prevState = prev[st.key];
-    const timeText = st.state === 'live' && st.liveSince ? fmtDuration(Math.max(0, nowSec() - st.liveSince)) : (st.sub || '');
-    const full = st.title || (st.label + (timeText ? ' ' + timeText : ''));
-    const newlyLive = !!(prevState && prevState !== 'live' && st.state === 'live');
-    const li = h('li', {
-      class: 'tracker-step' + (idx === focusIdx ? ' is-focus-label' : '') + (newlyLive ? ' is-newly-live' : ''),
-      'data-key': 'tracker-' + st.key, 'data-step': st.key, 'data-state': st.state, 'data-tone': st.tone,
-      'data-end': st.end || null, 'aria-current': st.state === 'live' ? 'step' : null
-    },
-      h('span', { class: 'tracker-seg', 'aria-hidden': 'true' }),
-      h('div', { class: 'tracker-label-line', title: full, 'aria-label': full },
-        h('span', { class: 'tracker-label', text: st.label }),
-        timeText ? h('span', { class: 'tracker-time', hidden: false, 'data-live-since': st.state === 'live' && st.liveSince ? String(st.liveSince) : null, text: timeText }) : h('span', { class: 'tracker-time', hidden: true })
-      )
-    );
-    list.appendChild(li);
-  });
-  prevMap[t.number] = Object.fromEntries(info.steps.map((st) => [st.key, st.state]));
-  const focusSt = info.steps[focusIdx];
-  const timeText = focusSt ? (focusSt.state === 'live' && focusSt.liveSince ? fmtDuration(Math.max(0, nowSec() - focusSt.liveSince)) : (focusSt.sub || '')) : '';
-  const full = focusSt ? (focusSt.title || (focusSt.label + (timeText ? ' ' + timeText : ''))) : '';
-  const compactLine = h('div', { class: 'tracker-compact-line', title: focusSt ? full + ', ' + (focusIdx + 1) + ' of ' + info.steps.length : null, 'data-state': focusSt ? focusSt.state : null, 'data-end': focusSt && focusSt.end ? focusSt.end : null },
-    h('span', { class: 'tracker-focus', title: full, 'aria-label': full },
-      h('span', { class: 'tracker-focus-label', text: focusSt ? focusSt.label : '' }),
-      timeText ? h('span', { class: 'tracker-focus-time', 'data-live-since': focusSt.state === 'live' && focusSt.liveSince ? String(focusSt.liveSince) : null, text: timeText }) : h('span', { class: 'tracker-focus-time', hidden: true })
-    ),
-    h('span', { class: 'tracker-count', text: focusSt ? (focusIdx + 1) + ' of ' + info.steps.length : '' })
-  );
-  const el = h('section', { class: 'tracker tracker-pizza' + (info.workDone ? ' is-work-done' : ''), 'data-tracker': '', 'data-key': 'tracker', 'aria-label': 'Progress' }, list, compactLine);
+  const timeOf = (st) => (st.state === 'live' && st.liveSince ? fmtDuration(Math.max(0, nowSec() - st.liveSince)) : st.sub || '');
+  const list = h('ol', { class: 'tracker-steps', 'data-count': String(info.steps.length) },
+    info.steps.map((st, idx) => {
+      const tm = timeOf(st), full = st.title || (st.label + (tm ? ' ' + tm : ''));
+      const newly = prev[st.key] && prev[st.key] !== 'live' && st.state === 'live';
+      return h('li', {
+        class: 'tracker-step' + (idx === focusIdx ? ' is-focus-label' : '') + (newly ? ' is-newly-live' : ''),
+        'data-key': 'tracker-' + st.key, 'data-step': st.key, 'data-state': st.state, 'data-tone': st.tone,
+        'data-end': st.end || null, 'aria-current': st.state === 'live' ? 'step' : null
+      },
+        h('span', { class: 'tracker-seg', 'aria-hidden': 'true' }),
+        h('div', { class: 'tracker-label-line', title: full, 'aria-label': full },
+          h('span', { class: 'tracker-label', text: st.label }),
+          h('span', { class: 'tracker-time', hidden: !tm, 'data-live-since': st.state === 'live' && st.liveSince ? String(st.liveSince) : null, text: tm || null })));
+    }));
+  S.trackerPrev[t.number] = Object.fromEntries(info.steps.map((s) => [s.key, s.state]));
+  const f = info.steps[focusIdx], ft = f ? timeOf(f) : '', ff = f ? (f.title || (f.label + (ft ? ' ' + ft : ''))) : '';
+  const el = h('section', { class: 'tracker tracker-pizza' + (info.workDone ? ' is-work-done' : ''), 'data-tracker': '', 'data-key': 'tracker', 'aria-label': 'Progress' },
+    list,
+    h('div', { class: 'tracker-compact-line', title: f ? `${ff}, ${focusIdx + 1} of ${info.steps.length}` : null, 'data-state': f?.state || null, 'data-end': f?.end || null },
+      h('span', { class: 'tracker-focus', title: ff, 'aria-label': ff },
+        h('span', { class: 'tracker-focus-label', text: f?.label || '' }),
+        h('span', { class: 'tracker-focus-time', hidden: !ft, 'data-live-since': f?.state === 'live' && f.liveSince ? String(f.liveSince) : null, text: ft || null })),
+      h('span', { class: 'tracker-count', text: f ? `${focusIdx + 1} of ${info.steps.length}` : '' })));
   el._info = info;
   layoutTracker(el);
   requestAnimationFrame(() => layoutTracker(el));
@@ -2466,1339 +1832,215 @@ function buildTracker(t) {
 
 function tickLive() {
   const now = nowSec();
-  document.querySelectorAll('[data-live-since]').forEach((el) => {
-    const since = Number(el.dataset.liveSince);
-    const dur = fmtDuration(Math.max(0, now - since));
-    if (el.dataset.liveClock) el.textContent = fmtClock(Math.max(0, now - since));
-    else if (el.dataset.liveLabel) el.textContent = el.dataset.liveLabel + ' · ' + dur;
-    else el.textContent = dur;
+  $$('[data-live-since]').forEach((el) => {
+    const secs = Math.max(0, now - Number(el.dataset.liveSince));
+    el.textContent = el.dataset.liveClock ? fmtClock(secs) : el.dataset.liveLabel ? `${el.dataset.liveLabel} · ${fmtDuration(secs)}` : fmtDuration(secs);
   });
 }
 
-/* ---------- derived data ---------- */
+/* ---------- detail, thread, tabs and composer ---------- */
 
-function counts(tickets) {
-  const c = { needs: 0, merging: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
-  for (const t of tickets) {
-    const g = displayGroup(t);
-    if (c[g] !== undefined) c[g] += 1;
-    if (t.status === 'running') c.running += 1;
-    if (t.status === 'queued') c.queued += 1;
-    if (isWaitingCi(t)) c.waiting += 1;
-  }
-  return c;
-}
+const actionLabel = (long, short) => h('span', { class: 'action-label' }, h('span', { class: 'al-long', text: long }), h('span', { class: 'al-short', text: short || long }));
+const planText = (t) => {
+  const raw = Array.isArray(t.plan) ? t.plan.join('\n') : String(t.plan || '');
+  return raw.trim() ? raw.replace(/^\s*#\s+Plan\s*\n/i, '') : '';
+};
+const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
+const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
+const removeAnswerErrorNode = () => $('.answer-error')?.remove();
 
-function findTicket(n) {
-  if (!S.data || n === null || n === undefined) return null;
-  return S.data.tickets.find((t) => t.number === Number(n)) || null;
-}
-
-function isClearedHidden(n) {
-  return S.hiddenCleared.has(Number(n));
-}
-
-function hasStartedBy() {
-  return !!(S.data && S.data.tickets.some((t) => !!t.started_by));
-}
-
-function mineActive() {
-  return S.mineOnly && !!(S.data && S.data.me) && hasStartedBy();
-}
-
-function matchesMine(t) {
-  return !mineActive() || String(t.started_by || '').toLowerCase() === S.data.me.toLowerCase();
-}
-
-function assigneeBadge(t) {
-  const login = String(t.started_by || '');
-  if (!login) return h('span', { class: 'row-badge', 'data-key': 'badge', hidden: true });
-  let hash = 0;
-  for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-  return h('span', { class: 'row-badge', 'data-key': 'badge', 'data-tone': String(hash % 8), title: login, 'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() });
-}
-
-function visibleTickets() {
-  if (!S.data) return [];
-  const all = S.data.tickets.filter((t) => !isClearedHidden(t.number));
-  const mineAll = all.filter(matchesMine);
-  let list = S.filter === 'all' ? mineAll : mineAll.filter((t) => displayGroup(t) === S.filter);
-  const q = S.query.trim().toLowerCase().replace(/^#/, '');
-  if (q) {
-    list = list.filter((t) => String(t.number).includes(q) || String(t.title || '').toLowerCase().includes(q));
-  }
-  const out = [];
-  for (const g of GROUPS) {
-    for (const t of list) if (displayGroup(t) === g.key) out.push(t);
-  }
-  for (const t of list) if (!GROUPS.some((g) => g.key === displayGroup(t))) out.push(t);
-  return out;
-}
-
-function pickDefault() {
-  const all = S.data ? S.data.tickets.filter((t) => !isClearedHidden(t.number)) : [];
-  const need = all.find((t) => displayGroup(t) === 'needs');
-  return need ? need.number : (all[0] ? all[0].number : null);
-}
-
-function isMobile() {
-  return window.matchMedia('(max-width: 859px)').matches;
-}
-
-function isViewer() { return S.data?.role === 'viewer'; }
-
-function baseBranch() {
-  const b = S.settings && typeof S.settings.base_branch === 'string' ? S.settings.base_branch.trim() : '';
-  return b || S.data?.base_branch || 'main';
-}
-
-function setText(sel, text) {
-  document.querySelectorAll(sel).forEach((el) => { if (el.textContent !== text) el.textContent = text; });
-}
-
-function updateChrome() {
-  const d = S.data;
-  if (!d) return;
-  setText('[data-repo]', d.repo || '');
-  const brand = document.querySelector('.brand');
-  if (brand && d.repo && brand.getAttribute('title') !== d.repo) brand.setAttribute('title', d.repo);
-  document.querySelectorAll('input[name="csrf"]').forEach((el) => { const v = d.csrf || ''; if (el.value !== v) el.value = v; });
-  updateNav();
-  const pill = document.querySelector('.pill');
-  const cts = counts(d.tickets);
-  const live = cts.running + cts.waiting + cts.merging;
-  const disconnected = !!(S.stream && S.stream.disconnected);
-  const pillText = d.paused ? 'Paused' : disconnected ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
-  if (pill.textContent !== pillText) pill.textContent = pillText;
-  const others = (d.online || []).filter(name => name !== d.me);
-  const pillTitle = (d.paused ? 'New work waits until you resume' : pillText)
-    + (others.length ? ' · Online: ' + others.join(', ') : '');
-  if (pill.title !== pillTitle) pill.title = pillTitle;
-  if (pill.getAttribute('aria-label') !== pillTitle) pill.setAttribute('aria-label', pillTitle);
-  const pillCls = 'pill' + (d.paused ? ' hold' : disconnected || d.sync_delayed ? ' bad' : live ? ' live' : '');
-  if (pill.className !== pillCls) pill.className = pillCls;
-  document.querySelectorAll('[data-go="admin"], [data-action="pause"]').forEach(el => { el.hidden = d.role !== 'admin'; });
-  const pause = document.querySelector('[data-action="pause"]');
-  if (pause) {
-    if (pause.disabled !== S.pausePending) pause.disabled = S.pausePending;
-    const label = d.paused ? 'Resume' : 'Pause';
-    if (pause.title !== label) pause.title = label;
-    if (pause.getAttribute('aria-label') !== label) pause.setAttribute('aria-label', label);
-    const state = d.paused ? 'resume' : 'pause';
-    if (pause.dataset.state !== state) {
-      pause.dataset.state = state;
-      pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16));
-    }
-  }
-  const lf = document.querySelector('.logout-form');
-  if (lf && !lf.hidden) lf.hidden = true;
-}
-
-function updateNav() {
-  const onInbox = S.route === 'inbox';
-  document.querySelectorAll('[data-nav-filter]').forEach((btn) => {
-    const on = onInbox && (S.filter === 'needs' ? 'all' : S.filter) === btn.dataset.navFilter;
-    if (btn.classList.contains('is-on') !== on) btn.classList.toggle('is-on', on);
-    if (on) { if (btn.getAttribute('aria-current') !== 'page') btn.setAttribute('aria-current', 'page'); }
-    else if (btn.hasAttribute('aria-current')) btn.removeAttribute('aria-current');
-  });
-  document.querySelectorAll('[data-go="admin"]').forEach((a) => {
-    const on = !onInbox;
-    if (a.classList.contains('is-on') !== on) a.classList.toggle('is-on', on);
-    if (on) { if (a.getAttribute('aria-current') !== 'page') a.setAttribute('aria-current', 'page'); }
-    else if (a.hasAttribute('aria-current')) a.removeAttribute('aria-current');
-  });
-}
-
-function updateDocTitle() {
-  let title;
-  if (S.route === 'admin') title = 'Admin · Teeny Tiny Factory';
-  else {
-    const t = S.selected !== null ? findTicket(S.selected) : null;
-    if (S.detailOpen && t) title = '#' + t.number + ' ' + (t.title || '') + ' · Teeny Tiny Factory';
-    else title = 'Decision inbox · Teeny Tiny Factory';
-  }
-  if (document.title !== title) document.title = title;
-}
-
-/* ---------- announcements ---------- */
-
-function setSr(text) {
-  const el = document.getElementById('sr-status');
-  if (!el) return;
-  el.textContent = '';
-  window.setTimeout(() => { el.textContent = text; }, 40);
-}
-
-function setAlert(text) {
-  const el = document.getElementById('sr-alert');
-  if (el) el.textContent = text || '';
-}
-
-function showToast(message, kind = 'info') {
-  const toast = document.getElementById('toast');
-  if (!toast) return;
-  const txt = toast.querySelector('.toast-text');
-  if (txt) txt.textContent = message;
-  toast.classList.toggle('error', kind === 'error');
-  toast.hidden = false;
-  if (kind === 'error') setAlert(message);
-  window.clearTimeout(S.toastTimer);
-  S.toastTimer = window.setTimeout(hideToast, kind === 'error' ? 8000 : 4000);
-}
-
-function hideToast() {
-  const toast = document.getElementById('toast');
-  if (toast) toast.hidden = true;
-  window.clearTimeout(S.toastTimer);
-}
-
-/* ---------- API ---------- */
-
-async function loadState(opts = {}) {
-  const { force = false, initial = false } = opts;
-  try {
-    const headers = {};
-    if (!force && S.etag) headers['If-None-Match'] = S.etag;
-    const res = await fetch('/api/state', { headers, credentials: 'same-origin', cache: 'no-store' });
-    if (res.status === 401) { location.href = '/login'; return false; }
-    if (res.status === 304) {
-      return true;
-    }
-    if (!res.ok) throw new Error('Server answered ' + res.status);
-    const json = await res.json();
-    const etag = res.headers.get('ETag');
-    if (etag) S.etag = etag;
-    const prev = S.data;
-    const prevSel = prev && S.selected !== null ? prev.tickets.find((x) => x.number === S.selected) : null;
-    S.data = json;
-    reconcileMergeState();
-    const nowSel = S.selected !== null ? findTicket(S.selected) : null;
-    if (nowSel && nowSel.status === 'question' && nowSel.can_answer === true && (!prevSel || prevSel.status !== 'question')) {
-      S.focusAnswerPending = nowSel.number;
-    }
-    if (typeof json.now === 'number') S.clockOffset = json.now - Date.now() / 1000;
-    if (prev && !initial) announceChange(prev, json);
-    updateChrome();
-    if (S.route === 'inbox') {
-      if (!initial) renderInbox({ preserve: true });
-    } else if (S.route === 'admin' && !initial) {
-      renderInbox({ preserve: true });
-    }
-    return true;
-  } catch (err) {
-    if (initial && S.route === 'inbox' && !S.data) renderLoadError();
-    return false;
-  }
-}
-
-async function postAction(url, params) {
-  try {
-    const body = params || new URLSearchParams();
-    if (!params) body.set('csrf', (S.data && S.data.csrf) || '');
-    const res = await fetch(url, {
-      method: 'POST',
-      body,
-      credentials: 'same-origin',
-      headers: { 'Accept': 'application/json' }
-    });
-    if (res.status === 401) { location.href = '/login'; return { ok: false, error: 'Your session ended. Sign in again.' }; }
-    const json = await res.json().catch(() => null);
-    if (!json || typeof json.ok !== 'boolean') return { ok: false, error: 'The server sent an unreadable answer.' };
-    return json;
-  } catch {
-    return { ok: false, error: 'The server did not answer.' };
-  }
-}
-
-function announceChange(prev, next) {
-  if (S.route !== 'inbox') return;
-  const prevMap = new Map(prev.tickets.map((t) => [t.number, t]));
-  for (const t of next.tickets) {
-    const p = prevMap.get(t.number);
-    if (p && (p.status !== t.status || p.summary !== t.summary || p.run !== t.run || p.title !== t.title)) {
-      setSr('Ticket #' + t.number + ' updated: ' + (STATUS_WORD[t.status] || t.status) + '. ' + (t.summary || ''));
-      return;
-    }
-  }
-  if (prev.tickets.length !== next.tickets.length) {
-    setSr('Inbox updated. ' + next.tickets.length + ' tickets.');
-    return;
-  }
-  const a = counts(prev.tickets);
-  const b = counts(next.tickets);
-  if (a.needs !== b.needs || a.merging !== b.merging || a.ci !== b.ci || a.working !== b.working || a.done !== b.done || prev.paused !== next.paused) {
-    setSr('Inbox updated. ' + b.needs + ' need you, ' + b.merging + ' merging, ' + b.ci + ' waiting on CI, ' + b.working + ' working, ' + b.done + ' done.' + (next.paused ? ' New work is paused.' : ''));
-  }
-}
-
-/* ---------- inbox rendering ---------- */
-
-function openSearch() {
-  S.searchOpen = true;
-  renderInbox({ preserve: true });
-  const inp = document.querySelector('[data-focus="list-search"]');
-  if (inp) { inp.focus(); inp.select(); }
-}
-
-function buildNeedsHeading(rows) {
-  const kids = [
-    h('span', { class: 'grp-label', text: 'Needs you' }),
-    h('span', { class: 'grp-count', text: String(rows.length) })
-  ];
-  if (hasStartedBy()) {
-    const others = S.data.tickets.filter((t) => !isClearedHidden(t.number) && displayGroup(t) === 'needs' && !matchesMine(t)).length;
-    if (mineActive() && others > 0) kids.push(h('span', { class: 'grp-others', text: others + ' from others' }));
-    const sw = h('span', { class: 'mine-switch', role: 'group', 'aria-label': 'Filter' },
-      h('button', { class: 'mine-btn' + (!S.mineOnly ? ' is-on' : ''), type: 'button', 'data-mine': 'all', 'aria-pressed': String(!S.mineOnly) }, h('span', { text: 'All' })),
-      h('button', { class: 'mine-btn' + (S.mineOnly ? ' is-on' : ''), type: 'button', 'data-mine': 'mine', 'aria-pressed': String(S.mineOnly) }, h('span', { text: 'Mine' }))
-    );
-    kids.push(sw);
-  }
-  return h('div', { class: 'grp grp-needs' }, ...kids);
-}
-
-function changeCounts(t) {
-  if (!t) return null;
-  if (t.additions === null || t.additions === undefined || t.deletions === null || t.deletions === undefined) return null;
-  const add = Number(t.additions);
-  const del = Number(t.deletions);
-  if (!Number.isFinite(add) || !Number.isFinite(del)) return null;
-  return { add, del };
-}
-
-function rowCountsNode(t) {
+function countsNode(t, cls, key) {
   const c = changeCounts(t);
-  if (!c) return h('span', { class: 'row-counts', 'data-key': 'counts', hidden: true });
-  return h('span', { class: 'row-counts', 'data-key': 'counts', title: c.add + ' additions, ' + c.del + ' deletions' },
-    h('span', { class: 'row-add', 'data-key': 'add', text: '+' + c.add }),
-    h('span', { class: 'row-del', 'data-key': 'del', text: '−' + c.del })
-  );
-}
-function headerCountsNode(t) {
-  const c = changeCounts(t);
-  if (!c) return null;
-  return h('span', { class: 'det-meta-item det-meta-counts', title: c.add + ' additions, ' + c.del + ' deletions' },
-    h('span', { class: 'row-add', text: '+' + c.add }),
-    h('span', { class: 'row-del', text: '−' + c.del })
-  );
+  if (!c) return key ? h('span', { class: cls, 'data-key': key, hidden: true }) : null;
+  return h('span', { class: cls, 'data-key': key || null, title: `${c.add} additions, ${c.del} deletions` },
+    h('span', { class: 'row-add', 'data-key': key ? 'add' : null, text: '+' + c.add }),
+    h('span', { class: 'row-del', 'data-key': key ? 'del' : null, text: '−' + c.del }));
 }
 
-function rowLiveState(t, group) {
-  const branch = baseBranch();
-  if (group === 'merging' || isMergingQueue(t)) {
-    const pos = Math.max(1, Number(t.queue_position) || 1);
-    return pos === 1 ? queueStepLabel(t) : ordinal(pos) + ' in line';
-  }
-  if (isFixingCi(t)) {
-    const attempt = Number(t.ci_attempt || 0);
-    return 'Fixing CI' + (attempt > 1 ? ' · try ' + attempt : '');
-  }
-  if (t.status === 'waiting_ci') return 'Waiting for CI';
-  if (t.updating === true) return 'Updating with ' + branch;
-  if (hasMergeConflict(t) && (t.status === 'pr_open' || t.status === 'waiting_ci')) return 'Conflicts';
-  return null;
-}
-
-function rowLiveSince(t, group) {
-  if (group === 'merging' || isMergingQueue(t)) {
-    const pos = Math.max(1, Number(t.queue_position) || 1);
-    if (pos !== 1) return 0;
-    if (t.queue_step === 'waiting_ci') return ciSince(t) || Number(t.queued_at || 0) || 0;
-    return Number(t.queued_at || t.updated_at || 0) || 0;
-  }
-  if (t.status === 'waiting_ci') return ciSince(t) || Number(t.updated_at || 0) || 0;
-  if (isFixingCi(t)) return Number(t.ci_started_at || t.started_at || t.updated_at || 0) || 0;
-  if (t.updating === true) return Number(t.queued_at || t.started_at || t.updated_at || 0) || 0;
-  return 0;
-}
-
-function rowStatusFallback(t) {
-  const map = { question: 'Question', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined', merged: 'Merged', closed: 'Closed', running: 'Working', queued: 'Queued', pr_open: 'PR open' };
-  return map[t && t.status] || '';
-}
-
-function buildRowSubline(t, group) {
-  const liveState = rowLiveState(t, group);
-  const counts = changeCounts(t);
-  const mergeFail = mergeQueueFailure(t);
-  let left;
-  if (mergeFail) {
-    left = h('span', { class: 'row-notmerged', 'data-key': 'notmerged', title: mergeFail, text: 'Not merged' });
-  } else if (liveState) {
-    left = h('span', { class: 'row-live-state', 'data-key': 'live', title: liveState, text: liveState });
-  } else if (counts && counts.add === 0 && counts.del === 0) {
-    left = h('span', { class: 'row-nochanges', 'data-key': 'counts', text: 'No changes' });
-  } else if (counts) {
-    left = rowCountsNode(t);
-  } else {
-    const fb = rowStatusFallback(t);
-    left = fb ? h('span', { class: 'row-live-state', 'data-key': 'state', title: fb, text: fb }) : h('span', { class: 'row-counts', 'data-key': 'counts', hidden: true });
-  }
-  const num = h('span', { class: 'row-num', 'data-key': 'num', text: '#' + t.number });
-  const badge = assigneeBadge(t);
-  const since = rowLiveSince(t, group);
-  let age;
-  if (since > 0) {
-    age = h('span', { class: 'row-age', 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) });
-  } else {
-    age = h('span', { class: 'row-age', 'data-key': 'age', text: fmtAge(t.updated_at), title: fmtFull(t.updated_at), 'data-age-at': String(t.updated_at) });
-  }
-  return h('span', { class: 'row-subline', 'data-key': 'subline' },
-    left,
-    h('span', { class: 'row-right', 'data-key': 'right' }, num, badge, age)
-  );
-}
-
-function buildRow(t) {
-  const titleText = t.title || '(untitled)';
-  const selected = S.selected === t.number;
-  const group = displayGroup(t);
-  const prevSection = S.rowSections.get(t.number);
-  const gliding = !!(prevSection && prevSection !== group);
-  S.rowSections.set(t.number, group);
-  if (group === 'merging') {
-    const pos = Math.max(1, Number(t.queue_position) || 1);
-    const front = pos === 1;
-    const link = h('a', {
-      class: 'row-link merge-row-link',
-      href: '/t/' + t.number,
-      'data-focus': 'row-' + t.number,
-      'aria-current': selected ? 'true' : null,
-      title: titleText + ' · ' + ordinal(pos) + ' in line'
-    },
-      h('span', { class: 'row-ico merge-row-ico', 'data-key': 'ico' },
-        icon('merged', 16),
-        front ? h('span', { class: 'queue-ring', 'aria-hidden': 'true' }) : null
-      ),
-      h('span', { class: 'row-main', 'data-key': 'main' },
-        h('span', { class: 'row-t', 'data-key': 'title', text: titleText, title: titleText }),
-        buildRowSubline(t, group)
-      )
-    );
-    return h('div', {
-      class: 'row' + (selected ? ' is-selected' : '') + (gliding ? ' is-gliding' : '') + (S.mergeMoment && S.mergeMoment.ticket === t.number ? ' is-merged' : ''),
-      'data-ticket': String(t.number),
-      'data-key': 'row-' + t.number,
-      'data-group': 'merging'
-    }, link);
-  }
-  const link = h('a', {
-    class: 'row-link',
-    href: '/t/' + t.number,
-    'data-focus': 'row-' + t.number,
-    'aria-current': selected ? 'true' : null,
-    title: titleText
-  },
-    h('span', { class: 'row-ico', 'data-key': 'ico' }, statusIcon(t, true, 'row:' + t.number)),
-    h('span', { class: 'row-main', 'data-key': 'main' },
-      h('span', { class: 'row-t', 'data-key': 'title', text: titleText, title: titleText }),
-      buildRowSubline(t, group)
-    )
-  );
-  const err = S.rowErrors.get(t.number);
-  const kids = [link];
-  if (err) kids.push(h('div', { class: 'row-error', role: 'alert', text: 'Not cleared: ' + err }));
-  return h('div', {
-    class: 'row' + (group === 'needs' ? ' needs' : '') + (selected ? ' is-selected' : '') + (gliding ? ' is-gliding' : '') + (S.mergeMoment && S.mergeMoment.ticket === t.number ? ' is-merged' : '') + (err ? ' has-error' : ''),
-    'data-ticket': String(t.number),
-    'data-key': 'row-' + t.number,
-    'data-group': group
-  }, ...kids);
-}
-
-function buildEmptyList() {
-  if (!S.data.tickets.length || (!visibleTickets().length && !S.query.trim() && (S.filter === 'all' || S.filter === 'needs'))) {
-    return h('div', { class: 'empty' },
-      h('span', { class: 'empty-k', text: 'Inbox' }),
-      h('p', { text: 'All clear. Nothing needs you right now.' })
-    );
-  }
-  if (S.query.trim()) {
-    return h('div', { class: 'empty' },
-      h('span', { class: 'empty-k', text: 'No matches' }),
-      h('p', { text: 'No tickets match "' + S.query.trim() + '". Try a number or part of a title.' })
-    );
-  }
-  return h('div', { class: 'empty' },
-    h('span', { class: 'empty-k', text: 'No tickets here' }),
-    h('p', { text: 'Nothing in this view right now. Choose Inbox to see every ticket.' })
-  );
-}
-
-function buildEmptyDetail() {
-  if (!S.data.tickets.length || (!visibleTickets().length && !S.query.trim())) {
-    return h('div', { class: 'detail-empty' },
-      h('h2', { text: 'All clear.' }),
-      h('p', { text: 'Nothing needs you right now. New work will show up here when it needs a decision.' })
-    );
-  }
-  return h('div', { class: 'detail-empty' },
-    h('span', { class: 'empty-k', text: 'Detail' }),
-    h('h2', { text: 'No ticket selected.' }),
-    h('p', { text: 'Pick a ticket from the list to see what happened.' })
-  );
-}
-
-function actionLabel(long, short) {
-  return h('span', { class: 'action-label' },
-    h('span', { class: 'al-long', text: long }),
-    h('span', { class: 'al-short', text: short || long })
-  );
-}
-
-function mergeShaReady(t) {
-  return !!(t && typeof t.head_sha === 'string' && t.head_sha.trim());
-}
-
-function buildChecksLine(t, compact) {
-  const items = [];
-  const check = t.check && typeof t.check === 'object' ? t.check : null;
-  if (check && check.command && !check.pending) {
-    const passed = check.passed !== false;
-    const label = "Agent's check " + (passed ? 'passed' : 'failed');
-    items.push(h('span', { class: 'checks-item check-agent' + (passed ? ' ok' : ' bad'), title: label + ': ' + check.command },
-      icon(passed ? 'check' : 'failed', 12),
-      h('span', { text: compact ? label : label + ': ' + check.command })
-    ));
+function buildChecksLine(t) {
+  const items = [], check = t.check && typeof t.check === 'object' ? t.check : null;
+  if (check?.command && !check.pending) {
+    const ok = check.passed !== false, label = "Agent's check " + (ok ? 'passed' : 'failed');
+    items.push(h('span', { class: 'checks-item check-agent' + (ok ? ' ok' : ' bad'), title: `${label}: ${check.command}` }, icon(ok ? 'check' : 'failed', 12), h('span', { text: `${label}: ${check.command}` })));
   }
   const ci = ciEffective(t);
-  if (t.status === 'pr_open' || t.status === 'waiting_ci' || ci.state !== 'none' || t.ci_note || t.ci_url) {
-    let label = (ci.state === 'running' || ci.state === 'passed' || ci.state === 'failed')
-      ? ci.label
-      : (t.ci_note || ci.label || ('CI ' + ci.raw));
-    let mark = null;
-    if (ci.state === 'running' || ci.state === 'passed' || ci.state === 'failed') mark = buildCiMark(ci.state);
-    if (ci.state === 'not_run') {
-      label = t.ci_needs_ok === true ? 'CI needs your OK' : 'CI runs when you merge';
-      mark = null;
-    }
-    const timeSince = ci.state === 'running' ? ciSince(t) : 0;
-    const kids = [];
-    kids.push(h('span', { text: label }));
-    if (timeSince > 0) kids.push(h('span', { class: 'ci-time', 'data-live-since': String(timeSince), text: fmtDuration(Math.max(0, nowSec() - timeSince)) }));
-    const url = safeUrl(t.ci_url);
-    const textNode = url
-      ? h('a', { class: 'text-link', href: url, target: '_blank', rel: 'noopener noreferrer' }, ...kids, icon('external', 12))
-      : h('span', { class: 'ci-text' }, ...kids);
-    const itemKids = [mark, textNode];
-    if (!isViewer() && !compact && t.ci_needs_ok === true) {
-      const pending = S.pending.has(t.number);
-      itemKids.push(h('button', {
+  if (isMergeStatus(t) || ci.state !== 'none' || t.ci_note || t.ci_url) {
+    let label = ['running', 'passed', 'failed'].includes(ci.state) ? ci.label : (t.ci_note || ci.label || 'CI ' + ci.raw);
+    let mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
+    if (ci.state === 'not_run') { label = t.ci_needs_ok === true ? 'CI needs your OK' : 'CI runs when you merge'; mark = null; }
+    const since = ci.state === 'running' ? ciSince(t) : 0, url = safeUrl(t.ci_url);
+    const kids = [h('span', { text: label }), since > 0 && h('span', { class: 'ci-time', 'data-live-since': String(since), text: fmtDuration(Math.max(0, nowSec() - since)) })];
+    items.push(h('span', { class: 'checks-item check-ci', 'data-ci': ci.raw },
+      mark,
+      url ? h('a', { class: 'text-link', href: url, target: '_blank', rel: 'noopener noreferrer' }, ...kids, icon('external', 12)) : h('span', { class: 'ci-text' }, ...kids),
+      !isViewer() && t.ci_needs_ok === true && h('button', {
         class: 'btn sm quiet tests-run-ci', type: 'button', 'data-action': 'run-ci', 'data-ticket': String(t.number),
-        'data-focus': 'run-ci-' + t.number, disabled: pending, title: 'Allow CI to run'
-      }, h('span', { text: pending ? 'Allowing…' : 'Run CI' })));
-    }
-    items.push(h('span', { class: 'checks-item check-ci', 'data-ci': ci.raw }, ...itemKids));
+        'data-focus': 'run-ci-' + t.number, disabled: S.pending.has(t.number), title: 'Allow CI to run'
+      }, h('span', { text: S.pending.has(t.number) ? 'Allowing…' : 'Run CI' }))));
   }
-  if (!items.length) return null;
-  return h('p', { class: 'checks-line ci-note', 'aria-label': 'Checks' }, ...items);
+  return items.length ? h('p', { class: 'checks-line ci-note', 'aria-label': 'Checks' }, ...items) : null;
 }
 
-function cancelMergeConfirm(render) {
-  if (!S.mergeConfirm) return;
-  if (S.mergeTimer) { clearTimeout(S.mergeTimer); S.mergeTimer = null; }
-  S.mergeConfirm = null;
-  if (render && S.route === 'inbox') renderInbox({ preserve: true });
+function buildChecks(t) {
+  const tested = Array.isArray(t.tested) ? t.tested : [], untested = Array.isArray(t.untested) ? t.untested : [];
+  const detail = buildChecksLine(t);
+  if (!tested.length && !untested.length && !detail) return null;
+  const col = (items, cls, tone, label, ico) => items.length && h('div', { class: 'check-col' },
+    h('h3', { class: 'sec-label ' + tone }, h('span', { text: label }), h('span', { class: 'count', text: String(items.length) })),
+    h('ul', { class: 'check-list ' + cls }, items.map((item) => h('li', null, icon(ico), h('span', null, mdInline(item))))));
+  return h('section', { class: 'sec', 'aria-label': 'Tests' }, detail,
+    h('div', { class: 'checks' }, col(tested, 'tested', 'ok', 'Tested', 'check'), col(untested, 'untested', 'warn', 'Not tested', 'dash')));
 }
 
-function reconcileMergeState() {
-  if (!S.mergeConfirm) return false;
-  const c = S.mergeConfirm;
-  const t = findTicket(c.ticket);
-  const shaChanged = !!(t && t.status === 'pr_open' && mergeShaReady(t) && t.head_sha !== c.sha);
-  if (!t || !isMergeStatus(t) || !mergeShaReady(t) || shaChanged || t.updating === true) {
-    cancelMergeConfirm(false);
-    if (shaChanged) {
-      if (t.head_by === 'factory') {
-        S.mergeErrors.set(t.number, 'Just updated with ' + baseBranch() + '. Merge again.');
-      } else {
-        S.mergeErrors.set(t.number, 'The branch changed. Review it again.');
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
-function armMerge(t) {
-  if (!mergeCanArm(t)) return;
-  S.mergeErrors.delete(t.number);
-  if (S.mergeTimer) clearTimeout(S.mergeTimer);
-  S.mergeConfirm = { ticket: t.number, sha: t.head_sha, conflict: hasMergeConflict(t), at: Date.now() };
-  S.mergeFadeFor = t.number;
-  S.mergeTimer = setTimeout(() => {
-    if (S.mergeConfirm && S.mergeConfirm.ticket === t.number) {
-      S.mergeConfirm = null;
-      S.mergeTimer = null;
-      if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
-    }
-  }, 5000);
-  renderInbox({ preserve: true });
-}
-
-async function confirmMerge(t) {
-  if (!t || !S.mergeConfirm || S.mergeConfirm.ticket !== t.number) return;
-  if (Date.now() - S.mergeConfirm.at < 400) return;
-  if (!mergeShaReady(t) || t.head_sha !== S.mergeConfirm.sha || hasMergeConflict(t) !== S.mergeConfirm.conflict) {
-    cancelMergeConfirm(false);
-    S.mergeErrors.set(t.number, 'The branch changed. Review it again.');
-    if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-    return;
-  }
-  const sha = S.mergeConfirm.sha;
-  const wasConflict = hasMergeConflict(t);
-  cancelMergeConfirm(false);
-  S.mergePending.add(t.number);
-  S.mergeErrors.delete(t.number);
-  S.mergeFadeFor = t.number;
-  renderInbox({ preserve: true });
-  const params = new URLSearchParams();
-  params.set('csrf', (S.data && S.data.csrf) || '');
-  params.set('sha', sha);
-  const res = await postAction((wasConflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number, params);
-  S.mergePending.delete(t.number);
-  if (res && res.ok) {
-    if (t && res.merged_by) t.merged_by = res.merged_by;
-    if (res.ticket && t) Object.assign(t, res.ticket);
-    const queued = !!(res && (res.queued === true || res.status === 'merging' || res.queue_position !== undefined || res.queue_step || (res.ticket && (res.ticket.status === 'merging' || res.ticket.group === 'merging'))));
-    if (queued) {
-      if (res.ticket && t) Object.assign(t, res.ticket);
-      else if (t) {
-        t.status = 'merging';
-        t.group = 'merging';
-        if (res.queue_position !== undefined) t.queue_position = res.queue_position;
-        if (res.queue_step) t.queue_step = res.queue_step;
-        if (res.queued_at) t.queued_at = res.queued_at;
-        if (!t.queue_position) t.queue_position = 1;
-      }
-      S.mergeMoment = null;
-      S.mergeNextTicket = null;
-      if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-      setSr('Merge queued for #' + t.number + '.');
-    } else if (wasConflict) {
-      if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-      setSr('Fixing conflict for #' + t.number + '.');
-      loadState({ force: true });
-    } else {
-      S.mergeMoment = { ticket: t.number };
-      if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-      const wait = reducedMotion() ? 0 : 600;
-      window.setTimeout(() => finalizeMerge(t.number), wait);
-    }
-  } else {
-    S.mergeErrors.set(t.number, (res && res.error) || 'The server did not answer.');
-    if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-  }
-}
-
-async function cancelMergeQueue(n) {
-  const t = findTicket(n);
-  if (!t || S.mergeCancelPending.has(n)) return;
-  S.mergeCancelPending.add(n);
-  S.mergeErrors.delete(n);
-  if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-  const params = new URLSearchParams();
-  params.set('csrf', (S.data && S.data.csrf) || '');
-  params.set('sha', mergeShaReady(t) ? t.head_sha : '');
-  const res = await postAction('/api/merge/cancel?t=' + n, params);
-  S.mergeCancelPending.delete(n);
-  if (res && res.ok) {
-    setSr('Merge cancelled for #' + n + '.');
-    if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-    loadState({ force: true });
-  } else {
-    S.mergeErrors.set(n, (res && res.error) || 'The server did not answer.');
-    if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-    showToast('Could not cancel merge for #' + n + '. ' + ((res && res.error) || 'The server did not answer.'), 'error');
-  }
-}
-
-function selectTicket(n, opts = {}) {
-  const num = (n === null || n === undefined) ? null : Number(n);
-  S.selected = num;
-  if (num !== null) S.missingTicket = null;
-  if (opts.detailOpen !== undefined) S.detailOpen = !!opts.detailOpen;
-  if (S.route === 'inbox' && S.detailOpen) {
-    const path = num !== null ? '/t/' + num : '/';
-    if (location.pathname !== path) {
-      if (opts.push) { history.pushState({ fromInbox: true }, '', path); S.canGoBack = true; }
-      else history.replaceState(history.state, '', path);
-    }
-  }
-}
-
-function finalizeMerge(n) {
-  S.mergeMoment = null;
-  const t = findTicket(n);
-  if (!t) {
-    if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-    return;
-  }
-  if (isMergingQueue(t)) {
-    S.mergeNextTicket = null;
-    if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-    return;
-  }
-  S.mergeNextTicket = null;
-  const now = Math.floor(nowSec());
-  t.status = 'merged';
-  t.group = 'done';
-  t.can_merge = false;
-  t.can_dismiss = false;
-  t.can_retry = false;
-  t.can_stop = false;
-  t.updated_at = now;
-  if (!Array.isArray(t.timeline)) t.timeline = [];
-  t.timeline = t.timeline.concat([{ at: now, text: 'Merged by you' }]);
-  if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-  setSr('Merged #' + n + '.');
-}
-
-function buildOutcome(t, showActions) {
+function buildOutcome(t) {
   if (t.status === 'question' && (t.question || t.recommendation)) {
-    const box = h('section', { class: 'outcome question', 'aria-label': 'Question' },
-      h('div', { class: 'outcome-label warn', text: 'Question' })
-    );
-    if (t.question) box.appendChild(mdEl('div', 'q-text md', t.question, true));
-    if (t.recommendation) {
-      box.appendChild(h('div', { class: 'sub-block' },
-        h('div', { class: 'outcome-label', text: 'Recommendation' }),
-        mdEl('div', 'md', t.recommendation, true)
-      ));
-    }
-    if (showActions) {
-      const thread = safeUrl(t.thread_url);
-      const ticket = safeUrl(t.ticket_url);
-      const actions = h('div', { class: 'outcome-actions' });
-      if (thread) {
-        actions.appendChild(h('a', {
-          class: 'btn primary', href: thread, target: '_blank', rel: 'noopener noreferrer', 'data-focus': 'answer-link'
-        }, h('span', { text: 'Answer in ' + (placeName(thread) || 'the thread') }), icon('arrowRight')));
-      }
-      if (ticket) {
-        actions.appendChild(h('a', {
-          class: 'btn' + (thread ? '' : ' primary'), href: ticket, target: '_blank', rel: 'noopener noreferrer', 'data-focus': 'answer-github'
-        }, h('span', { text: 'Answer on ' + (placeName(ticket) || 'the ticket') }), icon('arrowRight')));
-      }
-      if (!thread && !ticket) {
-        actions.appendChild(h('span', { class: 'outcome-hint', text: 'Reply in the thread to continue.' }));
-      }
-      box.appendChild(actions);
-    }
-    return box;
+    return h('section', { class: 'outcome question', 'aria-label': 'Question' },
+      h('div', { class: 'outcome-label warn', text: 'Question' }),
+      t.question && mdEl('div', 'q-text md', t.question, true),
+      t.recommendation && h('div', { class: 'sub-block' }, h('div', { class: 'outcome-label', text: 'Recommendation' }), mdEl('div', 'md', t.recommendation, true)));
   }
   if (t.status === 'failed') {
     return h('section', { class: 'outcome failure', 'aria-label': 'Failure' },
       h('div', { class: 'outcome-label bad', text: 'What failed' }),
-      mdEl('div', 'md', stripStaleConflictSentence(t.failure || t.summary) || 'The run stopped before it produced a usable result.', true)
-    );
+      mdEl('div', 'md', stripStaleConflict(t.failure || t.summary) || 'The run stopped before it produced a usable result.', true));
   }
   if (t.status === 'stopped' && t.failure) {
-    const failure = stripStaleConflictSentence(t.failure);
-    if (!failure || sameText(failure, t.summary)) return null;
-    return h('section', { class: 'outcome stopped', 'aria-label': 'Stopped' },
-      h('div', { class: 'outcome-label warn', text: 'Stopped' }),
-      mdEl('div', 'md', failure, true)
-    );
+    const f = stripStaleConflict(t.failure);
+    if (f && !sameText(f, t.summary)) return h('section', { class: 'outcome stopped', 'aria-label': 'Stopped' }, h('div', { class: 'outcome-label warn', text: 'Stopped' }), mdEl('div', 'md', f, true));
   }
   if (t.unfinished && t.status === 'pr_open') {
     return h('section', { class: 'outcome unfinished', 'aria-label': 'Unfinished pull request' },
       h('div', { class: 'outcome-label warn', text: 'Unfinished pull request' }),
-      mdEl('div', 'md', (t.failure ? t.failure + ' ' : '') + 'PR' + (t.pr_number ? ' #' + t.pr_number : '') + ' is open with the gaps listed below. Read them before merging.', true)
-    );
+      mdEl('div', 'md', `${t.failure ? t.failure + ' ' : ''}PR${t.pr_number ? ' #' + t.pr_number : ''} is open with the gaps listed below. Read them before merging.`, true));
   }
   if (t.status === 'no_pr') {
     return h('section', { class: 'outcome nopr', 'aria-label': 'Why no code changed' },
       h('div', { class: 'outcome-label info', text: 'Why no code changed' }),
-      mdEl('div', 'md', t.evidence || t.summary || 'No pull request was needed for this ticket.', true)
-    );
+      mdEl('div', 'md', t.evidence || t.summary || 'No pull request was needed for this ticket.', true));
   }
   return null;
 }
 
-function buildChecks(t) {
-  const tested = Array.isArray(t.tested) ? t.tested : [];
-  const untested = Array.isArray(t.untested) ? t.untested : [];
-  const detail = buildChecksLine(t);
-  if (!tested.length && !untested.length && !detail) return null;
-  const wrap = h('div', { class: 'checks' });
-  if (tested.length) {
-    const ul = h('ul', { class: 'check-list tested' });
-    for (const item of tested) { const sp = h('span'); sp.appendChild(mdInline(item)); ul.appendChild(h('li', null, icon('check'), sp)); }
-    wrap.appendChild(h('div', { class: 'check-col' },
-      h('h3', { class: 'sec-label ok' }, h('span', { text: 'Tested' }), h('span', { class: 'count', text: String(tested.length) })),
-      ul
-    ));
-  }
-  if (untested.length) {
-    const ul = h('ul', { class: 'check-list untested' });
-    for (const item of untested) { const sp = h('span'); sp.appendChild(mdInline(item)); ul.appendChild(h('li', null, icon('dash'), sp)); }
-    wrap.appendChild(h('div', { class: 'check-col' },
-      h('h3', { class: 'sec-label warn' }, h('span', { text: 'Not tested' }), h('span', { class: 'count', text: String(untested.length) })),
-      ul
-    ));
-  }
-  return h('section', { class: 'sec', 'aria-label': 'Tests' }, detail, wrap);
-}
-
-function buildDecisions(t) {
-  const items = Array.isArray(t.decisions) ? t.decisions : [];
-  if (!items.length) return null;
-  const ul = h('ul', { class: 'decisions' });
-  for (const item of items) { const sp = h('span'); sp.appendChild(mdInline(item)); ul.appendChild(h('li', null, sp)); }
-  return h('section', { class: 'sec', 'aria-label': 'Decisions made' }, ul);
-}
-
-function visibleTimelineItems(t) {
-  if (!Array.isArray(t.timeline)) return [];
-  return t.timeline
-    .map((ev, i) => ({ ...ev, _i: i, text: stripStaleConflictSentence(ev.text || '') }))
-    .filter((ev) => ev.text)
-    .sort((a, b) => (Number(b.at || 0) - Number(a.at || 0)) || (b._i - a._i));
-}
-
-function mergeQueueFailure(t) {
-  if (!t || t.status !== 'pr_open') return '';
-  const items = visibleTimelineItems(t);
-  const newest = items[0];
-  if (!newest) return '';
-  const text = String(newest.text || '');
-  if (!text.startsWith('Merge queue: ')) return '';
-  return text.slice('Merge queue: '.length).trim();
-}
-function mergeFailureWords(raw) {
-  const reason = String(raw || '');
-  if (/fatal:|MERGE_HEAD/i.test(reason)) {
-    return { text: "the factory couldn't update this branch with main. Click Merge PR to try again.", raw: reason };
-  }
-  if (/The branch changed since you looked/i.test(reason)) {
-    return { text: 'this PR changed after you clicked. Look again, then click Merge PR.', raw: reason };
-  }
-  return { text: reason, raw: reason };
-}
-
-function buildTimeline(t) {
-  const items = visibleTimelineItems(t);
-  if (!items.length) return null;
-  const ol = h('ol', { class: 'timeline' });
-  for (const ev of items) {
-    ol.appendChild(h('li', { 'data-timeline-key': String(ev.at || 0) + '|' + ev.text },
-      h('time', { datetime: ev.at ? new Date(ev.at * 1000).toISOString() : null, title: fmtFull(ev.at), text: fmtTime(ev.at) }),
-      h('span', { class: 'tl-mark', 'aria-hidden': 'true' }),
-      (() => { const sp = h('span', { class: 'tl-text' }); sp.appendChild(mdInline(ev.text)); return sp; })()
-    ));
-  }
-  return h('section', { class: 'sec', 'aria-label': 'History' }, ol);
-}
-
-function planText(t) {
-  let raw = t.plan;
-  if (Array.isArray(raw)) raw = raw.join('\n');
-  raw = String(raw || '');
-  if (!raw.trim()) return '';
-  return raw.replace(/^\s*#\s+Plan\s*\n/i, '');
-}
-
 function buildMetaLine(t) {
-  const items = [];
-  const ticketUrl = safeUrl(t.ticket_url);
-  if (ticketUrl) {
-    items.push(h('a', {
-      class: 'det-meta-item det-meta-link', href: ticketUrl, target: '_blank', rel: 'noopener noreferrer',
-      title: 'Open ticket #' + t.number + ' on GitHub'
-    }, icon('ticket', 12), h('span', { text: '#' + t.number })));
-  } else {
-    items.push(h('span', { class: 'det-meta-item', title: 'Ticket #' + t.number },
-      icon('ticket', 12), h('span', { text: '#' + t.number })));
-  }
-  const prUrl = safeUrl(t.pr_url);
-  if (prUrl) {
-    const prText = t.pr_number ? '#' + t.pr_number : 'PR';
-    items.push(h('a', {
-      class: 'det-meta-item det-meta-link', href: prUrl, target: '_blank', rel: 'noopener noreferrer',
-      title: 'Open PR' + (t.pr_number ? ' #' + t.pr_number : '') + ' on GitHub'
-    }, icon('prOpen', 12), h('span', { text: prText })));
-    const counts = headerCountsNode(t);
-    if (counts) items.push(counts);
-  }
-  const models = Array.isArray(t.models) ? t.models : [];
-  if (t.cost_usd !== null && t.cost_usd !== undefined) {
-    const modelTip = models.length
-      ? (models.length === 1 ? 'Model: ' : 'Models: ') + models.join(', ')
-      : 'Model: none recorded';
-    items.push(h('span', { class: 'det-meta-item det-meta-cost', title: modelTip },
+  const link = (url, ico, text, title) => url
+    ? extLink(url, { class: 'det-meta-item det-meta-link', title }, icon(ico, 12), h('span', { text }))
+    : h('span', { class: 'det-meta-item', title }, icon(ico, 12), h('span', { text }));
+  const prUrl = safeUrl(t.pr_url), models = Array.isArray(t.models) ? t.models : [];
+  return h('div', { class: 'det-meta', 'aria-label': 'Ticket summary' },
+    link(safeUrl(t.ticket_url), 'ticket', '#' + t.number, safeUrl(t.ticket_url) ? `Open ticket #${t.number} on GitHub` : `Ticket #${t.number}`),
+    prUrl && link(prUrl, 'prOpen', t.pr_number ? '#' + t.pr_number : 'PR', `Open PR${t.pr_number ? ' #' + t.pr_number : ''} on GitHub`),
+    prUrl && countsNode(t, 'det-meta-item det-meta-counts'),
+    t.cost_usd != null && h('span', { class: 'det-meta-item det-meta-cost', title: models.length ? `${models.length === 1 ? 'Model' : 'Models'}: ${models.join(', ')}` : 'Model: none recorded' },
       icon('cost', 12), h('span', { text: fmtCost(t.cost_usd) })));
-  }
-  return h('div', { class: 'det-meta', 'aria-label': 'Ticket summary' }, ...items);
-}
-
-function getDraft(n) {
-  try { return localStorage.getItem('ttf.draft.' + n) || ''; } catch { return ''; }
-}
-function setDraft(n, text) {
-  try {
-    if (text) localStorage.setItem('ttf.draft.' + n, text);
-    else localStorage.removeItem('ttf.draft.' + n);
-  } catch {}
-}
-function answerPlaceholder(t) {
-  const n = t && t.number !== undefined ? '#' + t.number : 'this ticket';
-  if (t.status === 'question') return 'Answer ' + n;
-  if (t.status === 'pr_open') return 'Ask for a change on ' + n;
-  if (t.status === 'running' || t.status === 'queued' || t.status === 'waiting_ci') return 'Add something for ' + n + ' when this finishes';
-  if (t.status === 'failed' || t.status === 'stopped' || t.status === 'no_pr') return 'Add a note on ' + n + ' and try again';
-  return 'Add something for ' + n;
-}
-function autosizeAnswer(el) {
-  if (!el) return;
-  el.style.height = 'auto';
-  const lh = parseFloat(getComputedStyle(el).lineHeight) || 21;
-  const max = lh * 8 + 4;
-  el.style.height = Math.min(el.scrollHeight, max) + 'px';
-  el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
 }
 
 function buildThreadMessage(m) {
   const who = m.who === 'person' ? 'person' : m.who === 'agent' ? 'agent' : 'ticket';
-  const text = who === 'agent' ? stripStaleConflictSentence(m.text || '') : (m.text || '');
+  const text = who === 'agent' ? stripStaleConflict(m.text || '') : (m.text || '');
   if (who === 'agent' && !text) return null;
-  const meta = h('div', { class: 'msg-meta' });
-  const me = S.data?.comment_author;
-  const whoText = who === 'person' ? ((!m.name || m.name === me) ? 'You' : m.name.replace(/^local:/, '')) : (m.name || (who === 'agent' ? 'Agent' : 'Ticket'));
-  meta.appendChild(h('span', { class: 'msg-who', text: whoText }));
-  if (m.at) meta.appendChild(h('span', { class: 'msg-at', text: fmtTime(m.at), title: fmtFull(m.at) }));
-  if (Number(m.run) > 1) meta.appendChild(h('span', { class: 'msg-run', text: 'run ' + m.run }));
-  if (m.pending) meta.appendChild(h('span', { class: 'msg-sending', text: 'Sending' }));
-  return h('div', { class: 'thread-msg is-' + who + (m.pending ? ' is-sending' : '') }, meta, mdEl('div', 'msg-text md', text, who !== 'ticket'));
+  const whoText = who === 'person' ? ((!m.name || m.name === S.data?.comment_author) ? 'You' : m.name.replace(/^local:/, '')) : (m.name || (who === 'agent' ? 'Agent' : 'Ticket'));
+  return h('div', { class: `thread-msg is-${who}${m.pending ? ' is-sending' : ''}` },
+    h('div', { class: 'msg-meta' },
+      h('span', { class: 'msg-who', text: whoText }),
+      m.at && h('span', { class: 'msg-at', text: fmtTime(m.at), title: fmtFull(m.at) }),
+      Number(m.run) > 1 && h('span', { class: 'msg-run', text: 'run ' + m.run }),
+      m.pending && h('span', { class: 'msg-sending', text: 'Sending' })),
+    mdEl('div', 'msg-text md', text, who !== 'ticket'));
 }
 
-function runMax(t) {
-  let maxRun = Number(t.run) || 0;
-  for (const m of (Array.isArray(t.messages) ? t.messages : [])) {
-    const r = Number(m.run) || 0;
-    if (r > maxRun) maxRun = r;
+function threadTabsData(t) {
+  const tabs = [{ key: 'chat', label: 'Chat' }];
+  if (planText(t)) tabs.push({ key: 'plan', label: 'Plan' });
+  if (buildChecks(t)) {
+    const ci = ciEffective(t), chk = t.check && typeof t.check === 'object' ? t.check : null;
+    const mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state)
+      : chk?.pending ? buildCiMark('running')
+      : chk?.command ? (() => { const ic = icon(chk.passed !== false ? 'check' : 'failed', 12); ic.classList.add('tab-mark-ico', chk.passed !== false ? 'ok' : 'bad'); return ic; })() : null;
+    tabs.push({ key: 'tests', label: 'Tests', mark });
   }
-  for (const ev of visibleTimelineItems(t)) {
-    const mm = String(ev.text || '').match(/^Run (\d+) started\.?$/);
-    if (mm && Number(mm[1]) > maxRun) maxRun = Number(mm[1]);
+  const decisions = Array.isArray(t.decisions) ? t.decisions : [];
+  if (decisions.length) tabs.push({ key: 'decisions', label: 'Decisions', count: decisions.length });
+  const timeline = visibleTimelineItems(t);
+  if (timeline.length) tabs.push({ key: 'history', label: 'History', count: timeline.length });
+  let ev = t.evidence || '';
+  if (t.status === 'question' && t.summary && !sameText(t.summary, t.question) && !sameText(t.summary, t.recommendation) && !sameText(t.summary, ev)) {
+    ev = ev ? ev + '\n\n' + t.summary : t.summary;
   }
-  return maxRun;
-}
-function runKnownStarts(t, maxRun) {
-  const ks = new Array(maxRun + 1).fill(0);
-  for (const ev of visibleTimelineItems(t)) {
-    const mm = String(ev.text || '').match(/^Run (\d+) started\.?$/);
-    if (mm) {
-      const n = Number(mm[1]);
-      if (n >= 1 && n <= maxRun && !ks[n]) ks[n] = Number(ev.at) || 0;
-    }
-  }
-  for (const m of (Array.isArray(t.messages) ? t.messages : [])) {
-    const n = Number(m.run) || 0;
-    if (m.who === 'person' && n >= 1 && n <= maxRun && !ks[n]) ks[n] = Number(m.at) || 0;
-  }
-  const cur = Number(t.run) || 0;
-  if (cur >= 1 && cur <= maxRun && !ks[cur]) ks[cur] = Number(t.started_at || 0);
-  return ks;
-}
-function outputSessions(t, untaggedOnly) {
-  const out = S.output;
-  if (!out || out.ticket !== t.number || !Array.isArray(out.lines)) return [];
-  const lines = out.lines
-    .filter((l) => l && l.kind !== 'raw' && Number(l.at) && (!untaggedOnly || !(Number(l.run) > 0)))
-    .slice()
-    .sort((a, b) => (Number(a.at) - Number(b.at)) || ((Number(a.seq) || 0) - (Number(b.seq) || 0)));
-  const events = visibleTimelineItems(t).slice().sort((a, b) => a.at - b.at);
-  const sessions = [];
-  let cur = null;
-  for (const l of lines) {
-    const at = Number(l.at);
-    if (!cur) {
-      cur = { start: at, end: at, steps: 1 };
-      sessions.push(cur);
-      continue;
-    }
-    const crossed = at - cur.end > 30 && events.some((ev) => ev.at >= cur.end && ev.at <= at);
-    if (crossed) {
-      cur = { start: at, end: at, steps: 1 };
-      sessions.push(cur);
-    } else {
-      cur.end = at;
-      cur.steps += 1;
-    }
-  }
-  return sessions;
-}
-function runStats(t) {
-  const stats = new Map();
-  const maxRun = runMax(t);
-  if (maxRun < 1) return stats;
-  const out = S.output;
-  const taggedByRun = new Map();
-  if (out && out.ticket === t.number && Array.isArray(out.lines)) {
-    for (const l of out.lines) {
-      if (!l || l.kind === 'raw') continue;
-      const r = Number(l.run) || 0;
-      if (r <= 0) continue;
-      const at = Number(l.at) || 0;
-      const cur = taggedByRun.get(r) || { start: at, end: at, steps: 0 };
-      cur.steps += 1;
-      if (at && (!cur.start || at < cur.start)) cur.start = at;
-      if (at > cur.end) cur.end = at;
-      taggedByRun.set(r, cur);
-    }
-  }
-  let sessions = outputSessions(t, true);
-  const byRun = new Map();
-  if (sessions.length === maxRun) {
-    sessions.forEach((s, i) => byRun.set(i + 1, s));
-  } else if (sessions.length > maxRun) {
-    const arr = sessions.slice();
-    while (arr.length > maxRun) {
-      let bi = 1;
-      let bg = Infinity;
-      for (let i = 1; i < arr.length; i++) {
-        const g = arr[i].start - arr[i - 1].end;
-        if (g < bg) { bg = g; bi = i; }
-      }
-      const merged = { start: arr[bi - 1].start, end: Math.max(arr[bi - 1].end, arr[bi].end), steps: arr[bi - 1].steps + arr[bi].steps };
-      arr.splice(bi - 1, 2, merged);
-    }
-    arr.forEach((s, i) => byRun.set(i + 1, s));
-  } else if (sessions.length) {
-    const ks = runKnownStarts(t, maxRun);
-    let si = 0;
-    for (let r = 1; r <= maxRun && si < sessions.length; r++) {
-      const nextStart = r < maxRun ? ks[r + 1] : 0;
-      if (ks[r] && sessions[si].start >= ks[r] - 2 && (!nextStart || sessions[si].start < nextStart)) {
-        byRun.set(r, sessions[si++]);
-      }
-    }
-    for (let r = 1; r <= maxRun && si < sessions.length; r++) {
-      if (!byRun.has(r)) byRun.set(r, sessions[si++]);
-    }
-  }
-  const ks = runKnownStarts(t, maxRun);
-  const knownEnd = new Array(maxRun + 1).fill(0);
-  for (const m of (Array.isArray(t.messages) ? t.messages : [])) {
-    const n = Number(m.run) || 0;
-    if (m.who === 'agent' && n >= 1 && n <= maxRun && Number(m.at)) knownEnd[n] = Math.max(knownEnd[n], Number(m.at));
-  }
-  const events = visibleTimelineItems(t).slice().sort((a, b) => a.at - b.at);
-  const completionRe = /^(Run failed|Agent replied|Agent finished|Pull request|Fixed a conflict|Update failed|Question asked|Updated with main)/;
-  for (let r = 1; r <= maxRun; r++) {
-    const s = byRun.get(r);
-    const tagged = taggedByRun.get(r);
-    let sStart = tagged ? tagged.start : (s ? s.start : 0);
-    let sEnd = tagged ? tagged.end : (s ? s.end : 0);
-    let sSteps = tagged ? tagged.steps : 0;
-    if (s) {
-      sSteps += s.steps;
-      if (s.start && (!sStart || s.start < sStart)) sStart = s.start;
-      if (s.end > sEnd) sEnd = s.end;
-    }
-    let start = sStart;
-    if (ks[r] && (!start || ks[r] < start)) start = ks[r];
-    let end = sEnd;
-    if (end) {
-      const near = events.find((ev) => ev.at >= end && ev.at <= end + 10 && completionRe.test(String(ev.text || '')));
-      if (near) end = Math.max(end, Number(near.at) || 0);
-    }
-    if (knownEnd[r] > end) end = knownEnd[r];
-    const cur = Number(t.run) || 0;
-    if (r === cur) {
-      const ce = Number(t.ended_at || 0) || nowSec();
-      if (ce > end) end = ce;
-    }
-    if (!start && end) start = end;
-    if (end < start) end = start;
-    const runEvents = events.filter((ev) => ev.at >= start && ev.at <= end);
-    const branchOnly = runEvents.length > 0 && runEvents.every((ev) => /^(Updated with |Restored )/i.test(String(ev.text || '')));
-    stats.set(r, { start, end, steps: sSteps, sessionEnd: sEnd || start, branchOnly });
-  }
-  return stats;
-}
-function runOutputLines(t, run) {
-  const out = S.output;
-  const r = Number(run) || 0;
-  if (!out || out.ticket !== t.number || !Array.isArray(out.lines) || !r) return [];
-  const st = runStats(t).get(r);
-  const start = st ? st.start : 0;
-  const end = st ? st.end : 0;
-  return out.lines.filter((l) => {
-    if (!l) return false;
-    const lr = Number(l.run) || 0;
-    if (lr > 0) return lr === r;
-    if (!start) return false;
-    const at = Number(l.at) || 0;
-    return at >= start && at <= end;
-  });
-}
-function runBounds(t, run) {
-  const st = runStats(t).get(Number(run));
-  return st ? { start: st.start, end: st.end } : { start: 0, end: Infinity };
-}
-function runStepCount(t, run) {
-  const st = runStats(t).get(Number(run));
-  return st ? st.steps : 0;
-}
-function workLineLabel(t, run, isCurrent, steps, out, bounds) {
-  const running = isCurrent && t.status === 'running';
-  const queued = isCurrent && t.status === 'queued';
-  const b = bounds || runBounds(t, run);
-  const start = b.start;
-  const end = b.end;
-  const branchOnly = !!(b && b.branchOnly);
-  let dur = '';
-  if (!branchOnly && start && end && Number.isFinite(end)) {
-    const secs = running ? Math.max(0, nowSec() - start) : Math.max(0, end - start);
-    if (secs > 0) dur = fmtDuration(secs);
-  }
-  const stepWord = steps === 1 ? 'step' : 'steps';
-  if (running) return 'Working' + (dur ? ' for ' + dur : '') + (steps ? ' · ' + steps + ' ' + stepWord : '');
-  if (queued) return 'Queued' + (steps ? ' · ' + steps + ' earlier ' + stepWord : '');
-  return 'Worked' + (dur ? ' for ' + dur : '') + (steps ? ' · ' + steps + ' ' + stepWord : '');
-}
-function buildWorkLine(t, run) {
-  const isCurrent = Number(run) === Number(t.run);
-  const running = isCurrent && t.status === 'running';
-  const out = S.output;
-  const bounds = runBounds(t, run);
-  const steps = runStepCount(t, run);
-  const label = workLineLabel(t, run, isCurrent, steps, out, bounds);
-  const open = getWorkOpen(t, run, isCurrent);
-  const lines = runOutputLines(t, run);
-  const bodyId = 'work-body-' + t.number + '-' + run;
-  const toggle = h('button', { class: 'work-toggle', type: 'button', 'aria-expanded': open ? 'true' : 'false', 'aria-controls': bodyId, 'data-focus': 'work-' + run },
-    h('span', { class: 'work-chevron', 'aria-hidden': 'true' }, icon('chevronRight', 12)),
-    h('span', { class: 'work-label', text: label })
-  );
-  const body = h('div', { class: 'work-body', id: bodyId, hidden: !open });
-  const panel = buildLivePanel(t, run, lines);
-  if (panel) body.appendChild(panel);
-  else body.appendChild(h('div', { class: 'live-empty', text: 'No output was kept for this run.' }));
-  return h('section', { class: 'work-line' + (running ? ' is-running' : '') + (open ? ' is-open' : ''), 'data-work-line': '', 'data-work-run': String(run), 'data-ticket': String(t.number) },
-    h('div', { class: 'work-head' }, toggle),
-    body
-  );
-}
-
-function buildThreadReply(t) {
-  const noPr = t.status === 'no_pr';
-  const reason = noPr ? (t.evidence || t.summary || 'No pull request was needed for this ticket.') : '';
-  const summaryText = stripStaleConflictSentence(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure : (t.status === 'queued' ? '' : ((STATUS_WORD[t.status] || t.status) + '.'))));
-  const outcome = buildOutcome(t, false);
-  const parts = [];
-  if (outcome) parts.push(outcome);
-  if (t.status !== 'question' && summaryText && !sameText(summaryText, t.question) && !sameText(summaryText, t.recommendation) && !sameText(summaryText, reason) && !(t.status === 'failed' && sameText(summaryText, t.failure))) {
-    parts.unshift(mdEl('div', 'md', summaryText, true));
-  }
-  if (!parts.length) return null;
-  return h('div', { class: 'thread-reply' }, ...parts);
-}
-
-function testsTabMark(t) {
-  const ci = ciEffective(t);
-  if (ci.state === 'running' || ci.state === 'passed' || ci.state === 'failed') return buildCiMark(ci.state);
-  const check = t.check && typeof t.check === 'object' ? t.check : null;
-  if (check && check.pending) return buildCiMark('running');
-  if (check && check.command && !check.pending) {
-    const ic = icon(check.passed !== false ? 'check' : 'failed', 12);
-    ic.classList.add('tab-mark-ico', check.passed !== false ? 'ok' : 'bad');
-    return ic;
-  }
-  return null;
+  if (ev && t.status !== 'no_pr' && !sameText(ev, t.recommendation) && !sameText(ev, t.question)) tabs.push({ key: 'evidence', label: 'Evidence', evidence: ev });
+  return tabs;
 }
 
 function selectThreadTab(key, focus) {
-  const root = document.querySelector('.main-pane');
-  if (!root) return;
-  const btn = root.querySelector('[data-tab="' + key + '"]');
+  const root = $('.main-pane'), btn = root && $(`[data-tab="${key}"]`, root);
   if (!btn) return;
   S.tabSelected = key;
-  themeStorageSet(TAB_KEY, key);
-  root.querySelectorAll('[role="tab"]').forEach((b) => {
+  storeSet(KEYS.tab, key);
+  $$('[role="tab"]', root).forEach((b) => {
     const on = b.dataset.tab === key;
-    if (b.getAttribute('aria-selected') !== String(on)) b.setAttribute('aria-selected', String(on));
-    const ti = on ? 0 : -1;
-    if (b.tabIndex !== ti) b.tabIndex = ti;
+    b.setAttribute('aria-selected', String(on));
+    b.tabIndex = on ? 0 : -1;
   });
-  const det = document.querySelector('.detail-pane');
-  const prevKey = S.currentTab;
-  if (det && prevKey) S.tabScroll[(S.tabTicket || '') + ':' + prevKey] = det.scrollTop;
-  root.querySelectorAll('[role="tabpanel"]').forEach((panel) => {
-    const on = panel.dataset.tabPanel === key;
-    if (panel.hidden !== !on) panel.hidden = !on;
-  });
+  const det = $('.detail-pane');
+  if (det && S.currentTab) S.tabScroll[`${S.tabTicket || ''}:${S.currentTab}`] = det.scrollTop;
+  $$('[role="tabpanel"]', root).forEach((p) => { p.hidden = p.dataset.tabPanel !== key; });
   S.currentTab = key;
   if (det) {
-    const saved = S.tabScroll[(S.tabTicket || '') + ':' + key];
-    if (key === 'chat' && (saved === undefined || S.chatAtBottom)) det.scrollTop = det.scrollHeight;
-    else if (saved !== undefined) det.scrollTop = saved;
-    else det.scrollTop = 0;
-    const latest = det.querySelector('.chat-latest');
+    const saved = S.tabScroll[`${S.tabTicket || ''}:${key}`];
+    det.scrollTop = (key === 'chat' && (saved === undefined || S.chatAtBottom)) ? det.scrollHeight : (saved ?? 0);
+    const latest = $('.chat-latest', det);
     if (latest) latest.hidden = key !== 'chat' || det.scrollHeight - det.scrollTop - det.clientHeight < 40;
   }
   if (focus) btn.focus({ preventScroll: true });
 }
 
-function threadTabsData(t) {
-  const tabs = [{ key: 'chat', label: 'Chat' }];
-  const rawPlan = planText(t);
-  if (rawPlan) tabs.push({ key: 'plan', label: 'Plan' });
-  if (buildChecks(t)) tabs.push({ key: 'tests', label: 'Tests', mark: testsTabMark(t) });
-  const decisionsList = Array.isArray(t.decisions) ? t.decisions : [];
-  if (decisionsList.length) tabs.push({ key: 'decisions', label: 'Decisions', count: decisionsList.length });
-  const timelineList = visibleTimelineItems(t);
-  if (timelineList.length) tabs.push({ key: 'history', label: 'History', count: timelineList.length });
-  let evidenceText = t.evidence || '';
-  if (t.status === 'question' && t.summary && !sameText(t.summary, t.question) && !sameText(t.summary, t.recommendation) && !sameText(t.summary, evidenceText)) {
-    evidenceText = evidenceText ? evidenceText + '\n\n' + t.summary : t.summary;
-  }
-  if (evidenceText && t.status !== 'no_pr' && !sameText(evidenceText, t.recommendation) && !sameText(evidenceText, t.question)) tabs.push({ key: 'evidence', label: 'Evidence' });
-  return tabs;
-}
-function buildThreadTabBar(t, activeKey) {
-  const bar = h('div', { class: 'tab-bar', role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' });
-  for (const tab of threadTabsData(t)) {
-    const on = tab.key === activeKey;
-    const btn = h('button', {
-      class: 'tab-btn', type: 'button', role: 'tab', id: 'tab-' + tab.key,
-      'aria-controls': 'panel-' + tab.key, 'aria-selected': String(on), tabindex: on ? '0' : '-1',
-      'data-tab': tab.key, 'data-key': 'tab-' + tab.key, 'data-focus': 'tab-' + tab.key
-    }, h('span', { text: tab.label }));
-    if (tab.mark) btn.appendChild(tab.mark);
-    if (tab.count !== undefined) btn.appendChild(h('span', { class: 'tab-count', text: String(tab.count) }));
-    bar.appendChild(btn);
-  }
-  return h('div', { class: 'thread-tabbar-wrap', 'data-key': 'tabbar' }, bar);
-}
-function buildThreadPanels(t, activeKey) {
-  const panels = [];
-  for (const tab of threadTabsData(t)) {
-    const on = tab.key === activeKey;
-    let body;
-    if (tab.key === 'chat') body = [buildThread(t), h('button', { class: 'chat-latest', type: 'button', 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))];
-    else if (tab.key === 'plan') body = [mdEl('div', 'md plan-body', planText(t), true)];
-    else if (tab.key === 'tests') body = [buildChecks(t)];
-    else if (tab.key === 'decisions') body = [buildDecisions(t)];
-    else if (tab.key === 'history') body = [buildTimeline(t)];
-    else if (tab.key === 'evidence') {
-      let ev = t.evidence || '';
-      if (t.status === 'question' && t.summary && !sameText(t.summary, t.question) && !sameText(t.summary, t.recommendation) && !sameText(t.summary, ev)) ev = ev ? ev + '\n\n' + t.summary : t.summary;
-      body = [mdEl('div', 'md', ev, true)];
-    }
-    panels.push(h('div', {
-      class: 'tab-panel' + (tab.key === 'chat' ? ' chat-panel' : ' tab-panel-body'), role: 'tabpanel', id: 'panel-' + tab.key,
-      'aria-labelledby': 'tab-' + tab.key, 'data-tab-panel': tab.key, 'data-key': 'panel-' + tab.key, hidden: !on
-    }, ...body));
-  }
-  return panels;
-}
-function normalizeAutoEvent(text) {
-  let s = String(text || '').trim().replace(/\.$/, '');
-  if (/^Updated with /.test(s)) return s;
-  let m = s.match(/^Fixed a conflict (?:with .*? )?in (.+)$/);
-  if (m) return 'Fixed a conflict in ' + m[1];
-  if (/^Pull request #?\d+ opened$/i.test(s) || /^PR opened$/i.test(s)) return 'PR opened';
-  if (/^CI passed$/i.test(s)) return 'CI passed';
-  if (/^Merged(?: by .*)?$/i.test(s)) return 'Merged';
-  return '';
-}
-function chatAutoEvents(t) {
-  const raw = visibleTimelineItems(t).slice().sort((a, b) => a.at - b.at)
-    .map((ev) => ({ at: Number(ev.at) || 0, text: normalizeAutoEvent(ev.text) }))
-    .filter((ev) => ev.text);
-  const grouped = [];
-  for (const ev of raw) {
-    const last = grouped[grouped.length - 1];
-    if (last && last.text === ev.text) { last.count += 1; continue; }
-    grouped.push({ at: ev.at, text: ev.text, count: 1 });
-  }
-  return grouped.map((ev) => ({ at: ev.at, text: ev.count > 1 ? ev.text + ' ×' + ev.count : ev.text }));
-}
 function buildThread(t) {
   const wrap = h('article', { class: 'detail thread', 'data-key': 'thread' });
-  const messages = Array.isArray(t.messages) ? t.messages.slice().sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0)) : [];
-  const firstMsg = messages[0] && messages[0].who === 'ticket' ? messages[0] : null;
-  if (firstMsg) { const node = buildThreadMessage(firstMsg); if (node) wrap.appendChild(node); }
-  const rest = firstMsg ? messages.slice(1) : messages.slice();
+  const msgs = (Array.isArray(t.messages) ? t.messages : []).slice().sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+  const first = msgs[0]?.who === 'ticket' ? msgs[0] : null;
+  if (first) { const node = buildThreadMessage(first); if (node) wrap.appendChild(node); }
+  const rest = first ? msgs.slice(1) : msgs;
   const entries = [];
-  for (const m of rest) {
-    const node = buildThreadMessage(m);
-    if (!node) continue;
-    const prio = m.who === 'person' ? 0 : 3;
-    entries.push({ at: Number(m.at) || 0, prio, node });
-  }
+  for (const m of rest) { const node = buildThreadMessage(m); if (node) entries.push({ at: Number(m.at) || 0, prio: m.who === 'person' ? 0 : 3, node }); }
   const stats = runStats(t);
-  for (const r of Array.from(stats.keys()).sort((a, b) => a - b)) {
-    const b = stats.get(r);
-    entries.push({ at: b.start || 0, prio: 1, node: buildWorkLine(t, r) });
+  for (const r of Array.from(stats.keys()).sort((a, b) => a - b)) entries.push({ at: stats.get(r).start || 0, prio: 1, node: buildWorkLine(t, r) });
+  const autoEvs = [];
+  for (const ev of visibleTimelineItems(t).slice().sort((a, b) => a.at - b.at)) {
+    const s = ev.text.replace(/\.$/, '');
+    const m = s.match(/^Fixed a conflict (?:with .*? )?in (.+)$/);
+    const norm = /^Updated with /.test(s) ? s : m ? 'Fixed a conflict in ' + m[1]
+      : /^(Pull request #?\d+|PR) opened$/i.test(s) ? 'PR opened'
+      : /^CI passed$/i.test(s) ? 'CI passed' : /^Merged(?: by .*)?$/i.test(s) ? 'Merged' : '';
+    if (!norm) continue;
+    const last = autoEvs.at(-1);
+    if (last?.text === norm) last.count++;
+    else autoEvs.push({ at: Number(ev.at) || 0, text: norm, count: 1 });
   }
-  for (const ev of chatAutoEvents(t)) {
-    entries.push({ at: ev.at, prio: 2, node: h('div', { class: 'chat-auto', 'data-key': 'auto-' + ev.at + '-' + ev.text, text: ev.text }) });
+  for (const ev of autoEvs) {
+    const text = ev.count > 1 ? `${ev.text} ×${ev.count}` : ev.text;
+    entries.push({ at: ev.at, prio: 2, node: h('div', { class: 'chat-auto', 'data-key': `auto-${ev.at}-${text}`, text }) });
   }
-  const mergeFail = mergeQueueFailure(t);
-  if (mergeFail) {
-    const items = visibleTimelineItems(t);
-    const at = items[0] ? (Number(items[0].at) || 0) : nowSec();
-    const mf = mergeFailureWords(mergeFail);
-    entries.push({ at, prio: 2, node: h('div', { class: 'chat-auto chat-merge-fail', 'data-key': 'merge-fail', title: mf.raw, text: 'Not merged: ' + mf.text }) });
+  const mf = mergeQueueFailure(t);
+  if (mf) {
+    const words = mergeFailureWords(mf), at = Number(visibleTimelineItems(t)[0]?.at) || nowSec();
+    entries.push({ at, prio: 2, node: h('div', { class: 'chat-auto chat-merge-fail', 'data-key': 'merge-fail', title: words.raw, text: 'Not merged: ' + words.text }) });
   }
-  if (Array.isArray(t.steps)) {
-    t.steps.forEach((wf, i) => {
-      if (!wf) return;
-      const st = String(wf.state || '');
-      const summary = String(wf.summary || '').trim();
-      if (!summary || (st !== 'done' && st !== 'failed')) return;
-      const name = String(wf.name || wf.key || 'Step');
-      const at = Number(wf.ended_at || wf.started_at || 0) || Number(t.ended_at || 0) || nowSec();
-      entries.push({ at, prio: 2, node: h('div', { class: 'chat-auto chat-step-summary', 'data-key': 'wf-sum-' + i + '-' + name, text: name + ': ' + summary }) });
-    });
+  (Array.isArray(t.steps) ? t.steps : []).forEach((wf, i) => {
+    const sum = String(wf?.summary || '').trim(), st = String(wf?.state || '');
+    if (!sum || (st !== 'done' && st !== 'failed')) return;
+    const name = String(wf.name || wf.key || 'Step');
+    entries.push({ at: Number(wf.ended_at || wf.started_at || t.ended_at || 0) || nowSec(), prio: 2, node: h('div', { class: 'chat-auto chat-step-summary', 'data-key': `wf-sum-${i}-${name}`, text: `${name}: ${sum}` }) });
+  });
+  if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
+    const reason = t.status === 'no_pr' ? (t.evidence || t.summary || 'No pull request was needed for this ticket.') : '';
+    const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure : (t.status === 'queued' ? '' : ((STATUS_WORD[t.status] || t.status) + '.'))));
+    const parts = [];
+    if (t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question) && !sameText(sumTxt, t.recommendation) && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure))) parts.push(mdEl('div', 'md', sumTxt, true));
+    const out = buildOutcome(t);
+    if (out) parts.push(out);
+    if (parts.length) entries.push({ at: Number(t.ended_at || 0) || nowSec(), prio: 3, node: h('div', { class: 'thread-msg is-agent' }, h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: 'Agent' })), h('div', { class: 'thread-reply' }, ...parts)) });
   }
-  const hasAgentCurrent = rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflictSentence(m.text || ''));
-  if (!hasAgentCurrent) {
-    const reply = buildThreadReply(t);
-    if (reply) entries.push({ at: Number(t.ended_at || 0) || nowSec(), prio: 3, node: h('div', { class: 'thread-msg is-agent' }, h('div', { class: 'msg-meta' }, h('span', { class: 'msg-who', text: 'Agent' })), reply) });
-  }
-  entries.sort((a, b) => (a.at - b.at) || (a.prio - b.prio));
-  for (const en of entries) wrap.appendChild(en.node);
+  entries.sort((a, b) => (a.at - b.at) || (a.prio - b.prio)).forEach((e) => wrap.appendChild(e.node));
   return wrap;
-}
-
-function buildThreadHeadSub(t) {
-  const notes = [];
-  const branch = baseBranch();
-  if (isMergeStatus(t)) {
-    const updating = t.updating === true;
-    const conflict = hasMergeConflict(t) && !updating;
-    if (conflict) notes.push(h('span', { class: 'merge-message merge-note conflict-line', text: 'Conflicts with ' + branch + '. Fix it to merge.' }));
-    else if (!updating) {
-      const err = S.mergeErrors.get(t.number);
-      if (err) notes.push(h('span', { class: 'merge-message merge-error', role: 'alert', text: err }));
-      else {
-        const note = visibleMergeNote(t);
-        const hideStill = isStillCheckingNote(t) && (stillCheckingInfo(t).grace || t.can_merge === true);
-        if (note && !hideStill) notes.push(h('span', { class: 'merge-message merge-note', text: note }));
-      }
-    }
-  }
-  const rowErr = S.rowErrors.get(t.number);
-  if (rowErr) notes.push(h('span', { class: 'merge-message merge-error', role: 'alert', text: 'Not cleared: ' + rowErr }));
-  if (t.status === 'question' && t.can_answer !== true && !(safeUrl(t.thread_url) || safeUrl(t.ticket_url))) {
-    notes.push(h('span', { class: 'outcome-hint', text: 'Reply in the thread to continue.' }));
-  }
-  if (!notes.length) return null;
-  return h('div', { class: 'thread-head-sub' }, h('p', { class: 'thread-head-line' }, ...notes));
-}
-
-function getMergeButton(t) {
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'btn primary merge-btn';
-  btn.setAttribute('data-key', 'merge-btn');
-  return btn;
 }
 
 function mergeButtonState(t, pending) {
@@ -3808,700 +2050,534 @@ function mergeButtonState(t, pending) {
     const pos = Math.max(1, Number(t.queue_position) || 1);
     const cancelling = S.mergeCancelPending.has(n);
     return {
-      key: 'queue:' + pos + ':' + (cancelling ? 'cancelling' : 'queued'),
       cls: 'btn merge-btn merging-btn',
-      label: cancelling ? 'Merging' : (ordinal(pos) + ' in line'),
-      short: cancelling ? 'Merging' : (ordinal(pos) + ' in line'),
+      label: cancelling ? 'Merging' : ordinal(pos) + ' in line',
       icon: 'merged',
       disabled: cancelling,
-      title: cancelling ? 'Cancelling merge' : ('Merging · ' + ordinal(pos) + ' in line'),
+      title: cancelling ? 'Cancelling merge' : `Merging · ${ordinal(pos)} in line`,
       action: cancelling ? '' : 'merge-cancel',
       cancelX: !cancelling
     };
   }
   if (S.mergePending.has(n)) {
-    return { key: 'merging', cls: 'btn primary merge-btn', label: 'Merging', short: 'Merging', icon: 'prOpen', disabled: true, title: 'Merging pull request', action: '' };
+    return { cls: 'btn primary merge-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: 'Merging pull request', action: '' };
   }
-  const confirm = S.mergeConfirm && S.mergeConfirm.ticket === n;
-  if (confirm) {
+  if (S.mergeConfirm?.ticket === n) {
     const ci = ciEffective(t);
     const base = hasMergeConflict(t)
-      ? ('Fixes the conflict with ' + branch + '. Esc to cancel.')
-      : ('Merges into ' + branch + '. Esc to cancel.');
+      ? `Fixes the conflict with ${branch}. Esc to cancel.`
+      : `Merges into ${branch}. Esc to cancel.`;
     const title = base + (ci.state === 'running' ? ' CI still running.' : ci.state === 'failed' ? ' CI failed.' : '');
-    return { key: 'confirm:' + title, cls: 'btn primary merge-btn is-confirming', label: 'Confirm', short: 'Confirm', icon: 'prOpen', disabled: false, title, aria: title, action: 'confirm-merge' };
+    return { cls: 'btn primary merge-btn is-confirming', label: 'Confirm', icon: 'prOpen', disabled: false, title, aria: title, action: 'confirm-merge', progress: true };
   }
   if (t.updating === true) {
-    return { key: 'updating', cls: 'btn merge-btn updating-btn', label: 'Merging', short: 'Merging', icon: 'prOpen', disabled: true, title: 'Updating with ' + branch + '…', action: '' };
+    return { cls: 'btn merge-btn updating-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: `Updating with ${branch}…`, action: '' };
   }
   if (mergeChecking(t)) {
-    return { key: 'checking', cls: 'btn merge-btn checking-btn', label: 'Merging', short: 'Merging', icon: 'prOpen', disabled: true, title: 'Checking for conflicts…', action: '' };
+    return { cls: 'btn merge-btn checking-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: 'Checking for conflicts…', action: '' };
   }
   const hasSha = mergeShaReady(t);
-  const stillGrace = stillCheckingInfo(t).grace;
-  const canMerge = hasSha && (t.can_merge !== false || stillGrace);
-  if (hasMergeConflict(t)) {
-    return {
-      key: 'conflict:' + hasSha + ':' + canMerge,
-      cls: 'btn primary merge-btn',
-      label: 'Fix conflict',
-      short: 'Fix conflict',
-      icon: 'prOpen',
-      disabled: pending || !canMerge,
-      title: !hasSha ? 'Ready in a few minutes' : (canMerge ? ('Fix the conflict with ' + branch) : (visibleMergeNote(t) || 'Fix conflict not available')),
-      action: canMerge ? 'arm-merge' : ''
-    };
-  }
+  const canMerge = hasSha && (t.can_merge !== false || stillCheckingInfo(t).grace);
+  const conflict = hasMergeConflict(t);
   return {
-    key: 'merge:' + hasSha + ':' + canMerge,
     cls: 'btn primary merge-btn',
-    label: 'Merge PR',
-    short: 'Merge PR',
+    label: conflict ? 'Fix conflict' : 'Merge PR',
     icon: 'prOpen',
     disabled: pending || !canMerge,
-    title: !hasSha ? 'Ready in a few minutes' : (canMerge ? 'Merge this pull request' : (visibleMergeNote(t) || 'Merge not available')),
+    title: !hasSha
+      ? 'Ready in a few minutes'
+      : canMerge
+        ? (conflict ? `Fix the conflict with ${branch}` : 'Merge this pull request')
+        : (visibleMergeNote(t) || (conflict ? 'Fix conflict not available' : 'Merge not available')),
     action: canMerge ? 'arm-merge' : ''
   };
 }
 
-function updateMergeButton(btn, t, pending) {
+function buildMergeButton(t, pending) {
   const st = mergeButtonState(t, pending);
-  btn.className = st.cls + (S.mergeFadeFor === t.number ? ' is-label-fade' : '');
-  if (S.mergeFadeFor === t.number) { S.mergeFadeFor = null; setTimeout(() => { const b = document.querySelector('[data-key="merge-btn"]'); if (b) b.classList.remove('is-label-fade'); }, 200); }
-  btn.disabled = st.disabled;
-  if (st.title) btn.title = st.title; else btn.removeAttribute('title');
-  if (st.aria) btn.setAttribute('aria-label', st.aria); else btn.removeAttribute('aria-label');
-  if (st.action) btn.setAttribute('data-action', st.action); else btn.removeAttribute('data-action');
-  btn.setAttribute('data-ticket', String(t.number));
-  btn.setAttribute('data-focus', 'merge-' + t.number);
-  const kids = [icon(st.icon), actionLabel(st.label, st.short)];
-  if (st.key === 'confirm') kids.push(h('span', { class: 'merge-progress', 'aria-hidden': 'true' }));
-  if (st.cancelX) kids.push(h('span', { class: 'merge-cancel-x', 'aria-hidden': 'true' }, icon('x', 12)));
-  btn.replaceChildren(...kids);
-  return btn;
+  const fade = S.mergeFadeFor === t.number;
+  if (fade) {
+    S.mergeFadeFor = null;
+    setTimeout(() => $('[data-key="merge-btn"]')?.classList.remove('is-label-fade'), 200);
+  }
+  return btn({
+    class: st.cls + (fade ? ' is-label-fade' : ''),
+    'data-key': 'merge-btn',
+    'data-action': st.action || null,
+    'data-ticket': String(t.number),
+    'data-focus': 'merge-' + t.number,
+    disabled: st.disabled,
+    title: st.title || null,
+    'aria-label': st.aria || null
+  },
+    icon(st.icon),
+    actionLabel(st.label, st.label),
+    st.progress && h('span', { class: 'merge-progress', 'aria-hidden': 'true' }),
+    st.cancelX && h('span', { class: 'merge-cancel-x', 'aria-hidden': 'true' }, icon('x', 12)));
 }
 
-function hasOpenPr(t) {
-  return !!(t && (Number(t.pr_number || 0) > 0 || t.pr_url || t.status === 'pr_open' || t.status === 'waiting_ci' || t.status === 'merging'));
-}
 function buildCloseButton(t) {
   const n = t.number;
   const pending = S.closePending.has(n) || S.pending.has(n);
-  const openPr = hasOpenPr(t);
-  const confirming = !!(S.closeConfirm && S.closeConfirm.ticket === n);
-  if (!openPr) {
-    return h('button', { class: 'btn sm quiet close-btn', type: 'button', 'data-key': 'close-btn', 'data-action': 'close-ticket', 'data-ticket': String(n), 'data-focus': 'close-' + n, disabled: pending, title: 'Close' },
-      actionLabel('Close', 'Close'));
+  if (!hasOpenPr(t)) {
+    return btn({
+      class: 'btn sm quiet close-btn',
+      'data-key': 'close-btn', 'data-action': 'close-ticket',
+      'data-ticket': String(n), 'data-focus': 'close-' + n,
+      disabled: pending, title: 'Close'
+    }, actionLabel('Close', 'Close'));
   }
-  const hasField = Object.prototype.hasOwnProperty.call(t, 'can_close') && t.can_close !== undefined && t.can_close !== null;
+  const hasField = Object.prototype.hasOwnProperty.call(t, 'can_close') && t.can_close != null;
   const canClose = t.can_close === true;
-  const disabled = pending || !canClose;
-  const title = !hasField ? 'Coming in a few minutes' : (canClose ? (confirming ? 'Closes the pull request. Esc to cancel.' : 'Close the pull request') : 'Closing not available');
-  if (confirming && canClose) {
-    return h('button', { class: 'btn sm primary close-btn is-confirming', type: 'button', 'data-key': 'close-btn', 'data-action': 'confirm-close', 'data-ticket': String(n), 'data-focus': 'close-' + n, disabled: pending, title, 'aria-label': title },
-      actionLabel('Confirm', 'Confirm'), h('span', { class: 'merge-progress', 'aria-hidden': 'true' }));
-  }
-  return h('button', { class: 'btn sm quiet close-btn', type: 'button', 'data-key': 'close-btn', 'data-action': 'arm-close', 'data-ticket': String(n), 'data-focus': 'close-' + n, disabled, title },
-    actionLabel('Close', 'Close'));
+  const confirming = S.closeConfirm?.ticket === n && canClose;
+  const title = !hasField
+    ? 'Coming in a few minutes'
+    : canClose
+      ? (confirming ? 'Closes the pull request. Esc to cancel.' : 'Close the pull request')
+      : 'Closing not available';
+  return btn({
+    class: `btn sm ${confirming ? 'primary is-confirming' : 'quiet'} close-btn`,
+    'data-key': 'close-btn',
+    'data-action': confirming ? 'confirm-close' : 'arm-close',
+    'data-ticket': String(n),
+    'data-focus': 'close-' + n,
+    disabled: pending || !canClose,
+    title,
+    'aria-label': confirming ? title : null
+  },
+    actionLabel(confirming ? 'Confirm' : 'Close', confirming ? 'Confirm' : 'Close'),
+    confirming && h('span', { class: 'merge-progress', 'aria-hidden': 'true' }));
 }
-function cancelCloseConfirm(render) {
-  if (!S.closeConfirm) return;
-  if (S.closeTimer) { clearTimeout(S.closeTimer); S.closeTimer = null; }
-  S.closeConfirm = null;
-  if (render && S.route === 'inbox') renderInbox({ preserve: true });
-}
-function armClose(t) {
-  if (!t || !hasOpenPr(t) || t.can_close !== true) return;
-  if (S.closeTimer) clearTimeout(S.closeTimer);
-  S.closeConfirm = { ticket: t.number, sha: t.head_sha, at: Date.now() };
-  S.closeTimer = setTimeout(() => {
-    if (S.closeConfirm && S.closeConfirm.ticket === t.number) { S.closeConfirm = null; S.closeTimer = null; if (S.route === 'inbox' && S.data) renderInbox({ preserve: true }); }
-  }, 5000);
-  renderInbox({ preserve: true });
-}
-async function confirmClose(t) {
-  if (!t || !S.closeConfirm || S.closeConfirm.ticket !== t.number) return;
-  if (Date.now() - S.closeConfirm.at < 400) return;
-  const sha = S.closeConfirm.sha;
-  cancelCloseConfirm(false);
-  S.closePending.add(t.number);
-  S.closeErrors.delete(t.number);
-  renderInbox({ preserve: true });
-  const params = new URLSearchParams();
-  params.set('csrf', (S.data && S.data.csrf) || '');
-  params.set('sha', sha || t.head_sha || '');
-  const res = await postAction('/api/close?t=' + t.number, params);
-  S.closePending.delete(t.number);
-  if (res && res.ok) {
-    if (res.ticket) Object.assign(t, res.ticket);
-    else { t.status = 'closed'; t.group = 'done'; t.can_close = false; t.can_reopen = true; t.updated_at = Math.floor(nowSec()); }
-    renderInbox({ preserve: true });
-    setSr('Closed #' + t.number + '.');
-    loadState({ force: true });
-  } else {
-    S.closeErrors.set(t.number, (res && res.error) || 'The server did not answer.');
-    renderInbox({ preserve: true });
-    showToast('Could not close #' + t.number + '. ' + ((res && res.error) || 'The server did not answer.'), 'error');
-  }
-}
-async function doReopen(n) {
-  const t = findTicket(n);
-  if (!t || t.can_reopen !== true || S.pending.has(n)) return;
-  S.pending.add(n);
-  renderInbox({ preserve: true });
-  const params = new URLSearchParams();
-  params.set('csrf', (S.data && S.data.csrf) || '');
-  const res = await postAction('/api/reopen?t=' + n, params);
-  S.pending.delete(n);
-  if (res && res.ok) {
-    if (res.ticket) Object.assign(t, res.ticket);
-    else { t.status = 'pr_open'; t.group = 'needs'; t.can_reopen = false; t.can_close = true; }
-    renderInbox({ preserve: true });
-    setSr('Reopened #' + n + '.');
-    loadState({ force: true });
-  } else {
-    showToast('Could not reopen #' + n + '. ' + ((res && res.error) || 'The server did not answer.'), 'error');
-    renderInbox({ preserve: true });
-  }
-}
+
 function buildThreadHeader(t) {
-  const header = h('header', { class: 'thread-head' });
-  header.appendChild(h('a', { class: 'back', href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })));
-  const main = h('div', { class: 'thread-head-main' },
-    h('div', { class: 'thread-head-top' },
-      statusIcon(t, true, 'head:' + t.number),
-      h('h1', { class: 'thread-title', 'data-key': 'thread-title', text: t.title || '(untitled)', title: t.title || '' })
-    ),
-    buildMetaLine(t)
-  );
-  header.appendChild(main);
-  const acts = h('div', { class: 'thread-actions' });
   const pending = S.pending.has(t.number);
-  if (!isViewer() && displayGroup(t) === 'needs') acts.appendChild(buildCloseButton(t));
   const viewPr = safeUrl(t.pr_url);
-  if (viewPr) {
-    acts.appendChild(h('a', { class: 'btn sm quiet view-pr-btn', 'data-key': 'view-pr-btn', href: viewPr, target: '_blank', rel: 'noopener noreferrer', title: 'View PR' + (t.pr_number ? ' #' + t.pr_number : ''), 'aria-label': 'View PR' + (t.pr_number ? ' #' + t.pr_number : ''), 'data-focus': 'thread-review' },
-      icon('external', 14), actionLabel('View PR', 'View PR')));
+  const branch = baseBranch();
+  const notes = [];
+  if (isMergeStatus(t)) {
+    if (hasMergeConflict(t) && t.updating !== true) {
+      notes.push(h('span', { class: 'merge-message merge-note conflict-line', text: `Conflicts with ${branch}. Fix it to merge.` }));
+    } else if (t.updating !== true) {
+      const err = S.mergeErrors.get(t.number);
+      const note = visibleMergeNote(t);
+      if (err) notes.push(h('span', { class: 'merge-message merge-error', role: 'alert', text: err }));
+      else if (note && !(isStillCheckingNote(t) && (stillCheckingInfo(t).grace || t.can_merge === true))) {
+        notes.push(h('span', { class: 'merge-message merge-note', text: note }));
+      }
+    }
   }
-  if (!isViewer() && t.status === 'closed' && t.can_reopen === true) {
-    acts.appendChild(h('button', { class: 'btn sm quiet reopen-btn', type: 'button', 'data-key': 'reopen-btn', 'data-action': 'reopen', 'data-ticket': String(t.number), 'data-focus': 'reopen-' + t.number, disabled: pending, title: 'Reopen pull request' },
-      actionLabel('Reopen', 'Reopen')));
+  const rowErr = S.rowErrors.get(t.number);
+  if (rowErr) notes.push(h('span', { class: 'merge-message merge-error', role: 'alert', text: 'Not cleared: ' + rowErr }));
+  if (t.status === 'question' && t.can_answer !== true && !(safeUrl(t.thread_url) || safeUrl(t.ticket_url))) {
+    notes.push(h('span', { class: 'outcome-hint', text: 'Reply in the thread to continue.' }));
   }
-  if (!isViewer() && (isMergeStatus(t) || isMergingQueue(t))) {
-    acts.appendChild(updateMergeButton(getMergeButton(t), t, pending));
-  }
-  if (acts.children.length) header.appendChild(acts);
-  const sub = buildThreadHeadSub(t);
-  return h('div', { class: 'thread-head-wrap', 'data-key': 'header' }, header, sub);
+  const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
+  const acts = [
+    !isViewer() && displayGroup(t) === 'needs' && buildCloseButton(t),
+    viewPr && extLink(viewPr, {
+      class: 'btn sm quiet view-pr-btn', 'data-key': 'view-pr-btn',
+      title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
+    }, icon('external', 14), actionLabel('View PR', 'View PR')),
+    !isViewer() && t.status === 'closed' && t.can_reopen === true && btn({
+      class: 'btn sm quiet reopen-btn', 'data-key': 'reopen-btn',
+      'data-action': 'reopen', 'data-ticket': String(t.number),
+      'data-focus': 'reopen-' + t.number, disabled: pending, title: 'Reopen pull request'
+    }, actionLabel('Reopen', 'Reopen')),
+    !isViewer() && (isMergeStatus(t) || isMergingQueue(t)) && buildMergeButton(t, pending)
+  ].filter(Boolean);
+  return h('div', { class: 'thread-head-wrap', 'data-key': 'header' },
+    h('header', { class: 'thread-head' },
+      h('a', { class: 'back', href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
+      h('div', { class: 'thread-head-main' },
+        h('div', { class: 'thread-head-top' },
+          statusIcon(t, true),
+          h('h1', { class: 'thread-title', 'data-key': 'thread-title', text: t.title || '(untitled)', title: t.title || '' })),
+        buildMetaLine(t)),
+      acts.length > 0 && h('div', { class: 'thread-actions' }, ...acts)),
+    notes.length > 0 && h('div', { class: 'thread-head-sub' }, h('p', { class: 'thread-head-line' }, ...notes)));
 }
 
-function removeAnswerErrorNode() {
-  const err = document.querySelector('.answer-error');
-  if (err) err.remove();
+function answerPlaceholder(t) {
+  const n = t?.number !== undefined ? '#' + t.number : 'this ticket';
+  if (t.status === 'question') return 'Answer ' + n;
+  if (t.status === 'pr_open') return 'Ask for a change on ' + n;
+  if (['running', 'queued', 'waiting_ci'].includes(t.status)) return `Add something for ${n} when this finishes`;
+  if (['failed', 'stopped', 'no_pr'].includes(t.status)) return `Add a note on ${n} and try again`;
+  return 'Add something for ' + n;
 }
-
-function composerVisible(t) {
-  return !isViewer() && !!(t && t.status !== 'merged' && t.status !== 'closed');
+function autosizeAnswer(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const max = (parseFloat(getComputedStyle(el).lineHeight) || 21) * 8 + 4;
+  el.style.height = Math.min(el.scrollHeight, max) + 'px';
+  el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
 }
 
 function composerStatusText(t) {
-  const branch = baseBranch();
-  const mergeFail = mergeQueueFailure(t);
-  if (mergeFail) return 'Not merged: ' + mergeFailureWords(mergeFail).text;
+  const branch = baseBranch(), mf = mergeQueueFailure(t);
+  if (mf) return 'Not merged: ' + mergeFailureWords(mf).text;
   let out = '';
-  if (isFixingCi(t)) {
-    const attempt = Number(t.ci_attempt || 0);
-    out = 'Fixing CI' + (attempt > 1 ? ', try ' + attempt : '');
-  } else if (t.status === 'pr_open' || t.status === 'waiting_ci') {
-    if (t.updating === true) out = 'Updating with ' + branch;
-    else if (hasMergeConflict(t)) out = 'Conflicts with ' + branch + '. Fix it to merge.';
-    else if (mergeChecking(t)) out = 'Checking for conflicts';
-    else if (t.status === 'waiting_ci') out = 'Waiting for CI';
-    else {
-      const ci = ciEffective(t);
-      if (ci.state === 'running' || ci.state === 'passed' || ci.state === 'failed') out = ci.label;
-      else out = 'Pull request open';
-    }
-  } else if (t.status === 'merging' || t.group === 'merging') {
-    out = queueStepLabel(t);
-  } else if (t.status === 'question') out = 'Waiting for you';
-  else if (t.status === 'running') out = 'Working';
-  else if (t.status === 'queued') out = 'Queued';
-  else if (t.status === 'failed') out = 'Failed';
-  else if (t.status === 'stopped') out = 'Stopped';
-  else if (t.status === 'no_pr') out = 'Declined';
-  else out = STATUS_WORD[t.status] || t.status || '';
-  if (t.behind === true && out && !/behind/i.test(out)) out += ' · Behind ' + branch;
-  return out;
+  if (isFixingCi(t)) out = 'Fixing CI' + (Number(t.ci_attempt || 0) > 1 ? ', try ' + t.ci_attempt : '');
+  else if (isMergeStatus(t)) {
+    const ci = ciEffective(t);
+    out = t.updating === true ? 'Updating with ' + branch : hasMergeConflict(t) ? `Conflicts with ${branch}. Fix it to merge.`
+      : mergeChecking(t) ? 'Checking for conflicts' : t.status === 'waiting_ci' ? 'Waiting for CI'
+      : ['running', 'passed', 'failed'].includes(ci.state) ? ci.label : 'Pull request open';
+  } else if (isMergingQueue(t)) out = queueStepLabel(t);
+  else out = { question: 'Waiting for you', running: 'Working', queued: 'Queued', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined' }[t.status] || STATUS_WORD[t.status] || t.status || '';
+  return (t.behind === true && out && !/behind/i.test(out)) ? `${out} · Behind ${branch}` : out;
 }
 
 function updateComposerPrimary(btn, t, text) {
   if (!btn) return;
   btn.dataset.ticket = String(t.number);
-  const working = (t.status === 'running' || t.status === 'queued' || t.status === 'waiting_ci') && t.can_stop !== false;
-  const empty = !String(text || '').trim();
+  const stop = ['running', 'queued', 'waiting_ci'].includes(t.status) && t.can_stop !== false && !String(text || '').trim();
   const canSend = t.can_answer === true || t.can_message === true;
-  const sending = S.answerSending.has(t.number);
-  if (working && empty) {
-    btn.className = 'composer-send is-stop';
-    btn.dataset.action = 'stop';
-    btn.disabled = S.pending.has(t.number);
-    btn.title = 'Stop';
-    btn.setAttribute('aria-label', 'Stop');
-    btn.replaceChildren(icon('stop', 16));
-  } else {
-    btn.className = 'composer-send';
-    btn.dataset.action = 'send-answer';
-    btn.disabled = !canSend || empty || sending;
-    btn.title = 'Send';
-    btn.setAttribute('aria-label', 'Send');
-    btn.replaceChildren(icon('arrowUp', 16));
-  }
-}
-
-function buildComposerActions(t) {
-  const pending = S.pending.has(t.number);
-  const acts = h('div', { class: 'composer-actions' });
-  const prUrl = safeUrl(t.pr_url) || (t.next && safeUrl(t.next.url));
-  if (t.status === 'question') {
-    const thread = safeUrl(t.thread_url);
-    const ticket = safeUrl(t.ticket_url);
-    if (t.can_answer === true) {
-      if (t.recommendation) {
-        acts.appendChild(h('button', { class: 'btn sm quiet composer-action use-rec-btn', type: 'button', 'data-action': 'use-recommendation', 'data-ticket': String(t.number), title: 'Use the recommendation' },
-          icon('check', 14), actionLabel('Use the recommendation', 'Use')));
-      }
-      const gh = thread || ticket;
-      if (gh) {
-        acts.appendChild(h('a', { class: 'btn sm quiet composer-action answer-gh-link', href: gh, target: '_blank', rel: 'noopener noreferrer', title: 'Answer on GitHub', 'aria-label': 'Answer on GitHub' },
-          icon('external', 14), actionLabel('Answer on GitHub', 'GitHub')));
-      }
-    } else {
-      const link = thread || ticket;
-      if (link) {
-        acts.appendChild(h('a', { class: 'btn sm quiet composer-action', href: link, target: '_blank', rel: 'noopener noreferrer', 'data-focus': 'answer-link' },
-          h('span', { text: 'Answer in ' + (placeName(link) || 'the thread') }), icon('arrowRight', 14)));
-      }
-    }
-  }
-  if (t.can_retry) {
-    acts.appendChild(h('button', { class: 'btn sm quiet composer-action', type: 'button', 'data-action': 'retry', 'data-ticket': String(t.number), title: 'Retry', 'data-focus': 'retry-' + t.number, disabled: pending },
-      icon('retry', 14), actionLabel('Retry', 'Retry')));
-  }
-  return acts;
+  btn.className = 'composer-send' + (stop ? ' is-stop' : '');
+  btn.dataset.action = stop ? 'stop' : 'send-answer';
+  btn.disabled = stop ? S.pending.has(t.number) : (!canSend || !String(text || '').trim() || S.answerSending.has(t.number));
+  btn.title = stop ? 'Stop' : 'Send';
+  btn.setAttribute('aria-label', btn.title);
+  btn.replaceChildren(icon(stop ? 'stop' : 'arrowUp', 16));
 }
 
 function buildComposer(t) {
-  if (!composerVisible(t)) return null;
-  const canSend = t.can_answer === true || t.can_message === true;
-  const placeholder = answerPlaceholder(t);
-  const ta = h('textarea', {
-    class: 'answer-input composer-input', rows: '1', placeholder, 'aria-label': placeholder,
-    'data-focus': 'answer-' + t.number,
-    disabled: canSend ? null : true,
-    title: canSend ? null : 'Coming soon'
-  });
+  if (isViewer() || !t || t.status === 'merged' || t.status === 'closed') return null;
+  const canSend = t.can_answer === true || t.can_message === true, ph = answerPlaceholder(t);
+  const ta = h('textarea', { class: 'answer-input composer-input', rows: '1', placeholder: ph, 'aria-label': ph, 'data-focus': 'answer-' + t.number, disabled: !canSend, title: canSend ? null : 'Coming soon' });
   let draft = getDraft(t.number);
-  const msgs = Array.isArray(t.messages) ? t.messages : [];
-  const lastMine = msgs.slice().reverse().find((m) => m && m.who === 'person' && (!m.name || m.name === S.data?.comment_author));
+  const lastMine = (Array.isArray(t.messages) ? t.messages : []).slice().reverse().find((m) => m?.who === 'person' && (!m.name || m.name === S.data?.comment_author));
   if (draft && lastMine && draft.trim() === String(lastMine.text || '').trim()) { setDraft(t.number, ''); draft = ''; }
   ta.value = draft;
   const primary = h('button', { class: 'composer-send', type: 'button' });
   updateComposerPrimary(primary, t, ta.value);
-  const surface = h('div', { class: 'composer-bar composer-surface', 'data-composer': String(t.number) },
-    ta,
-    h('div', { class: 'composer-row' },
-      (() => {
-        const statusKids = [
-          statusIcon(t, false, 'comp:' + t.number),
-          h('span', { class: 'composer-status-text', text: composerStatusText(t) })
-        ];
-        const since = ciSince(t);
-        const ciLive = t.status === 'waiting_ci' || isFixingCi(t) || ((t.status === 'pr_open') && ciEffective(t).state === 'running');
-        if (ciLive && since > 0) {
-          statusKids.push(h('span', { class: 'composer-status-time', 'data-live-since': String(since), text: fmtDuration(Math.max(0, nowSec() - since)) }));
-        }
-        const mfRaw = mergeQueueFailure(t);
-        return h('div', { class: 'composer-status' + (mfRaw ? ' is-warn' : ''), title: mfRaw || null }, ...statusKids);
-      })(),
-      buildComposerActions(t),
-      primary
-    )
-  );
-  const owner = t.number;
+  const since = ciSince(t), ciLive = t.status === 'waiting_ci' || isFixingCi(t) || (t.status === 'pr_open' && ciEffective(t).state === 'running');
+  const mf = mergeQueueFailure(t), thread = safeUrl(t.thread_url), ticketUrl = safeUrl(t.ticket_url), gh = thread || ticketUrl;
+  const acts = [
+    t.status === 'question' && t.can_answer === true && t.recommendation && btn({
+      class: 'btn sm quiet composer-action use-rec-btn',
+      'data-action': 'use-recommendation', 'data-ticket': String(t.number),
+      title: 'Use the recommendation'
+    }, icon('check', 14), actionLabel('Use the recommendation', 'Use')),
+    t.status === 'question' && t.can_answer === true && gh && extLink(gh, {
+      class: 'btn sm quiet composer-action answer-gh-link',
+      title: 'Answer on GitHub', 'aria-label': 'Answer on GitHub'
+    }, icon('external', 14), actionLabel('Answer on GitHub', 'GitHub')),
+    t.status === 'question' && t.can_answer !== true && gh && extLink(gh, {
+      class: 'btn sm quiet composer-action', 'data-focus': 'answer-link'
+    }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
+    t.can_retry && btn({
+      class: 'btn sm quiet composer-action', 'data-action': 'retry',
+      'data-ticket': String(t.number), title: 'Retry',
+      'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number)
+    }, icon('retry', 14), actionLabel('Retry', 'Retry'))
+  ].filter(Boolean);
   ta.addEventListener('input', () => {
-    if (S.selected !== owner) return;
-    setDraft(owner, ta.value);
+    if (S.selected !== t.number) return;
+    setDraft(t.number, ta.value);
     autosizeAnswer(ta);
-    if (S.answerErrors.has(owner)) {
-      S.answerErrors.delete(owner);
-      removeAnswerErrorNode();
-    }
-    const cur = findTicket(owner) || t;
-    updateComposerPrimary(primary, cur, ta.value);
+    if (S.answerErrors.delete(t.number)) removeAnswerErrorNode();
+    updateComposerPrimary(primary, findTicket(t.number) || t, ta.value);
   });
-  ta.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-      e.preventDefault();
-      sendAnswer(t.number);
-    }
-  });
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendAnswer(t.number); } });
   const err = S.answerErrors.get(t.number);
   return h('div', { class: 'thread-composer', 'data-key': 'composer-' + t.number, 'data-composer-ticket': String(t.number) },
-    err ? h('p', { class: 'answer-error composer-error', role: 'alert', text: err }) : null,
-    surface
-  );
+    err && h('p', { class: 'answer-error composer-error', role: 'alert', text: err }),
+    h('div', { class: 'composer-bar composer-surface', 'data-composer': String(t.number) }, ta,
+      h('div', { class: 'composer-row' },
+        h('div', { class: 'composer-status' + (mf ? ' is-warn' : ''), title: mf || null },
+          statusIcon(t, false),
+          h('span', { class: 'composer-status-text', text: composerStatusText(t) }),
+          ciLive && since > 0 && h('span', { class: 'composer-status-time', 'data-live-since': String(since), text: fmtDuration(Math.max(0, nowSec() - since)) })),
+        h('div', { class: 'composer-actions' }, ...acts),
+        primary)));
 }
 
 async function sendAnswer(n) {
-  if (!S.data || S.answerSending.has(n)) return;
-  if (S.selected !== n) return;
+  if (!S.data || S.answerSending.has(n) || S.selected !== n) return;
   const t = findTicket(n);
-  if (!t) return;
+  if (!t || (t.can_answer !== true && t.can_message !== true)) return;
   const isAnswer = t.can_answer === true;
-  if (!isAnswer && t.can_message !== true) return;
-  const ta = document.querySelector('.answer-input[data-focus="answer-' + n + '"]');
-  if (ta) {
-    const box = ta.closest('[data-composer]');
-    if (!box || Number(box.dataset.composer) !== Number(n)) return;
-  }
+  const ta = $(`.answer-input[data-focus="answer-${n}"]`);
+  if (ta && Number(ta.closest('[data-composer]')?.dataset.composer) !== Number(n)) return;
   const text = (ta ? ta.value : getDraft(n)).trim();
-  if (!text) { if (ta) ta.focus(); return; }
+  if (!text) return ta?.focus();
   let id = S.answerIds.get(n);
-  if (!id) {
-    id = (window.crypto && typeof window.crypto.randomUUID === 'function') ? window.crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(16).slice(2);
-    S.answerIds.set(n, id);
-  }
-  const snapshot = cloneTicket(t);
-  const now = Math.floor(nowSec());
-  if (!Array.isArray(t.messages)) t.messages = [];
-  t.messages = t.messages.concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
-  if (isAnswer) {
-    t.group = 'working';
-    t.status = 'queued';
-    t.can_answer = false;
-  }
+  if (!id) { id = crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; S.answerIds.set(n, id); }
+  const snapshot = cloneTicket(t), now = Math.floor(nowSec());
+  t.messages = (Array.isArray(t.messages) ? t.messages : []).concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
+  if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false });
   t.updated_at = now;
-  S.answerSending.add(n);
-  S.answerErrors.delete(n);
-  S.currentTab = 'chat'; S.tabSelected = 'chat'; S.tabTicket = n; S.chatForceBottom = true; themeStorageSet(TAB_KEY, 'chat');
+  S.answerSending.add(n); S.answerErrors.delete(n);
+  Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
+  storeSet(KEYS.tab, 'chat');
   setDraft(n, '');
   if (ta) { ta.value = ''; ta.style.height = 'auto'; }
-  S.focusAnswerPending = null;
   renderInbox({ preserve: true });
-  const focused = document.querySelector('.answer-input[data-focus="answer-' + n + '"]');
-  if (focused) focused.focus({ preventScroll: true });
-  const params = new URLSearchParams();
-  params.set('csrf', (S.data && S.data.csrf) || '');
-  params.set('text', text);
-  if (isAnswer) {
-    params.set('id', id);
-  } else {
-    params.set('number', String(n));
-  }
+  $(`.answer-input[data-focus="answer-${n}"]`)?.focus({ preventScroll: true });
+  const params = new URLSearchParams({ csrf: S.data.csrf || '', text });
+  params.set(isAnswer ? 'id' : 'number', isAnswer ? id : String(n));
   const res = await postAction(isAnswer ? '/api/answer?t=' + n : '/api/message', params);
   S.answerSending.delete(n);
-  if (res && res.ok) {
+  const cur = findTicket(n);
+  if (res?.ok) {
     S.answerIds.delete(n);
-    const cur = findTicket(n);
-    if (cur && Array.isArray(cur.messages)) {
-      const sent = cur.messages.find((m) => m && m.localId === id);
-      if (sent) delete sent.pending;
-    }
-    if (getDraft(n) === text) {
-      setDraft(n, '');
-      const box = document.querySelector('.answer-input[data-focus="answer-' + n + '"]');
-      if (box && box.value === text) box.value = '';
-    }
-    setSr((isAnswer ? 'Answer' : 'Message') + ' sent for #' + n + '.');
+    const sent = cur?.messages?.find((m) => m?.localId === id);
+    if (sent) delete sent.pending;
+    if (getDraft(n) === text) { setDraft(n, ''); const box = $(`.answer-input[data-focus="answer-${n}"]`); if (box?.value === text) box.value = ''; }
+    setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`);
     if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
   } else {
-    const cur = findTicket(n);
     if (cur) Object.assign(cur, snapshot);
     const restore = !getDraft(n);
     if (restore) setDraft(n, text);
-    S.answerErrors.set(n, (res && res.error) || 'The server did not answer.');
+    S.answerErrors.set(n, res?.error || 'The server did not answer.');
     if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
-    if (restore) {
-      const box = document.querySelector('.answer-input[data-focus="answer-' + n + '"]');
-      if (box) { box.value = text; box.focus({ preventScroll: true }); autosizeAnswer(box); }
-    }
-    const msg = 'Could not send ' + (isAnswer ? 'answer' : 'message') + ' for #' + n + '. ' + ((res && res.error) || 'The server did not answer.');
-    showToast(msg, 'error');
+    if (restore) { const box = $(`.answer-input[data-focus="answer-${n}"]`); if (box) { box.value = text; box.focus({ preventScroll: true }); autosizeAnswer(box); } }
+    showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
   }
 }
 
-function buildMissingDetail(n) {
-  return h('div', { class: 'detail' },
-    h('a', { class: 'back', href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
-    h('div', { class: 'det-eyebrow' }, h('span', { text: 'Not found' })),
-    h('h2', { text: 'Ticket #' + n + ' is not in this inbox.' }),
-    h('p', { class: 'det-summary', text: 'The link may be old, or the ticket was removed from the list.' }),
-    h('div', { class: 'det-actions' },
-      h('a', { class: 'btn primary', href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back to inbox' }))
-    )
-  );
+/* ---------- inbox rendering ---------- */
+
+function buildNeedsHeading(rows) {
+  const others = hasStartedBy() ? S.data.tickets.filter((t) => !isClearedHidden(t.number) && displayGroup(t) === 'needs' && !matchesMine(t)).length : 0;
+  return h('div', { class: 'grp grp-needs' },
+    h('span', { class: 'grp-label', text: 'Needs you' }),
+    h('span', { class: 'grp-count', text: String(rows.length) }),
+    hasStartedBy() && mineActive() && others > 0 && h('span', { class: 'grp-others', text: `${others} from others` }),
+    hasStartedBy() && h('span', { class: 'mine-switch', role: 'group', 'aria-label': 'Filter' },
+      h('button', { class: 'mine-btn' + (!S.mineOnly ? ' is-on' : ''), type: 'button', 'data-mine': 'all', 'aria-pressed': String(!S.mineOnly) }, h('span', { text: 'All' })),
+      h('button', { class: 'mine-btn' + (S.mineOnly ? ' is-on' : ''), type: 'button', 'data-mine': 'mine', 'aria-pressed': String(S.mineOnly) }, h('span', { text: 'Mine' }))));
 }
 
-// The sidebar uses a 50px link and a 1px gap. Keep extra rows on both
-// sides so scrolling and tabbing can advance before the window moves.
-const rowPitch = 51;
+function buildRow(t) {
+  const title = t.title || '(untitled)', selected = S.selected === t.number, group = displayGroup(t);
+  const gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
+  S.rowSections.set(t.number, group);
+  const merging = group === 'merging', pos = Math.max(1, Number(t.queue_position) || 1);
+  const branch = baseBranch();
+  const liveState = merging ? (pos === 1 ? queueStepLabel(t) : ordinal(pos) + ' in line')
+    : isFixingCi(t) ? 'Fixing CI' + (Number(t.ci_attempt || 0) > 1 ? ' · try ' + t.ci_attempt : '')
+    : t.status === 'waiting_ci' ? 'Waiting for CI'
+    : t.updating === true ? 'Updating with ' + branch
+    : (hasMergeConflict(t) && isMergeStatus(t)) ? 'Conflicts' : null;
+  const mf = mergeQueueFailure(t), c = changeCounts(t);
+  const left = mf ? h('span', { class: 'row-notmerged', 'data-key': 'notmerged', title: mf, text: 'Not merged' })
+    : liveState ? h('span', { class: 'row-live-state', 'data-key': 'live', title: liveState, text: liveState })
+    : (c && !c.add && !c.del) ? h('span', { class: 'row-nochanges', 'data-key': 'counts', text: 'No changes' })
+    : c ? countsNode(t, 'row-counts', 'counts')
+    : ROW_FALLBACK[t.status] ? h('span', { class: 'row-live-state', 'data-key': 'state', title: ROW_FALLBACK[t.status], text: ROW_FALLBACK[t.status] })
+    : h('span', { class: 'row-counts', 'data-key': 'counts', hidden: true });
+  const since = merging ? (pos === 1 ? (t.queue_step === 'waiting_ci' ? ciSince(t) || Number(t.queued_at || 0) : Number(t.queued_at || t.updated_at || 0)) : 0)
+    : t.status === 'waiting_ci' ? ciSince(t) || Number(t.updated_at || 0)
+    : isFixingCi(t) ? Number(t.ci_started_at || t.started_at || t.updated_at || 0)
+    : t.updating === true ? Number(t.queued_at || t.started_at || t.updated_at || 0) : 0;
+  const login = String(t.started_by || '');
+  let hash = 0; for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  const err = S.rowErrors.get(t.number);
+  return h('div', {
+    class: `row${!merging && group === 'needs' ? ' needs' : ''}${selected ? ' is-selected' : ''}${gliding ? ' is-gliding' : ''}${S.mergeMoment?.ticket === t.number ? ' is-merged' : ''}${err ? ' has-error' : ''}`,
+    'data-ticket': String(t.number), 'data-key': 'row-' + t.number, 'data-group': group
+  },
+    h('a', { class: 'row-link' + (merging ? ' merge-row-link' : ''), href: '/t/' + t.number, 'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null, title: merging ? `${title} · ${ordinal(pos)} in line` : title },
+      h('span', { class: 'row-ico' + (merging ? ' merge-row-ico' : ''), 'data-key': 'ico' }, merging ? [icon('merged', 16), pos === 1 && h('span', { class: 'queue-ring', 'aria-hidden': 'true' })] : statusIcon(t, true)),
+      h('span', { class: 'row-main', 'data-key': 'main' },
+        h('span', { class: 'row-t', 'data-key': 'title', text: title, title }),
+        h('span', { class: 'row-subline', 'data-key': 'subline' }, left,
+          h('span', { class: 'row-right', 'data-key': 'right' },
+            h('span', { class: 'row-num', 'data-key': 'num', text: '#' + t.number }),
+            login ? h('span', { class: 'row-badge', 'data-key': 'badge', 'data-tone': String(hash % 8), title: login, 'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() }) : h('span', { class: 'row-badge', 'data-key': 'badge', hidden: true }),
+            since > 0 ? h('span', { class: 'row-age', 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
+              : h('span', { class: 'row-age', 'data-key': 'age', text: fmtAge(t.updated_at), title: fmtFull(t.updated_at), 'data-age-at': String(t.updated_at) }))))),
+    err && h('div', { class: 'row-error', role: 'alert', text: 'Not cleared: ' + err }));
+}
+
 function needsWindow(side, rows, top) {
-  const start = Math.min(Math.floor(top / rowPitch), Math.max(0, rows.length - 1));
-  const first = Math.max(0, start - 12);
-  const end = Math.min(rows.length, start + Math.ceil(window.innerHeight / rowPitch) + 12);
-  const spacer = (edge, count) => {
-    // Replace resized spacers. Patching a style attribute is blocked by CSP.
-    const el = h('div', { 'aria-hidden': 'true', 'data-key': edge + count });
-    el.style.height = count * rowPitch + 'px';
-    return el;
-  };
+  const start = Math.min(Math.floor(top / ROW_PITCH), Math.max(0, rows.length - 1));
+  const first = Math.max(0, start - 12), end = Math.min(rows.length, start + Math.ceil(window.innerHeight / ROW_PITCH) + 12);
+  // Replace resized spacers rather than patching style attributes blocked by CSP.
+  const spacer = (edge, count) => { const el = h('div', { 'aria-hidden': 'true', 'data-key': edge + count }); el.style.height = count * ROW_PITCH + 'px'; return el; };
   const nodes = rows.slice(first, end).map(buildRow);
   if (first) nodes.unshift(spacer('above', first));
   if (end < rows.length) nodes.push(spacer('below', rows.length - end));
   const height = window.innerHeight;
   side.onscroll = () => {
-    if (height === window.innerHeight && Math.abs(Math.floor(side.scrollTop / rowPitch) - start) < 6) return;
-    const next = needsWindow(side, rows, side.scrollTop);
-    patchChildren(side, h('div', null, buildNeedsHeading(rows), ...next));
+    if (height === window.innerHeight && Math.abs(Math.floor(side.scrollTop / ROW_PITCH) - start) < 6) return;
+    patchChildren(side, h('div', null, buildNeedsHeading(rows), ...needsWindow(side, rows, side.scrollTop)));
   };
   return nodes;
 }
 
 function renderInbox(opts = {}) {
-  if (!S.data) return;
-  if (S.route !== 'inbox' && S.route !== 'admin') return;
-  const oldView = document.getElementById('view');
+  if (!S.data || (S.route !== 'inbox' && S.route !== 'admin')) return;
+  const oldView = $('#view');
   if (S.route === 'inbox' && !oldView) return;
-  const oldList = document.getElementById('side-main');
-  const oldDet = oldView ? oldView.querySelector('.detail-pane') : null;
-  const listTop = oldList ? oldList.scrollTop : S.listScroll;
-  const detTop = oldDet ? oldDet.scrollTop : 0;
-  const oldChatBottom = oldDet ? (oldDet.scrollHeight - oldDet.scrollTop - oldDet.clientHeight < 40) : true;
-  const oldTicket = S.tabTicket;
-  let timelineAnchor = null;
-  if (oldDet && opts.preserve && !opts.resetDetail) {
-    const paneTop = oldDet.getBoundingClientRect().top;
-    const a = Array.from(oldDet.querySelectorAll('.timeline li[data-timeline-key]'))
-      .find((li) => li.getBoundingClientRect().bottom > paneTop + 1);
-    if (a) timelineAnchor = { key: a.dataset.timelineKey, offset: a.getBoundingClientRect().top - paneTop };
-  }
-  const winY = window.scrollY;
-  const ae = document.activeElement;
-  const fk = ae && ae.dataset ? ae.dataset.focus : null;
-  const caret = (ae && ae.tagName === 'INPUT' && typeof ae.selectionStart === 'number') ? [ae.selectionStart, ae.selectionEnd] : null;
-  const focusInDetail = !!(ae && ae.closest && ae.closest('.main-pane'));
-  const focusInList = !!(ae && ae.closest && (ae.closest('#side-main') || ae.closest('#side-shelves') || ae.closest('.sidebar')));
+  const oldList = $('#side-main'), oldDet = oldView && $('.detail-pane', oldView);
+  const listTop = oldList ? oldList.scrollTop : S.listScroll, detTop = oldDet ? oldDet.scrollTop : 0;
+  const oldChatBottom = oldDet ? oldDet.scrollHeight - oldDet.scrollTop - oldDet.clientHeight < 40 : true;
+  const oldTicket = S.tabTicket, winY = window.scrollY;
+  const ae = document.activeElement, fk = ae?.dataset?.focus || null;
+  const caret = (ae?.tagName === 'INPUT' && typeof ae.selectionStart === 'number') ? [ae.selectionStart, ae.selectionEnd] : null;
+  const inDet = !!ae?.closest?.('.main-pane'), inList = !!ae?.closest?.('#side-main, #side-shelves, .sidebar');
 
-  const visible = visibleTickets();
-  const needsRows = visible.filter((t) => displayGroup(t) === 'needs');
-  const sideMain = document.getElementById('side-main');
-  if (sideMain) {
-    const nodes = [buildNeedsHeading(needsRows)];
+  const visible = visibleTickets(), needsRows = visible.filter((t) => displayGroup(t) === 'needs');
+  if (oldList) {
     let target = opts.preserve && !opts.resetList ? listTop : 0;
-    sideMain.onscroll = null;
-    if (!visible.length) {
-      nodes.push(buildEmptyList());
-    } else if (!needsRows.length) {
-      nodes.push(h('div', { class: 'side-empty', text: 'Nothing needs you right now.' }));
-    } else {
-      if (opts.reveal) {
-        const index = needsRows.findIndex(t => t.number === opts.reveal);
-        if (index >= 0 && Math.abs(index - Math.floor(target / rowPitch)) > 10) target = index * rowPitch;
-      }
-      nodes.push(...needsWindow(sideMain, needsRows, target));
+    oldList.onscroll = null;
+    const nodes = [buildNeedsHeading(needsRows)];
+    if (!visible.length) nodes.push(h('div', { class: 'empty' }, h('span', { class: 'empty-k', text: 'Inbox' }), h('p', { text: 'All clear. Nothing needs you right now.' })));
+    else if (!needsRows.length) nodes.push(h('div', { class: 'side-empty', text: 'Nothing needs you right now.' }));
+    else {
+      const idx = opts.reveal ? needsRows.findIndex((t) => t.number === opts.reveal) : -1;
+      if (idx >= 0 && Math.abs(idx - Math.floor(target / ROW_PITCH)) > 10) target = idx * ROW_PITCH;
+      nodes.push(...needsWindow(oldList, needsRows, target));
     }
-    patchChildren(sideMain, h('div', null, ...nodes));
-    sideMain.scrollTop = target;
-    if (sideMain.offsetParent !== null) S.listScroll = target;
+    patchChildren(oldList, h('div', null, ...nodes));
+    oldList.scrollTop = target;
+    if (oldList.offsetParent !== null) S.listScroll = target;
   }
 
-  const sideShelves = document.getElementById('side-shelves');
+  const sideShelves = $('#side-shelves');
   if (sideShelves) {
-    const all = S.data.tickets.filter((t) => !isClearedHidden(t.number)).filter(matchesMine);
-    const rank = (s) => s === 'running' ? 0 : s === 'queued' ? 1 : 2;
-    const mergingRows = all
-      .filter((t) => displayGroup(t) === 'merging')
-      .sort((a, b) => (Number(a.queue_position || 9999) - Number(b.queue_position || 9999)) || ((a.queued_at || 0) - (b.queued_at || 0)));
-    const waitingRows = all
-      .filter((t) => displayGroup(t) === 'ci')
-      .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-    const workingRows = all
-      .filter((t) => displayGroup(t) === 'working')
-      .sort((a, b) => (rank(a.status) - rank(b.status)) || ((b.updated_at || 0) - (a.updated_at || 0)));
-    const doneRows = all
-      .filter((t) => displayGroup(t) === 'done')
-      .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-    const workingOpen = S.workingOpen !== false;
-    const mergingOpen = S.mergingOpen !== false;
-    const ciOpen = S.ciOpen !== false;
-    const makeShelf = (key, label, rows, open) => {
-      const sec = h('section', { class: 'shelf' + (open ? ' is-open' : ''), 'data-shelf': key });
-      sec.appendChild(h('button', {
-        class: 'shelf-head', type: 'button', 'data-shelf-toggle': key,
-        'aria-expanded': String(open), 'data-focus': 'shelf-' + key
-      },
-        h('span', { class: 'shelf-caret' }, icon('chevronRight', 12)),
-        h('span', { class: 'shelf-label', text: label }),
-        h('span', { class: 'shelf-count', text: String(rows.length) })
-      ));
-      if (open) {
-        if (!rows.length) {
-          sec.appendChild(h('div', { class: 'shelf-empty', text: 'Nothing running' }));
-        } else {
-          const expanded = S.shelfExpanded === key;
-          const shown = expanded ? rows : rows.slice(0, 4);
-          const list = h('div', { class: 'shelf-list' + (expanded ? ' is-expanded' : ''), 'data-shelf-list': key });
-          for (const t of shown) list.appendChild(buildRow(t));
-          sec.appendChild(list);
-          if (rows.length > 4 && !expanded) {
-            sec.appendChild(h('button', { class: 'shelf-more', type: 'button', 'data-shelf-more': key, 'data-focus': 'shelf-more-' + key },
-              h('span', { text: (rows.length - 4) + ' more' })));
-          }
-        }
-      }
-      return sec;
-    };
-    const shelves = [];
-    shelves.push(makeShelf('merging', 'Merging', mergingRows, mergingOpen));
-    shelves.push(makeShelf('ci', 'Waiting on CI', waitingRows, ciOpen));
-    shelves.push(makeShelf('working', 'Working', workingRows, workingOpen));
-    shelves.push(makeShelf('done', 'Done', doneRows, false));
-    patchChildren(sideShelves, h('div', null, ...shelves));
+    const all = S.data.tickets.filter((t) => !isClearedHidden(t.number) && matchesMine(t));
+    const defs = [['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci], ['working', 'Working', S.shelves.working], ['done', 'Done', false]];
+    patchChildren(sideShelves, h('div', null, ...defs.map(([key, label, open]) => {
+      const rows = groupRows(all, key), expanded = S.shelfExpanded === key;
+      return h('section', { class: 'shelf' + (open ? ' is-open' : ''), 'data-shelf': key },
+        h('button', { class: 'shelf-head', type: 'button', 'data-shelf-toggle': key, 'aria-expanded': String(open), 'data-focus': 'shelf-' + key },
+          h('span', { class: 'shelf-caret' }, icon('chevronRight', 12)), h('span', { class: 'shelf-label', text: label }), h('span', { class: 'shelf-count', text: String(rows.length) })),
+        open && (!rows.length ? h('div', { class: 'shelf-empty', text: 'Nothing running' }) : [
+          h('div', { class: 'shelf-list' + (expanded ? ' is-expanded' : ''), 'data-shelf-list': key }, ...(expanded ? rows : rows.slice(0, 4)).map(buildRow)),
+          rows.length > 4 && !expanded && h('button', { class: 'shelf-more', type: 'button', 'data-shelf-more': key, 'data-focus': 'shelf-more-' + key }, h('span', { text: `${rows.length - 4} more` }))
+        ]));
+    })));
   }
 
-  if (S.route === 'admin') { updateNav(); return; }
-
-  const view = h('div', { id: 'view', class: 'view' + (S.detailOpen ? ' view-detail' : '') });
-  const selTicket = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
-  ensureOutputState(selTicket);
+  if (S.route === 'admin') return updateNav();
+  const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
+  ensureOutputState(sel);
   let activeKey = 'chat';
-  if (selTicket) {
-    const tabs = threadTabsData(selTicket);
-    const keys = tabs.map((x) => x.key);
-    if (S.tabTicket !== selTicket.number) {
-      S.tabTicket = selTicket.number;
-      if (selTicket.status === 'question' || selTicket.status === 'running') S.currentTab = 'chat';
-      else S.currentTab = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
-    } else if (!keys.includes(S.currentTab)) S.currentTab = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
+  const view = h('div', { id: 'view', class: 'view' + (S.detailOpen ? ' view-detail' : '') });
+  const detPane = h('section', { class: 'detail-pane', 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
+  if (sel) {
+    const tabs = threadTabsData(sel), keys = tabs.map((x) => x.key);
+    if (S.tabTicket !== sel.number) { S.tabTicket = sel.number; S.currentTab = (sel.status === 'question' || sel.status === 'running') ? 'chat' : (keys.includes(S.tabSelected) ? S.tabSelected : 'chat'); }
+    else if (!keys.includes(S.currentTab)) S.currentTab = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
     activeKey = S.currentTab || 'chat';
-    view.appendChild(buildThreadHeader(selTicket));
-    view.appendChild(buildTracker(selTicket));
-    view.appendChild(buildThreadTabBar(selTicket, activeKey));
-  }
-  const detailPane = h('section', { class: 'detail-pane', 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
-  if (S.missingTicket !== null) detailPane.appendChild(buildMissingDetail(S.missingTicket));
-  else if (selTicket) { for (const panel of buildThreadPanels(selTicket, activeKey)) detailPane.appendChild(panel); }
-  else detailPane.appendChild(buildEmptyDetail());
-  view.appendChild(detailPane);
-  if (selTicket) {
-    const composer = buildComposer(selTicket);
-    if (composer) view.appendChild(composer);
+    view.appendChild(buildThreadHeader(sel));
+    view.appendChild(buildTracker(sel));
+    view.appendChild(h('div', { class: 'thread-tabbar-wrap', 'data-key': 'tabbar' },
+      h('div', { class: 'tab-bar', role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' },
+        ...tabs.map((tab) => h('button', {
+          class: 'tab-btn', type: 'button', role: 'tab', id: 'tab-' + tab.key, 'aria-controls': 'panel-' + tab.key,
+          'aria-selected': String(tab.key === activeKey), tabindex: tab.key === activeKey ? '0' : '-1',
+          'data-tab': tab.key, 'data-key': 'tab-' + tab.key, 'data-focus': 'tab-' + tab.key
+        }, h('span', { text: tab.label }), tab.mark, tab.count !== undefined && h('span', { class: 'tab-count', text: String(tab.count) }))))));
+    const panelBody = {
+      chat: () => [
+        buildThread(sel),
+        btn({ class: 'chat-latest', 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))
+      ],
+      plan: () => [mdEl('div', 'md plan-body', planText(sel), true)],
+      tests: () => [buildChecks(sel)],
+      decisions: () => [h('section', { class: 'sec', 'aria-label': 'Decisions made' },
+        h('ul', { class: 'decisions' }, ...(sel.decisions || []).map((it) => h('li', null, h('span', null, mdInline(it))))))],
+      history: () => [h('section', { class: 'sec', 'aria-label': 'History' },
+        h('ol', { class: 'timeline' }, ...visibleTimelineItems(sel).map((ev) => h('li', { 'data-timeline-key': `${ev.at || 0}|${ev.text}` },
+          h('time', { datetime: ev.at ? new Date(ev.at * 1000).toISOString() : null, title: fmtFull(ev.at), text: fmtTime(ev.at) }),
+          h('span', { class: 'tl-mark', 'aria-hidden': 'true' }),
+          h('span', { class: 'tl-text' }, mdInline(ev.text))))))]
+    };
+    for (const tab of tabs) {
+      const body = panelBody[tab.key] ? panelBody[tab.key]() : [mdEl('div', 'md', tab.evidence, true)];
+      detPane.appendChild(h('div', {
+        class: 'tab-panel' + (tab.key === 'chat' ? ' chat-panel' : ' tab-panel-body'),
+        role: 'tabpanel', id: 'panel-' + tab.key, 'aria-labelledby': 'tab-' + tab.key,
+        'data-tab-panel': tab.key, 'data-key': 'panel-' + tab.key, hidden: tab.key !== activeKey
+      }, ...body));
+    }
+    view.appendChild(detPane);
+    const comp = buildComposer(sel);
+    if (comp) view.appendChild(comp);
+  } else if (S.missingTicket !== null) {
+    detPane.appendChild(h('div', { class: 'detail' },
+      h('a', { class: 'back', href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
+      h('div', { class: 'det-eyebrow' }, h('span', { text: 'Not found' })),
+      h('h2', { text: `Ticket #${S.missingTicket} is not in this inbox.` }),
+      h('p', { class: 'det-summary', text: 'The link may be old, or the ticket was removed from the list.' }),
+      h('div', { class: 'det-actions' }, h('a', { class: 'btn primary', href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back to inbox' })))));
+    view.appendChild(detPane);
+  } else {
+    detPane.appendChild(!S.data.tickets.length || !visible.length
+      ? h('div', { class: 'detail-empty' }, h('h2', { text: 'All clear.' }), h('p', { text: 'Nothing needs you right now. New work will show up here when it needs a decision.' }))
+      : h('div', { class: 'detail-empty' }, h('span', { class: 'empty-k', text: 'Detail' }), h('h2', { text: 'No ticket selected.' }), h('p', { text: 'Pick a ticket from the list to see what happened.' })));
+    view.appendChild(detPane);
   }
 
   if (oldView.parentNode) patchNode(oldView, view);
+  $('#app')?.classList.toggle('detail-open', !!S.detailOpen);
+  $('#app')?.classList.remove('view-admin');
+  $('.main-pane')?.classList.remove('is-admin');
 
-  const shell = document.getElementById('app');
-  if (shell) {
-    if (shell.classList.contains('detail-open') !== !!S.detailOpen) shell.classList.toggle('detail-open', !!S.detailOpen);
-    if (shell.classList.contains('view-admin')) shell.classList.remove('view-admin');
-  }
-  const mp = document.querySelector('.main-pane');
-  if (mp && mp.classList.contains('is-admin')) mp.classList.remove('is-admin');
-
-  const newDet = oldView === view ? oldDet : view.querySelector('.detail-pane');
-  const paneNow = document.querySelector('.detail-pane');
-  if (paneNow) {
-    const chatTab = S.currentTab === 'chat';
-    const saved = S.tabScroll[(S.tabTicket || '') + ':' + (S.currentTab || 'chat')];
-    if (chatTab) {
-      const wasBottom = oldChatBottom && oldTicket === S.tabTicket;
-      if (!opts.preserve || !oldDet || opts.resetDetail || wasBottom || S.chatForceBottom) paneNow.scrollTop = paneNow.scrollHeight;
-      else paneNow.scrollTop = detTop;
+  const pane = $('.detail-pane');
+  if (pane) {
+    const saved = S.tabScroll[`${S.tabTicket || ''}:${S.currentTab || 'chat'}`];
+    if (S.currentTab === 'chat') {
+      pane.scrollTop = (!opts.preserve || !oldDet || opts.resetDetail || (oldChatBottom && oldTicket === S.tabTicket) || S.chatForceBottom) ? pane.scrollHeight : detTop;
       S.chatForceBottom = false;
-    } else if (opts.preserve && !opts.resetDetail && oldTicket === S.tabTicket) {
-      paneNow.scrollTop = saved !== undefined ? saved : detTop;
-    } else if (saved !== undefined) paneNow.scrollTop = saved;
-    else paneNow.scrollTop = 0;
-    if (!paneNow._chatBound) {
-      paneNow._chatBound = true;
-      paneNow.addEventListener('scroll', () => {
-        if (S.currentTab === 'chat') {
-          const atBottom = paneNow.scrollHeight - paneNow.scrollTop - paneNow.clientHeight < 40;
-          S.chatAtBottom = atBottom;
-          const latest = paneNow.querySelector('.chat-latest');
-          if (latest) latest.hidden = atBottom;
-        }
+    } else pane.scrollTop = (opts.preserve && !opts.resetDetail && oldTicket === S.tabTicket) ? (saved ?? detTop) : (saved ?? 0);
+    if (!pane._chatBound) {
+      pane._chatBound = true;
+      pane.addEventListener('scroll', () => {
+        if (S.currentTab !== 'chat') return;
+        const atBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
+        S.chatAtBottom = atBottom;
+        const lat = $('.chat-latest', pane);
+        if (lat) lat.hidden = atBottom;
       }, { passive: true });
     }
-    const latest = paneNow.querySelector('.chat-latest');
-    if (latest) latest.hidden = S.currentTab !== 'chat' || paneNow.scrollHeight - paneNow.scrollTop - paneNow.clientHeight < 40;
+    const lat = $('.chat-latest', pane);
+    if (lat) lat.hidden = S.currentTab !== 'chat' || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
   }
 
   if (opts.resetWindow) window.scrollTo(0, 0);
   else if (opts.preserve) window.scrollTo(0, winY);
-
-  let focused = false;
   if (fk) {
-    const el = document.querySelector('[data-focus="' + fk + '"]');
+    const el = $(`[data-focus="${fk}"]`);
     if (el) {
       el.focus({ preventScroll: true });
-      if (caret && el.tagName === 'INPUT' && typeof el.setSelectionRange === 'function') {
-        try { el.setSelectionRange(caret[0], caret[1]); } catch {}
-      }
-      focused = true;
-    }
+      if (caret && el.tagName === 'INPUT') { try { el.setSelectionRange(caret[0], caret[1]); } catch {} }
+    } else if (inDet) pane?.focus({ preventScroll: true });
+    else if (inList) oldList?.focus({ preventScroll: true });
   }
-  if (!focused && fk) {
-    if (focusInDetail && newDet) newDet.focus({ preventScroll: true });
-    else if (focusInList && sideMain) sideMain.focus({ preventScroll: true });
-  }
-
-  const answerBox = view.querySelector('.answer-input');
-  if (answerBox) autosizeAnswer(answerBox);
-  if (selTicket && S.focusAnswerPending === selTicket.number) {
+  const ansBox = $('.answer-input', $('#view'));
+  if (ansBox) autosizeAnswer(ansBox);
+  if (sel && S.focusAnswerPending === sel.number) {
     S.focusAnswerPending = null;
-    if (selTicket.can_answer === true && selTicket.status === 'question' && !isMobile()) {
-      const box = view.querySelector('.answer-input');
-      if (box) box.focus({ preventScroll: true });
-    }
+    if (sel.can_answer === true && sel.status === 'question' && !isMobile()) ansBox?.focus({ preventScroll: true });
   }
-
-  const liveVp = view.querySelector('.live-viewport');
-  if (liveVp) {
-    liveVp.scrollTop = S.output.autoFollow ? liveVp.scrollHeight : S.output.scrollTop;
-    S.output.scrollTop = liveVp.scrollTop;
-    liveVp.addEventListener('scroll', () => {
-      S.output.scrollTop = liveVp.scrollTop;
-      const bottom = liveVp.scrollHeight - liveVp.scrollTop - liveVp.clientHeight < 24;
+  const vp = $('.live-viewport', $('#view'));
+  if (vp) {
+    vp.scrollTop = S.output.autoFollow ? vp.scrollHeight : S.output.scrollTop;
+    S.output.scrollTop = vp.scrollTop;
+    vp.addEventListener('scroll', () => {
+      S.output.scrollTop = vp.scrollTop;
+      const bottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight < 24;
       S.output.autoFollow = bottom;
-      if (bottom) {
-        S.output.newSincePause = false;
-        const nb = view.querySelector('.live-new');
-        if (nb) nb.hidden = true;
-      }
+      if (bottom) { S.output.newSincePause = false; const nb = $('.live-new', $('#view')); if (nb) nb.hidden = true; }
     }, { passive: true });
   }
-
-  updateChrome();
-  tickLive();
-  updateDocTitle();
-  syncLive();
-  updateLivePanelDom();
+  updateChrome(); tickLive(); updateDocTitle(); syncLive(); updateLivePanelDom();
 }
 
 function renderLoadError() {
-  const view = document.createElement('div');
-  view.id = 'view';
-  view.className = 'view admin-view';
-  view.appendChild(h('div', { class: 'admin-error' },
-    h('span', { class: 'empty-k', text: 'Connection' }),
-    h('h1', { text: 'Could not load the inbox.' }),
-    h('p', { text: 'The server did not answer. Try again.' }),
-    h('button', { class: 'btn primary', type: 'button', 'data-action': 'reload' }, icon('retry'), h('span', { text: 'Try again' }))
-  ));
-  const old = document.getElementById('view');
-  if (old) old.replaceWith(view);
+  $('#view')?.replaceWith(h('div', { id: 'view', class: 'view admin-view' },
+    h('div', { class: 'admin-error' },
+      h('span', { class: 'empty-k', text: 'Connection' }),
+      h('h1', { text: 'Could not load the inbox.' }),
+      h('p', { text: 'The server did not answer. Try again.' }),
+      h('button', { class: 'btn primary', type: 'button', 'data-action': 'reload' }, icon('retry'), h('span', { text: 'Try again' })))));
   updateDocTitle();
 }
 
@@ -4511,89 +2587,49 @@ function parsePath() {
   const p = location.pathname;
   if (p === '/admin' || p.startsWith('/admin/')) return { route: 'admin', ticket: null, detail: false };
   const m = p.match(/^\/t\/(\d+)\/?$/);
-  if (m) return { route: 'inbox', ticket: Number(m[1]), detail: true };
-  return { route: 'inbox', ticket: null, detail: false };
+  return m ? { route: 'inbox', ticket: Number(m[1]), detail: true } : { route: 'inbox', ticket: null, detail: false };
 }
 
 function openTicket(n, push) {
-  if (!findTicket(n)) return;
-  S.missingTicket = null;
-  S.selected = n;
-  S.detailOpen = true;
-  const opened = findTicket(n);
-  if (opened && opened.status === 'question' && opened.can_answer === true) S.focusAnswerPending = n;
-  if (push) {
-    S.canGoBack = true;
-    history.pushState({ fromInbox: true }, '', '/t/' + n);
-  }
+  const t = findTicket(n);
+  if (!t) return;
+  Object.assign(S, { missingTicket: null, selected: n, detailOpen: true });
+  if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = n;
+  if (push) { S.canGoBack = true; history.pushState({ fromInbox: true }, '', '/t/' + n); }
   renderInbox({ preserve: true, resetDetail: true, resetWindow: isMobile() });
-  if (isMobile()) {
-    const dp = document.querySelector('.detail-pane');
-    if (dp) dp.focus({ preventScroll: true });
-  }
+  if (isMobile()) $('.detail-pane')?.focus({ preventScroll: true });
   updateDocTitle();
-  setSr('Ticket #' + n + ' opened. ' + (findTicket(n).title || ''));
+  setSr(`Ticket #${n} opened. ${t.title || ''}`);
 }
 
 function goBackToList() {
-  if (S.canGoBack) {
-    history.back();
-    return;
-  }
+  if (S.canGoBack) return history.back();
   history.pushState({}, '', '/');
-  S.route = 'inbox';
-  S.detailOpen = false;
-  S.canGoBack = false;
-  S.missingTicket = null;
+  Object.assign(S, { route: 'inbox', detailOpen: false, canGoBack: false, missingTicket: null });
   renderInbox({ preserve: true });
   updateNav();
   setSr('Back to the inbox list.');
 }
 
-function onQueryInput(value) {
-  S.query = value;
-  const vis = visibleTickets();
-  S.missingTicket = null;
-  if (S.selected === null || !vis.some((t) => t.number === S.selected)) {
-    selectTicket(vis.length ? vis[0].number : null);
-  }
-  renderInbox({ preserve: true, resetList: true, resetDetail: true });
-}
-
 function setFilter(f) {
   if (S.route !== 'inbox' || S.detailOpen || location.pathname !== '/') {
-    document.querySelector('.main-pane')?.classList.remove('is-admin');
-    S.missingTicket = null;
+    $('.main-pane')?.classList.remove('is-admin');
     history.pushState({}, '', '/');
-    S.route = 'inbox';
-    S.detailOpen = false;
-    S.canGoBack = false;
+    Object.assign(S, { route: 'inbox', detailOpen: false, canGoBack: false });
   }
-  S.filter = 'all';
-  if (f === 'merging') { S.mergingOpen = true; saveShelfState(); }
-  else if (f === 'ci') { S.ciOpen = true; saveShelfState(); }
-  else if (f === 'working') { S.workingOpen = true; saveShelfState(); }
-  S.missingTicket = null;
+  S.filter = 'all'; S.missingTicket = null;
+  if (f in S.shelves) { S.shelves[f] = true; saveShelfState(); }
   updateNav();
   renderInbox({ preserve: true, resetList: true, resetDetail: true });
-  const label = f === 'merging' ? 'Merging' : f === 'ci' ? 'Waiting on CI' : f === 'working' ? 'Working' : f === 'done' ? 'Done' : 'Inbox';
-  setSr('Showing ' + label + '.');
+  setSr('Showing ' + ({ merging: 'Merging', ci: 'Waiting on CI', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
 }
 
 function navigateInbox() {
-  if (S.route !== 'inbox' || location.pathname !== '/') {
-    history.pushState({}, '', '/');
-  }
-  S.route = 'inbox';
-  S.filter = 'all';
-  S.detailOpen = false;
-  S.canGoBack = false;
-  S.missingTicket = null;
+  if (S.route !== 'inbox' || location.pathname !== '/') history.pushState({}, '', '/');
+  Object.assign(S, { route: 'inbox', filter: 'all', detailOpen: false, canGoBack: false, missingTicket: null });
   if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
-  document.querySelector('.main')?.classList.remove('is-admin');
   if (S.data) renderInbox({ preserve: true, resetWindow: isMobile() });
-  updateNav();
-  updateDocTitle();
+  updateNav(); updateDocTitle();
 }
 
 async function navigateAdmin() {
@@ -4601,503 +2637,385 @@ async function navigateAdmin() {
   S.returnTicket = (S.route === 'inbox' && S.selected !== null && (S.detailOpen || !isMobile())) ? S.selected : null;
   S.adminDirty = false;
   history.pushState({}, '', '/admin');
-  S.route = 'admin';
-  S.detailOpen = false;
+  Object.assign(S, { route: 'admin', detailOpen: false });
   window.scrollTo(0, 0);
   updateNav();
   if (!S.settings) await loadSettings();
   renderAdmin();
 }
 
-function requestLeaveAdmin(target) {
-  if (S.route !== 'admin') return false;
-  const dest = target && target.ticket !== undefined ? target : { ticket: S.returnTicket };
-  if (S.adminDirty) {
-    S.discardTarget = dest;
-    const bar = document.querySelector('.discard-bar');
-    if (bar) {
-      bar.hidden = false;
-      const keep = bar.querySelector('[data-discard-cancel]');
-      if (keep) keep.focus({ preventScroll: true });
-    }
-    return true;
-  }
-  performLeaveAdmin(dest);
-  return true;
-}
-
 function performLeaveAdmin(dest) {
-  const ticket = dest && dest.ticket !== null && dest.ticket !== undefined && findTicket(dest.ticket) ? Number(dest.ticket) : null;
-  S.adminDirty = false;
-  S.discardTarget = null;
-  const bar = document.querySelector('.discard-bar');
-  if (bar) bar.hidden = true;
-  document.querySelector('.main')?.classList.remove('is-admin');
-  const shell = document.getElementById('app');
-  if (shell) shell.classList.remove('view-admin');
-  S.route = 'inbox';
+  const ticket = dest?.ticket != null && findTicket(dest.ticket) ? Number(dest.ticket) : null;
+  Object.assign(S, { adminDirty: false, discardTarget: null, route: 'inbox' });
+  const bar = $('.discard-bar'); if (bar) bar.hidden = true;
+  $('#app')?.classList.remove('view-admin');
   if (ticket !== null) {
-    S.selected = ticket;
-    S.missingTicket = null;
-    S.detailOpen = true;
-    S.canGoBack = false;
+    Object.assign(S, { selected: ticket, missingTicket: null, detailOpen: true, canGoBack: false });
     history.pushState({}, '', '/t/' + ticket);
     renderInbox({ preserve: true, resetDetail: true, resetWindow: isMobile() });
-    updateNav();
-    updateDocTitle();
-  } else {
-    navigateInbox();
-  }
+    updateNav(); updateDocTitle();
+  } else navigateInbox();
+}
+
+function requestLeaveAdmin(target) {
+  if (S.route !== 'admin') return false;
+  const dest = target?.ticket !== undefined ? target : { ticket: S.returnTicket };
+  if (!S.adminDirty) { performLeaveAdmin(dest); return true; }
+  S.discardTarget = dest;
+  const bar = $('.discard-bar');
+  if (bar) { bar.hidden = false; $('[data-discard-cancel]', bar)?.focus({ preventScroll: true }); }
+  return true;
 }
 
 function onPopState() {
   const r = parsePath();
   if (r.route === 'admin') {
-    S.route = 'admin';
-    S.detailOpen = false;
+    Object.assign(S, { route: 'admin', detailOpen: false });
     updateNav();
-    if (!S.settings) loadSettings().then(renderAdmin);
-    else renderAdmin();
-    return;
+    return S.settings ? renderAdmin() : loadSettings().then(renderAdmin);
   }
-  S.route = 'inbox';
-  S.canGoBack = false;
-  document.querySelector('.main')?.classList.remove('is-admin');
+  Object.assign(S, { route: 'inbox', canGoBack: false, detailOpen: r.ticket !== null });
   if (r.ticket !== null) {
-    if (findTicket(r.ticket)) {
-      S.missingTicket = null;
-      S.selected = r.ticket;
-    } else {
-      S.missingTicket = r.ticket;
-      if (S.selected === null) S.selected = pickDefault();
-    }
-    S.detailOpen = true;
+    if (findTicket(r.ticket)) { S.missingTicket = null; S.selected = r.ticket; }
+    else { S.missingTicket = r.ticket; if (S.selected === null) S.selected = pickDefault(); }
   } else {
-    S.detailOpen = false;
     S.missingTicket = null;
     if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
   }
-  if (S.data) renderInboxSafe();
+  if (S.data) renderInbox({ preserve: true });
   updateNav();
 }
 
-function renderInboxSafe() {
-  renderInbox({ preserve: true, resetWindow: false });
-}
-
 function moveSelection(delta) {
-  if (S.route !== 'inbox' || !S.data) return;
-  const vis = visibleTickets();
+  const vis = S.route === 'inbox' && S.data ? visibleTickets() : [];
   if (!vis.length) return;
-  let idx = vis.findIndex((t) => t.number === S.selected);
-  if (idx === -1) idx = 0;
-  const next = Math.max(0, Math.min(vis.length - 1, idx + delta));
-  const t = vis[next];
+  const cur = Math.max(0, vis.findIndex((t) => t.number === S.selected));
+  const t = vis[Math.max(0, Math.min(vis.length - 1, cur + delta))];
   if (!t) return;
-  selectTicket(t.number);
+  S.selected = t.number; S.missingTicket = null;
+  if (S.route === 'inbox' && S.detailOpen && location.pathname !== '/t/' + t.number) history.replaceState(history.state, '', '/t/' + t.number);
   if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = t.number;
   if (isMobile() && S.detailOpen) {
     renderInbox({ preserve: true, resetDetail: true, resetWindow: true });
-    const dp = document.querySelector('.detail-pane');
-    if (dp) dp.focus({ preventScroll: true });
+    $('.detail-pane')?.focus({ preventScroll: true });
     updateDocTitle();
-    setSr('Ticket #' + t.number + '. ' + (STATUS_WORD[t.status] || t.status) + '. ' + (t.title || ''));
-    return;
+  } else {
+    renderInbox({ preserve: true, resetDetail: true, reveal: t.number });
+    const row = $(`[data-focus="row-${t.number}"]`);
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: 'nearest' });
   }
-  renderInbox({ preserve: true, resetDetail: true, reveal: t.number });
-  const row = document.querySelector('[data-focus="row-' + t.number + '"]');
-  if (row) {
-    row.focus({ preventScroll: true });
-    row.scrollIntoView({ block: 'nearest' });
-  }
-  setSr('Ticket #' + t.number + '. ' + (STATUS_WORD[t.status] || t.status) + '. ' + (t.title || ''));
+  setSr(`Ticket #${t.number}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
 }
 
-/* ---------- actions (optimistic with rollback) ---------- */
+/* ---------- actions, confirms and undo ---------- */
 
-async function doStop(n) {
-  if (S.pending.has(n)) return;
-  const t = findTicket(n);
-  if (!t || !t.can_stop) return;
-  const snapshot = { ...t };
-  const now = Math.floor(Date.now() / 1000);
-  S.pending.add(n);
-  t.group = 'done';
-  t.status = 'stopped';
-  t.can_stop = false;
-  t.can_retry = true;
-  t.can_dismiss = false;
-  t.ended_at = now;
-  t.summary = 'Stopped by you. No PR was opened.';
-  t.next = { text: 'Stopped by you. No PR was opened.', action: 'none', url: '' };
-  t.updated_at = now;
-  t.timeline = Array.isArray(t.timeline) ? t.timeline.concat([{ at: now, text: 'Stopped by you. No PR was opened.' }]) : [{ at: now, text: 'Stopped by you. No PR was opened.' }];
+function cancelConfirm(kind, render) {
+  const c = S[kind];
+  if (!c) return;
+  clearTimeout(c.timer);
+  S[kind] = null;
+  if (render && S.route === 'inbox') renderInbox({ preserve: true });
+}
+function armConfirm(kind, t) {
+  cancelConfirm(kind, false);
+  const timer = setTimeout(() => {
+    if (S[kind]?.ticket === t.number) { S[kind] = null; if (S.route === 'inbox' && S.data) renderInbox({ preserve: true }); }
+  }, 5000);
+  S[kind] = { ticket: t.number, sha: t.head_sha, conflict: hasMergeConflict(t), at: Date.now(), timer };
+  if (kind === 'mergeConfirm') { S.mergeErrors.delete(t.number); S.mergeFadeFor = t.number; }
   renderInbox({ preserve: true });
+}
+const armMerge = (t) => { if (mergeCanArm(t)) armConfirm('mergeConfirm', t); };
+const armClose = (t) => { if (t && hasOpenPr(t) && t.can_close === true) armConfirm('closeConfirm', t); };
 
-  const res = await postAction('/api/stop?t=' + n);
-  if (res.ok) {
-    S.pending.delete(n);
-    setSr('Stopped #' + n + '.');
-    renderInboxSafe();
-  } else {
-    Object.assign(t, snapshot);
-    S.pending.delete(n);
+function reconcileMergeState() {
+  const c = S.mergeConfirm;
+  if (!c) return false;
+  const t = findTicket(c.ticket);
+  const shaChanged = !!t && t.status === 'pr_open' && mergeShaReady(t) && t.head_sha !== c.sha;
+  if (!t || !isMergeStatus(t) || !mergeShaReady(t) || shaChanged || t.updating === true) {
+    cancelConfirm('mergeConfirm', false);
+    if (shaChanged) S.mergeErrors.set(t.number, t.head_by === 'factory' ? `Just updated with ${baseBranch()}. Merge again.` : 'The branch changed. Review it again.');
+    return true;
+  }
+  return false;
+}
+
+async function confirmMerge(t) {
+  const c = S.mergeConfirm;
+  if (!t || !c || c.ticket !== t.number || Date.now() - c.at < 400) return;
+  if (!mergeShaReady(t) || t.head_sha !== c.sha || hasMergeConflict(t) !== c.conflict) {
+    cancelConfirm('mergeConfirm', false);
+    S.mergeErrors.set(t.number, 'The branch changed. Review it again.');
+    return renderInbox({ preserve: true });
+  }
+  cancelConfirm('mergeConfirm', false);
+  S.mergePending.add(t.number); S.mergeErrors.delete(t.number); S.mergeFadeFor = t.number;
+  renderInbox({ preserve: true });
+  const params = new URLSearchParams({ csrf: S.data?.csrf || '', sha: c.sha });
+  const res = await postAction((c.conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number, params);
+  S.mergePending.delete(t.number);
+  if (!res?.ok) { S.mergeErrors.set(t.number, res?.error || 'The server did not answer.'); return renderInbox({ preserve: true }); }
+  if (res.merged_by) t.merged_by = res.merged_by;
+  if (res.ticket) Object.assign(t, res.ticket);
+  const queued = !!(res.queued === true || res.status === 'merging' || res.queue_position !== undefined || res.queue_step || ['merging'].includes(res.ticket?.status) || ['merging'].includes(res.ticket?.group));
+  if (queued) {
+    if (!res.ticket) Object.assign(t, { status: 'merging', group: 'merging', queue_position: res.queue_position || t.queue_position || 1, ...(res.queue_step && { queue_step: res.queue_step }), ...(res.queued_at && { queued_at: res.queued_at }) });
+    S.mergeMoment = null;
     renderInbox({ preserve: true });
-    const msg = 'Could not stop #' + n + '. ' + (res.error || 'The server did not answer.');
-    showToast(msg, 'error');
+    setSr(`Merge queued for #${t.number}.`);
+  } else if (c.conflict) {
+    renderInbox({ preserve: true });
+    setSr(`Fixing conflict for #${t.number}.`);
+    loadState({ force: true });
+  } else {
+    S.mergeMoment = { ticket: t.number };
+    renderInbox({ preserve: true });
+    setTimeout(() => finalizeMerge(t.number), reducedMotion() ? 0 : 600);
   }
 }
 
-async function doRetry(n) {
+function finalizeMerge(n) {
+  S.mergeMoment = null;
+  const t = findTicket(n);
+  if (t && !isMergingQueue(t)) {
+    const now = Math.floor(nowSec());
+    Object.assign(t, { status: 'merged', group: 'done', can_merge: false, can_dismiss: false, can_retry: false, can_stop: false, updated_at: now });
+    t.timeline = (Array.isArray(t.timeline) ? t.timeline : []).concat([{ at: now, text: 'Merged by you' }]);
+    setSr(`Merged #${n}.`);
+  }
+  renderInbox({ preserve: true });
+}
+
+async function cancelMergeQueue(n) {
+  const t = findTicket(n);
+  if (!t || S.mergeCancelPending.has(n)) return;
+  S.mergeCancelPending.add(n); S.mergeErrors.delete(n);
+  renderInbox({ preserve: true });
+  const res = await postAction('/api/merge/cancel?t=' + n, new URLSearchParams({ csrf: S.data?.csrf || '', sha: mergeShaReady(t) ? t.head_sha : '' }));
+  S.mergeCancelPending.delete(n);
+  if (res?.ok) { setSr(`Merge cancelled for #${n}.`); renderInbox({ preserve: true }); loadState({ force: true }); }
+  else {
+    const msg = res?.error || 'The server did not answer.';
+    S.mergeErrors.set(n, msg);
+    renderInbox({ preserve: true });
+    showToast(`Could not cancel merge for #${n}. ${msg}`, 'error');
+  }
+}
+
+async function confirmClose(t) {
+  const c = S.closeConfirm;
+  if (!t || !c || c.ticket !== t.number || Date.now() - c.at < 400) return;
+  cancelConfirm('closeConfirm', false);
+  S.closePending.add(t.number);
+  renderInbox({ preserve: true });
+  const res = await postAction('/api/close?t=' + t.number, new URLSearchParams({ csrf: S.data?.csrf || '', sha: c.sha || t.head_sha || '' }));
+  S.closePending.delete(t.number);
+  if (res?.ok) {
+    if (res.ticket) Object.assign(t, res.ticket);
+    else Object.assign(t, { status: 'closed', group: 'done', can_close: false, can_reopen: true, updated_at: Math.floor(nowSec()) });
+    renderInbox({ preserve: true });
+    setSr(`Closed #${t.number}.`);
+    loadState({ force: true });
+  } else {
+    renderInbox({ preserve: true });
+    showToast(`Could not close #${t.number}. ${res?.error || 'The server did not answer.'}`, 'error');
+  }
+}
+
+async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyRes }) {
   if (S.pending.has(n)) return;
   const t = findTicket(n);
-  if (!t || !t.can_retry) return;
-  const snapshot = { ...t };
-  const now = Math.floor(Date.now() / 1000);
+  if (!t || !can(t)) return;
+  const snapshot = { ...t }, now = Math.floor(Date.now() / 1000);
   S.pending.add(n);
-  t.status = 'queued';
-  t.group = 'working';
-  t.run = (Number(t.run) || 0) + 1;
-  t.can_retry = false;
-  t.can_stop = false;
-  t.can_dismiss = false;
-  t.started_at = null;
-  t.created_at = now;
-  t.ended_at = 0;
-  t.stages = [];
-  t.updated_at = now;
-  t.summary = 'Retry queued. The result appears here when it finishes.';
-  t.next = { text: 'Retry queued. The result appears here when it finishes.', action: 'none', url: '' };
-  t.timeline = Array.isArray(t.timeline) ? t.timeline.concat([{ at: now, text: 'Retry queued by you' }]) : [{ at: now, text: 'Retry queued by you' }];
+  mutate?.(t, now);
   renderInbox({ preserve: true });
-
-  const res = await postAction('/api/retry?t=' + n);
-  if (res.ok) {
-    S.pending.delete(n);
-    setSr('Retry queued for #' + n + '.');
-    renderInboxSafe();
+  const res = await postAction(url, new URLSearchParams({ csrf: S.data?.csrf || '' }));
+  S.pending.delete(n);
+  if (res?.ok) {
+    applyRes?.(t, res);
+    setSr(okSr(n));
+    renderInbox({ preserve: true });
+    if (reload) loadState({ force: true });
   } else {
     Object.assign(t, snapshot);
-    S.pending.delete(n);
     renderInbox({ preserve: true });
-    const msg = 'Could not retry #' + n + '. ' + (res.error || 'The server did not answer.');
-    showToast(msg, 'error');
+    showToast(`Could not ${errVerb} #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
   }
+}
+
+const appendTimeline = (t, at, text) => { t.timeline = (Array.isArray(t.timeline) ? t.timeline : []).concat([{ at, text }]); };
+const doStop = (n) => ticketAction(n, {
+  can: (t) => t.can_stop,
+  url: '/api/stop?t=' + n,
+  errVerb: 'stop',
+  okSr: (id) => `Stopped #${id}.`,
+  mutate: (t, now) => {
+    const text = 'Stopped by you. No PR was opened.';
+    Object.assign(t, {
+      group: 'done', status: 'stopped', can_stop: false, can_retry: true,
+      can_dismiss: false, ended_at: now, updated_at: now, summary: text,
+      next: { text, action: 'none', url: '' }
+    });
+    appendTimeline(t, now, text);
+  }
+});
+const doRetry = (n) => ticketAction(n, {
+  can: (t) => t.can_retry,
+  url: '/api/retry?t=' + n,
+  errVerb: 'retry',
+  okSr: (id) => `Retry queued for #${id}.`,
+  mutate: (t, now) => {
+    const text = 'Retry queued. The result appears here when it finishes.';
+    Object.assign(t, {
+      status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1,
+      can_retry: false, can_stop: false, can_dismiss: false,
+      started_at: null, created_at: now, ended_at: 0, stages: [],
+      updated_at: now, summary: text, next: { text, action: 'none', url: '' }
+    });
+    appendTimeline(t, now, 'Retry queued by you');
+  }
+});
+const doDismiss = (n) => ticketAction(n, {
+  can: (t) => t.can_dismiss, url: `/tickets/${n}/dismiss`, errVerb: 'clear', okSr: (id) => `Cleared #${id}.`,
+  mutate: (t, now) => { Object.assign(t, { group: 'done', can_dismiss: false, updated_at: now, summary: 'Cleared by you.', next: { text: 'Cleared by you.', action: 'none', url: '' } }); appendTimeline(t, now, 'Cleared by you'); }
+});
+const doRunCi = (n) => ticketAction(n, {
+  can: (t) => t.can_run_ci, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for', okSr: (id) => `CI requested for #${id}.`,
+  mutate: (t, now) => { Object.assign(t, { ci: 'requested', can_run_ci: false, updated_at: now }); appendTimeline(t, now, 'CI requested by you'); }
+});
+const doReopen = (n) => ticketAction(n, {
+  can: (t) => t.can_reopen === true, url: '/api/reopen?t=' + n, errVerb: 'reopen', okSr: (id) => `Reopened #${id}.`, reload: true,
+  applyRes: (t, res) => { if (res.ticket) Object.assign(t, res.ticket); else Object.assign(t, { status: 'pr_open', group: 'needs', can_reopen: false, can_close: true }); }
+});
+
+async function doPauseToggle() {
+  if (S.pausePending || !S.data) return;
+  const was = !!S.data.paused;
+  S.pausePending = true; S.data.paused = !was;
+  updateChrome(); renderInbox({ preserve: true });
+  const res = await postAction(was ? '/api/resume' : '/api/pause');
+  S.pausePending = false;
+  if (res?.ok) setSr(S.data.paused ? 'New work paused.' : 'New work resumed.');
+  else { S.data.paused = was; showToast(`Could not ${was ? 'resume' : 'pause'} new work. ${res?.error || 'The server did not answer.'}`, 'error'); }
+  updateChrome(); renderInbox({ preserve: true });
 }
 
 function updateUndoBar() {
-  const bar = document.getElementById('undo-bar');
+  const bar = $('#undo-bar');
   if (!bar) return;
-  const count = S.clearBatch ? S.clearBatch.ids.size : 0;
-  if (!count) { bar.hidden = true; return; }
-  const txt = bar.querySelector('.undo-text');
-  if (txt) txt.textContent = (S.clearBatch.verb || 'Cleared') + ' ' + count;
-  bar.hidden = false;
+  const count = S.clearBatch?.ids.size || 0;
+  bar.hidden = !count;
+  if (count) { const txt = $('.undo-text', bar); if (txt) txt.textContent = `${S.clearBatch.verb || 'Cleared'} ${count}`; }
 }
 
 function clearRows(nums, opts = {}) {
-  if (isViewer()) return;
-  if (!S.data) return;
-  const ids = [];
-  for (const raw of nums) {
-    const n = Number(raw);
-    if (!Number.isFinite(n) || isClearedHidden(n) || ids.includes(n)) continue;
-    const t = findTicket(n);
-    if (!t || t.can_dismiss === false) continue;
-    ids.push(n);
-  }
+  if (isViewer() || !S.data) return;
+  const ids = [...new Set(nums.map(Number))].filter((n) => Number.isFinite(n) && !isClearedHidden(n) && findTicket(n)?.can_dismiss !== false && findTicket(n));
   if (!ids.length) return;
   const verb = opts.verb || 'Cleared';
-  if (!S.clearBatch) S.clearBatch = { ids: new Set(), timer: null, verb };
-  const batch = S.clearBatch;
+  const batch = (S.clearBatch ||= { ids: new Set(), timer: null, verb });
   batch.verb = verb;
-  for (const n of ids) {
-    batch.ids.add(n);
-    S.hiddenCleared.add(n);
-    S.pending.add(n);
-    S.rowErrors.delete(n);
-  }
-  let next = null;
-  if (batch.timer) clearTimeout(batch.timer);
-  batch.timer = setTimeout(() => { commitClearBatch(batch); }, 6000);
+  ids.forEach((n) => { batch.ids.add(n); S.hiddenCleared.add(n); S.pending.add(n); S.rowErrors.delete(n); });
+  clearTimeout(batch.timer);
+  batch.timer = setTimeout(() => commitClearBatch(batch), 6000);
   updateUndoBar();
-  setSr(verb + ' ' + ids.length + ' ' + (ids.length === 1 ? 'ticket' : 'tickets') + '. Undo for 6 seconds.');
-
-  const ae = document.activeElement;
-  const fromList = !ae || ae === document.body || !!(ae.closest && ae.closest('.list-pane'));
-  const rowEls = ids.map((n) => document.querySelector('.row[data-ticket="' + n + '"]')).filter(Boolean);
-  const finish = () => {
-    S.clearAnimTimer = null;
-    if ((S.route === 'inbox' || S.route === 'admin') && S.data) renderInbox({ preserve: true, resetDetail: true });
-    if (next && fromList && !isMobile()) {
-      const el = document.querySelector('[data-focus="row-' + next.number + '"]');
-      if (el) el.focus({ preventScroll: true });
-    }
-  };
-  if (S.clearAnimTimer) { clearTimeout(S.clearAnimTimer); S.clearAnimTimer = null; }
+  setSr(`${verb} ${ids.length} ${ids.length === 1 ? 'ticket' : 'tickets'}. Undo for 6 seconds.`);
+  const rowEls = ids.map((n) => $(`.row[data-ticket="${n}"]`)).filter(Boolean);
+  const finish = () => { S.clearAnimTimer = null; if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true }); };
+  clearTimeout(S.clearAnimTimer);
   if (!reducedMotion() && rowEls.length) {
-    const maxDelay = rowEls.length > 1 ? Math.min((rowEls.length - 1) * 22, 220) : 0;
+    const maxDelay = Math.min((rowEls.length - 1) * 22, 220);
     rowEls.forEach((el, i) => {
       el.style.overflow = 'hidden';
-      animateEl(el, [
-        { height: el.getBoundingClientRect().height + 'px', opacity: 1 },
-        { height: '0px', opacity: 0 }
-      ], { duration: 180, delay: Math.min(i * 22, 220), easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'forwards' });
+      animateEl(el, [{ height: el.getBoundingClientRect().height + 'px', opacity: 1 }, { height: '0px', opacity: 0 }],
+        { duration: 180, delay: Math.min(i * 22, 220), easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'forwards' });
     });
     S.clearAnimTimer = setTimeout(finish, 180 + maxDelay);
-  } else {
-    finish();
-  }
+  } else finish();
 }
 
 function undoClear() {
   const batch = S.clearBatch;
   if (!batch) return;
-  if (batch.timer) { clearTimeout(batch.timer); batch.timer = null; }
-  if (S.clearAnimTimer) { clearTimeout(S.clearAnimTimer); S.clearAnimTimer = null; }
+  clearTimeout(batch.timer); clearTimeout(S.clearAnimTimer);
   const ids = Array.from(batch.ids);
-  for (const n of ids) {
-    S.hiddenCleared.delete(n);
-    S.pending.delete(n);
-  }
+  ids.forEach((n) => { S.hiddenCleared.delete(n); S.pending.delete(n); });
   S.clearBatch = null;
   updateUndoBar();
-  if ((S.route === 'inbox' || S.route === 'admin') && S.data) renderInbox({ preserve: true, resetDetail: true });
-  setSr('Restored ' + ids.length + ' ' + (ids.length === 1 ? 'ticket' : 'tickets') + '.');
+  if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
+  setSr(`Restored ${ids.length} ${ids.length === 1 ? 'ticket' : 'tickets'}.`);
 }
 
 async function commitClearBatch(batch) {
   if (!batch || S.clearBatch !== batch) return;
-  if (batch.timer) { clearTimeout(batch.timer); batch.timer = null; }
-  S.clearBatch = null;
-  updateUndoBar();
-  const ids = Array.from(batch.ids);
-  const now = Math.floor(Date.now() / 1000);
-  const results = await Promise.all(ids.map(async (n) => ({ n, res: await postAction('/tickets/' + n + '/dismiss') })));
+  clearTimeout(batch.timer); S.clearBatch = null; updateUndoBar();
+  const ids = Array.from(batch.ids), now = Math.floor(Date.now() / 1000);
+  const results = await Promise.all(ids.map(async (n) => ({ n, res: await postAction(`/tickets/${n}/dismiss`) })));
   let failed = 0;
   for (const { n, res } of results) {
     const t = findTicket(n);
-    if (res && res.ok) {
-      if (t) {
-        t.group = 'done';
-        t.can_dismiss = false;
-        t.updated_at = now;
-        t.summary = 'Cleared by you.';
-        t.next = { text: 'Cleared by you.', action: 'none', url: '' };
-        t.timeline = Array.isArray(t.timeline) ? t.timeline.concat([{ at: now, text: 'Cleared by you' }]) : [{ at: now, text: 'Cleared by you' }];
-      }
-    } else {
-      failed++;
-      const reason = (res && res.error) || 'The server did not answer.';
-      S.rowErrors.set(n, reason);
-      showToast('Could not clear #' + n + '. ' + reason, 'error');
-    }
-    S.hiddenCleared.delete(n);
-    S.pending.delete(n);
+    if (res?.ok && t) { Object.assign(t, { group: 'done', can_dismiss: false, updated_at: now, summary: 'Cleared by you.', next: { text: 'Cleared by you.', action: 'none', url: '' } }); appendTimeline(t, now, 'Cleared by you'); }
+    else if (!res?.ok) { failed++; const r = res?.error || 'The server did not answer.'; S.rowErrors.set(n, r); showToast(`Could not clear #${n}. ${r}`, 'error'); }
+    S.hiddenCleared.delete(n); S.pending.delete(n);
   }
-  if ((S.route === 'inbox' || S.route === 'admin') && S.data) renderInbox({ preserve: true, resetDetail: true });
-  if (failed) setAlert('Could not close ' + failed + ' ' + (failed === 1 ? 'ticket' : 'tickets') + '.');
-  else setSr((batch.verb || 'Cleared') + ' ' + ids.length + '.');
+  if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
+  if (failed) setAlert(`Could not close ${failed} ${failed === 1 ? 'ticket' : 'tickets'}.`);
+  else setSr(`${batch.verb || 'Cleared'} ${ids.length}.`);
 }
 
 function flushClearOnPageHide() {
   const batch = S.clearBatch;
-  if (!batch || !batch.ids.size) return;
-  if (batch.timer) { clearTimeout(batch.timer); batch.timer = null; }
+  if (!batch?.ids.size) return;
+  clearTimeout(batch.timer);
   const ids = Array.from(batch.ids);
   S.clearBatch = null;
-  for (const n of ids) {
-    S.hiddenCleared.delete(n);
-    S.pending.delete(n);
-  }
+  ids.forEach((n) => { S.hiddenCleared.delete(n); S.pending.delete(n); });
   updateUndoBar();
-  const csrf = (S.data && S.data.csrf) || '';
   for (const n of ids) {
-    try {
-      const body = new URLSearchParams();
-      body.set('csrf', csrf);
-      fetch('/tickets/' + n + '/dismiss', {
-        method: 'POST', body, credentials: 'same-origin', keepalive: true,
-        headers: { 'Accept': 'application/json' }
-      });
-    } catch {}
+    try { fetch(`/tickets/${n}/dismiss`, { method: 'POST', body: new URLSearchParams({ csrf: S.data?.csrf || '' }), credentials: 'same-origin', keepalive: true, headers: { Accept: 'application/json' } }); } catch {}
   }
 }
 
 function clearFinished() {
-  const rows = (S.data ? S.data.tickets : []).filter((t) => {
-    if (isClearedHidden(t.number) || t.can_dismiss === false) return false;
-    if (!['failed', 'stopped', 'no_pr'].includes(t.status)) return false;
-    if (Number(t.pr_number || 0) > 0 || t.pr_url) return false;
-    if (t.status === 'pr_open' || t.status === 'waiting_ci' || t.status === 'merging') return false;
-    return true;
-  });
+  const rows = (S.data?.tickets || []).filter((t) => !isClearedHidden(t.number) && t.can_dismiss !== false && ['failed', 'stopped', 'no_pr'].includes(t.status) && !hasOpenPr(t));
   if (rows.length) clearRows(rows.map((t) => t.number), { verb: 'Cleared' });
 }
 
-async function doDismiss(n) {
-  if (S.pending.has(n)) return;
-  const t = findTicket(n);
-  if (!t || !t.can_dismiss) return;
-  const snapshot = { ...t };
-  const now = Math.floor(Date.now() / 1000);
-  S.pending.add(n);
-  t.group = 'done';
-  t.can_dismiss = false;
-  t.updated_at = now;
-  t.summary = 'Cleared by you.';
-  t.next = { text: 'Cleared by you.', action: 'none', url: '' };
-  t.timeline = Array.isArray(t.timeline) ? t.timeline.concat([{ at: now, text: 'Cleared by you' }]) : [{ at: now, text: 'Cleared by you' }];
-  renderInbox({ preserve: true });
-
-  const res = await postAction('/tickets/' + n + '/dismiss');
-  if (res.ok) {
-    S.pending.delete(n);
-    setSr('Cleared #' + n + '.');
-    renderInboxSafe();
-  } else {
-    Object.assign(t, snapshot);
-    S.pending.delete(n);
-    renderInbox({ preserve: true });
-    const msg = 'Could not clear #' + n + '. ' + (res.error || 'The server did not answer.');
-    showToast(msg, 'error');
-  }
-}
-
-async function doRunCi(n) {
-  if (S.pending.has(n)) return;
-  const t = findTicket(n);
-  if (!t || !t.can_run_ci) return;
-  const snapshot = { ...t };
-  const now = Math.floor(Date.now() / 1000);
-  S.pending.add(n);
-  t.ci = 'requested';
-  t.can_run_ci = false;
-  t.updated_at = now;
-  t.timeline = Array.isArray(t.timeline) ? t.timeline.concat([{ at: now, text: 'CI requested by you' }]) : [{ at: now, text: 'CI requested by you' }];
-  renderInbox({ preserve: true });
-
-  const res = await postAction('/tickets/' + n + '/run-ci');
-  if (res.ok) {
-    S.pending.delete(n);
-    setSr('CI requested for #' + n + '.');
-    renderInboxSafe();
-  } else {
-    Object.assign(t, snapshot);
-    S.pending.delete(n);
-    renderInbox({ preserve: true });
-    const msg = 'Could not allow CI for #' + n + '. ' + (res.error || 'The server did not answer.');
-    showToast(msg, 'error');
-  }
-}
-
-async function doPauseToggle() {
-  if (S.pausePending || !S.data) return;
-  const wasPaused = !!S.data.paused;
-  S.pausePending = true;
-  S.data.paused = !wasPaused;
-  updateChrome();
-  renderInboxSafe();
-
-  const res = await postAction(wasPaused ? '/api/resume' : '/api/pause');
-  if (res.ok) {
-    S.pausePending = false;
-    updateChrome();
-    setSr(S.data.paused ? 'New work paused.' : 'New work resumed.');
-    renderInboxSafe();
-  } else {
-    S.data.paused = wasPaused;
-    S.pausePending = false;
-    updateChrome();
-    renderInboxSafe();
-    const msg = (wasPaused ? 'Could not resume new work. ' : 'Could not pause new work. ') + (res.error || 'The server did not answer.');
-    showToast(msg, 'error');
-  }
-}
-
-async function handleAction(action) {
-  const kind = action.dataset.action;
-  if (kind === 'stop') await doStop(Number(action.dataset.ticket));
-  else if (kind === 'retry') await doRetry(Number(action.dataset.ticket));
-  else if (kind === 'dismiss') {
-    const n = Number(action.dataset.ticket);
-    const t = findTicket(n);
-    if (t && t.group === 'needs') clearRows([n]);
-    else await doDismiss(n);
-  }
-  else if (kind === 'run-ci') await doRunCi(Number(action.dataset.ticket));
-  else if (kind === 'open-search') openSearch();
-  else if (kind === 'send-answer') await sendAnswer(Number(action.dataset.ticket));
-  else if (kind === 'use-recommendation') {
-    const n = Number(action.dataset.ticket);
-    const t = findTicket(n);
-    const ta = document.querySelector('.answer-input[data-focus="answer-' + n + '"]') || document.querySelector('.answer-input');
-    if (t && ta && t.recommendation) {
-      ta.value = t.recommendation;
-      setDraft(n, ta.value);
-      autosizeAnswer(ta);
-      S.answerErrors.delete(n);
-      removeAnswerErrorNode();
-      ta.focus({ preventScroll: true });
-    }
-  }
-  else if (kind === 'arm-merge') {
-    const t = findTicket(Number(action.dataset.ticket));
-    if (t) armMerge(t);
-  } else if (kind === 'confirm-merge') {
-    const t = findTicket(Number(action.dataset.ticket));
-    if (t) await confirmMerge(t);
-  } else if (kind === 'cancel-merge') {
-    const n = Number(action.dataset.ticket);
-    cancelMergeConfirm(false);
-    renderInbox({ preserve: true });
-    const btn = document.querySelector('[data-focus="merge-' + n + '"]');
-    if (btn) btn.focus({ preventScroll: true });
-  } else if (kind === 'merge-cancel') {
-    await cancelMergeQueue(Number(action.dataset.ticket));
-  } else if (kind === 'close-ticket') {
-    clearRows([Number(action.dataset.ticket)], { verb: 'Closed', nextNeeds: true });
-  } else if (kind === 'arm-close') {
-    const t = findTicket(Number(action.dataset.ticket));
-    if (t) armClose(t);
-  } else if (kind === 'confirm-close') {
-    const t = findTicket(Number(action.dataset.ticket));
-    if (t) await confirmClose(t);
-  } else if (kind === 'reopen') {
-    await doReopen(Number(action.dataset.ticket));
-  }
-  else if (kind === 'chat-latest') { const det = document.querySelector('.detail-pane'); if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; } return; }
-  else if (kind === 'toggle-plan') {
-    const body = document.getElementById(action.getAttribute('aria-controls') || '');
-    if (body) {
-      const open = body.classList.toggle('is-open');
-      body.classList.toggle('is-folded', !open);
-      action.setAttribute('aria-expanded', open ? 'true' : 'false');
-      const label = action.querySelector('span');
-      if (label) label.textContent = open ? 'Show less' : 'Show the whole plan';
-    }
-  }
-  else if (kind === 'pause') await doPauseToggle();
-  else if (kind === 'toggle-raw') {
-    const line = action.closest('.work-line');
-    if (line) {
-      const n = Number(line.dataset.ticket || 0);
-      const run = Number(line.dataset.workRun || 0);
-      setRawOpen(n, run, !getRawOpen(n, run));
-      updateLivePanelDom();
-    } else {
-      S.output.rawOpen = !S.output.rawOpen;
-      updateLivePanelDom();
-    }
-  } else if (kind === 'live-newest') {
-    S.output.autoFollow = true;
-    S.output.newSincePause = false;
-    const vp = document.querySelector('.live-viewport');
-    if (vp) { vp.scrollTop = vp.scrollHeight; S.output.scrollTop = vp.scrollTop; }
+async function handleAction(el) {
+  const kind = el.dataset.action, n = Number(el.dataset.ticket), t = findTicket(n);
+  if (kind === 'stop') return doStop(n);
+  if (kind === 'retry') return doRetry(n);
+  if (kind === 'run-ci') return doRunCi(n);
+  if (kind === 'reopen') return doReopen(n);
+  if (kind === 'pause') return doPauseToggle();
+  if (kind === 'send-answer') return sendAnswer(n);
+  if (kind === 'arm-merge' && t) return armMerge(t);
+  if (kind === 'confirm-merge' && t) return confirmMerge(t);
+  if (kind === 'merge-cancel') return cancelMergeQueue(n);
+  if (kind === 'arm-close' && t) return armClose(t);
+  if (kind === 'confirm-close' && t) return confirmClose(t);
+  if (kind === 'close-ticket') return clearRows([n], { verb: 'Closed' });
+  if (kind === 'dismiss') return t?.group === 'needs' ? clearRows([n]) : doDismiss(n);
+  if (kind === 'use-recommendation' && t?.recommendation) {
+    const ta = $(`.answer-input[data-focus="answer-${n}"]`) || $('.answer-input');
+    if (ta) { ta.value = t.recommendation; setDraft(n, ta.value); autosizeAnswer(ta); S.answerErrors.delete(n); removeAnswerErrorNode(); ta.focus({ preventScroll: true }); }
+  } else if (kind === 'chat-latest') {
+    const det = $('.detail-pane'); if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; }
+  } else if (kind === 'toggle-raw') {
+    const line = el.closest('.work-line');
+    if (line) { const k = workKey(Number(line.dataset.ticket || 0), Number(line.dataset.workRun || 0)); S.workRawOpen[k] = !S.workRawOpen[k]; }
+    else S.output.rawOpen = !S.output.rawOpen;
     updateLivePanelDom();
-  }
-  else if (kind === 'reload') { const ok = await loadState({ initial: true, force: true }); if (ok) { S.detailOpen = parsePath().detail; renderInbox(); updateNav(); } }
-  else if (kind === 'reload-settings') { await loadSettings(); renderAdmin(); }
+  } else if (kind === 'live-newest') {
+    Object.assign(S.output, { autoFollow: true, newSincePause: false });
+    const vp = $('.live-viewport'); if (vp) { vp.scrollTop = vp.scrollHeight; S.output.scrollTop = vp.scrollTop; }
+    updateLivePanelDom();
+  } else if (kind === 'reload') {
+    if (await loadState({ initial: true, force: true })) { S.detailOpen = parsePath().detail; renderInbox(); updateNav(); }
+  } else if (kind === 'reload-settings') { await loadSettings(); renderAdmin(); }
 }
 
 /* ---------- admin ---------- */
@@ -5108,800 +3026,435 @@ async function loadSettings() {
     if (res.status === 401) { location.href = '/login'; return false; }
     if (!res.ok) throw new Error('Server answered ' + res.status);
     S.settings = await res.json();
-    S.settingsError = null;
     return true;
-  } catch (err) {
-    S.settingsError = (err && err.message) || 'Network error';
-    return false;
-  }
+  } catch { return false; }
 }
 
-function adminField(cfg) {
-  const { name, label, value, hint, prefix, wide, inputmode } = cfg;
+function adminField({ name, label, value, hint, prefix, wide, inputmode }) {
   const id = 'f-' + name;
-  const wrap = h('div', { class: 'field' + (wide ? ' wide' : '') });
-  wrap.appendChild(h('label', { for: id, text: label }));
-  const iw = h('div', { class: 'input-wrap' });
-  if (prefix) iw.appendChild(h('span', { class: 'prefix', text: prefix }));
-  const input = h('input', {
-    class: 'in' + (prefix ? ' has-prefix' : ''),
-    id, name, type: 'text',
-    value: value === null || value === undefined ? '' : String(value),
-    inputmode: inputmode || null,
-    autocomplete: 'off', spellcheck: 'false',
-    'aria-describedby': (hint ? id + '-hint ' : '') + 'err-' + name
-  });
-  iw.appendChild(input);
-  wrap.appendChild(iw);
-  if (hint) wrap.appendChild(h('p', { class: 'hint', id: id + '-hint', text: hint }));
-  wrap.appendChild(h('p', { class: 'field-error', id: 'err-' + name, 'data-err': name, hidden: true }));
-  return wrap;
+  return h('div', { class: 'field' + (wide ? ' wide' : '') },
+    h('label', { for: id, text: label }),
+    h('div', { class: 'input-wrap' },
+      prefix && h('span', { class: 'prefix', text: prefix }),
+      h('input', {
+        class: 'in' + (prefix ? ' has-prefix' : ''), id, name, type: 'text',
+        value: value == null ? '' : String(value), inputmode: inputmode || null,
+        autocomplete: 'off', spellcheck: 'false',
+        'aria-describedby': `${hint ? id + '-hint ' : ''}err-${name}`
+      })),
+    hint && h('p', { class: 'hint', id: id + '-hint', text: hint }),
+    h('p', { class: 'field-error', id: 'err-' + name, 'data-err': name, hidden: true }));
 }
 
-function personRow(person, index) {
-  const row = h('div', { class: 'person' });
-  row.appendChild(h('input', {
-    class: 'in', type: 'text', value: person.github || '', placeholder: 'github-login',
-    'data-person': 'github', 'aria-label': 'GitHub login for person ' + (index + 1),
+const personRow = (p, i) => h('div', { class: 'person' },
+  h('input', {
+    class: 'in', type: 'text', value: p.github || '', placeholder: 'github-login',
+    'data-person': 'github', 'aria-label': `GitHub login for person ${i + 1}`,
     autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'err-people'
-  }));
-  row.appendChild(h('input', {
-    type: 'hidden', value: person.chat || '', 'data-person': 'chat'
-  }));
-  const rm = h('button', { class: 'icon-btn danger', type: 'button', 'data-remove-person': '', 'aria-label': 'Remove person ' + (index + 1) }, icon('x'));
-  row.appendChild(rm);
-  return row;
-}
+  }),
+  h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
+  btn({ class: 'icon-btn danger', 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
-function buildAdminSwitch(set, opts) {
-  const { name, label, hint } = opts;
-  const supported = Object.prototype.hasOwnProperty.call(set, name);
-  const checked = supported ? set[name] === true : true;
-  const id = 'f-' + name;
-  const hintId = id + '-hint';
-  const input = h('input', {
-    class: 'switch-input', type: 'checkbox', role: 'switch', id, name,
-    'aria-checked': checked ? 'true' : 'false', 'aria-describedby': hintId,
-    checked: checked ? true : null, disabled: supported ? null : true,
-    title: supported ? null : 'Coming in a few minutes'
-  });
-  input.addEventListener('change', () => {
-    input.setAttribute('aria-checked', input.checked ? 'true' : 'false');
-    markDirty();
-  });
-  input.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' || input.disabled) return;
-    e.preventDefault();
-    input.checked = !input.checked;
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-  return h('div', { class: 'field wide switch-field' },
-    h('label', { class: 'switch-row', for: id, title: supported ? null : 'Coming in a few minutes' },
-      input,
-      h('span', { class: 'switch-track', 'aria-hidden': 'true' }, h('span', { class: 'switch-thumb' })),
-      h('span', { class: 'switch-text', text: label })
-    ),
-    h('p', { class: 'hint', id: hintId, text: hint })
-  );
-}
-
-function buildUpdatePrsField(set) {
-  const supported = Object.prototype.hasOwnProperty.call(set, 'update_prs');
-  const branch = baseBranch();
-  const current = supported
-    ? (set.update_prs === 'always' ? 'always' : 'when_needed')
-    : (set.auto_update === false ? 'when_needed' : 'always');
-  const options = [
-    { value: 'when_needed', label: 'Only when needed', hint: 'GitHub merges branches that are behind. Conflicts wait for your click.' },
-    { value: 'always', label: 'Always', hint: 'Keep every open PR updated with main. Runs CI each time.' }
-  ];
-  const group = h('div', { class: 'choice-group', role: 'radiogroup', 'aria-label': 'Keep open PRs up to date with ' + branch });
-  for (const opt of options) {
-    const id = 'f-update_prs-' + opt.value;
-    const input = h('input', {
-      class: 'choice-input', type: 'radio', name: 'update_prs', id, value: opt.value,
-      checked: current === opt.value ? true : null,
-      disabled: supported ? null : true,
-      title: supported ? null : 'Coming in a few minutes'
-    });
-    input.addEventListener('change', markDirty);
-    group.appendChild(h('label', { class: 'choice-card', for: id, title: supported ? null : 'Coming in a few minutes' },
-      input,
-      h('span', { class: 'choice-radio', 'aria-hidden': 'true' }),
-      h('span', { class: 'choice-text' },
-        h('span', { class: 'choice-label', text: opt.label }),
-        h('span', { class: 'choice-hint', text: opt.hint })
-      )
-    ));
-  }
-  return h('div', { class: 'field wide update-prs-field' },
-    h('span', { class: 'col-label', text: 'Keep open PRs up to date with ' + branch }),
-    group
-  );
-}
-
-function buildAutoCiField(set) {
-  return buildAdminSwitch(set, {
-    name: 'auto_ci',
-    label: 'Run CI and fix failures',
-    hint: 'Start CI by itself, wait for it, and send the agent back in if it fails. CI runs code the agent wrote, so leave this off if CI can reach secrets.'
-  });
+function buildWorkflowSection(set) {
+  const wfText = typeof set.workflow === 'string' ? set.workflow : '';
+  const steps = Array.isArray(set.workflow_steps) ? set.workflow_steps.filter((s) => s && typeof s === 'object') : [];
+  const wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
+  const unused = Array.isArray(set.workflow_unused) ? set.workflow_unused.filter((k) => typeof k === 'string' && k.trim()) : [];
+  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
+  const base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
+  return h('section', { class: 'form-sec' },
+    h('div', { class: 'form-sec-head' },
+      h('h2', { class: 'sec-label', text: 'Workflow' }),
+      repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, { class: 'btn sm wf-edit-btn' },
+        icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
+    h('p', { class: 'hint wf-help', text: 'New runs use the file as it is on the default branch. Runs already started keep theirs.' }),
+    wfErr && h('p', { class: 'wf-error', role: 'alert', text: wfErr }),
+    steps.length > 0 ? h('ol', { class: 'wf-steps' },
+      ...steps.map((st, i) => {
+        const doText = typeof st.do === 'string' && st.do.trim();
+        return h('li', { class: 'wf-step' },
+          h('details', { class: 'wf-step-fold' },
+            h('summary', null,
+              h('span', { class: 'wf-step-num', text: `${i + 1}.` }),
+              h('span', { class: 'wf-step-name', text: String(st.name || st.key || 'Step') }),
+              st.read_only && h('span', { class: 'wf-tag', text: 'read only' })),
+            h('p', { class: 'wf-step-do' + (doText ? '' : ' wf-step-do-empty'), text: doText || 'No details.' })));
+      }),
+      h('li', { class: 'wf-step wf-step-check' },
+        h('div', { class: 'wf-step-static' },
+          h('span', { class: 'wf-step-num', text: `${steps.length + 1}.` }),
+          h('span', { class: 'wf-step-name', text: 'Check' }),
+          h('span', { class: 'wf-tag wf-tag-factory', text: 'run by the factory' }))))
+      : (!wfText && h('p', { class: 'wf-empty', text: 'No tiny-factory.yaml file yet. The built-in steps are Plan, Implement, Check.' })),
+    unused.length > 0 && h('p', { class: 'wf-unused', text: unused.map((k) => `${k} is not used yet`).join(', ') }),
+    wfText && h('details', { class: 'wf-raw' }, h('summary', { text: 'tiny-factory.yaml' }), h('div', { class: 'code-box' }, h('pre', { text: wfText }))));
 }
 
 function buildAdminView() {
   const set = S.settings;
-  const form = h('form', { id: 'settings-form', novalidate: true });
-
-  const summary = h('p', { class: 'form-summary', id: 'form-summary', role: 'alert', hidden: true });
-  form.appendChild(summary);
-
-  // Repository
-  const secRepo = h('section', { class: 'form-sec' },
-    h('div', { class: 'form-sec-head' },
-      h('h2', { class: 'sec-label', text: 'Repository' }),
-      h('p', { text: 'Where work starts and where results land.' })
-    ),
-    h('div', { class: 'form-grid' },
+  const branch = baseBranch();
+  const hasUpd = Object.prototype.hasOwnProperty.call(set, 'update_prs');
+  const curUpd = hasUpd ? (set.update_prs === 'always' ? 'always' : 'when_needed') : (set.auto_update === false ? 'when_needed' : 'always');
+  const hasCi = Object.prototype.hasOwnProperty.call(set, 'auto_ci');
+  const ciOn = hasCi ? set.auto_ci === true : true;
+  const ciInput = h('input', {
+    class: 'switch-input', type: 'checkbox', role: 'switch', id: 'f-auto_ci', name: 'auto_ci',
+    'aria-checked': String(ciOn), 'aria-describedby': 'f-auto_ci-hint',
+    checked: ciOn, disabled: !hasCi, title: hasCi ? null : 'Coming in a few minutes'
+  });
+  ciInput.addEventListener('change', () => { ciInput.setAttribute('aria-checked', String(ciInput.checked)); markDirty(); });
+  ciInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !ciInput.disabled) {
+      e.preventDefault();
+      ciInput.checked = !ciInput.checked;
+      ciInput.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  });
+  const sec = (title, desc, body) => h('section', { class: 'form-sec' },
+    h('div', { class: 'form-sec-head' }, h('h2', { class: 'sec-label', text: title }), h('p', { text: desc })), body);
+  const updateOptions = [
+    ['when_needed', 'Only when needed', 'GitHub merges branches that are behind. Conflicts wait for your click.'],
+    ['always', 'Always', 'Keep every open PR updated with main. Runs CI each time.']
+  ];
+  const form = h('form', { id: 'settings-form', novalidate: true },
+    h('p', { class: 'form-summary', id: 'form-summary', role: 'alert', hidden: true }),
+    sec('Repository', 'Where work starts and where results land.', h('div', { class: 'form-grid' },
       h('div', { class: 'field wide' },
         h('span', { class: 'col-label', text: 'Repo' }),
         h('div', { class: 'fixed-value', 'data-admin-repo': '', text: set.repo }),
-        h('p', { class: 'hint', text: 'Set at install.' })
-      ),
-      adminField({ name: 'label', label: 'Label that starts work', value: set.label, hint: 'Adding this label to a ticket starts a run.', wide: true })
-    )
-  );
-  form.appendChild(secRepo);
-
-  // Models
-  form.appendChild(h('section', { class: 'form-sec' },
-    h('div', { class: 'form-sec-head' },
-      h('h2', { class: 'sec-label', text: 'Models' }),
-      h('p', { text: 'Two levels, each on the work it suits.' })
-    ),
-    h('div', { class: 'form-grid' },
+        h('p', { class: 'hint', text: 'Set at install.' })),
+      adminField({ name: 'label', label: 'Label that starts work', value: set.label, hint: 'Adding this label to a ticket starts a run.', wide: true }))),
+    sec('Models', 'Two levels, each on the work it suits.', h('div', { class: 'form-grid' },
       adminField({ name: 'planner_model', label: 'Planner model', value: set.planner_model, hint: 'Reads the ticket, plans the change and asks any question.' }),
-      adminField({ name: 'implementer_model', label: 'Implementer model', value: set.implementer_model, hint: 'Writes the patch and runs the checks.' })
-    )
-  ));
-
-  // Limits
-  form.appendChild(h('section', { class: 'form-sec' },
-    h('div', { class: 'form-sec-head' },
-      h('h2', { class: 'sec-label', text: 'Limits' }),
-      h('p', { text: 'Spending and concurrency caps.' })
-    ),
-    h('div', { class: 'form-grid' },
+      adminField({ name: 'implementer_model', label: 'Implementer model', value: set.implementer_model, hint: 'Writes the patch and runs the checks.' }))),
+    sec('Limits', 'Spending and concurrency caps.', h('div', { class: 'form-grid' },
       adminField({ name: 'spend_limit_usd', label: 'Spending limit per ticket', value: set.spend_limit_usd, prefix: '$', inputmode: 'decimal', hint: 'A run stops at this limit. It must be above zero.' }),
-      adminField({ name: 'max_concurrent', label: 'Tickets at once', value: set.max_concurrent, inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.' })
-    )
-  ));
-
-  // Pull requests
-  form.appendChild(h('section', { class: 'form-sec' },
-    h('div', { class: 'form-sec-head' },
-      h('h2', { class: 'sec-label', text: 'Pull requests' }),
-      h('p', { text: 'How open pull requests stay current.' })
-    ),
-    h('div', { class: 'form-grid' }, buildUpdatePrsField(set), buildAutoCiField(set))
-  ));
-
-  // People
-  const peopleWrap = h('div', { class: 'people' },
-    h('div', { class: 'person-head', 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span'))
-  );
-  const people = Array.isArray(set.people) ? set.people : [];
-  people.forEach((p, i) => peopleWrap.appendChild(personRow(p, i)));
-  const secPeople = h('section', { class: 'form-sec' },
-    h('div', { class: 'form-sec-head' },
-      h('h2', { class: 'sec-label', text: 'People' }),
-      h('p', { text: 'Only these people can start or answer work.' })
-    ),
-    peopleWrap,
-    h('div', { class: 'people-foot' },
-      h('button', { class: 'btn sm', type: 'button', 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
-      h('span', { class: 'hint', text: 'One GitHub login per person.' })
-    ),
-    h('p', { class: 'field-error', id: 'err-people', 'data-err': 'people', hidden: true })
-  );
-  form.appendChild(secPeople);
-
-  // Workflow
-  const workflowText = typeof set.workflow === 'string' ? set.workflow : ((S.settings && typeof S.settings.workflow === 'string') ? S.settings.workflow : '');
-  const wfSteps = Array.isArray(set.workflow_steps) ? set.workflow_steps.filter((st) => st && typeof st === 'object') : [];
-  const wfError = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
-  const wfUnused = Array.isArray(set.workflow_unused) ? set.workflow_unused.filter((k) => typeof k === 'string' && k.trim()) : [];
-  const wfBase = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
-  const wfRepo = String(set.repo || (S.data && S.data.repo) || '').replace(/^\/+|\/+$/g, '');
-  const wfEdit = wfRepo ? h('a', {
-    class: 'btn sm wf-edit-btn', href: 'https://github.com/' + wfRepo + '/edit/' + wfBase + '/tiny-factory.yaml',
-    target: '_blank', rel: 'noopener noreferrer'
-  }, icon('external', 14), h('span', { text: 'Edit on GitHub' })) : null;
-  const wfHead = h('div', { class: 'form-sec-head' },
-    h('h2', { class: 'sec-label', text: 'Workflow' }),
-    wfEdit
-  );
-  const wfBody = [];
-  if (wfError) wfBody.push(h('p', { class: 'wf-error', role: 'alert', text: wfError }));
-  if (wfSteps.length) {
-    const list = h('ol', { class: 'wf-steps' });
-    wfSteps.forEach((st, i) => {
-      const name = String(st.name || st.key || 'Step');
-      const doText = typeof st.do === 'string' ? st.do.trim() : '';
-      const sum = h('summary', null,
-        h('span', { class: 'wf-step-num', text: String(i + 1) + '.' }),
-        h('span', { class: 'wf-step-name', text: name }),
-        st.read_only ? h('span', { class: 'wf-tag', text: 'read only' }) : null
-      );
-      const inner = doText ? [h('p', { class: 'wf-step-do', text: doText })] : [h('p', { class: 'wf-step-do wf-step-do-empty', text: 'No details.' })];
-      list.appendChild(h('li', { class: 'wf-step' }, h('details', { class: 'wf-step-fold' }, sum, ...inner)));
-    });
-    list.appendChild(h('li', { class: 'wf-step wf-step-check' },
-      h('div', { class: 'wf-step-static' },
-        h('span', { class: 'wf-step-num', text: String(wfSteps.length + 1) + '.' }),
-        h('span', { class: 'wf-step-name', text: 'Check' }),
-        h('span', { class: 'wf-tag wf-tag-factory', text: 'run by the factory' })
-      )
-    ));
-    wfBody.push(list);
-  } else if (!workflowText) {
-    wfBody.push(h('p', { class: 'wf-empty', text: 'No tiny-factory.yaml file yet. The built-in steps are Plan, Implement, Check.' }));
-  }
-  if (wfUnused.length) {
-    wfBody.push(h('p', { class: 'wf-unused', text: wfUnused.map((k) => k + ' is not used yet').join(', ') }));
-  }
-  if (workflowText) {
-    wfBody.push(h('details', { class: 'wf-raw' },
-      h('summary', { text: 'tiny-factory.yaml' }),
-      h('div', { class: 'code-box' }, h('pre', { text: workflowText }))
-    ));
-  }
-  const wfSection = h('section', { class: 'form-sec' },
-    wfHead,
-    h('p', { class: 'hint wf-help', text: 'New runs use the file as it is on the default branch. Runs already started keep theirs.' }),
-    ...wfBody
-  );
-  form.appendChild(wfSection);
-
-  form.appendChild(h('div', { class: 'form-foot' },
-    h('span', { class: 'save-state', text: 'No unsaved changes' }),
-    h('span', { class: 'spacer' }),
-    h('a', { class: 'btn', href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))
-  ));
-
+      adminField({ name: 'max_concurrent', label: 'Tickets at once', value: set.max_concurrent, inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.' }))),
+    sec('Pull requests', 'How open pull requests stay current.', h('div', { class: 'form-grid' },
+      h('div', { class: 'field wide update-prs-field' },
+        h('span', { class: 'col-label', text: 'Keep open PRs up to date with ' + branch }),
+        h('div', { class: 'choice-group', role: 'radiogroup', 'aria-label': 'Keep open PRs up to date with ' + branch },
+          ...updateOptions.map(([val, label, hint]) => {
+            const inp = h('input', {
+              class: 'choice-input', type: 'radio', name: 'update_prs', id: 'f-update_prs-' + val, value: val,
+              checked: curUpd === val, disabled: !hasUpd, title: hasUpd ? null : 'Coming in a few minutes'
+            });
+            inp.addEventListener('change', markDirty);
+            return h('label', { class: 'choice-card', for: 'f-update_prs-' + val, title: hasUpd ? null : 'Coming in a few minutes' },
+              inp, h('span', { class: 'choice-radio', 'aria-hidden': 'true' }),
+              h('span', { class: 'choice-text' },
+                h('span', { class: 'choice-label', text: label }),
+                h('span', { class: 'choice-hint', text: hint })));
+          }))),
+      h('div', { class: 'field wide switch-field' },
+        h('label', { class: 'switch-row', for: 'f-auto_ci', title: hasCi ? null : 'Coming in a few minutes' },
+          ciInput,
+          h('span', { class: 'switch-track', 'aria-hidden': 'true' }, h('span', { class: 'switch-thumb' })),
+          h('span', { class: 'switch-text', text: 'Run CI and fix failures' })),
+        h('p', { class: 'hint', id: 'f-auto_ci-hint', text: 'Start CI by itself, wait for it, and send the agent back in if it fails. CI runs code the agent wrote, so leave this off if CI can reach secrets.' })))),
+    h('section', { class: 'form-sec' },
+      h('div', { class: 'form-sec-head' }, h('h2', { class: 'sec-label', text: 'People' }), h('p', { text: 'Only these people can start or answer work.' })),
+      h('div', { class: 'people' },
+        h('div', { class: 'person-head', 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
+        ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
+      h('div', { class: 'people-foot' },
+        btn({ class: 'btn sm', 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
+        h('span', { class: 'hint', text: 'One GitHub login per person.' })),
+      h('p', { class: 'field-error', id: 'err-people', 'data-err': 'people', hidden: true })),
+    buildWorkflowSection(set),
+    h('div', { class: 'form-foot' },
+      h('span', { class: 'save-state', text: 'No unsaved changes' }),
+      h('span', { class: 'spacer' }),
+      h('a', { class: 'btn', href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
   return form;
 }
 
 function renderAdmin() {
   S.route = 'admin';
-  syncLive();
-  updateChrome();
-  updateNav();
-  renderInbox({ preserve: true });
-  const view = document.createElement('div');
-  view.id = 'view';
-  view.className = 'view admin-view';
-  const main = document.querySelector('.main-pane');
-  if (main) main.classList.add('is-admin');
-  const shell = document.getElementById('app');
-  if (shell) {
-    shell.classList.remove('detail-open');
-    shell.classList.add('view-admin');
-  }
-
+  syncLive(); updateChrome(); updateNav(); renderInbox({ preserve: true });
+  const view = h('div', { id: 'view', class: 'view admin-view' });
+  $('.main-pane')?.classList.add('is-admin');
+  $('#app')?.classList.remove('detail-open');
+  $('#app')?.classList.add('view-admin');
   if (!S.settings) {
     view.appendChild(h('div', { class: 'admin-error' },
-      h('span', { class: 'empty-k', text: 'Settings' }),
-      h('h1', { text: 'Could not load settings.' }),
+      h('span', { class: 'empty-k', text: 'Settings' }), h('h1', { text: 'Could not load settings.' }),
       h('p', { text: 'The server did not answer. Nothing here has been changed.' }),
-      h('button', { class: 'btn primary', type: 'button', 'data-action': 'reload-settings' }, icon('retry'), h('span', { text: 'Try again' }))
-    ));
-    const old = document.getElementById('view');
-    if (old && old.parentNode) patchNode(old, view); else { const v = document.getElementById('view'); if (v && v.parentNode) v.replaceWith(view); }
-    updateDocTitle();
-    return;
+      h('button', { class: 'btn primary', type: 'button', 'data-action': 'reload-settings' }, icon('retry'), h('span', { text: 'Try again' }))));
+  } else {
+    view.appendChild(h('div', { class: 'thread-head-wrap admin-head-wrap' },
+      h('header', { class: 'thread-head admin-head' },
+        h('a', { class: 'back admin-back', href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' }, icon('arrowLeft'), h('span', { text: 'Back' })),
+        h('div', { class: 'thread-head-main' },
+          h('div', { class: 'thread-head-top' }, h('h1', { class: 'thread-title', text: 'Admin' })),
+          h('div', { class: 'det-meta' }, 'admin / ', h('span', { 'data-repo': '', text: S.data?.repo || S.settings.repo }), h('span', { class: 'sep', text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
+        h('div', { class: 'thread-actions admin-actions' }, h('button', { class: 'btn primary admin-save', type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true }, icon('check'), h('span', { class: 'js-save-label', text: 'Save changes' }))))));
+    view.appendChild(h('div', { class: 'discard-bar', role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
+      h('span', { class: 'discard-text', text: 'Discard changes?' }),
+      h('button', { class: 'btn sm danger', type: 'button', 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
+      h('button', { class: 'btn sm', type: 'button', 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))));
+    view.appendChild(h('div', { class: 'admin-wrap' }, buildAdminView()));
   }
-
-  const set = S.settings;
-  const saveBtn = h('button', { class: 'btn primary admin-save', type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
-    icon('check'), h('span', { class: 'js-save-label', text: 'Save changes' }));
-  const head = h('div', { class: 'thread-head-wrap admin-head-wrap' },
-    h('header', { class: 'thread-head admin-head' },
-      h('a', { class: 'back admin-back', href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' }, icon('arrowLeft'), h('span', { text: 'Back' })),
-      h('div', { class: 'thread-head-main' },
-        h('div', { class: 'thread-head-top' }, h('h1', { class: 'thread-title', text: 'Admin' })),
-        h('div', { class: 'det-meta' },
-          'admin / ',
-          h('span', { 'data-repo': '', text: (S.data && S.data.repo) || set.repo }),
-          h('span', { class: 'sep', text: '·' }),
-          h('span', { text: 'Changes apply to new runs.' })
-        )
-      ),
-      h('div', { class: 'thread-actions admin-actions' }, saveBtn)
-    )
-  );
-  const discard = h('div', { class: 'discard-bar', role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
-    h('span', { class: 'discard-text', text: 'Discard changes?' }),
-    h('button', { class: 'btn sm danger', type: 'button', 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
-    h('button', { class: 'btn sm', type: 'button', 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))
-  );
-  view.appendChild(head);
-  view.appendChild(discard);
-  view.appendChild(h('div', { class: 'admin-wrap' }, buildAdminView()));
-
-  const old = document.getElementById('view');
-  if (old && old.parentNode) patchNode(old, view);
-  markClean();
-  updateDocTitle();
-  updateChrome();
+  const old = $('#view');
+  if (old?.parentNode) patchNode(old, view);
+  if (S.settings) markClean();
+  updateDocTitle(); updateChrome();
 }
 
 function markDirty() {
   if (S.route !== 'admin') return;
   S.adminDirty = true;
-  const el = document.querySelector('.save-state');
+  const el = $('.save-state'), save = $('.admin-save');
   if (el) { el.textContent = 'Unsaved changes'; el.classList.add('is-dirty'); }
-  const save = document.querySelector('.admin-save');
   if (save) save.hidden = false;
 }
-
 function markClean(text) {
-  S.adminDirty = false;
-  const el = document.querySelector('.save-state');
+  S.adminDirty = false; S.discardTarget = null;
+  const el = $('.save-state'), save = $('.admin-save'), bar = $('.discard-bar');
   if (el) { el.textContent = text || 'No unsaved changes'; el.classList.remove('is-dirty'); }
-  const save = document.querySelector('.admin-save');
   if (save) save.hidden = true;
-  const bar = document.querySelector('.discard-bar');
   if (bar) bar.hidden = true;
-  S.discardTarget = null;
-}
-
-function clearFormErrors(form) {
-  form.querySelectorAll('.field-error').forEach((el) => { el.hidden = true; el.textContent = ''; });
-  form.querySelectorAll('[aria-invalid="true"]').forEach((el) => el.removeAttribute('aria-invalid'));
-  const summary = form.querySelector('#form-summary');
-  if (summary) { summary.hidden = true; summary.textContent = ''; }
-}
-
-function showFormErrors(form, fields, topError) {
-  const entries = Object.entries(fields || {});
-  for (const [name, msg] of entries) {
-    const slot = form.querySelector('[data-err="' + name + '"]');
-    if (slot) { slot.textContent = msg; slot.hidden = false; }
-    if (name === 'people') {
-      form.querySelectorAll('[data-person]').forEach((el) => el.setAttribute('aria-invalid', 'true'));
-    } else {
-      form.querySelectorAll('[name="' + name + '"]').forEach((el) => el.setAttribute('aria-invalid', 'true'));
-    }
-  }
-  const summary = form.querySelector('#form-summary');
-  if (summary) {
-    summary.textContent = topError || 'Check the fields marked below.';
-    summary.hidden = false;
-  }
-  const first = form.querySelector('[aria-invalid="true"]') || (entries.some(([n]) => n === 'people') ? form.querySelector('[data-add-person]') : null);
-  if (first) first.focus();
 }
 
 async function onSaveSettings(e) {
   e.preventDefault();
   const form = e.currentTarget;
   if (S.saving) return;
-  clearFormErrors(form);
+  $$('.field-error', form).forEach((el) => { el.hidden = true; el.textContent = ''; });
+  $$('[aria-invalid="true"]', form).forEach((el) => el.removeAttribute('aria-invalid'));
+  const summary = $('#form-summary', form);
+  if (summary) { summary.hidden = true; summary.textContent = ''; }
   S.saving = true;
-  const saveBtn = document.querySelector('[data-focus="save-btn"]');
-  const saveLabel = saveBtn ? saveBtn.querySelector('.js-save-label') : null;
-  if (saveBtn) saveBtn.disabled = true;
-  if (saveLabel) saveLabel.textContent = 'Saving…';
+  const btn = $('[data-focus="save-btn"]'), label = btn && $('.js-save-label', btn);
+  if (btn) btn.disabled = true;
+  if (label) label.textContent = 'Saving…';
 
-  const val = (name) => {
-    const el = form.elements[name];
-    return el ? String(el.value).trim() : '';
-  };
-  const people = Array.from(form.querySelectorAll('.person')).map((row) => ({
-    github: row.querySelector('[data-person="github"]').value.trim(),
-    chat: row.querySelector('[data-person="chat"]').value.trim()
-  })).filter((p) => p.github || p.chat);
-
-  const params = new URLSearchParams();
-  params.set('csrf', (S.data && S.data.csrf) || '');
-  params.set('repo', (S.settings && S.settings.repo) || '');
-  const savedChannel = (S.settings && S.settings.channel) || '';
-  for (const name of ['label', 'planner_model', 'implementer_model', 'spend_limit_usd', 'max_concurrent']) {
-    params.set(name, val(name));
-  }
-  params.set('channel', form.elements['channel'] ? val('channel') : savedChannel);
-  const hasUpdatePrs = Object.prototype.hasOwnProperty.call(S.settings || {}, 'update_prs');
-  const updatePrsInput = form.querySelector('input[name="update_prs"]:checked');
-  const updatePrsVal = updatePrsInput && updatePrsInput.value === 'always' ? 'always' : 'when_needed';
-  if (hasUpdatePrs) params.set('update_prs', updatePrsVal);
-  else if (S.settings && Object.prototype.hasOwnProperty.call(S.settings, 'auto_update')) {
-    params.set('auto_update', S.settings.auto_update ? 'true' : 'false');
-  }
-  const autoCiInput = form.elements['auto_ci'];
-  const hasAutoCi = Object.prototype.hasOwnProperty.call(S.settings || {}, 'auto_ci');
-  const autoCiVal = autoCiInput ? !!autoCiInput.checked : false;
-  if (hasAutoCi) params.set('auto_ci', autoCiVal ? 'true' : 'false');
-  params.set('people', people.map((p) => p.github + ', ' + p.chat).join('\n'));
+  const val = (name) => String(form.elements[name]?.value ?? '').trim();
+  const people = $$('.person', form).map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() })).filter((p) => p.github || p.chat);
+  const set = S.settings || {};
+  const hasUpd = Object.prototype.hasOwnProperty.call(set, 'update_prs'), hasCi = Object.prototype.hasOwnProperty.call(set, 'auto_ci');
+  const updVal = $('input[name="update_prs"]:checked', form)?.value === 'always' ? 'always' : 'when_needed';
+  const ciVal = !!form.elements.auto_ci?.checked;
+  const params = new URLSearchParams({
+    csrf: S.data?.csrf || '', repo: set.repo || '',
+    channel: form.elements.channel ? val('channel') : (set.channel || ''),
+    people: people.map((p) => `${p.github}, ${p.chat}`).join('\n')
+  });
+  for (const name of ['label', 'planner_model', 'implementer_model', 'spend_limit_usd', 'max_concurrent']) params.set(name, val(name));
+  if (hasUpd) params.set('update_prs', updVal);
+  else if (Object.prototype.hasOwnProperty.call(set, 'auto_update')) params.set('auto_update', set.auto_update ? 'true' : 'false');
+  if (hasCi) params.set('auto_ci', ciVal ? 'true' : 'false');
 
   const res = await postAction('/api/settings', params);
   S.saving = false;
-  if (saveBtn) saveBtn.disabled = false;
-  if (saveLabel) saveLabel.textContent = 'Save changes';
-
-  if (res.ok) {
-    const nextSettings = {
-      ...(S.settings || {}),
-      repo: (S.settings && S.settings.repo) || '', label: val('label'), channel: form.elements['channel'] ? val('channel') : savedChannel,
+  if (btn) btn.disabled = false;
+  if (label) label.textContent = 'Save changes';
+  if (res?.ok) {
+    S.settings = {
+      ...set, repo: set.repo || '', label: val('label'), channel: params.get('channel'),
       planner_model: val('planner_model'), implementer_model: val('implementer_model'),
-      spend_limit_usd: Number(val('spend_limit_usd')), max_concurrent: Number(val('max_concurrent')),
-      people
+      spend_limit_usd: Number(val('spend_limit_usd')), max_concurrent: Number(val('max_concurrent')), people,
+      ...(hasUpd && { update_prs: updVal }), ...(hasCi && { auto_ci: ciVal })
     };
-    if (hasUpdatePrs) nextSettings.update_prs = updatePrsVal;
-    if (hasAutoCi) nextSettings.auto_ci = autoCiVal;
-    S.settings = nextSettings;
     markClean('Saved · ' + fmtTime(Date.now() / 1000));
-    setSr('Settings saved.');
-    showToast('Settings saved.');
-    renderInboxSafe();
-    updateChrome();
+    setSr('Settings saved.'); showToast('Settings saved.');
+    renderInbox({ preserve: true }); updateChrome();
   } else {
-    showFormErrors(form, res.fields || {}, res.error);
-    setAlert(res.error || 'Could not save settings.');
-    if (!res.fields || !Object.keys(res.fields).length) {
-      showToast('Could not save settings. ' + (res.error || 'The server did not answer.'), 'error');
+    const entries = Object.entries(res?.fields || {});
+    for (const [name, msg] of entries) {
+      const slot = $(`[data-err="${name}"]`, form);
+      if (slot) { slot.textContent = msg; slot.hidden = false; }
+      $$(name === 'people' ? '[data-person]' : `[name="${name}"]`, form).forEach((el) => el.setAttribute('aria-invalid', 'true'));
     }
+    if (summary) { summary.textContent = res?.error || 'Check the fields marked below.'; summary.hidden = false; }
+    ($('[aria-invalid="true"]', form) || (entries.some(([n]) => n === 'people') ? $('[data-add-person]', form) : null))?.focus();
+    setAlert(res?.error || 'Could not save settings.');
+    if (!entries.length) showToast(`Could not save settings. ${res?.error || 'The server did not answer.'}`, 'error');
   }
 }
 
-/* ---------- events ---------- */
+/* ---------- events and boot ---------- */
 
-function isModifiedClick(e) {
-  return e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0);
-}
+const isModifiedClick = (e) => e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0);
 
 function bindEvents() {
   document.addEventListener('click', (e) => {
     if (S.mergeErrors.size) {
       S.mergeErrors.clear();
-      document.querySelectorAll('.merge-message').forEach((el) => {
+      $$('.merge-message').forEach((el) => {
         const line = el.parentElement;
         el.remove();
-        if (line && line.classList.contains('thread-head-line') && !line.children.length) {
-          const sub = line.parentElement;
-          if (sub) sub.remove();
-        }
+        if (line?.classList.contains('thread-head-line') && !line.children.length) line.parentElement?.remove();
       });
     }
-    const pausedPill = e.target.closest('.pill');
-    if (pausedPill && S.data && S.data.paused) { e.preventDefault(); doPauseToggle(); return; }
+    if (e.target.closest('.pill') && S.data?.paused) { e.preventDefault(); return doPauseToggle(); }
     if (S.closeConfirm && !e.target.closest('.close-btn')) {
-      cancelCloseConfirm(false);
-      window.setTimeout(() => { if (S.route === 'inbox' && S.data && !S.closeConfirm && document.querySelector('[data-action="confirm-close"]')) renderInbox({ preserve: true }); }, 0);
+      cancelConfirm('closeConfirm', false);
+      setTimeout(() => { if (S.route === 'inbox' && S.data && !S.closeConfirm && $('[data-action="confirm-close"]')) renderInbox({ preserve: true }); }, 0);
     }
     if (S.mergeConfirm && !e.target.closest('.merge-btn')) {
-      cancelMergeConfirm(false);
-      window.setTimeout(() => {
-        if (S.route === 'inbox' && S.data && !S.mergeConfirm && document.querySelector('[data-action="confirm-merge"]')) {
-          renderInbox({ preserve: true });
-        }
-      }, 0);
+      cancelConfirm('mergeConfirm', false);
+      setTimeout(() => { if (S.route === 'inbox' && S.data && !S.mergeConfirm && $('[data-action="confirm-merge"]')) renderInbox({ preserve: true }); }, 0);
     }
-    const themeToggle = e.target.closest('[data-theme-toggle]');
-    if (themeToggle) {
-      e.preventDefault();
-      if (S.themeMenuOpen) closeThemeMenu();
-      else openThemeMenu();
-      return;
-    }
+    if (e.target.closest('[data-theme-toggle]')) { e.preventDefault(); return S.themeMenuOpen ? closeThemeMenu() : openThemeMenu(); }
     if (S.themeMenuOpen && !e.target.closest('.theme-pick')) closeThemeMenu();
     const go = e.target.closest('[data-go]');
     if (go && !isModifiedClick(e)) {
       e.preventDefault();
-      if (go.dataset.go === 'admin') {
-        if (S.route === 'admin') requestLeaveAdmin(); else navigateAdmin();
-      } else if (S.route === 'admin') {
-        requestLeaveAdmin({ ticket: S.returnTicket });
-      } else {
-        navigateInbox();
-      }
-      return;
+      if (go.dataset.go === 'admin') return S.route === 'admin' ? requestLeaveAdmin() : navigateAdmin();
+      return S.route === 'admin' ? requestLeaveAdmin({ ticket: S.returnTicket }) : navigateInbox();
     }
-    if (e.target.closest('[data-discard-cancel]')) {
-      e.preventDefault();
-      const bar = document.querySelector('.discard-bar');
-      if (bar) bar.hidden = true;
-      S.discardTarget = null;
-      return;
-    }
-    if (e.target.closest('[data-discard-confirm]')) {
-      e.preventDefault();
-      performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket });
-      return;
-    }
-    if (e.target.closest('[data-undo-clear]')) { e.preventDefault(); undoClear(); return; }
-    if (e.target.closest('[data-logout]')) {
-      e.preventDefault();
-      const lf = document.querySelector('.logout-form');
-      if (lf) lf.submit();
-      return;
-    }
+    if (e.target.closest('[data-discard-cancel]')) { e.preventDefault(); const b = $('.discard-bar'); if (b) b.hidden = true; S.discardTarget = null; return; }
+    if (e.target.closest('[data-discard-confirm]')) { e.preventDefault(); return performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }
+    if (e.target.closest('[data-undo-clear]')) { e.preventDefault(); return undoClear(); }
+    if (e.target.closest('[data-logout]')) { e.preventDefault(); return $('.logout-form')?.submit(); }
     const shelfMore = e.target.closest('[data-shelf-more]');
-    if (shelfMore) {
-      e.preventDefault();
-      S.shelfExpanded = shelfMore.dataset.shelfMore;
-      renderInbox({ preserve: true });
-      return;
-    }
+    if (shelfMore) { e.preventDefault(); S.shelfExpanded = shelfMore.dataset.shelfMore; return renderInbox({ preserve: true }); }
     const shelfToggle = e.target.closest('[data-shelf-toggle]');
     if (shelfToggle) {
       e.preventDefault();
       const key = shelfToggle.dataset.shelfToggle;
-      if (key === 'done') return;
-      if (key === 'merging') S.mergingOpen = S.mergingOpen === false ? true : false;
-      else if (key === 'ci') S.ciOpen = S.ciOpen === false ? true : false;
-      else if (key === 'working') S.workingOpen = S.workingOpen === false ? true : false;
+      if (!(key in S.shelves)) return;
+      S.shelves[key] = !S.shelves[key];
       if (S.shelfExpanded === key) S.shelfExpanded = null;
       saveShelfState();
-      renderInbox({ preserve: true });
-      return;
-    }
-    const grpToggle = e.target.closest('[data-group-toggle]');
-    if (grpToggle) {
-      e.preventDefault();
-      if (grpToggle.dataset.groupToggle === 'done') S.doneOpen = !S.doneOpen;
-      renderInbox({ preserve: true });
-      return;
+      return renderInbox({ preserve: true });
     }
     const row = e.target.closest('.row');
     if (row && !isModifiedClick(e)) {
       e.preventDefault();
-      if (S.route === 'admin') requestLeaveAdmin({ ticket: Number(row.dataset.ticket) });
-      else openTicket(Number(row.dataset.ticket), true);
+      return S.route === 'admin' ? requestLeaveAdmin({ ticket: Number(row.dataset.ticket) }) : openTicket(Number(row.dataset.ticket), true);
+    }
+    if (e.target.closest('.back') && !isModifiedClick(e)) { e.preventDefault(); return goBackToList(); }
+    if (e.target.closest('[data-toast-close]')) return hideToast();
+    if (e.target.closest('[data-add-person]')) {
+      const people = $('.people');
+      if (people) { const r = personRow({ github: '', chat: '' }, $$('.person', people).length); people.appendChild(r); $('input', r)?.focus(); markDirty(); }
       return;
     }
-    const back = e.target.closest('.back');
-    if (back && !isModifiedClick(e)) {
-      e.preventDefault();
-      goBackToList();
-      return;
-    }
-    const filterBtn = e.target.closest('[data-filter]');
-    if (filterBtn) { setFilter(filterBtn.dataset.filter); return; }
-    const navFilter = e.target.closest('[data-nav-filter]');
-    if (navFilter) { setFilter(navFilter.dataset.navFilter); return; }
-    if (e.target.closest('[data-toast-close]')) { hideToast(); return; }
-    const addPerson = e.target.closest('[data-add-person]');
-    if (addPerson) {
-      const people = document.querySelector('.people');
-      if (people) {
-        const count = people.querySelectorAll('.person').length;
-        const row = personRow({ github: '', chat: '' }, count);
-        people.appendChild(row);
-        const first = row.querySelector('input');
-        if (first) first.focus();
-        markDirty();
-      }
-      return;
-    }
-    const removePerson = e.target.closest('[data-remove-person]');
-    if (removePerson) {
-      const row = removePerson.closest('.person');
-      if (row) {
-        const parent = row.parentElement;
-        row.remove();
-        const next = parent ? parent.querySelector('.person input') : null;
-        if (next) next.focus();
-        markDirty();
-      }
-      return;
-    }
+    const rmPerson = e.target.closest('[data-remove-person]');
+    if (rmPerson) { const r = rmPerson.closest('.person'), p = r?.parentElement; r?.remove(); $('.person input', p)?.focus(); markDirty(); return; }
     const workToggle = e.target.closest('.work-toggle');
     if (workToggle) {
       e.preventDefault();
       const line = workToggle.closest('.work-line');
-      const n = line ? Number(line.dataset.ticket) : 0;
-      const run = line ? Number(line.dataset.workRun) : 0;
+      const n = Number(line?.dataset.ticket || 0), run = Number(line?.dataset.workRun || 0);
       const open = workToggle.getAttribute('aria-expanded') !== 'true';
-      setWorkOpen(n, run, open);
-      applyWorkOpen(n, run, open);
-      return;
+      S.workOpen[workKey(n, run)] = open;
+      storeSetJson(KEYS.workOpen, S.workOpen);
+      return applyWorkOpen(n, run, open);
     }
     const tabBtn = e.target.closest('.tab-bar [role="tab"]');
-    if (tabBtn) { e.preventDefault(); selectThreadTab(tabBtn.dataset.tab, false); return; }
+    if (tabBtn) { e.preventDefault(); return selectThreadTab(tabBtn.dataset.tab, false); }
     const mineBtn = e.target.closest('[data-mine]');
-    if (mineBtn) {
-      e.preventDefault();
-      S.mineOnly = mineBtn.dataset.mine === 'mine';
-      themeStorageSet(MINE_KEY, S.mineOnly ? '1' : '0');
-      renderInbox({ preserve: true });
-      return;
-    }
+    if (mineBtn) { e.preventDefault(); S.mineOnly = mineBtn.dataset.mine === 'mine'; storeSet(KEYS.mine, S.mineOnly ? '1' : '0'); return renderInbox({ preserve: true }); }
     const action = e.target.closest('[data-action]');
-    if (action) { handleAction(action); return; }
+    if (action) handleAction(action);
   });
 
   document.addEventListener('toggle', (e) => {
     const d = e.target;
-    if (d && d.matches && d.matches('details[data-fold]')) setFoldOpen(d.dataset.fold, d.open);
+    if (d?.matches?.('details[data-fold]')) { S.foldState[d.dataset.fold] = !!d.open; storeSetJson(KEYS.folds, S.foldState); }
   }, true);
 
   document.addEventListener('input', (e) => {
-    if (e.target.matches && e.target.matches('[data-focus="list-search"]')) {
-      onQueryInput(e.target.value);
-      return;
-    }
-    const form = e.target.closest ? e.target.closest('#settings-form') : null;
+    const form = e.target.closest?.('#settings-form');
     if (!form) return;
     markDirty();
     if (e.target.getAttribute('aria-invalid') === 'true') {
       e.target.removeAttribute('aria-invalid');
       const name = e.target.name || (e.target.dataset.person ? 'people' : null);
-      if (name) {
-        const slot = form.querySelector('[data-err="' + name + '"]');
-        if (slot) { slot.hidden = true; slot.textContent = ''; }
-      }
-      const summary = form.querySelector('#form-summary');
-      if (summary) { summary.hidden = true; summary.textContent = ''; }
+      const slot = name && $(`[data-err="${name}"]`, form);
+      if (slot) { slot.hidden = true; slot.textContent = ''; }
+      const sum = $('#form-summary', form);
+      if (sum) { sum.hidden = true; sum.textContent = ''; }
     }
   });
 
   document.addEventListener('keydown', (e) => {
-    const t = e.target;
-    const inField = !!(t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]'));
-    const inSearch = !!(t && t.matches && t.matches('[data-focus="list-search"]'));
-    const tabEl = t && t.closest ? t.closest('.tab-bar [role="tab"]') : null;
+    const t = e.target, mod = e.ctrlKey || e.metaKey;
+    const inField = !!t?.closest?.('input, textarea, select, [contenteditable="true"]');
+    const tabEl = t?.closest?.('.tab-bar [role="tab"]');
     if (tabEl && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
-      const all = Array.from(document.querySelectorAll('.tab-bar [role="tab"]'));
-      const idx = all.indexOf(tabEl);
-      let next = idx;
-      if (e.key === 'Home') next = 0;
-      else if (e.key === 'End') next = all.length - 1;
-      else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % all.length;
-      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + all.length) % all.length;
+      const all = $$('.tab-bar [role="tab"]'), idx = all.indexOf(tabEl);
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? all.length - 1 : (idx + ((e.key === 'ArrowRight' || e.key === 'ArrowDown') ? 1 : -1) + all.length) % all.length;
       if (all[next]) { e.preventDefault(); selectThreadTab(all[next].dataset.tab, true); }
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
-      e.preventDefault();
-      if (S.route === 'admin') { requestLeaveAdmin(); return; }
-      if (S.quick.open) closeQuick(); else openQuick();
-      return;
+    if (mod && !e.altKey && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); return S.route === 'admin' ? requestLeaveAdmin() : S.quick.open ? closeQuick() : openQuick(); }
+    if (mod && !e.altKey && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); return toggleSidebar(); }
+    if (S.quick.open) return handleQuickKey(e);
+    if (e.key === '/' && !inField && !mod && !e.altKey) { e.preventDefault(); return openQuick(); }
+    if (S.themeMenuOpen && e.key === 'Escape') { e.preventDefault(); return closeThemeMenu(true); }
+    for (const [kind, prefix] of [['closeConfirm', 'close-'], ['mergeConfirm', 'merge-']]) {
+      if (S[kind] && e.key === 'Escape') {
+        e.preventDefault();
+        const n = S[kind].ticket;
+        cancelConfirm(kind, false);
+        renderInbox({ preserve: true });
+        return $(`[data-focus="${prefix}${n}"]`)?.focus({ preventScroll: true });
+      }
     }
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'b' || e.key === 'B')) {
-      e.preventDefault();
-      toggleSidebar();
-      return;
-    }
-    if (S.quick.open) { handleQuickKey(e); return; }
-    if (e.key === '/' && !inField && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      openQuick();
-      return;
-    }
-    if (S.themeMenuOpen && e.key === 'Escape') {
-      e.preventDefault();
-      closeThemeMenu();
-      const btn = document.querySelector('[data-theme-toggle]');
-      if (btn) btn.focus();
-      return;
-    }
-    if (S.closeConfirm && e.key === 'Escape') {
-      e.preventDefault();
-      const n = S.closeConfirm.ticket;
-      cancelCloseConfirm(false);
-      renderInbox({ preserve: true });
-      const btn = document.querySelector('[data-focus="close-' + n + '"]');
-      if (btn) btn.focus({ preventScroll: true });
-      return;
-    }
-    if (S.mergeConfirm && e.key === 'Escape') {
-      e.preventDefault();
-      const n = S.mergeConfirm.ticket;
-      cancelMergeConfirm(false);
-      renderInbox({ preserve: true });
-      const btn = document.querySelector('[data-focus="merge-' + n + '"]');
-      if (btn) btn.focus({ preventScroll: true });
-      return;
-    }
-    if ((e.key === '[' || e.key === ']') && !inField && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      stepTheme(e.key === ']' ? 1 : -1);
-      return;
-    }
+    if ((e.key === '[' || e.key === ']') && !inField && !mod && !e.altKey) { e.preventDefault(); return stepTheme(e.key === ']' ? 1 : -1); }
     if (S.route === 'admin' && e.key === 'Escape') {
-      const bar = document.querySelector('.discard-bar');
+      const bar = $('.discard-bar');
       if (bar && !bar.hidden) { e.preventDefault(); bar.hidden = true; S.discardTarget = null; return; }
-      if (inField) { e.preventDefault(); t.blur(); return; }
       e.preventDefault();
-      requestLeaveAdmin();
-      return;
+      return inField ? t.blur() : requestLeaveAdmin();
     }
     if (e.key === 'Escape') {
-      const toast = document.getElementById('toast');
-      if (toast && !toast.hidden) { hideToast(); return; }
-      if (inSearch) {
-        if (S.query) { e.preventDefault(); t.value = ''; onQueryInput(''); }
-        else { e.preventDefault(); S.searchOpen = false; renderInbox({ preserve: true }); }
-        return;
-      }
-      if (S.route === 'inbox' && isMobile() && S.detailOpen) { e.preventDefault(); goBackToList(); return; }
+      const toast = $('#toast');
+      if (toast && !toast.hidden) return hideToast();
+      if (S.route === 'inbox' && isMobile() && S.detailOpen) { e.preventDefault(); return goBackToList(); }
     }
-    if (S.route !== 'inbox' || !S.data) return;
-    if (inSearch) {
-      if (e.key === 'Enter' && S.selected !== null) { e.preventDefault(); openTicket(S.selected, true); }
-      return;
-    }
-    if (inField) return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (S.route !== 'inbox' || !S.data || inField || mod || e.altKey) return;
     if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); moveSelection(1); }
     else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
     else if (e.key === 'e') {
-      const sel = S.selected !== null ? findTicket(S.selected) : null;
-      if (sel && sel.group === 'needs' && sel.can_dismiss !== false && !isClearedHidden(sel.number)) {
-        e.preventDefault();
-        clearRows([sel.number]);
-      }
+      const sel = S.selected != null ? findTicket(S.selected) : null;
+      if (sel && sel.group === 'needs' && sel.can_dismiss !== false && !isClearedHidden(sel.number)) { e.preventDefault(); clearRows([sel.number]); }
     }
   });
 
   window.addEventListener('popstate', onPopState);
   window.addEventListener('pagehide', flushClearOnPageHide);
-
-  window.addEventListener('resize', () => {
-    const side = document.getElementById('side-main');
-    if (side && side.onscroll) side.onscroll();
-    S.trackers.forEach((el) => layoutTracker(el));
-  });
-  window.matchMedia('(max-width: 859px)').addEventListener('change', () => {
-    S.trackers.forEach((el) => layoutTracker(el));
-    if (S.route !== 'inbox' || !S.data) return;
-    renderInboxSafe();
-  });
+  window.addEventListener('resize', () => { const side = $('#side-main'); side?.onscroll?.(); $$('[data-tracker]').forEach(layoutTracker); });
+  window.matchMedia(MOBILE_MQ).addEventListener('change', () => { $$('[data-tracker]').forEach(layoutTracker); if (S.route === 'inbox' && S.data) renderInbox({ preserve: true }); });
 }
-
-/* ---------- boot ---------- */
 
 async function init() {
   initThemeUI();
   initQuickUI();
-  initShellIcons();
   initShellUI();
   loadShelfState();
-  loadFolds();
-  loadWorkOpen();
-  S.tabSelected = themeStorageGet(TAB_KEY) || 'chat';
-  S.mineOnly = themeStorageGet(MINE_KEY) === '1';
+  S.foldState = storeJson(KEYS.folds);
+  S.workOpen = storeJson(KEYS.workOpen);
+  S.tabSelected = storeGet(KEYS.tab) || 'chat';
+  S.mineOnly = storeGet(KEYS.mine) === '1';
   bindEvents();
   const r = parsePath();
   S.route = r.route;
-
   if (r.route === 'admin') {
     updateNav();
     if (!await loadState({ initial: true })) return renderLoadError();
     if (S.data.role !== 'admin') return navigateInbox();
     await loadSettings();
-    renderAdmin();
-  } else {
-    const ok = await loadState({ initial: true });
-    if (ok && S.data.role === 'admin') await loadSettings();
-    if (ok && S.data) {
-      S.detailOpen = !!r.detail;
-      if (r.ticket !== null) {
-        if (findTicket(r.ticket)) { S.selected = r.ticket; S.missingTicket = null; }
-        else { S.missingTicket = r.ticket; S.selected = pickDefault(); }
-      } else {
-        S.selected = pickDefault();
-        S.missingTicket = null;
-      }
-      const initTicket = S.selected !== null ? findTicket(S.selected) : null;
-      if (initTicket && initTicket.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
-      renderInbox();
-      updateNav();
-    } else if (!S.data) {
-      renderLoadError();
-    }
+    return renderAdmin();
   }
+  const ok = await loadState({ initial: true });
+  if (ok && S.data?.role === 'admin') await loadSettings();
+  if (ok && S.data) {
+    S.detailOpen = !!r.detail;
+    if (r.ticket !== null) {
+      if (findTicket(r.ticket)) { S.selected = r.ticket; S.missingTicket = null; }
+      else { S.missingTicket = r.ticket; S.selected = pickDefault(); }
+    } else { S.selected = pickDefault(); S.missingTicket = null; }
+    const initTicket = S.selected != null ? findTicket(S.selected) : null;
+    if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
+    renderInbox();
+    updateNav();
+  } else if (!S.data) renderLoadError();
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

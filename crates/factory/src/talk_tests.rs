@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tf_core::JobStatus;
-use tf_gate::MemoryLedger;
+use tf_gate::SqliteLedger;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -223,7 +223,7 @@ fn make_engine(
     workspace: Arc<WorkspaceAdapter>,
 ) -> Engine {
     let gate = Arc::new(GateAdapter {
-        ledger: Arc::new(MemoryLedger::new()) as Arc<dyn Ledger>,
+        ledger: Arc::new(SqliteLedger::open(":memory:").unwrap()) as Arc<dyn Ledger>,
         tokens: Mutex::new(HashMap::new()),
     });
     Engine::new(store, forge.clone(), forge, cluster, gate, workspace)

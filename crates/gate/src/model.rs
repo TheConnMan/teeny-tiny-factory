@@ -282,6 +282,7 @@ async fn chat(
         Err(ReserveError::InvalidToken) => {
             return plain(StatusCode::UNAUTHORIZED, "Run token is invalid or revoked.");
         }
+        Err(ReserveError::Unavailable) => return plain(StatusCode::SERVICE_UNAVAILABLE, "Spending ledger unavailable."),
         Err(ReserveError::CapReached) => {
             return plain(StatusCode::PAYMENT_REQUIRED, "This run has reached its spending cap.");
         }

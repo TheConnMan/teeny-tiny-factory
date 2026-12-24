@@ -2,7 +2,7 @@ pub mod ledger;
 pub mod model;
 pub mod proxy;
 
-pub use ledger::{Grant, Ledger, MemoryLedger, ReserveError, SqliteLedger};
+pub use ledger::{Grant, Ledger, ReserveError, SqliteLedger};
 pub use model::{GateState, ModelGateConfig, Prices, model_router, serve_model_gate};
 pub use proxy::{ALLOWED_HOSTS, ProxyConfig, is_forbidden_ip, serve_proxy};
 
@@ -102,7 +102,7 @@ mod tests {
     #[tokio::test]
     async fn streaming_usage_is_counted() {
         let (base, last) = start_upstream(true, StatusCode::OK).await;
-        let ledger = Arc::new(MemoryLedger::new());
+        let ledger = Arc::new(SqliteLedger::open(":memory:").unwrap());
         let token = ledger.issue(7, 1.0);
         let gate = start_gate(config(base), ledger.clone()).await;
         let client = reqwest::Client::new();
@@ -129,7 +129,7 @@ mod tests {
     #[tokio::test]
     async fn cap_reached_is_402() {
         let (base, _) = start_upstream(false, StatusCode::OK).await;
-        let ledger = Arc::new(MemoryLedger::new());
+        let ledger = Arc::new(SqliteLedger::open(":memory:").unwrap());
         let token = ledger.issue(8, 0.0);
         let gate = start_gate(config(base), ledger.clone()).await;
         let client = reqwest::Client::new();
@@ -149,7 +149,7 @@ mod tests {
     #[tokio::test]
     async fn revoked_token_is_401() {
         let (base, _) = start_upstream(false, StatusCode::OK).await;
-        let ledger = Arc::new(MemoryLedger::new());
+        let ledger = Arc::new(SqliteLedger::open(":memory:").unwrap());
         let token = ledger.issue(9, 1.0);
         ledger.revoke(9);
         let gate = start_gate(config(base), ledger.clone()).await;
@@ -174,7 +174,7 @@ mod tests {
     #[tokio::test]
     async fn thinking_forced_off_and_retry_on_5xx() {
         let (base, last) = start_upstream(false, StatusCode::OK).await;
-        let ledger = Arc::new(MemoryLedger::new());
+        let ledger = Arc::new(SqliteLedger::open(":memory:").unwrap());
         let token = ledger.issue(10, 1.0);
         let gate = start_gate(config(base), ledger.clone()).await;
         let client = reqwest::Client::new();
@@ -201,6 +201,13 @@ mod tests {
         let p = path.to_string_lossy().to_string();
         let _ = std::fs::remove_file(&path);
         let ledger = SqliteLedger::open(&p).unwrap();
+        let db = rusqlite::Connection::open(&p).unwrap();
+        let token = ledger.issue(1, 2.0);
+        db.execute_batch("CREATE TRIGGER reject_reservation BEFORE UPDATE OF reserved_usd
+            ON tf_gate_runs BEGIN SELECT RAISE(ABORT, 'write failed'); END;").unwrap();
+        assert!(ledger.reserve(&token, 1.0).is_err());
+        db.execute_batch("DROP TRIGGER reject_reservation").unwrap();
+        drop(db);
         let t1 = ledger.issue(3, 2.0);
         let t2 = ledger.issue(3, 2.0);
         assert!(ledger.resolve(&t1).is_none());
@@ -286,7 +293,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let ledger = Arc::new(MemoryLedger::new());
+        let ledger = Arc::new(SqliteLedger::open(":memory:").unwrap());
         let token = ledger.issue(11, 1.0);
         let gate = start_gate(config(format!("http://{addr}/v1")), ledger.clone()).await;
         let client = reqwest::Client::new();
@@ -333,7 +340,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let base = format!("http://{addr}/v1");
-        let ledger = Arc::new(MemoryLedger::new());
+        let ledger = Arc::new(SqliteLedger::open(":memory:").unwrap());
         let token = ledger.issue(9, 1.0);
         let gate = start_gate(config(base), ledger.clone()).await;
         let client = reqwest::Client::new();
@@ -369,7 +376,7 @@ mod tests {
     #[tokio::test]
     async fn allowed_models_are_tied_to_each_run_token() {
         let (base, _) = start_upstream(false, StatusCode::OK).await;
-        let ledger = Arc::new(MemoryLedger::new());
+        let ledger = Arc::new(SqliteLedger::open(":memory:").unwrap());
         let old_token = ledger.issue_with_models(21, 5.0, &["old".to_string()]);
         let new_token = ledger.issue_with_models(22, 5.0, &["new".to_string()]);
         let gate = start_gate(config(base), ledger.clone()).await;
