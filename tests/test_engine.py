@@ -6,8 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Lock, Thread
 
+import httpx
 import pgserver
 import pytest
 from psycopg.rows import dict_row
@@ -19,6 +20,7 @@ from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
+from test_gate import KEY as GATE_KEY, FakeResponse, gate_app, install_transport, make_client
 from test_publish import Fake
 
 
@@ -406,3 +408,77 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     b.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     assert a.state()["tickets"][0]["kind"] == "conflict"
+
+
+def test_live_spend_excludes_pending_reservations(system, monkeypatch):
+    (node, _), _, jobs, pool = system
+    node.sync()
+    for _ in range(4):
+        node.tick()
+    key = next(key for key, state in jobs.started.items() if state == "running")
+    grant = jobs.token(*key)
+    with pool.connection() as c:
+        c.execute("""UPDATE jobs SET spent=0.184, reserved=0,
+                     task = task || '{"default_model":"fee/call","spend_limit_usd":0.19005}'::jsonb""")
+    node.tick()
+    ticket = node.state()["tickets"][0]
+    assert ticket["status"] == "running" and "reserved" not in ticket
+    assert ticket["cost_usd"] == pytest.approx(0.184)
+    assert f"{ticket['cost_usd']:.2f}" == "0.18"
+
+    catalog = {"data": [{"id": "fee/call", "pricing": {
+        "prompt": "0", "completion": "0", "request": "0.003",
+    }}]}
+    entered, release = [Event(), Event()], [Event(), Event()]
+    order, lock = [], Lock()
+
+    def upstream(entry):
+        with lock:
+            number = len(order)
+            order.append(number)
+        entered[number].set()
+        assert release[number].wait(5)
+        if number == 0:
+            return FakeResponse(200, json.dumps({"choices": [], "usage": {"cost": 0.0001}}).encode())
+        return FakeResponse(200, fault=httpx.ReadTimeout(GATE_KEY + grant))
+
+    calls = install_transport(monkeypatch, FakeResponse(200, json.dumps(catalog).encode()), upstream)
+    app = gate_app(pool, key=GATE_KEY)
+    body = {"model": "fee/call", "messages": [{"role": "user", "content": "paid"}], "max_tokens": 10}
+    results = [None, None]
+
+    def call(index):
+        results[index] = make_client(app, grant).post("/v1/chat/completions", json=body)
+
+    def check_display(expected):
+        node.tick()
+        ticket = node.state()["tickets"][0]
+        assert ticket["cost_usd"] == pytest.approx(expected)
+        assert f"{ticket['cost_usd']:.2f}" == "0.18"
+
+    first = Thread(target=call, args=(0,))
+    first.start()
+    assert entered[0].wait(5)
+    check_display(0.184)
+    second = Thread(target=call, args=(1,))
+    second.start()
+    assert entered[1].wait(5)
+    with pool.connection() as c:
+        row = c.execute("SELECT spent, reserved FROM jobs").fetchone()
+        assert row["spent"] == pytest.approx(0.184) and row["reserved"] == pytest.approx(0.006)
+    check_display(0.184)
+    release[0].set()
+    first.join(5)
+    assert not first.is_alive() and results[0].status_code == 200
+    check_display(0.1841)
+    release[1].set()
+    second.join(5)
+    assert not second.is_alive() and results[1].status_code == 502
+    with pool.connection() as c:
+        row = c.execute("SELECT spent, reserved FROM jobs").fetchone()
+        assert row["spent"] == pytest.approx(0.1841) and row["reserved"] == pytest.approx(0.003)
+    check_display(0.1841)
+    assert make_client(app, grant).post("/v1/chat/completions", json=body).status_code == 402
+    assert len(order) == 2
+    assert sum(call["method"] == "POST" for call in calls) == 2
+    check_display(0.1841)

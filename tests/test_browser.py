@@ -1,14 +1,17 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
 from contextlib import contextmanager
 import json
-from threading import Thread
+from threading import Event, Lock, Thread
 import time
 
+import httpx
+import pytest
 from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
 
 from factory.web import create_app
 from test_engine import system
+from test_gate import KEY as GATE_KEY, FakeResponse, gate_app, install_transport, make_client
 
 
 def seed_tickets(node, tickets):
@@ -652,5 +655,85 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
                 expect(page.locator(".form-foot")).to_be_in_viewport()
                 fits(page)
             assert not errors
+        finally:
+            browser.close()
+
+
+def test_live_spend_excludes_pending_reservations(system, tmp_path, monkeypatch):
+    (node, _), _, jobs, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    node.sync()
+    for _ in range(4):
+        node.tick()
+    key = next(key for key, state in jobs.started.items() if state == "running")
+    grant = jobs.token(*key)
+    with pool.connection() as c:
+        c.execute("""UPDATE jobs SET spent=0.184, reserved=0,
+                     task = task || '{"default_model":"fee/call","spend_limit_usd":0.19005}'::jsonb""")
+    node.tick()
+    catalog = {"data": [{"id": "fee/call", "pricing": {
+        "prompt": "0", "completion": "0", "request": "0.003",
+    }}]}
+    entered, release = [Event(), Event()], [Event(), Event()]
+    order, lock = [], Lock()
+
+    def upstream(entry):
+        with lock:
+            number = len(order)
+            order.append(number)
+        entered[number].set()
+        assert release[number].wait(5)
+        if number == 0:
+            return FakeResponse(200, json.dumps({"choices": [], "usage": {"cost": 0.0001}}).encode())
+        return FakeResponse(200, fault=httpx.ReadTimeout(GATE_KEY + grant))
+
+    install_transport(monkeypatch, FakeResponse(200, json.dumps(catalog).encode()), upstream)
+    app = gate_app(pool, key=GATE_KEY)
+    body = {"model": "fee/call", "messages": [{"role": "user", "content": "paid"}], "max_tokens": 10}
+    results = [None, None]
+
+    def call(index):
+        results[index] = make_client(app, grant).post("/v1/chat/completions", json=body)
+
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            cost = page.locator(".det-meta-cost")
+            expect(cost).to_have_text("$0.18")
+            first = Thread(target=call, args=(0,))
+            first.start()
+            assert entered[0].wait(5)
+            node.tick()
+            expect(cost).to_have_text("$0.18")
+            second = Thread(target=call, args=(1,))
+            second.start()
+            assert entered[1].wait(5)
+            with pool.connection() as c:
+                row = c.execute("SELECT spent, reserved FROM jobs").fetchone()
+                assert row["spent"] == pytest.approx(0.184) and row["reserved"] == pytest.approx(0.006)
+            node.tick()
+            expect(cost).to_have_text("$0.18")
+            release[0].set()
+            first.join(5)
+            assert not first.is_alive() and results[0].status_code == 200
+            node.tick()
+            expect(cost).to_have_text("$0.18")
+            release[1].set()
+            second.join(5)
+            assert not second.is_alive() and results[1].status_code == 502
+            with pool.connection() as c:
+                row = c.execute("SELECT spent, reserved FROM jobs").fetchone()
+                assert row["spent"] == pytest.approx(0.1841) and row["reserved"] == pytest.approx(0.003)
+            node.tick()
+            expect(cost).to_have_text("$0.18")
+            assert make_client(app, grant).post("/v1/chat/completions", json=body).status_code == 402
+            assert len(order) == 2
+            node.tick()
+            expect(cost).to_have_text("$0.18")
+            assert not errors
+            fits(page)
         finally:
             browser.close()

@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 import time
 
 import httpx
@@ -19,8 +20,6 @@ OPENROUTER = "https://openrouter.ai/api/v1"
 CATALOG_URL = OPENROUTER + "/models"
 CACHE_TTL = 3600
 RETRY_AFTER = 60
-_ORIGINAL_GET = httpx.get
-_ORIGINAL_STREAM = httpx.stream
 
 
 class SpendLimit(HTTPException):
@@ -47,35 +46,26 @@ def parse_pricing(pricing):
         raise ValueError
     def field(obj, name):
         return None if obj.get(name) is None else money(obj[name])
+    def fallback(value, default):
+        return default if value is None else value
     prompt, completion = field(pricing, "prompt"), field(pricing, "completion")
     if prompt is None or completion is None:
         raise ValueError
     read, write = field(pricing, "input_cache_read"), field(pricing, "input_cache_write")
     request = field(pricing, "request") or 0.0
-    base = (prompt, completion, read if read is not None else prompt,
-            write if write is not None else prompt, request)
-    tiers = []
-    overrides = pricing.get("overrides")
-    if overrides is not None:
-        if not isinstance(overrides, list):
+    base = (prompt, completion, fallback(read, prompt), fallback(write, prompt), request)
+    tiers, overrides = [], pricing.get("overrides")
+    if overrides is not None and not isinstance(overrides, list):
+        raise ValueError
+    for item in overrides or ():
+        if not isinstance(item, dict):
             raise ValueError
-        for item in overrides:
-            if not isinstance(item, dict):
-                raise ValueError
-            minimum = field(item, "min_prompt_tokens")
-            if minimum is None:
-                raise ValueError
-            p = field(item, "prompt")
-            c = field(item, "completion")
-            r = field(item, "input_cache_read")
-            w = field(item, "input_cache_write")
-            q = field(item, "request")
-            p = prompt if p is None else p
-            c = completion if c is None else c
-            r = (read if read is not None else p) if r is None else r
-            w = (write if write is not None else p) if w is None else w
-            q = request if q is None else q
-            tiers.append((minimum, (p, c, r, w, q)))
+        minimum = field(item, "min_prompt_tokens")
+        if minimum is None:
+            raise ValueError
+        p, c = fallback(field(item, "prompt"), prompt), fallback(field(item, "completion"), completion)
+        r, w = fallback(field(item, "input_cache_read"), p), fallback(field(item, "input_cache_write"), p)
+        tiers.append((minimum, (p, c, r, w, fallback(field(item, "request"), request))))
     return {"base": base, "tiers": tiers}
 
 
@@ -86,31 +76,40 @@ def parse_catalog(raw):
         raise ValueError
     models = {}
     for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        ident = entry.get("id")
-        if not isinstance(ident, str) or not ident:
-            continue
-        try:
-            models[ident] = parse_pricing(entry.get("pricing"))
-        except (ValueError, OverflowError, TypeError):
-            continue
+        ident = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(ident, str) and ident:
+            try:
+                models[ident] = parse_pricing(entry.get("pricing"))
+            except (ValueError, OverflowError, TypeError):
+                pass
     if not models:
         raise ValueError
     return models
 
 
-def quote(price, input_tokens, output_tokens):
-    applicable = [tier for tier in price["tiers"] if tier[0] <= input_tokens]
-    rates = max(applicable, key=lambda tier: (tier[0], tier[1]))[1] if applicable else price["base"]
-    prompt, completion, read, write, request = rates
-    total = input_tokens * max(prompt, read, write) + output_tokens * completion + request
+def rates_for(price, tokens):
+    chosen = max((tier for tier in price["tiers"] if tier[0] <= tokens),
+                 key=lambda tier: (tier[0], tier[1]), default=None)
+    return chosen[1] if chosen else price["base"]
+
+
+def charge(rates, prompt, completion, hits=0, writes=0):
+    prompt_rate, completion_rate, read_rate, write_rate, request = rates
+    total = ((prompt - hits - writes) * prompt_rate + hits * read_rate
+             + writes * write_rate + completion * completion_rate + request)
     if not math.isfinite(total) or total < 0:
         raise ValueError
-    return total, dict(prompt=prompt, completion=completion, read=read, write=write, request=request)
+    return total
 
 
-def openrouter_cost(usage, chunks, rates):
+def quote(price, input_tokens, output_tokens):
+    tiers = [price["base"], *(rates for minimum, rates in price["tiers"] if minimum <= input_tokens)]
+    prompt, completion, read, write, request = (max(column) for column in zip(*tiers))
+    return charge((max(prompt, read, write), completion, read, write, request),
+                  input_tokens, output_tokens)
+
+
+def openrouter_cost(usage, chunks, price):
     def reported(value):
         try:
             return money(value)
@@ -131,45 +130,36 @@ def openrouter_cost(usage, chunks, rates):
         if not all(type(n) is int and n >= 0 for n in (prompt, completion)):
             return None
         details = usage.get("prompt_tokens_details")
-        if details is None:
-            details = {}
+        details = {} if details is None else details
         if not isinstance(details, dict):
             return None
         hits, writes = details.get("cached_tokens", 0), details.get("cache_write_tokens", 0)
         if not all(type(n) is int and n >= 0 for n in (hits, writes)) or hits + writes > prompt:
             return None
-        total = ((prompt - hits - writes) * rates["prompt"] + hits * rates["read"]
-                 + writes * rates["write"] + completion * rates["completion"] + rates["request"])
+        try:
+            total = charge(rates_for(price, prompt), prompt, completion, hits, writes)
+        except (ValueError, OverflowError):
+            return None
     if not math.isfinite(total) or total < 0:
         return None
     return total
 
 
+def read_body(response, deadline=None):
+    raw = bytearray()
+    for chunk in response.iter_bytes():
+        if (deadline is not None and time.time() >= deadline) or len(raw) + len(chunk) > MAX_BODY:
+            raise ValueError
+        raw.extend(chunk)
+    return bytes(raw)
+
+
 def catalog_bytes(timeout):
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
-    if httpx.get is not _ORIGINAL_GET:
-        try:
-            response = httpx.get(CATALOG_URL, headers=headers, timeout=timeout, trust_env=False)
-        except TypeError:
-            try:
-                response = httpx.get(CATALOG_URL, headers=headers)
-            except TypeError:
-                response = httpx.get(CATALOG_URL)
-        if not response.is_success:
-            raise ValueError
-        raw = response.content
-        if len(raw) > MAX_BODY:
-            raise ValueError
-        return raw
     with httpx.stream("GET", CATALOG_URL, headers=headers, timeout=timeout, trust_env=False) as response:
         if not response.is_success:
             raise ValueError
-        raw = bytearray()
-        for chunk in response.iter_bytes():
-            if len(raw) + len(chunk) > MAX_BODY:
-                raise ValueError
-            raw.extend(chunk)
-        return bytes(raw)
+        return read_body(response, time.time() + timeout)
 
 
 def scrub(value):
@@ -225,26 +215,30 @@ def create_gate(db, config):
             raise ValueError("Invalid model pricing or token ceiling")
     if ceiling <= 0:
         raise ValueError("Invalid model pricing or token ceiling")
-    catalog = {"models": None, "at": None, "retry": 0.0}
+    catalog = {"models": None, "at": 0.0, "retry": 0.0, "miss": 0.0}
+    lock = threading.Lock()
 
     def price_for(model):
-        now = time.time()
-        stale = (catalog["models"] is None or now < catalog["at"]
-                 or now - catalog["at"] >= CACHE_TTL)
-        missing = not stale and model not in catalog["models"]
-        if stale or missing:
+        with lock:
+            now = time.monotonic()
+            models = catalog["models"]
+            if models is not None and 0 <= now - catalog["at"] < CACHE_TTL:
+                if model in models:
+                    return models[model]
+                if now < catalog["miss"]:
+                    raise GateError("OpenRouter model is missing from the pricing catalog; check the model ID or retry.", 400)
             if now < catalog["retry"]:
-                raise GateError("OpenRouter pricing is unavailable; retry later.", 503)
+                raise GateError("OpenRouter pricing lookup failed; check the model ID or retry.", 503)
             try:
                 models = parse_catalog(catalog_bytes(10))
             except Exception:
                 catalog["retry"] = now + RETRY_AFTER
                 raise GateError("OpenRouter pricing lookup failed; check the model ID or retry.", 503)
-            catalog.update(models=models, at=now, retry=0.0)
-            if model not in models:
-                catalog["retry"] = now + RETRY_AFTER
-                raise GateError("OpenRouter model is missing from the pricing catalog; check the model ID or retry.", 400)
-        return catalog["models"][model]
+            catalog.update(models=models, at=time.monotonic(), retry=0.0, miss=0.0)
+            if model in models:
+                return models[model]
+            catalog["miss"] = now + RETRY_AFTER
+            raise GateError("OpenRouter model is missing from the pricing catalog; check the model ID or retry.", 400)
 
     @app.errorhandler(SpendLimit)
     def budget_blocked(exc):
@@ -420,15 +414,16 @@ def create_gate(db, config):
         if not math.isfinite(cap) or cap <= 0:
             raise SpendLimit
         # Reserve conservatively. Ambiguous failures retain the reservation.
+        price = None
         if openrouter:
             try:
-                reserve, rates = quote(price_for(model), len(encoded) + 16, tokens)
+                price = price_for(model)
+                reserve = quote(price, len(encoded) + 16, tokens)
             except (ValueError, OverflowError, TypeError):
                 raise GateError("OpenRouter pricing is invalid for the requested model.", 503)
         else:
             inp, cached, out = prices
             reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
-            rates = None
         write(", task=task-'budget_blocked', reserved=coalesce(reserved,0)+%s", (reserve,),
               "AND coalesce(spent,0)+coalesce(reserved,0)+%s<=%s", (reserve, cap), 402)
         settled = None
@@ -451,7 +446,7 @@ def create_gate(db, config):
                 abort(502)
             usage = next((c["usage"] for c in reversed(chunks) if isinstance(c.get("usage"), dict)), {})
             if openrouter:
-                settled = openrouter_cost(usage, chunks, rates)
+                settled = openrouter_cost(usage, chunks, price)
             else:
                 prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
                 hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
@@ -487,9 +482,4 @@ def upstream(base, key, encoded, deadline):
     ) as response:
         if not response.is_success:
             abort(429 if response.status_code == 429 else 502)
-        raw = bytearray()
-        for chunk in response.iter_bytes():
-            if time.time() >= end or len(raw) + len(chunk) > MAX_BODY:
-                abort(502)
-            raw.extend(chunk)
-        return bytes(raw)
+        return read_body(response, end)
