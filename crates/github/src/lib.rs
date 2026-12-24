@@ -3282,6 +3282,7 @@ impl GitHub {
         .await?;
         clear_dir(repo_dir)?;
         remove_any(&repo_dir.join(".git"));
+        clear_merge_state(git_dir);
         self.git(
             &git_base_args_with(Some(git_dir), Some(repo_dir), &["read-tree", sha]),
             None,
@@ -3652,6 +3653,7 @@ impl GitHub {
         .await?;
         clear_dir(repo_dir)?;
         remove_any(&repo_dir.join(".git"));
+        clear_merge_state(git_dir);
         self.git(
             &git_base_args_with(Some(git_dir), Some(repo_dir), &["read-tree", sha]),
             None,
@@ -4608,6 +4610,13 @@ fn remove_any(path: &Path) {
         } else {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+/// Merges are committed with plumbing, which leaves these behind and makes the next merge refuse to start.
+fn clear_merge_state(git_dir: &Path) {
+    for name in ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "AUTO_MERGE"] {
+        remove_any(&git_dir.join(name));
     }
 }
 
@@ -5878,6 +5887,24 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains(".github/workflows"), "{err}");
         assert_eq!(git_cmd(&["rev-parse", "refs/heads/feature/evil"], &bare), evil_sha);
+        // A second update in the same git folder works after the first one was pushed.
+        git_cmd(&["checkout", "main"], &seed);
+        std::fs::write(seed.join("LATER.md"), "later\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "later on main"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+        let head = git_cmd(&["rev-parse", "refs/heads/feature/clean"], &bare);
+        let prep = gh
+            .prepare_update("feature/clean", &head, &clean_repo, &clean_git)
+            .await
+            .unwrap();
+        assert!(prep.clean);
+        let fin = gh
+            .finish_conflict("feature/clean", &head, "Update with main", &clean_repo, &clean_git)
+            .await
+            .unwrap();
+        assert_eq!(git_cmd(&["show", &format!("{}:LATER.md", fin.new_sha)], &bare), "later");
+        assert_eq!(git_cmd(&["show", &format!("{}:note.txt", fin.new_sha)], &bare), "note");
         let _ = std::fs::remove_dir_all(&root);
     }
 
