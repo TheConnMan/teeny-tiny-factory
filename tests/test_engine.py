@@ -231,6 +231,7 @@ def test_stopped_linear_ticket_projects_new_pr(system):
         def issues(self, label):
             return [dict(number=77, linear_id="linear-77", identifier="SHOP-77", title="Linear task",
                          html_url="https://linear.test/77", body="Do it", label_id=1, label_actor="alex",
+                         user={"login": "alex"},
                          created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")]
 
         def comments(self, issue_id):
