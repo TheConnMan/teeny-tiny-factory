@@ -1,13 +1,10 @@
 """Wire the web process, internal model gate and independent reconcilers."""
-import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
 from threading import Thread
 from time import sleep, time
 
-from flask import request
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from waitress import serve
@@ -16,6 +13,9 @@ from .cluster import Cluster
 from .engine import Engine
 from .gate import create_gate
 from .github import GitHub
+from .hooks import hooks
+from .linear import Linear
+from .notifications import Slack
 from .publish import Publisher
 from .store import Store
 from .web import create_app
@@ -48,18 +48,19 @@ def main():
     store = Store(pool)
     app_id = config.get("TF_GITHUB_APP_ID") or json.loads(secret("app.json"))["id"]
     github = GitHub(config["TF_REPO"], app_id, secret("app.pem"), config.get("TF_GITHUB_API", "https://api.github.com"))
-    engine = Engine(store, github, github, Publisher(github), Cluster(config), config)
+    linear_key = secret("linear-key")
+    linear = Linear(linear_key, config["TF_LINEAR_TEAM"], json.loads(secret("linear-users.json"))) if linear_key else None
+    slack_url = secret("slack-webhook")
+    slack = Slack(slack_url, config["TF_PUBLIC_URL"]) if slack_url else None
+    engine = Engine(store, github, github, Publisher(github), Cluster(config), config, linear, bool(slack))
     app = create_app(engine, pool, config)
     webhook = secret("webhook-secret").encode()
-
-    @app.post("/hooks/github")
-    def receive():
-        signature = "sha256=" + hmac.digest(webhook, request.get_data(), hashlib.sha256).hex()
-        if not webhook or not hmac.compare_digest(request.headers.get("X-Hub-Signature-256", ""), signature):
-            return "", 403
-        with pool.connection() as c:
-            store.put(c, "dirty", time())
-        return "", 202
+    linear_hook = secret("linear-webhook-secret").encode() if linear else b""
+    if webhook or linear_hook:
+        signed = hooks(store, engine.repo, webhook, linear_hook)
+        Thread(target=serve, args=(signed,), kwargs=dict(port=8083, threads=4), daemon=True).start()
+    if slack:
+        Thread(target=loop, args=(lambda: store.deliver(slack), 1), daemon=True).start()
 
     @app.get("/ready")
     def ready():
@@ -67,7 +68,8 @@ def main():
 
     def sync():
         last = store.get("synced", 0)
-        if last >= store.get("dirty", 0) and time() - last < (300 if webhook else 90):
+        interval = 300 if webhook and (not linear or linear_hook) else 90
+        if last >= store.get("dirty", 0) and time() - last < interval:
             return
         try:
             engine.sync()

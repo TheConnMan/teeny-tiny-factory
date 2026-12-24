@@ -145,7 +145,7 @@ def create_app(engine, db, config):
 
     @app.before_request
     def authorize():
-        if request.endpoint in (None, "health", "receive", "ready", "asset", "login", "github_start", "github_callback"):
+        if request.endpoint in (None, "health", "ready", "asset", "login", "github_start", "github_callback"):
             return
         g.sid = digest(request.cookies.get(COOKIE, ""))
         g.user = session(g.sid)

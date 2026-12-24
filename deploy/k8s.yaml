@@ -34,6 +34,7 @@ spec:
   ports:
     - {name: web, port: 8080}
     - {name: gate, port: 8081}
+    - {name: hooks, port: 8083}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -70,6 +71,7 @@ spec:
             - {name: TF_PUBLIC_URL, value: "__PUBLIC_URL__"}
             - {name: TF_GITHUB_CLIENT_ID, value: "__GITHUB_CLIENT_ID__"}
             - {name: TF_IMPORT_EXISTING, value: "__IMPORT_EXISTING__"}
+            - {name: TF_LINEAR_TEAM, value: "__LINEAR_TEAM__"}
             - {name: TF_REPO, value: "__REPO__"}
             - {name: TF_ALLOWED_LOGINS, value: "__ALLOWED_LOGINS__"}
             - {name: TF_ORIGINS, value: "__ORIGINS__"}
@@ -118,3 +120,6 @@ spec:
     - from:
         - podSelector: {matchLabels: {factory-access: web}}
       ports: [{port: 8080}]
+    - from:
+        - podSelector: {matchLabels: {factory-access: hooks}}
+      ports: [{port: 8083}]

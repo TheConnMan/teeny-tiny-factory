@@ -12,9 +12,19 @@ Create a Secret named `factory` with these keys.
 2. `database-url` with the PostgreSQL connection string, `worker-secret` with at least 32 random bytes encoded as text, and `model-key` for the model endpoint. Keep the same worker secret on all replicas.
 3. `admin-login` containing one username and password separated by a colon. Optional `team-logins` has one username, role and password per line separated by colons. Roles are admin, member and viewer. Restart the replicas after changes.
 4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Signed-in GitHub members can post as themselves. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
-5. Optional `webhook-secret` for signed requests at `/hooks/github`. With a webhook the engine reconciles at least every five minutes, otherwise every 90 seconds. A cold import reads label histories and pull request checks, so large repositories need GitHub API headroom.
+5. Optional `webhook-secret` for signed requests at `/hooks/github`. When all enabled trackers have signing secrets, the engine reconciles every five minutes as a fallback. Otherwise it checks every 90 seconds. A cold import reads label histories and pull request checks, so large repositories need GitHub API headroom.
 
 Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS, TF_ORIGINS and TF_MODEL_UPSTREAM for `deploy/ship.sh`. Use an owner/repository pair, comma-separated login and HTTPS origin lists, and an OpenAI-compatible base URL including the API version. Route HTTPS to port 8080 from pods labeled `factory-access=web` in the same namespace. Keep port 8081 private to the workers. Check `/ready` before routing requests.
+
+## Events and integrations
+
+The dedicated listener on port 8083 accepts signed POST requests only. Route it from pods labeled `factory-access=hooks`. Keep the UI and worker ports private. For GitHub, register `/hooks/github` on the configured repository with JSON payloads and the same secret. Subscribe to issues, issue comments, pull requests, check runs, workflow runs and pushes. A successful ping returns 202. Verify that `meta.synced` advances past `meta.dirty`. The listener verifies signatures and repository identity, deduplicates identical payloads for a day and requests a fresh read. It never runs instructions from a delivery. Worker coordination still checks PostgreSQL every second.
+
+Linear is optional and adds a single team alongside GitHub issues. Set TF_LINEAR_TEAM to the team key and mount `linear-key` for a dedicated account and `linear-users.json` mapping immutable Linear member UUIDs to allowed GitHub logins. An empty object disables automatic starts from Linear. Add `linear-webhook-secret` and register `/hooks/linear` for issues and comments to enable signed refreshes. Keep the signing key unique to this integration. Restart both replicas after changing secrets.
+
+Existing Linear tickets import without starting work. Apply the configured label as a mapped member for new work. Address follow-up comments to `@factory`. Replies from the inbox use the dedicated Linear account and include the sender's name. Code, PR comments, checks and merges stay on GitHub. The PR includes the Linear identifier and URL. Linear's own GitHub integration controls any automatic issue closure. Use only a team whose issue content is approved for the destination repository.
+
+For Slack, mount `slack-webhook` containing an incoming webhook URL bound to the desired channel. Set TF_PUBLIC_URL to the team inbox origin. Notifications include only a ticket reference, outcome and inbox link. They cover questions, failures, declined work, PR readiness, failed checks and merges. Pending deliveries survive restarts. Failed sends back off for up to six attempts. A crash after Slack accepts a message can cause a duplicate. There are no inbound Slack commands.
 
 ## Recovery
 

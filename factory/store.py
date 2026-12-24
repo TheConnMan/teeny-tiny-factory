@@ -3,6 +3,9 @@ from contextlib import contextmanager
 from psycopg.types.json import Jsonb
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS notices(id bigserial PRIMARY KEY, ticket bigint, reference text,
+ message text, attempts int DEFAULT 0, due timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS deliveries(id text PRIMARY KEY, received timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS meta(key text PRIMARY KEY, value jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox(number bigint PRIMARY KEY, data jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(
@@ -48,7 +51,7 @@ class Store:
     def revision(self):
         with self.pool.connection() as c:
             return tuple((r["key"], r["value"]) for r in c.execute(
-                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') ORDER BY key"))
+                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision','linear_delayed') ORDER BY key"))
 
     def save(self, c, t):
         changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)
@@ -102,5 +105,27 @@ class Store:
                 "ORDER BY (data->>'status'='queued'),data->>'updated_at',number LIMIT 32")]
 
     def prune(self, c, before):
+        c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")
+        c.execute("DELETE FROM notices WHERE attempts>=6 AND due<now()-interval '7 days'")
         c.execute("DELETE FROM logs WHERE at < %s AND ticket NOT IN (SELECT ticket FROM jobs)", (before,))
         c.execute("DELETE FROM web_audit WHERE ctid IN (SELECT ctid FROM web_audit ORDER BY at DESC OFFSET 10000)")
+
+    def delivered(self, c, delivery):
+        return c.execute("INSERT INTO deliveries(id) VALUES(%s) ON CONFLICT DO NOTHING", (delivery,)).rowcount
+
+    def notify(self, c, ticket, reference, message):
+        c.execute("INSERT INTO notices(ticket,reference,message) VALUES(%s,%s,%s)", (ticket, reference, message))
+
+    def deliver(self, slack):
+        with self.pool.connection() as c:
+            event = c.execute("""SELECT * FROM notices WHERE attempts<6 AND due<=now()
+                                 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            if not event:
+                return
+            if slack.send(event):
+                c.execute("DELETE FROM notices WHERE id=%s", (event["id"],))
+            else:
+                c.execute("""UPDATE notices SET attempts=attempts+1,
+                             due=now()+interval '10 seconds'*power(2,attempts) WHERE id=%s""", (event["id"],))
+                if event["attempts"] == 5:
+                    print(f"Slack delivery failed for ticket {event['ticket']}", flush=True)

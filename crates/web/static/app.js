@@ -782,10 +782,13 @@ function quickCommandsList() {
   ].filter((d) => d[3]).map(([id, label, ico, , run]) => ({ kind: 'command', id, label, icon: ico, run }));
 }
 
+const ticketRef = t => t.identifier || '#' + t.number;
+const trackerName = t => t.identifier ? 'Linear' : 'GitHub';
+
 function quickMatchTicket(q, t) {
   const cands = [
     [t.title || '(untitled)', 0, 'title'],
-    ['#' + t.number, 0.5, 'num'], ...(Number(t.pr_number) > 0 ? [['#' + t.pr_number, 0.4, 'pr']] : [])
+    [ticketRef(t), 0.5, 'num'], ...(Number(t.pr_number) > 0 ? [['#' + t.pr_number, 0.4, 'pr']] : [])
   ];
   let best = null;
   for (const [str, bonus, kind] of cands) {
@@ -805,7 +808,7 @@ function quickMatchTicket(q, t) {
 
 const exactMatch = (t, isPr) => (isPr
   ? { titleIndices: [], numIndices: [], prMatch: true, prIndices: allIndices('#' + t.pr_number) }
-  : { titleIndices: [], numIndices: allIndices('#' + t.number), prMatch: false });
+  : { titleIndices: [], numIndices: allIndices(ticketRef(t)), prMatch: false });
 
 function computeQuickItems() {
   const q = S.quick.query.trim();
@@ -856,7 +859,7 @@ function computeQuickItems() {
 
 function quickItemContent(it) {
   if (it.kind === 'ticket') {
-    const numBase = '#' + it.ticket.number;
+    const numBase = ticketRef(it.ticket);
     let numText = numBase;
     let numIdx = it.match?.numIndices || [];
     if (it.match?.prMatch && Number(it.ticket.pr_number) > 0) {
@@ -1080,7 +1083,7 @@ const updateNav = () => $$('[data-go="admin"]').forEach((a) => {
 const updateDocTitle = () => {
   const t = S.selected != null ? findTicket(S.selected) : null;
   setIf(document, 'title', S.route === 'admin' ? 'Admin · Teeny Tiny Factory'
-    : (S.detailOpen && t) ? `#${t.number} ${t.title || ''} · Teeny Tiny Factory`
+    : (S.detailOpen && t) ? `${ticketRef(t)} ${t.title || ''} · Teeny Tiny Factory`
     : 'Decision inbox · Teeny Tiny Factory');
 };
 
@@ -1090,7 +1093,7 @@ function announceChange(prev, next) {
   for (const t of next.tickets) {
     const p = prevMap.get(t.number);
     if (p && (p.status !== t.status || p.summary !== t.summary || p.run !== t.run || p.title !== t.title)) {
-      return setSr(`Ticket #${t.number} updated: ${STATUS_WORD[t.status] || t.status}. ${t.summary || ''}`);
+      return setSr(`Ticket ${ticketRef(t)} updated: ${STATUS_WORD[t.status] || t.status}. ${t.summary || ''}`);
     }
   }
   if (prev.tickets.length !== next.tickets.length) {
@@ -1988,7 +1991,7 @@ function buildMetaLine(t) {
   const costTitle = models.length
     ? `${models.length === 1 ? 'Model' : 'Models'}: ${models.join(', ')}` : 'Model: none recorded';
   return h('div.det-meta', { 'aria-label': 'Ticket summary' },
-    link(tUrl, 'ticket', '#' + t.number, tUrl ? `Open ticket #${t.number} on GitHub` : `Ticket #${t.number}`),
+    link(tUrl, 'ticket', ticketRef(t), tUrl ? `Open ticket ${ticketRef(t)} on ${trackerName(t)}` : `Ticket ${ticketRef(t)}`),
     prUrl && link(prUrl, 'prOpen', t.pr_number ? '#' + t.pr_number : 'PR', `Open PR${t.pr_number ? ' #' + t.pr_number : ''} on GitHub`),
     prUrl && countsNode(t, 'det-meta-item det-meta-counts'),
     t.cost_usd != null && h('span.det-meta-item.det-meta-cost', { title: costTitle },
@@ -2283,7 +2286,7 @@ function buildThreadHeader(t) {
 }
 
 function answerPlaceholder(t) {
-  const n = t?.number !== undefined ? '#' + t.number : 'this ticket';
+  const n = t?.number !== undefined ? ticketRef(t) : 'this ticket';
   if (t.status === 'question') return 'Answer ' + n;
   if (t.status === 'pr_open') return 'Ask for a change on ' + n;
   if (['running', 'queued', 'waiting_ci'].includes(t.status)) return `Add something for ${n} when this finishes`;
@@ -2349,8 +2352,8 @@ function buildComposer(t) {
       'data-action': 'use-recommendation', 'data-ticket': String(t.number), title: 'Use the recommendation'
     }, icon('check', 14), actionLabel('Use the recommendation', 'Use')),
     t.status === 'question' && t.can_answer === true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action.answer-gh-link', {
-      title: 'Answer on GitHub', 'aria-label': 'Answer on GitHub'
-    }, icon('external', 14), actionLabel('Answer on GitHub', 'GitHub')),
+      title: 'Answer on ' + trackerName(t), 'aria-label': 'Answer on ' + trackerName(t)
+    }, icon('external', 14), actionLabel('Answer on ' + trackerName(t), trackerName(t))),
     t.status === 'question' && t.can_answer !== true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action', {
       'data-focus': 'answer-link'
     }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
@@ -2528,7 +2531,7 @@ function buildRow(t) {
         h('span.row-t', { 'data-key': 'title', text: title, title }),
         h('span.row-subline', { 'data-key': 'subline' }, left,
           h('span.row-right', { 'data-key': 'right' },
-            h('span.row-num', { 'data-key': 'num', text: '#' + t.number }), badge, age)))),
+            h('span.row-num', { 'data-key': 'num', text: ticketRef(t) }), badge, age)))),
     err && h('div.row-error', { role: 'alert', text: 'Not cleared: ' + err }));
 }
 
@@ -2874,7 +2877,7 @@ function moveSelection(delta) {
     row?.focus({ preventScroll: true });
     row?.scrollIntoView({ block: 'nearest' });
   }
-  setSr(`Ticket #${t.number}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
+  setSr(`Ticket ${ticketRef(t)}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
 }
 
 /* ---------- actions, confirms and undo ---------- */
@@ -2962,9 +2965,9 @@ async function confirmMerge(t) {
     }
     S.mergeMoment = null;
     renderInbox({ preserve: true });
-    setSr(`Merge queued for #${t.number}.`);
+    setSr(`Merge queued for ${ticketRef(t)}.`);
   } else if (c.conflict) { renderInbox({ preserve: true });
-    setSr(`Fixing conflict for #${t.number}.`);
+    setSr(`Fixing conflict for ${ticketRef(t)}.`);
     loadState({ force: true });
   } else { S.mergeMoment = { ticket: t.number };
     renderInbox({ preserve: true });
@@ -3022,10 +3025,10 @@ async function confirmClose(t) {
       status: 'closed', group: 'done', can_close: false, can_reopen: true, updated_at: Math.floor(nowSec())
     });
     renderInbox({ preserve: true });
-    setSr(`Closed #${t.number}.`);
+    setSr(`Closed ${ticketRef(t)}.`);
     loadState({ force: true });
   } else { renderInbox({ preserve: true });
-    showToast(`Could not close #${t.number}. ${res?.error || 'The server did not answer.'}`, 'error');
+    showToast(`Could not close ${ticketRef(t)}. ${res?.error || 'The server did not answer.'}`, 'error');
   }
 }
 

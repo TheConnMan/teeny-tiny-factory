@@ -14,7 +14,8 @@ def safe(text):
 
 
 class Engine:
-    def __init__(self, store, tracker, host, publisher, cluster, config):
+    def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False):
+        self.linear, self.notifications = linear, notifications
         self.store, self.tracker, self.host = store, tracker, host
         self.publisher, self.cluster = publisher, cluster
         self.repo = config["TF_REPO"]
@@ -29,6 +30,18 @@ class Engine:
         self.output = store.output
         self.revision = store.revision
 
+    def save(self, c, t):
+        if self.notifications:
+            old = self.store.ticket(c, t["number"])
+            messages = {"pr_open": "has a pull request ready for review", "question": "needs an answer",
+                        "failed": "failed", "merged": "merged", "no_pr": "finished without a PR"}
+            message = messages.get(t["status"])
+            if t.get("ci") == "failed" and t["status"] == "pr_open":
+                message = "failed CI"
+            if old and message and (old["status"], old.get("ci") == "failed") != (t["status"], t.get("ci") == "failed"):
+                self.store.notify(c, t["number"], t.get("identifier", f"#{t['number']}"), message)
+        self.store.save(c, t)
+
     def settings(self):
         settings = self.store.get("settings", self.defaults).copy()
         settings["workflow"] = self.store.get("workflow", "")
@@ -40,7 +53,7 @@ class Engine:
 
     def state(self):
         return dict(repo=self.repo, now=now(), base_branch=self.store.get("base", "main"),
-                    paused=self.store.get("paused", False), sync_delayed=self.store.get("failures", 0) >= 3,
+                    paused=self.store.get("paused", False), sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.linear and self.store.get("linear_delayed")),
                     tickets=[view(t) for t in self.store.tickets()])
 
     def action(self, cmd, number, fields, login, token=None):
@@ -71,7 +84,7 @@ class Engine:
                     raise ValueError("Ticket not found.")
                 self.change(c, t, cmd, fields, login, token)
                 t["updated_at"] = now()
-                self.store.save(c, t)
+                self.save(c, t)
                 return {"ticket": view(t)}
         return {}
 
@@ -91,8 +104,13 @@ class Engine:
                 raise ValueError("Refresh the ticket before replying.")
             marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
             text = body if token else f"local:{safe(login)}\n{safe(body)}"
-            dest = pr or n
-            reply = self.tracker.comment(dest, text, marker, token)
+            if t.get("linear_id"):
+                if not self.linear:
+                    raise ValueError("Linear is disconnected.")
+                marker = f"<!-- tf:local:{identity} -->"
+                reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(body)}", marker)
+            else:
+                reply = self.tracker.comment(pr or n, text, marker, token)
             t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=body))
             t["sent"] = (t.get("sent", []) + [identity])[-100:]
             t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
@@ -163,6 +181,19 @@ class Engine:
                     self.refresh(issue, pulls.get(n), settings, importing)
                 except BlockingIOError:
                     continue
+            if self.linear:
+                initial = not self.store.get("linear_synced")
+                try:
+                    for issue in self.linear.issues(settings["label"]):
+                        try:
+                            self.refresh(issue, pulls.get(issue["number"]), settings, initial)
+                        except BlockingIOError:
+                            continue
+                except RuntimeError:
+                    self.store.put(sync, "linear_delayed", True)
+                else:
+                    self.store.put(sync, "linear_delayed", False)
+                    self.store.put(sync, "linear_synced", started)
             self.store.put(sync, "failures", 0)
             self.store.put(sync, "synced", started)
 
@@ -171,6 +202,11 @@ class Engine:
         with self.store.lock(n) as c:
             t = self.store.ticket(c, n)
             first = not t
+            linear_id = issue.get("linear_id")
+            if t and t.get("linear_id") != linear_id:
+                raise ValueError("Ticket identity mismatch.")
+            if linear_id:
+                t.update(linear_id=linear_id, identifier=issue["identifier"])
             actor = issue.get("label_actor", "")
             allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
             t.update(number=n, title=issue["title"], body=issue.get("body") or "",
@@ -180,11 +216,15 @@ class Engine:
                          status="no_pr", summary="Waiting for an authorized label.")
             if t["status"] in ACTIVE:
                 return
-            comments = self.tracker.comments(n) if issue.get("comments") else []
+            comments = self.linear.comments(linear_id) if linear_id else (
+                self.tracker.comments(n) if issue.get("comments") else [])
             if pull:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
                 project_pr(t, pr)
-                comments += self.tracker.comments(pull["number"])
+                replies = self.host.comments(pull["number"])
+                if linear_id:
+                    replies = [dict(r, id=epoch(r["created_at"]) * 1000000) for r in replies]
+                comments += replies
             if approval := t.pop("approval", None):
                 if not pull:
                     t.update(status="failed", failure="The approved pull request is missing.")
@@ -196,7 +236,7 @@ class Engine:
                     elif t["status"] == "waiting_ci":
                         t.update(status="merging", approval=approval)
             comments.sort(key=lambda x: x["id"])
-            bot = self.tracker.login
+            bot = self.linear.login if linear_id else self.tracker.login
             t["messages"] = thread(issue, comments, bot)
             previous = restore(comments, bot)
             if first and not pull:
@@ -219,7 +259,7 @@ class Engine:
                     self.queue(t, user, text)
                     break
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
-            self.store.save(c, t)
+            self.save(c, t)
 
     def tick(self):
         for n in self.store.active():
@@ -235,7 +275,7 @@ class Engine:
                         t["errors"] = t.get("errors", 0) + 1
                         if isinstance(exc, ValueError) or t["errors"] >= 5:
                             self.fail(c, t, str(exc) if isinstance(exc, ValueError) else "Agent service unavailable.")
-                    self.store.save(c, t)
+                    self.save(c, t)
             except BlockingIOError:
                 continue
 
@@ -245,6 +285,8 @@ class Engine:
 
     def advance(self, c, t):
         n = t["number"]
+        if t.get("linear_id") and not self.linear:
+            raise ValueError("Linear is disconnected.")
         if t["status"] == "queued":
             if self.store.get("paused"):
                 return
@@ -300,8 +342,9 @@ class Engine:
         t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []),
                  ended_at=now(), updated_at=now())
         if status == "pr":
+            closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("linear_id") else f"Closes #{n}"
             pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
-                                        safe(job["task"]["title"])[:180], f"{summary}\n\nCloses #{n}",
+                                        safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
                                         job["task"]["auto_ci"])
             project_pr(t, pr)
             for step in t["steps"]:
@@ -309,7 +352,12 @@ class Engine:
         else:
             text = safe(result.get("question") or summary)[:30000]
             marker = f"<!-- tf:run:{job['id']}:{status} -->"
-            self.tracker.comment(n, marker + "\n" + text, marker)
+            if t.get("linear_id"):
+                if not self.linear:
+                    raise ValueError("Linear is disconnected.")
+                self.linear.comment(t["linear_id"], marker + "\n" + text, marker)
+            else:
+                self.tracker.comment(n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
         self.store.cancel(c, n)
