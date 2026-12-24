@@ -448,6 +448,42 @@ impl Forge for ForgeAdapter {
         })
     }
 
+    async fn prepare_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<tf_core::ConflictPrep> {
+        let gh = self.gh(&self.configured_label())?;
+        let prep = gh
+            .prepare_conflict(branch, sha, repo_dir, git_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::ConflictPrep {
+            clean: prep.clean,
+            new_sha: prep.new_sha,
+            conflict_files: prep.conflict_files,
+            default_changes: prep.default_changes,
+        })
+    }
+
+    async fn finish_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<tf_core::ConflictFinish> {
+        let gh = self.gh(&self.configured_label())?;
+        let out = gh
+            .finish_conflict(branch, sha, message, repo_dir, git_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::ConflictFinish { new_sha: out.new_sha })
+    }
+
     async fn run_ci(&self, branch: &str) -> PortResult<()> {
         let gh = self.gh(&self.configured_label())?;
         gh.run_ci(branch).await.map_err(|e| e.to_string())
@@ -826,6 +862,10 @@ impl Backend for BackendAdapter {
         login: String,
     ) -> Result<(), UserError> {
         self.engine.answer(ticket, &text, &id, &login).await.map_err(engine_err)
+    }
+
+    async fn fix_conflict(&self, ticket: u64, sha: String) -> Result<(), UserError> {
+        self.engine.fix_conflict(ticket, &sha).await.map_err(engine_err)
     }
 
     async fn output(&self, ticket: i64, after: i64) -> Vec<Value> {

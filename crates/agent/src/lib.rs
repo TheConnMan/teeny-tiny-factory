@@ -60,6 +60,13 @@ pub struct Task {
     pub gate_url: String,
     pub proxy_url: String,
     pub scripted: bool,
+    pub kind: String,
+    pub conflict_files: Vec<String>,
+    pub conflicting_files: Vec<String>,
+    pub pr_summary: String,
+    pub summary: String,
+    pub default_changes: Vec<String>,
+    pub default_branch_changes: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -585,6 +592,49 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
         r.finish("no_pr");
         return 0;
     }
+    if task.kind == "conflict" {
+        r.stage("working");
+        if body.contains("scripted: markers")
+            || body.contains("scripted: leave markers")
+            || body.contains("scripted: conflict markers")
+            || body.contains("scripted: leave conflict markers")
+        {
+            r.out_line("say", "Scripted conflict run left the conflict markers in place.");
+            r.out.summary = "Scripted conflict run left markers.".into();
+            r.stage("checking");
+            r.finish("pr");
+            return 0;
+        }
+        let mut files = task.conflict_files.clone();
+        if files.is_empty() {
+            files = scripted_conflict_files(&r.repo);
+        }
+        for rel in &files {
+            let path = r.repo.join(rel);
+            if let Ok(content) = fs::read_to_string(&path) {
+                let resolved = resolve_conflict_text(&content);
+                if fs::write(&path, resolved).is_ok() {
+                    r.out_line("edit", &format!("Resolved conflict in {rel}"));
+                }
+            }
+        }
+        r.stage("checking");
+        if let Some(cmd) = read_repo_check(&r.repo) {
+            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+            if !ok {
+                r.fail(&format!("Conflict check failed: {}", cut(&out, 300)), true);
+                return 1;
+            }
+            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
+            r.out.tested.push(format!("ran `{cmd}`: passed"));
+        } else {
+            r.out.tested.push("Resolved the conflicting files.".into());
+        }
+        r.out.summary = format!("Resolved merge conflicts in {}.", files.join(", "));
+        r.out_line("say", &r.out.summary.clone());
+        r.finish("pr");
+        return 0;
+    }
     let plan = "Scripted plan: make one small harmless documentation edit.".to_string();
     r.out_line("plan", &plan);
     r.out.plan = format!("- {plan}");
@@ -615,6 +665,70 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
     r.out.unfinished = false;
     r.finish("pr");
     0
+}
+
+fn scripted_conflict_files(repo: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if let Ok(text) = fs::read_to_string(&p) {
+                    if text.lines().any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ")) {
+                        if let Ok(rel) = p.strip_prefix(root) {
+                            out.push(rel.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk(repo, repo, &mut out);
+    out.sort();
+    out
+}
+
+fn resolve_conflict_text(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut ours: Vec<String> = Vec::new();
+    let mut theirs: Vec<String> = Vec::new();
+    let mut mode = 0;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<< ") || line == "<<<<<<<" {
+            mode = 1;
+            ours.clear();
+            theirs.clear();
+            continue;
+        }
+        if (line == "=======" || line.starts_with("======= ")) && mode == 1 {
+            mode = 2;
+            continue;
+        }
+        if line.starts_with(">>>>>>> ") || line == ">>>>>>>" {
+            for l in ours.iter().chain(theirs.iter()) {
+                if !out.contains(l) {
+                    out.push(l.clone());
+                }
+            }
+            mode = 0;
+            continue;
+        }
+        match mode {
+            1 => ours.push(line.to_string()),
+            2 => theirs.push(line.to_string()),
+            _ => out.push(line.to_string()),
+        }
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    s
 }
 
 fn scripted_edit(repo: &Path, task: &Task) -> Result<String, String> {
@@ -687,7 +801,15 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
     let temp_git = prepare_temp_git(&r.repo);
     let before = snapshot(&r.repo);
 
-    let ticket = ticket_text(task);
+    let mut ticket = ticket_text(task);
+    if task.kind == "conflict" {
+        ticket.push_str(&format!(
+            "\n\nMerge conflict fix for the open pull request. PR summary: {}. Conflicting files: {}. What landed on the default branch since: {}. Keep what both sides meant; the docs and tests are the authority; change nothing beyond the conflict; leave no conflict markers; run the whole check. Ask one question if the two sides truly want opposite behavior.",
+            task.pr_summary,
+            task.conflict_files.join(", "),
+            task.default_changes.join("; ")
+        ));
+    }
     let plan_prompt = planner_prompt(&r.repo, &r.work, &ticket);
     r.stage("planning");
     let planner_model = model_arg(&task.planner_model);

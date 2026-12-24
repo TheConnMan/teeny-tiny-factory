@@ -106,7 +106,7 @@ fn merge_note_from(mergeable: Option<bool>, merge_state: &str) -> String {
         Some(true) => String::new(),
         None => "GitHub is still checking whether this pull request can be merged.".into(),
         Some(false) => match merge_state {
-            "dirty" => "The pull request has conflicts that must be resolved.".into(),
+            "dirty" | "conflict" => "Conflicts with main.".into(),
             "blocked" => "A required check or review is still needed.".into(),
             "behind" => "The branch is behind the default branch and must be updated.".into(),
             "unstable" => "A required check is failing.".into(),
@@ -282,6 +282,7 @@ pub struct Engine {
     cancels: Arc<StdMutex<HashMap<u64, watch::Sender<bool>>>>,
     inflight: Arc<StdMutex<HashSet<String>>>,
     pending_bg: Arc<StdMutex<Vec<oneshot::Receiver<()>>>>,
+    mergeable_rechecks: Arc<StdMutex<HashSet<u64>>>,
     time_limit_secs: i64,
     retry_base_secs: i64,
     cleanup_delay_secs: i64,
@@ -314,6 +315,7 @@ impl Engine {
             lock: Arc::new(Mutex::new(())),
             inflight: Arc::new(StdMutex::new(HashSet::new())),
             pending_bg: Arc::new(StdMutex::new(Vec::new())),
+            mergeable_rechecks: Arc::new(StdMutex::new(HashSet::new())),
             cancels: Arc::new(StdMutex::new(HashMap::new())),
             time_limit_secs: DEFAULT_TIME_LIMIT_SECS,
             retry_base_secs: 5,
@@ -696,12 +698,23 @@ impl Engine {
         };
         let can_run_ci =
             pr_number != 0 && latest.ci_has_workflows && !t.ci_requested && !t.ci_allowed;
+        let conflict = latest.state == "pr_open"
+            && latest.mergeable == Some(false)
+            && (latest.merge_state == "dirty"
+                || latest.merge_state == "conflict"
+                || latest.merge_note == "Conflicts with main.");
         let can_merge = latest.state == "pr_open"
             && pr_number != 0
             && !latest.head_sha.is_empty()
             && latest.mergeable == Some(true);
+        let can_fix_conflict =
+            conflict && !latest.head_sha.is_empty() && pr_number != 0;
         let merge_note = if latest.state == "pr_open" {
-            latest.merge_note.clone()
+            if conflict && latest.merge_note.is_empty() {
+                "Conflicts with main.".to_string()
+            } else {
+                latest.merge_note.clone()
+            }
         } else {
             String::new()
         };
@@ -816,6 +829,8 @@ impl Engine {
             thread_url: String::new(),
             pr_number,
             can_merge,
+            conflict,
+            can_fix_conflict,
             head_sha: latest.head_sha.clone(),
             merge_note,
             merged_by: latest.merged_by.clone(),
@@ -1130,7 +1145,9 @@ impl Engine {
             run.started_at = Some(now);
             run.job_started_at = now;
             run.updated_at = now;
-            run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
+            if !run.trigger.starts_with("conflict:") || run.branch.is_empty() {
+                run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
+            }
             let _ = self.store.save_run(&run);
             let _ = self.store.add_stage(run.id, "planning", now);
             let ordinal = self.store.runs_for_ticket(run.ticket).map(|r| r.len() as u64).unwrap_or(run.id);
@@ -1153,6 +1170,42 @@ impl Engine {
         };
         if run.state != "running" || self.is_cancelled(run_id) {
             return;
+        }
+        let is_conflict = run.trigger.starts_with("conflict:");
+        let mut conflict_files = Vec::new();
+        let mut default_changes = Vec::new();
+        if is_conflict {
+            let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
+            let git_dir = self.data_dir.join("git").join(run.id.to_string());
+            let sha = run.head_sha.clone();
+            match self.forge.prepare_conflict(&run.branch, &sha, &repo_dir, &git_dir).await {
+                Ok(prep) if prep.clean => {
+                    let now2 = now_unix();
+                    run.prev_head_sha = run.head_sha.clone();
+                    run.head_sha = prep.new_sha;
+                    run.mergeable = Some(true);
+                    run.merge_state.clear();
+                    run.merge_note.clear();
+                    self.save_ending(&mut run, "pr_open", now2).await;
+                    let _ = self.store.add_timeline(
+                        run.ticket,
+                        run.id,
+                        now2,
+                        "Merged main into the pull request branch.",
+                    );
+                    let _ = self.store.touch_ticket(run.ticket, now2);
+                    self.refresh_ci(&mut run, now2).await;
+                    return;
+                }
+                Ok(prep) => {
+                    conflict_files = prep.conflict_files;
+                    default_changes = prep.default_changes;
+                }
+                Err(e) => {
+                    self.fail_conflict_run(run, &e, now).await;
+                    return;
+                }
+            }
         }
         let since = run.created_at;
         let token = if !run.gate_token.is_empty() {
@@ -1266,6 +1319,10 @@ impl Engine {
         }
         entries.sort_by_key(|(at, order, _)| (*at, *order));
         let task_comments = entries.into_iter().map(|(_, _, c)| c).collect();
+        let pr_summary = prev
+            .as_ref()
+            .map(|p| p.summary.clone())
+            .unwrap_or_default();
         let task = Task {
             run: run.id,
             number: run.ticket,
@@ -1277,6 +1334,13 @@ impl Engine {
             gate_url: self.gate_url.clone(),
             proxy_url: self.proxy_url.clone(),
             scripted: self.scripted,
+            kind: if is_conflict { "conflict".into() } else { String::new() },
+            conflict_files: conflict_files.clone(),
+            conflicting_files: conflict_files,
+            pr_summary: pr_summary.clone(),
+            summary: pr_summary,
+            default_changes: default_changes.clone(),
+            default_branch_changes: default_changes,
         };
         let Some(write_res) = self.cancellable(run_id, self.workspace.write_task(run_id, &task)).await else {
             let _ = self.gate.revoke(run_id).await;
@@ -1630,8 +1694,34 @@ impl Engine {
         }
     }
 
+    async fn fail_conflict_run(&self, mut run: RunRow, reason: &str, now: i64) {
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let plain = plain_reason(reason);
+        run.failure = plain.clone();
+        run.merge_note = plain.clone();
+        self.save_ending(&mut run, "pr_open", now).await;
+        let _ = self.store.add_timeline(
+            run.ticket,
+            run.id,
+            now,
+            &format!("Conflict fix failed: {plain}"),
+        );
+        let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", &plain);
+        let _ = self.store.touch_ticket(run.ticket, now);
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let _ = self.cancellable(run.id, self.ensure_comment(run.ticket, run.id, "failed", &plain)).await;
+    }
+
     async fn fail_run(&self, mut run: RunRow, reason: &str, now: i64) {
         if self.is_cancelled(run.id) {
+            return;
+        }
+        if run.trigger.starts_with("conflict:") {
+            self.fail_conflict_run(run, reason, now).await;
             return;
         }
         let plain = plain_reason(reason);
@@ -1684,6 +1774,53 @@ impl Engine {
         self.store.apply_result(&mut run, &res);
         run.updated_at = now;
         let _ = self.store.save_run(&run);
+        if run.trigger.starts_with("conflict:") {
+            match res.outcome.as_str() {
+                "pr" => {
+                    if res.check.as_ref().is_some_and(|c| !c.passed) {
+                        self.fail_conflict_run(run, "The check failed.", now).await;
+                        return;
+                    }
+                    let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
+                    let git_dir = self.data_dir.join("git").join(run.id.to_string());
+                    let message = format!("Resolve conflicts with the default branch in {}.", run.branch);
+                    match self
+                        .forge
+                        .finish_conflict(&run.branch, &run.head_sha, &message, &repo_dir, &git_dir)
+                        .await
+                    {
+                        Ok(fin) => {
+                            run.prev_head_sha = run.head_sha.clone();
+                            run.head_sha = fin.new_sha;
+                            run.mergeable = Some(true);
+                            run.merge_state.clear();
+                            run.merge_note.clear();
+                            self.save_ending(&mut run, "pr_open", now).await;
+                            let _ = self.store.add_timeline(
+                                run.ticket,
+                                run.id,
+                                now,
+                                "Merged main into the pull request branch.",
+                            );
+                            let _ = self.store.touch_ticket(run.ticket, now);
+                            self.refresh_ci(&mut run, now).await;
+                        }
+                        Err(e) => self.fail_conflict_run(run, &e, now).await,
+                    }
+                    return;
+                }
+                "no_pr" => {
+                    let reason = if !res.reason.trim().is_empty() {
+                        res.reason.clone()
+                    } else {
+                        "The conflict fix declined without a reason.".to_string()
+                    };
+                    self.fail_conflict_run(run, &reason, now).await;
+                    return;
+                }
+                _ => {}
+            }
+        }
         match res.outcome.as_str() {
             "pr" => {
                 run.state = "publishing".into();
@@ -1813,7 +1950,9 @@ impl Engine {
             return;
         }
         if run.branch.is_empty() {
-            run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
+            if !run.trigger.starts_with("conflict:") || run.branch.is_empty() {
+                run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
+            }
         }
         let since = if run.updated_at > 0 { run.updated_at } else { run.created_at };
         let Some(pr_res) = self.cancellable(run.id, self.forge.find_pr(&run.branch)).await else {
@@ -1844,6 +1983,7 @@ impl Engine {
                                 run.head_sha = details.head_sha;
                             }
                             run.mergeable = details.mergeable;
+                            run.merge_state = details.merge_state.clone();
                             run.merge_note = merge_note_from(details.mergeable, &details.merge_state);
                             if !details.url.is_empty() {
                                 run.pr_url = details.url;
@@ -1986,6 +2126,7 @@ impl Engine {
                                 run.head_sha = details.head_sha;
                             }
                             run.mergeable = details.mergeable;
+                            run.merge_state = details.merge_state.clone();
                             run.merge_note = merge_note_from(details.mergeable, &details.merge_state);
                             if !details.url.is_empty() {
                                 run.pr_url = details.url;
@@ -2060,6 +2201,107 @@ impl Engine {
         }
     }
 
+    fn schedule_mergeable_recheck(&self, run_id: u64) {
+        if !self.mergeable_rechecks.lock().unwrap().insert(run_id) {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let delays = [
+                Duration::from_secs(2),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            ];
+            for delay in delays {
+                tokio::time::sleep(delay).await;
+                let still_unknown = engine.recheck_open_pr(run_id).await;
+                if !still_unknown {
+                    break;
+                }
+            }
+            engine.mergeable_rechecks.lock().unwrap().remove(&run_id);
+        });
+    }
+
+    async fn recheck_open_pr(&self, run_id: u64) -> bool {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let Ok(Some(mut run)) = self.store.run(run_id) else {
+            return false;
+        };
+        if run.state != "pr_open" {
+            return false;
+        }
+        let details = match self.forge.pr_details(run.pr_number).await {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        match details.state {
+            PrState::Open => {
+                let stale = !run.prev_head_sha.is_empty()
+                    && details.head_sha == run.prev_head_sha
+                    && run.head_sha != run.prev_head_sha;
+                if stale {
+                    self.emit_diff(before);
+                    return false;
+                }
+                if !run.prev_head_sha.is_empty() {
+                    run.prev_head_sha.clear();
+                    let _ = self.store.save_run(&run);
+                }
+                let mut changed = false;
+                if !details.head_sha.is_empty() && details.head_sha != run.head_sha {
+                    run.head_sha = details.head_sha;
+                    changed = true;
+                }
+                if details.mergeable != run.mergeable {
+                    run.mergeable = details.mergeable;
+                    changed = true;
+                }
+                if details.merge_state != run.merge_state {
+                    run.merge_state = details.merge_state.clone();
+                    changed = true;
+                }
+                let note = merge_note_from(details.mergeable, &details.merge_state);
+                if note != run.merge_note {
+                    run.merge_note = note;
+                    changed = true;
+                }
+                if !details.url.is_empty() && details.url != run.pr_url {
+                    run.pr_url = details.url;
+                    changed = true;
+                }
+                if changed {
+                    let _ = self.store.save_run(&run);
+                }
+                self.refresh_ci(&mut run, now).await;
+                self.emit_diff(before);
+                details.mergeable.is_none()
+            }
+            PrState::Merged => {
+                self.save_ending(&mut run, "merged", now).await;
+                let _ = self.store.add_timeline(
+                    run.ticket,
+                    run.id,
+                    now,
+                    &format!("Pull request #{} merged.", run.pr_number),
+                );
+                let _ = self.store.touch_ticket(run.ticket, now);
+                self.emit_diff(before);
+                false
+            }
+            PrState::Closed => {
+                let reason = format!("Pull request #{} closed without merging.", run.pr_number);
+                self.save_ending(&mut run, "stopped", now).await;
+                let _ = self.store.add_timeline(run.ticket, run.id, now, &reason);
+                let _ = self.store.touch_ticket(run.ticket, now);
+                self.emit_diff(before);
+                false
+            }
+        }
+    }
+
     fn poll_prs(&self, now: i64) {
         let runs = match self.store.runs_in_state("pr_open") {
             Ok(r) => r,
@@ -2082,28 +2324,44 @@ impl Engine {
                     Err(err) => e.note_ticket_error(run.ticket, &err, now),
                     Ok(details) => match details.state {
                         PrState::Open => {
-                            let mut changed = false;
-                            if !details.head_sha.is_empty() && details.head_sha != run.head_sha {
-                                run.head_sha = details.head_sha;
-                                changed = true;
+                            let stale = !run.prev_head_sha.is_empty()
+                                && details.head_sha == run.prev_head_sha
+                                && run.head_sha != run.prev_head_sha;
+                            if !stale {
+                                if !run.prev_head_sha.is_empty() {
+                                    run.prev_head_sha.clear();
+                                    let _ = e.store.save_run(&run);
+                                }
+                                let mut changed = false;
+                                if !details.head_sha.is_empty() && details.head_sha != run.head_sha {
+                                    run.head_sha = details.head_sha;
+                                    changed = true;
+                                }
+                                if details.mergeable != run.mergeable {
+                                    run.mergeable = details.mergeable;
+                                    changed = true;
+                                }
+                                if details.merge_state != run.merge_state {
+                                    run.merge_state = details.merge_state.clone();
+                                    changed = true;
+                                }
+                                let note = merge_note_from(details.mergeable, &details.merge_state);
+                                if note != run.merge_note {
+                                    run.merge_note = note;
+                                    changed = true;
+                                }
+                                if !details.url.is_empty() && details.url != run.pr_url {
+                                    run.pr_url = details.url;
+                                    changed = true;
+                                }
+                                if changed {
+                                    let _ = e.store.save_run(&run);
+                                }
+                                e.refresh_ci(&mut run, now).await;
+                                if details.mergeable.is_none() {
+                                    e.schedule_mergeable_recheck(run_id);
+                                }
                             }
-                            if details.mergeable != run.mergeable {
-                                run.mergeable = details.mergeable;
-                                changed = true;
-                            }
-                            let note = merge_note_from(details.mergeable, &details.merge_state);
-                            if note != run.merge_note {
-                                run.merge_note = note;
-                                changed = true;
-                            }
-                            if !details.url.is_empty() && details.url != run.pr_url {
-                                run.pr_url = details.url;
-                                changed = true;
-                            }
-                            if changed {
-                                let _ = e.store.save_run(&run);
-                            }
-                            e.refresh_ci(&mut run, now).await;
                             e.clear_ticket_error(run.ticket, now);
                         }
                         PrState::Merged => {
@@ -2174,6 +2432,7 @@ impl Engine {
                                     run.head_sha = details.head_sha;
                                 }
                                 run.mergeable = details.mergeable;
+                                run.merge_state = details.merge_state.clone();
                                 run.merge_note = merge_note_from(details.mergeable, &details.merge_state);
                                 let _ = e.store.save_run(&run);
                             }
@@ -2387,6 +2646,80 @@ impl Engine {
         Ok(())
     }
 
+    pub async fn fix_conflict(&self, ticket: u64, sha: &str) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let Some(_trow) = self.store.ticket(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no pull request to fix."));
+        };
+        let Some(latest) = self.store.latest_run(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no pull request to fix."));
+        };
+        if latest.state != "pr_open" || latest.pr_number == 0 {
+            return Err(EngineError::plain("This ticket has no open pull request to fix."));
+        }
+        let expected_branch = format!("teeny-tiny/{}-{}", ticket, latest.id);
+        if latest.branch != expected_branch {
+            return Err(EngineError::plain(
+                "This pull request was not opened by the factory for this ticket.",
+            ));
+        }
+        let conflict = latest.mergeable == Some(false)
+            && (latest.merge_state == "dirty"
+                || latest.merge_state == "conflict"
+                || latest.merge_note == "Conflicts with main.");
+        if !conflict {
+            return Err(EngineError::plain("This pull request has no merge conflict."));
+        }
+        if latest.head_sha != sha {
+            return Err(EngineError::plain(
+                "The branch changed since you looked. Review it again.",
+            ));
+        }
+        let trigger = format!("conflict:{}:{}", latest.id, sha);
+        let settings = self.store.get_settings();
+        let Some(run_id) = self
+            .store
+            .create_run(
+                ticket,
+                &trigger,
+                "queued",
+                now,
+                &settings.planner_model,
+                &settings.implementer_model,
+            )
+            .ok()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        if let Ok(Some(mut newrun)) = self.store.run(run_id) {
+            newrun.pr_number = latest.pr_number;
+            newrun.pr_url = latest.pr_url.clone();
+            newrun.branch = latest.branch.clone();
+            newrun.head_sha = latest.head_sha.clone();
+            newrun.mergeable = latest.mergeable;
+            newrun.merge_state = latest.merge_state.clone();
+            newrun.merge_note = latest.merge_note.clone();
+            newrun.ci_state = latest.ci_state.clone();
+            newrun.ci_url = latest.ci_url.clone();
+            newrun.ci_note = latest.ci_note.clone();
+            newrun.ci_has_workflows = latest.ci_has_workflows;
+            newrun.summary = latest.summary.clone();
+            newrun.result_title = latest.result_title.clone();
+            newrun.result_reason = latest.result_reason.clone();
+            let _ = self.store.save_run(&newrun);
+        }
+        let _ = self.store.add_timeline(ticket, run_id, now, "Conflict fix requested.");
+        let _ = self.store.touch_ticket(ticket, now);
+        if !self.store.paused() {
+            self.start_queued(&settings, now);
+        }
+        self.emit_diff(before);
+        Ok(())
+    }
+
     pub async fn dismiss(&self, ticket: u64) -> Result<(), EngineError> {
         let _guard = self.lock.lock().await;
         let before = self.tickets();
@@ -2487,6 +2820,8 @@ impl Engine {
                 let _ = self.store.save_run(&run);
                 let _ = self.store.set_dismissed(ticket, false, now);
                 let _ = self.store.add_timeline(ticket, run.id, now, &format!("Merged by {}.", login));
+                self.poll_prs(now);
+                self.wait_background().await;
                 self.emit_diff(before);
                 Ok(())
             }
@@ -2614,7 +2949,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::fakes::{FakeCluster, FakeForge, FakeGate, FakeWorkspace};
-    use crate::ports::{AgentResult, Comment, Issue, JobStatus, LabelEvent, PrState, PublishOutcome, PullRequest};
+    use crate::ports::{AgentResult, Comment, ConflictPrep, Issue, JobStatus, LabelEvent, PrState, PublishOutcome, PullRequest};
     use std::path::Path;
     use crate::view::{Person, Settings};
 
@@ -3968,6 +4303,106 @@ mod tests {
         assert!(!person.text.contains("@alice"));
         f.engine.tick().await.unwrap();
         assert_eq!(f.store.runs_for_ticket(105).unwrap().len(), 2, "marker does not trigger another answer");
+    }
+
+    #[tokio::test]
+    async fn fix_conflict_starts_run_and_finishes_merge_without_new_pr_or_comment() {
+        let f = setup();
+        f.forge.push_issue(issue(110, "alice", 110));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(110).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        *f.forge.mergeable.lock().unwrap() = Some(false);
+        *f.forge.merge_state.lock().unwrap() = "dirty".into();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(110).unwrap();
+        assert!(t.conflict);
+        assert!(t.can_fix_conflict);
+        assert_eq!(t.merge_note, "Conflicts with main.");
+        let sha = t.head_sha.clone();
+        let err = f.engine.fix_conflict(110, "wrong").await.unwrap_err();
+        assert!(err.error.contains("branch changed"), "{}", err.error);
+        let prs_before = f.forge.prs().len();
+        let comments_before = f.forge.comments_for(110).len();
+        f.engine.fix_conflict(110, &sha).await.unwrap();
+        let t = f.engine.ticket(110).unwrap();
+        assert_eq!(t.status, "running");
+        assert!(!t.can_fix_conflict);
+        f.engine.tick().await.unwrap();
+        let conflict_run = f.store.latest_run(110).unwrap().unwrap();
+        assert!(conflict_run.trigger.starts_with("conflict:"));
+        let task = f.workspace.tasks.lock().unwrap().get(&conflict_run.id).cloned().unwrap();
+        assert_eq!(task.kind, "conflict");
+        assert_eq!(task.conflict_files, vec!["README.md"]);
+        assert_eq!(task.default_changes, vec!["Main change"]);
+        assert!(task.pr_summary.contains("Fixed the thing"));
+        f.workspace.set_result(conflict_run.id, pr_result());
+        f.cluster.set_status(conflict_run.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(110).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.head_sha, "conflict-merge-sha");
+        assert!(!t.conflict);
+        assert_eq!(f.forge.prs().len(), prs_before);
+        assert_eq!(f.forge.comments_for(110).len(), comments_before);
+        assert_eq!(f.forge.conflict_finish_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fix_conflict_clean_merge_finishes_without_agent_and_failure_keeps_pr_link() {
+        let f = setup();
+        f.forge.push_issue(issue(111, "alice", 111));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(111).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        *f.forge.mergeable.lock().unwrap() = Some(false);
+        *f.forge.merge_state.lock().unwrap() = "dirty".into();
+        f.engine.tick().await.unwrap();
+        let sha = f.engine.ticket(111).unwrap().head_sha.clone();
+        *f.forge.conflict_prep.lock().unwrap() = Some(ConflictPrep {
+            clean: true,
+            new_sha: "clean-merge-sha".into(),
+            conflict_files: vec![],
+            default_changes: vec![],
+        });
+        let starts_before = *f.cluster.start_calls.lock().unwrap();
+        f.engine.fix_conflict(111, &sha).await.unwrap();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(111).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.head_sha, "clean-merge-sha");
+        assert!(!t.conflict);
+        assert_eq!(*f.cluster.start_calls.lock().unwrap(), starts_before, "no agent job for clean merge");
+
+        let f = setup();
+        f.forge.push_issue(issue(112, "alice", 112));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(112).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        *f.forge.mergeable.lock().unwrap() = Some(false);
+        *f.forge.merge_state.lock().unwrap() = "dirty".into();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(112).unwrap();
+        let sha = t.head_sha.clone();
+        let pr_url = t.pr_url.clone();
+        *f.forge.conflict_finish_error.lock().unwrap() = Some("Conflict markers are still left in README.md.".into());
+        f.engine.fix_conflict(112, &sha).await.unwrap();
+        f.engine.tick().await.unwrap();
+        let crun = f.store.latest_run(112).unwrap().unwrap().id;
+        f.workspace.set_result(crun, pr_result());
+        f.cluster.set_status(crun, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(112).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.pr_url, pr_url);
+        assert!(t.merge_note.contains("Conflict markers"), "{}", t.merge_note);
+        assert_eq!(t.head_sha, sha);
     }
 
 }

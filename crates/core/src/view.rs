@@ -85,6 +85,8 @@ pub struct Ticket {
     pub thread_url: String,
     pub pr_number: u64,
     pub can_merge: bool,
+    pub conflict: bool,
+    pub can_fix_conflict: bool,
     pub head_sha: String,
     pub merge_note: String,
     pub merged_by: String,

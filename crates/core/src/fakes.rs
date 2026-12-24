@@ -1,7 +1,8 @@
 use crate::engine::now_unix;
 use crate::ports::{
     AgentResult, Cluster, Comment, Forge, Gate, Issue, JobStatus, PrState, PublishOutcome,
-    CiInfo, MergeOutcome, PullRequest, PullRequestDetails, Task, Workspace,
+    CiInfo, ConflictFinish, ConflictPrep, MergeOutcome, PullRequest, PullRequestDetails, Task,
+    Workspace,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -35,8 +36,13 @@ pub struct FakeForge {
     pub merge_requests: Mutex<Vec<(u64, String)>>,
     pub fail_merge: Mutex<Option<String>>,
     pub mergeable: Mutex<Option<bool>>,
+    pub merge_state: Mutex<String>,
     pub ci_has_workflows: AtomicBool,
     pub ci_state_override: Mutex<Option<String>>,
+    pub conflict_prep: Mutex<Option<ConflictPrep>>,
+    pub conflict_finish_error: Mutex<Option<String>>,
+    pub conflict_prepare_calls: Mutex<Vec<(String, String)>>,
+    pub conflict_finish_calls: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeForge {
@@ -47,6 +53,7 @@ impl FakeForge {
             next_pr: Mutex::new(1),
             ci_has_workflows: AtomicBool::new(true),
             mergeable: Mutex::new(Some(true)),
+            merge_state: Mutex::new(String::new()),
             ..Default::default()
         }
     }
@@ -263,7 +270,7 @@ impl Forge for FakeForge {
             state: pr.state,
             head_sha: format!("head-{number}"),
             mergeable: *self.mergeable.lock().unwrap(),
-            merge_state: String::new(),
+            merge_state: self.merge_state.lock().unwrap().clone(),
             base_ref: "main".into(),
             head_ref: branch.clone(),
         })
@@ -330,6 +337,43 @@ impl Forge for FakeForge {
             url: if has { format!("{}/checks", pr_url.trim_end_matches('/')) } else { String::new() },
             note: String::new(),
         })
+    }
+
+    async fn prepare_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> Result<ConflictPrep, String> {
+        self.conflict_prepare_calls
+            .lock()
+            .unwrap()
+            .push((branch.to_string(), sha.to_string()));
+        Ok(self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
+            clean: false,
+            new_sha: String::new(),
+            conflict_files: vec!["README.md".into()],
+            default_changes: vec!["Main change".into()],
+        }))
+    }
+
+    async fn finish_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        _message: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> Result<ConflictFinish, String> {
+        self.conflict_finish_calls
+            .lock()
+            .unwrap()
+            .push((branch.to_string(), sha.to_string()));
+        if let Some(err) = self.conflict_finish_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(ConflictFinish { new_sha: "conflict-merge-sha".into() })
     }
 
     async fn run_ci(&self, branch: &str) -> Result<(), String> {

@@ -71,6 +71,19 @@ pub enum MergeOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConflictPrep {
+    pub clean: bool,
+    pub new_sha: String,
+    pub conflict_files: Vec<String>,
+    pub default_changes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConflictFinish {
+    pub new_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CiInfo {
     pub has_workflows: bool,
     pub state: String,
@@ -125,6 +138,20 @@ pub struct Task {
     pub gate_url: String,
     pub proxy_url: String,
     pub scripted: bool,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
+    #[serde(default)]
+    pub conflicting_files: Vec<String>,
+    #[serde(default)]
+    pub pr_summary: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub default_changes: Vec<String>,
+    #[serde(default)]
+    pub default_branch_changes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -209,6 +236,25 @@ pub trait Forge: Send + Sync {
         _pr_url: &str,
     ) -> PortResult<CiInfo> {
         Ok(CiInfo::default())
+    }
+    async fn prepare_conflict(
+        &self,
+        _branch: &str,
+        _sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> PortResult<ConflictPrep> {
+        Err("Fixing conflicts is not available.".into())
+    }
+    async fn finish_conflict(
+        &self,
+        _branch: &str,
+        _sha: &str,
+        _message: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> PortResult<ConflictFinish> {
+        Err("Fixing conflicts is not available.".into())
     }
     async fn run_ci(&self, branch: &str) -> PortResult<()>;
 }

@@ -56,7 +56,9 @@ pub struct RunRow {
     pub result_reason: String,
     pub job_started_at: i64,
     pub head_sha: String,
+    pub prev_head_sha: String,
     pub mergeable: Option<bool>,
+    pub merge_state: String,
     pub merge_note: String,
     pub merged_by: String,
     pub ci_state: String,
@@ -293,7 +295,7 @@ impl Store {
                tested TEXT NOT NULL DEFAULT '[]', untested TEXT NOT NULL DEFAULT '[]',
                decisions TEXT NOT NULL DEFAULT '[]', result_title TEXT NOT NULL DEFAULT '',
                result_reason TEXT NOT NULL DEFAULT '', job_started_at INTEGER NOT NULL DEFAULT 0,
-               head_sha TEXT NOT NULL DEFAULT '', mergeable INTEGER, merge_note TEXT NOT NULL DEFAULT '',
+               head_sha TEXT NOT NULL DEFAULT '', prev_head_sha TEXT NOT NULL DEFAULT '', mergeable INTEGER, merge_state TEXT NOT NULL DEFAULT '', merge_note TEXT NOT NULL DEFAULT '',
                merged_by TEXT NOT NULL DEFAULT '', ci_state TEXT NOT NULL DEFAULT '',
                ci_url TEXT NOT NULL DEFAULT '', ci_note TEXT NOT NULL DEFAULT '',
                ci_has_workflows INTEGER NOT NULL DEFAULT 0, check_command TEXT NOT NULL DEFAULT '',
@@ -324,7 +326,9 @@ impl Store {
         )?;
         for col in [
             "head_sha TEXT NOT NULL DEFAULT ''",
+            "prev_head_sha TEXT NOT NULL DEFAULT ''",
             "mergeable INTEGER",
+            "merge_state TEXT NOT NULL DEFAULT ''",
             "merge_note TEXT NOT NULL DEFAULT ''",
             "merged_by TEXT NOT NULL DEFAULT ''",
             "ci_state TEXT NOT NULL DEFAULT ''",
@@ -864,7 +868,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE id=?1",
                 params![id],
                 Self::map_run,
@@ -907,15 +911,17 @@ impl Store {
             result_reason: r.get(29)?,
             job_started_at: r.get(30)?,
             head_sha: r.get(31)?,
-            mergeable: r.get::<_, Option<i64>>(32)?.map(|v| v != 0),
-            merge_note: r.get(33)?,
-            merged_by: r.get(34)?,
-            ci_state: r.get(35)?,
-            ci_url: r.get(36)?,
-            ci_note: r.get(37)?,
-            ci_has_workflows: r.get::<_, i64>(38)? != 0,
-            check_command: r.get(39)?,
-            check_passed: r.get::<_, i64>(40)? != 0,
+            prev_head_sha: r.get(32)?,
+            mergeable: r.get::<_, Option<i64>>(33)?.map(|v| v != 0),
+            merge_state: r.get(34)?,
+            merge_note: r.get(35)?,
+            merged_by: r.get(36)?,
+            ci_state: r.get(37)?,
+            ci_url: r.get(38)?,
+            ci_note: r.get(39)?,
+            ci_has_workflows: r.get::<_, i64>(40)? != 0,
+            check_command: r.get(41)?,
+            check_passed: r.get::<_, i64>(42)? != 0,
         })
     }
 
@@ -925,7 +931,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE ticket=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![ticket], Self::map_run)?;
@@ -943,7 +949,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE state=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![state], Self::map_run)?;
@@ -957,7 +963,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE state IN ('queued','running','publishing') ORDER BY id",
             )?;
             let rows = st.query_map([], Self::map_run)?;
@@ -974,9 +980,9 @@ impl Store {
                    implementer_model=?16, unfinished=?17, summary=?18, recommendation=?19,
                    evidence=?20, failure=?21, plan=?22, tested=?23, untested=?24, decisions=?25,
                    result_title=?26, result_reason=?27, job_started_at=?28,
-                   head_sha=?29, mergeable=?30, merge_note=?31, merged_by=?32,
-                   ci_state=?33, ci_url=?34, ci_note=?35, ci_has_workflows=?36,
-                   check_command=?37, check_passed=?38
+                   head_sha=?29, prev_head_sha=?30, mergeable=?31, merge_state=?32, merge_note=?33,
+                   merged_by=?34, ci_state=?35, ci_url=?36, ci_note=?37, ci_has_workflows=?38,
+                   check_command=?39, check_passed=?40
                  WHERE id=?1",
                 params![
                     r.id,
@@ -1008,7 +1014,9 @@ impl Store {
                     r.result_reason,
                     r.job_started_at,
                     r.head_sha,
+                    r.prev_head_sha,
                     r.mergeable.map(|v| if v { 1i64 } else { 0i64 }),
+                    r.merge_state,
                     r.merge_note,
                     r.merged_by,
                     r.ci_state,
