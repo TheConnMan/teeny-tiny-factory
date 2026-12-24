@@ -44,7 +44,10 @@ const ICONS = {
   ticket: ['M2.5 4.5h11v2a1.5 1.5 0 0 0 0 3v2h-11v-2a1.5 1.5 0 0 0 0-3z', 'M6.5 4.5v1M6.5 7.5v1M6.5 10.5v1'],
   cost: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M9.4 6.1c-.4-.4-1-.6-1.6-.6-1 0-1.7.5-1.7 1.3 0 .7.5 1 1.7 1.3 1.2.3 1.7.6 1.7 1.3 0 .8-.7 1.3-1.7 1.3-.7 0-1.3-.2-1.8-.7'],
   inbox: ['M2.5 9.5 4 4h8l1.5 5.5v3h-11z', 'M2.5 9.5h3.2l.8 1.5h3l.8-1.5h3.2'],
-  logout: ['M6 2.5H3.5v11H6', 'M9.5 5 12.5 8l-3 3', 'M6 8h6.5']
+  logout: ['M6 2.5H3.5v11H6', 'M9.5 5 12.5 8l-3 3', 'M6 8h6.5'],
+  link: ['M6.8 9.2a2.8 2.8 0 0 0 4 0l2-2a2.8 2.8 0 0 0-4-4l-1 1', 'M9.2 6.8a2.8 2.8 0 0 0-4 0l-2 2a2.8 2.8 0 0 0 4 4l1-1'],
+  repo: ['M4 2.8h7l2 2v8.4H4z', 'M6 5.8h4.5M6 8.2h5.5M6 10.6h3.5'],
+  users: ['M6 7.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z', 'M2.2 13c0-2 1.7-3.4 3.8-3.4s3.8 1.4 3.8 3.4', 'M10.4 7a1.8 1.8 0 1 0 0-3.6', 'M10.8 9.8c1.8.2 3 1.5 3 3.2']
 };
 
 const GROUPS = ['needs', 'review', 'merging', 'ci', 'working', 'done'];
@@ -253,6 +256,17 @@ function icon(name, size = 14) {
       'stroke-linecap': 'round', 'stroke-linejoin': 'round'
     }));
   }
+  return svg;
+}
+
+const BRANDS = {
+  github: 'M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.77-.01 3.15 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z',
+  linear: 'M2.886 14.9a10.06 10.06 0 0 0 6.214 6.214L2.886 14.9Zm-.663-1.773 10.65 10.65c.6.018 1.205.018 1.802 0L2.235 11.325c-.02.597-.02 1.202-.013 1.802ZM2.9 9.3l11.8 11.8c.65-.235 1.274-.545 1.85-.912L3.812 7.45A9.9 9.9 0 0 0 2.9 9.3Zm1.75-3.45 13.5 13.5c.5-.4.96-.84 1.37-1.33L5.98 4.48c-.49.41-.93.87-1.33 1.37Zm2.5-2.7 13.7 13.7c.43-.55.8-1.13 1.1-1.74L8.9 2.06c-.62.31-1.2.68-1.75 1.1Z',
+  slack: 'M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z'
+};
+function brandIcon(name, size = 16) {
+  const svg = svgEl('svg', { class: 'ico brand-ico', viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true', focusable: 'false' });
+  svg.appendChild(svgEl('path', { d: BRANDS[name], fill: 'currentColor' }));
   return svg;
 }
 
@@ -3290,6 +3304,10 @@ const ADMIN_SECS = [
   ['Repository', 'Where work starts and where results land.', ['label'], true],
   ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
 ];
+const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users' };
+const adminSecHead = (title, desc) => h('div.form-sec-head',
+  h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
+  h('p', { text: desc }));
 const comingSoon = (ok) => (ok ? null : 'Coming in a few minutes');
 
 function adminField(f, value) {
@@ -3326,7 +3344,7 @@ function workflowModelField(name, label, hint, set, overrides) {
       h('label', { for: id, text: label }),
       h('span.wf-model-source', { class: overridden ? 'is-override' : null, text: overridden ? 'tiny-factory.yaml' : 'default setting' })),
     h('div.input-wrap', h('input.in', {
-      id, name, type: 'text', value, autocomplete: 'off', spellcheck: 'false',
+      id, name, type: 'text', value, title: value, autocomplete: 'off', spellcheck: 'false',
       readonly: overridden, 'aria-describedby': id + '-hint'
     })),
     h('p.hint', {
@@ -3360,7 +3378,7 @@ function buildWorkflowSection(set) {
       h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }))))
     : (!wfText && h('p.wf-empty', { text: 'No tiny-factory.yaml file yet. The built-in steps are Plan, Implement, Check.' }));
   return h('section.form-sec.wf-sec',
-    h('div.form-sec-head', h('h2.sec-label', { text: 'Workflow' }),
+    h('div.form-sec-head', h('h2.sec-label', icon('steps', 15), h('span', { text: 'Workflow' })),
       repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn',
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use the file as it is on the default branch. Runs already started keep theirs.' }),
@@ -3398,8 +3416,7 @@ function providerSetup() {
     name: 'Tiny Factory ' + repo.split('/').pop(), url: location.origin, webhook_active: 'false',
     contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read'
   });
-  const root = h('section.form-sec.providers', h('div.form-sec-head',
-    h('h2.sec-label', 'Connections'), h('p', 'Changes here save separately.')));
+  const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.'));
   const rows = h('div', 'Loading connections…');
   const notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
@@ -3523,7 +3540,7 @@ function providerSetup() {
       });
       form.hidden = name !== 'github' || state.configured;
       toggle.setAttribute('aria-expanded', String(!form.hidden));
-      return h('div.provider-card', h('div.provider-row', h('strong', title),
+      return h('div.provider-card', h('div.provider-row', h('strong.provider-name', brandIcon(name), h('span', { text: title })),
         h('span', state.mounted ? 'Deployment' : state.configured ? 'Configured' : 'Not set up'), toggle), form);
     });
     rows.replaceChildren(source, ...cards);
@@ -3556,8 +3573,7 @@ function buildAdminView() {
       ciInput.dispatchEvent(new Event('change', { bubbles: true }));
     }
   });
-  const sec = (title, desc, body) => h('section.form-sec',
-    h('div.form-sec-head', h('h2.sec-label', { text: title }), h('p', { text: desc })), body);
+  const sec = (title, desc, body) => h('section.form-sec', adminSecHead(title, desc), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),

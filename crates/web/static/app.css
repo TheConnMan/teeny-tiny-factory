@@ -170,6 +170,7 @@ h1{font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
 .form-sec:first-child{border-top:0}
 .form-sec-head{display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; margin-bottom:12px}
 .form-sec-head .sec-label{margin:0; font:600 15px/1.25 var(--font-data); color:var(--fg)}
+.form-sec-head .sec-label .ico{color:var(--muted); align-self:center}
 .form-sec-head p{font:12px/1.45 var(--font-data); color:var(--muted)}
 .form-grid{display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:14px 20px}
 .field{display:flex; flex-direction:column; min-width:0}
@@ -999,6 +1000,8 @@ dialog.quick-overlay{
 .provider-row,.provider-actions {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
 .provider-row {padding:10px 0}
 .provider-row strong {margin-right:auto; color:var(--fg)}
+.provider-name {display:inline-flex; align-items:center; gap:7px; min-width:0}
+.provider-name .brand-ico {flex:none; color:var(--fg-2)}
 .provider-row span,.providers .hint {color:var(--muted); font-size:12px}
 .provider-row select {width:auto; max-width:100%}
 .provider-card {border-top:1px solid var(--line)}
@@ -1061,6 +1064,7 @@ dialog.quick-overlay{
 .wf-model-source{font-size:11px; line-height:1.4; color:var(--muted); white-space:nowrap}
 .wf-model-source.is-override{color:var(--accent); font-weight:500}
 .admin-wrap .wf-model-field .hint{margin-top:7px}
+.admin-wrap .wf-model-field .in{text-overflow:ellipsis}
 .admin-wrap .wf-model-field .in[readonly]{background:color-mix(in srgb,var(--fg) 4%,var(--bg)); border-color:var(--line); color:var(--fg-2); cursor:default}
 .admin-wrap .wf-model-field .in[readonly]:focus-visible{border-color:var(--line-strong); box-shadow:none}
 .wf-help{margin:0 0 12px; font-size:12.5px; line-height:1.5; color:var(--muted)}
@@ -1073,6 +1077,9 @@ dialog.quick-overlay{
 .wf-unused{margin-top:12px; font-size:12.5px; line-height:1.5}
 .wf-raw{margin-top:14px; padding-top:10px}
 .wf-raw > summary{font-size:12.5px; line-height:1.4}
+@media (max-width:960px){
+  .wf-layout{grid-template-columns:1fr; gap:20px}
+}
 @media (max-width:859px){
   .admin-wrap{padding:16px 14px 44px}
   .admin-wrap .form-sec{padding:18px 0 22px}
@@ -1083,6 +1090,5 @@ dialog.quick-overlay{
   .admin-wrap .switch-row{min-height:44px}
   .admin-wrap .providers .btn.sm{min-height:42px}
   .admin-wrap .form-foot .btn{min-height:44px}
-  .wf-layout{grid-template-columns:1fr; gap:20px}
   .wf-models{padding:14px}
 }
