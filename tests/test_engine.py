@@ -523,9 +523,13 @@ def test_linear_reply_tracks_history_and_rejects_disconnected(system):
     assert ticket["sent"] == [identity]
     assert ticket["last_comment"] == 55
     assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Answer @alex"
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["status"] = "question"
+        a.save(c, ticket)
     a.linear = None
     with pytest.raises(ValueError, match="Linear is disconnected"):
-        a.action("message", 7, dict(id="linear-2", text="Another reply"), "alex", None)
+        a.action("answer", 7, dict(id="linear-2", text="Another reply"), "alex", None)
     assert len(calls) == 1
 
 
