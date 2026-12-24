@@ -97,7 +97,7 @@ def validate_settings(fields, repo):
     return "spend_limit_usd", "Enter an amount above zero."
 
 
-def create_app(engine, db, config):
+def create_app(engine, db, config, providers=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
@@ -162,7 +162,7 @@ def create_app(engine, db, config):
             if request.endpoint != "logout" and g.user["role"] == "viewer":
                 return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
-        if cmd in ("settings", "pause", "resume") and g.user["role"] != "admin":
+        if cmd in ("provider_settings", "settings", "pause", "resume") and g.user["role"] != "admin":
             return error(403, "Administrator access is required.")
 
     @app.get("/healthz")
@@ -325,6 +325,17 @@ def create_app(engine, db, config):
             response = Response(header[:-1] + ',"tickets":' + current.tickets + '}', mimetype="application/json")
         response.set_etag(tag)
         return response
+
+    @app.route("/api/providers", methods=["GET", "POST"])
+    def provider_settings():
+        if providers is None:
+            return error(503, "Provider setup unavailable.")
+        try:
+            if request.method == "POST":
+                providers.update(request.form)
+            return jsonify(providers.status())
+        except providers.invalid as exc:
+            return error(400, str(exc))
 
     @app.get("/api/settings")
     def settings():

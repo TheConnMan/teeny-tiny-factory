@@ -15,6 +15,7 @@ def safe(text):
 
 class Engine:
     def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False):
+        self.ticket_source = "both"
         self.linear, self.notifications = linear, notifications
         self.store, self.tracker, self.host = store, tracker, host
         self.publisher, self.cluster = publisher, cluster
@@ -164,7 +165,7 @@ class Engine:
         with self.store.lock(-1) as sync:
             settings = self.settings()
             importing = self.import_existing and not self.store.get("synced")
-            issues = self.tracker.issues(settings["label"])
+            issues = [] if self.ticket_source == "linear" else self.tracker.issues(settings["label"])
             pulls = {}
             for p in self.host.pulls():
                 match = re.fullmatch(r"teeny-tiny/(\d+)-\d+", p["head"]["ref"])
@@ -181,7 +182,7 @@ class Engine:
                     self.refresh(issue, pulls.get(n), settings, importing)
                 except BlockingIOError:
                     continue
-            if self.linear:
+            if self.linear and self.ticket_source != "github":
                 initial = not self.store.get("linear_synced")
                 try:
                     for issue in self.linear.issues(settings["label"]):
