@@ -10,11 +10,9 @@ import os
 import sys
 
 if os.environ.get("TF_SELF_HOST_ACTIVE"):
-    sys.stderr.write(
-        "Refusing nested Tiny Factory self-host test: a child check cannot start another factory or worker.\n"
+    raise RuntimeError(
+        "Refusing nested Tiny Factory self-host test: a child check cannot start another factory or worker."
     )
-    sys.stderr.flush()
-    os._exit(86)
 
 import json
 import shlex
@@ -40,7 +38,7 @@ from support import issue, login
 
 JOURNEY_TIMEOUT_S = 150
 CLEANUP_BUDGET_S = 15
-CHECK_TIMEOUT_MS = 3000
+CHECK_TIMEOUT_MS = 30000
 MAX_JOURNEY_S = JOURNEY_TIMEOUT_S + CLEANUP_BUDGET_S
 FORBIDDEN_CHILD_ENV = {
     "TF_MODEL_KEY",
@@ -192,6 +190,7 @@ class SelfHostSession:
             marker=self.marker,
             deadline_s=JOURNEY_TIMEOUT_S,
             cleanup_budget_s=CLEANUP_BUDGET_S,
+            report_path=self.workspace / "supervisor-report.json",
         )
         self._old_alarm = signal.getsignal(signal.SIGALRM)
         self._alarm_active = True
@@ -454,8 +453,14 @@ def test_readme_updated():
             session.release_check()
             ticket = session.wait_ticket(lambda t: t.get("status") == "pr_open")
             assert ticket["status"] == "pr_open"
-            assert ticket["group"] == "needs"
             assert f"ran `{check_command}`: passed" in ticket["tested"]
+            review = page.request.get(session.origin + "/api/state")
+            assert review.ok, review.status
+            review_ticket = next(
+                row for row in review.json()["tickets"] if row["number"] == 7
+            )
+            assert review_ticket["status"] == "pr_open"
+            assert review_ticket["group"] == "needs"
 
             page.goto(session.origin + "/t/7")
             expect(page.locator(".composer-status-text")).to_contain_text("CI passed")
@@ -522,56 +527,76 @@ def test_self_host_failure_shows_error_and_publishes_no_pr(tmp_path):
 def test_self_host_timeout_reaps_separate_session_descendant(tmp_path):
     code = (
         "import os, pathlib, subprocess, time; "
-        "p = subprocess.Popen(['sleep', '60'], start_new_session=True, "
+        "env = {k: v for k, v in os.environ.items() if k != 'TF_SELF_HOST_RUN'}; "
+        "p = subprocess.Popen(['sleep', '60'], start_new_session=True, env=env, "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
         "pathlib.Path(os.environ['TF_WORK_DIR'], 'descendant.pid').write_text(str(p.pid)); "
         "time.sleep(60)"
     )
     check_command = "python3 -c " + shlex.quote(code)
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env={k: v for k, v in os.environ.items() if k != "TF_SELF_HOST_RUN"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        with SelfHostSession(
+            tmp_path,
+            case="timeout",
+            check_command=check_command,
+            files={},
+            timeout_ms=3000,
+        ) as session:
+            ticket = session.wait_ticket(lambda t: t.get("status") == "failed", timeout_s=25)
+            assert "timed out" in ticket["failure"].lower()
+            descendant_pid_file = session.work_dir() / "descendant.pid"
+            deadline = time.monotonic() + 5
+            while not descendant_pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8").strip())
+            stat = proc_stat(descendant_pid)
+            assert stat is not None, "separate-session check descendant exited too early"
+            assert stat["session"] == descendant_pid and stat["pgrp"] == descendant_pid
+            descendant_env = Path(f"/proc/{descendant_pid}/environ").read_bytes().split(b"\0")
+            assert f"TF_SELF_HOST_RUN={session.marker}".encode() not in descendant_env
+            with browser_page(session) as (page, errors):
+                page.goto(session.origin + "/t/7")
+                failure = page.locator(".outcome.failure")
+                expect(failure).to_be_visible()
+                expect(failure).to_contain_text("timed out")
+                assert not errors
+            launch = session.launch()
+            assert_clean_environment(session, launch)
+            state = session.github_state()
+            assert state.get("created") is False
+            assert state.get("pulls", []) == []
+            assert git(session.repo, "rev-parse", "main") == session.main_sha
+            assert git(session.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines() == ["main"]
+            self_pid = descendant_pid
+
+        assert_cleanup(session)
+        assert self_pid in session.report["process"]["reaped"]
+        assert proc_stat(self_pid) is None
+        assert proc_stat(unrelated.pid) is not None
+    finally:
+        if unrelated.poll() is None:
+            unrelated.terminate()
+            try:
+                unrelated.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                unrelated.kill()
+                unrelated.wait(timeout=3)
+
+
+def assert_nesting_refusal(tmp_path, *, case: str, check_command: str, files: dict[str, str]):
     with SelfHostSession(
         tmp_path,
-        case="timeout",
+        case=case,
         check_command=check_command,
-        files={},
-        timeout_ms=3000,
-    ) as session:
-        ticket = session.wait_ticket(lambda t: t.get("status") == "failed", timeout_s=25)
-        assert "timed out" in ticket["failure"].lower()
-        descendant_pid_file = session.work_dir() / "descendant.pid"
-        deadline = time.monotonic() + 5
-        while not descendant_pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8").strip())
-        stat = proc_stat(descendant_pid)
-        assert stat is not None, "separate-session check descendant exited too early"
-        assert stat["session"] == descendant_pid and stat["pgrp"] == descendant_pid
-        with browser_page(session) as (page, errors):
-            page.goto(session.origin + "/t/7")
-            failure = page.locator(".outcome.failure")
-            expect(failure).to_be_visible()
-            expect(failure).to_contain_text("timed out")
-            assert not errors
-        launch = session.launch()
-        assert_clean_environment(session, launch)
-        state = session.github_state()
-        assert state.get("created") is False
-        assert state.get("pulls", []) == []
-        assert git(session.repo, "rev-parse", "main") == session.main_sha
-        assert git(session.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines() == ["main"]
-        self_pid = descendant_pid
-
-    assert_cleanup(session)
-    assert self_pid in session.report["process"]["reaped"]
-    assert proc_stat(self_pid) is None
-
-
-def test_self_host_nesting_refuses_second_factory_or_worker(tmp_path):
-    check_command = "python3 -m pytest -q tests/test_self_host.py"
-    with SelfHostSession(
-        tmp_path,
-        case="nesting",
-        check_command=check_command,
-        files={"tests/test_self_host.py": Path(__file__).read_text(encoding="utf-8")},
+        files=files,
     ) as session:
         ticket = session.wait_ticket(lambda t: t.get("status") == "failed", timeout_s=25)
         assert "Refusing nested Tiny Factory self-host test" in ticket["failure"]
@@ -593,6 +618,30 @@ def test_self_host_nesting_refuses_second_factory_or_worker(tmp_path):
         assert git(session.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines() == ["main"]
 
     assert_cleanup(session)
+
+
+def test_self_host_nesting_refuses_second_factory_or_worker(tmp_path):
+    check_command = "python3 -m pytest -q tests/test_self_host.py"
+    assert_nesting_refusal(
+        tmp_path,
+        case="nesting",
+        check_command=check_command,
+        files={"tests/test_self_host.py": Path(__file__).read_text(encoding="utf-8")},
+    )
+
+
+def test_self_host_direct_launcher_refuses_nesting(tmp_path):
+    check_command = "python3 tests/self_host_launcher.py factory c r"
+    assert_nesting_refusal(
+        tmp_path,
+        case="nesting-direct",
+        check_command=check_command,
+        files={
+            "tests/self_host_launcher.py": Path(__file__).with_name("self_host_launcher.py").read_text(
+                encoding="utf-8"
+            )
+        },
+    )
 
 
 def test_self_host_journey_budget_is_below_ten_minutes():

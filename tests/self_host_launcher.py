@@ -1,14 +1,24 @@
 """Test-only launcher and Linux subreaper supervisor for self-host journeys."""
 from __future__ import annotations
 
+import os
+import sys
+
+if os.environ.get("TF_SELF_HOST_ACTIVE"):
+    os.write(
+        2,
+        b"Refusing nested Tiny Factory self-host test: a child check cannot start another factory or worker.\n",
+    )
+    os._exit(86)
+
 import ctypes
 import hashlib
 import hmac
 import json
-import os
+import select
 import signal
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -17,77 +27,80 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from support import SyntheticGitHub  # noqa: E402
 
 PR_SET_CHILD_SUBREAPER = 36
 
 
-class LocalGitHub(SyntheticGitHub):
-    """Synthetic tracker/code host that persists observable state for the test."""
+def local_github(path: Path, state_path: Path, issues):
+    from support import SyntheticGitHub
 
-    def __init__(self, path: Path, state_path: Path, issues):
-        workflow_path = Path(path) / "tiny-factory.yaml"
-        workflow = workflow_path.read_text(encoding="utf-8") if workflow_path.exists() else ""
-        super().__init__(Path(path), issues=issues, workflow=workflow)
-        self.state_path = Path(state_path)
-        self._state_lock = threading.Lock()
-        self._dump()
+    class LocalGitHub(SyntheticGitHub):
+        """Synthetic tracker/code host that persists observable state for the test."""
 
-    def _dump(self):
-        if not hasattr(self, "state_path"):
-            return
-        pull = None
-        if self.branch:
-            try:
-                pull = self.pull()
-            except Exception:
-                pull = None
-        data = dict(
-            created=self.created,
-            merged=self.merged,
-            closed=self.closed,
-            branch=self.branch,
-            comment_calls=list(self.comment_calls),
-            comment_rows=list(self.comment_rows),
-            merge_calls=list(self.merge_calls),
-            pull=pull,
-            pulls=self.pulls() if self.created else [],
-        )
-        with self._state_lock:
-            tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-            os.replace(tmp, self.state_path)
+        def __init__(self, path: Path, state_path: Path, issues):
+            workflow_path = Path(path) / "tiny-factory.yaml"
+            workflow = workflow_path.read_text(encoding="utf-8") if workflow_path.exists() else ""
+            super().__init__(Path(path), issues=issues, workflow=workflow)
+            self.state_path = Path(state_path)
+            self._state_lock = threading.Lock()
+            self._dump()
 
-    def comment(self, number, body, marker, token=None):
-        result = super().comment(number, body, marker, token)
-        self._dump()
-        return result
+        def _dump(self):
+            if not hasattr(self, "state_path"):
+                return
+            pull = None
+            if self.branch:
+                try:
+                    pull = self.pull()
+                except Exception:
+                    pull = None
+            data = dict(
+                created=self.created,
+                merged=self.merged,
+                closed=self.closed,
+                branch=self.branch,
+                comment_calls=list(self.comment_calls),
+                comment_rows=list(self.comment_rows),
+                merge_calls=list(self.merge_calls),
+                pull=pull,
+                pulls=self.pulls() if self.created else [],
+            )
+            with self._state_lock:
+                tmp = self.state_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+                os.replace(tmp, self.state_path)
 
-    def _request(self, method, path, **kwargs):
-        result = super()._request(method, path, **kwargs)
-        self._dump()
-        return result
+        def comment(self, number, body, marker, token=None):
+            result = super().comment(number, body, marker, token)
+            self._dump()
+            return result
 
-    def merge(self, number, sha):
-        result = super().merge(number, sha)
-        self._dump()
-        return result
+        def _request(self, method, path, **kwargs):
+            result = super()._request(method, path, **kwargs)
+            self._dump()
+            return result
 
-    def close(self, number, sha):
-        result = super().close(number, sha)
-        self._dump()
-        return result
+        def merge(self, number, sha):
+            result = super().merge(number, sha)
+            self._dump()
+            return result
 
-    def reopen(self, number):
-        result = super().reopen(number)
-        self._dump()
-        return result
+        def close(self, number, sha):
+            result = super().close(number, sha)
+            self._dump()
+            return result
 
-    def rerun(self, number, sha):
-        result = super().rerun(number, sha)
-        self._dump()
-        return result
+        def reopen(self, number):
+            result = super().reopen(number)
+            self._dump()
+            return result
 
+        def rerun(self, number, sha):
+            result = super().rerun(number, sha)
+            self._dump()
+            return result
+
+    return LocalGitHub(path, state_path, issues)
 
 class LocalCluster:
     """Local scheduler adapter: launches exactly one candidate worker process."""
@@ -254,7 +267,7 @@ def run_factory(config_path: str, ready_path: str) -> int:
         guard_env=config.get("worker_guard_env"),
         marker=config["run_marker"],
     )
-    github = LocalGitHub(config["repo_path"], config["github_state_path"], config["issues"])
+    github = local_github(config["repo_path"], config["github_state_path"], config["issues"])
     publisher = Publisher(github)
     publisher._url = str(Path(config["repo_path"]))
     engine_config = dict(
@@ -348,10 +361,203 @@ def _proc_stat(pid: int):
     return fields[0], int(fields[1])
 
 
-class SubreaperSupervisor:
-    """Reap the whole disposable process tree on success, failure and timeout."""
+def _descendants(root_pid: int) -> set[int]:
+    children = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        stat = _proc_stat(pid)
+        if stat:
+            children.setdefault(stat[1], []).append(pid)
+    found, stack = set(), [root_pid]
+    while stack:
+        parent = stack.pop()
+        for child in children.get(parent, ()):
+            if child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
 
-    def __init__(self, *, marker: str, deadline_s: float, cleanup_budget_s: float):
+
+def _set_subreaper():
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("The self-host supervisor requires Linux.")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _supervisor_cleanup(factory, deadline_s: float, cleanup_budget_s: float, self_pid: int):
+    start = time.monotonic()
+    reaped = set()
+
+    def reap():
+        if factory is not None and factory.poll() is not None:
+            reaped.add(factory.pid)
+        for pid in _descendants(self_pid):
+            stat = _proc_stat(pid)
+            if not stat or stat[1] != self_pid:
+                continue
+            if factory is not None and pid == factory.pid:
+                continue
+            if stat[0] == "Z":
+                try:
+                    got, _status = os.waitpid(pid, os.WNOHANG)
+                except (ChildProcessError, OSError):
+                    got = 0
+                if got:
+                    reaped.add(got)
+
+    if factory is not None and factory.poll() is None:
+        try:
+            os.kill(factory.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    graceful_until = start + min(4.0, cleanup_budget_s / 2)
+    while time.monotonic() < graceful_until:
+        reap()
+        if factory is None or factory.poll() is not None:
+            break
+        time.sleep(0.05)
+    budget_end = start + cleanup_budget_s
+    while time.monotonic() < budget_end:
+        for pid in list(_descendants(self_pid)):
+            stat = _proc_stat(pid)
+            if stat and stat[0] != "Z":
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        reap()
+        tree = _descendants(self_pid)
+        if not tree and (factory is None or factory.poll() is not None):
+            break
+        time.sleep(0.05)
+    for pid in list(_descendants(self_pid)):
+        stat = _proc_stat(pid)
+        if stat and stat[0] != "Z":
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    reap()
+    if factory is not None:
+        if factory.poll() is None:
+            try:
+                factory.kill()
+            except OSError:
+                pass
+            try:
+                factory.wait(timeout=1)
+            except Exception:
+                pass
+        if factory.poll() is not None:
+            reaped.add(factory.pid)
+    reap()
+    remaining = sorted(pid for pid in _descendants(self_pid) if _proc_stat(pid) is not None)
+    return dict(
+        reaped=sorted(reaped),
+        remaining=remaining,
+        all_gone=not remaining and (factory is None or factory.poll() is not None),
+        cleanup_seconds=round(time.monotonic() - start, 3),
+        cleanup_budget_s=cleanup_budget_s,
+        deadline_s=deadline_s,
+    )
+
+
+def run_supervisor(report_path: str, deadline_s: float, cleanup_budget_s: float) -> int:
+    _set_subreaper()
+    self_pid = os.getpid()
+    deadline = time.monotonic() + deadline_s
+    report_path = Path(report_path)
+    factory = None
+
+    def reply(data: dict):
+        sys.stdout.write(json.dumps(data) + "\n")
+        sys.stdout.flush()
+
+    def finish():
+        data = _supervisor_cleanup(factory, deadline_s, cleanup_budget_s, self_pid)
+        _write_json_atomic(report_path, data)
+        return data
+
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                finish()
+                return 0
+            ready, _w, _x = select.select([sys.stdin], [], [], remaining)
+            if not ready:
+                finish()
+                return 0
+            line = sys.stdin.readline()
+            if not line:
+                finish()
+                return 0
+            message = json.loads(line)
+            command = message.get("cmd")
+            if command == "launch":
+                if factory is not None:
+                    reply(dict(ok=False, error="factory already launched"))
+                    continue
+                log_path = message.get("log")
+                log = open(log_path, "ab") if log_path else subprocess.DEVNULL
+                try:
+                    factory = subprocess.Popen(
+                        message["argv"],
+                        cwd=message.get("cwd"),
+                        env=message.get("env"),
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                finally:
+                    if log_path:
+                        log.close()
+                reply(dict(ok=True, pid=factory.pid))
+            elif command == "poll":
+                reply(dict(ok=True, returncode=factory.poll() if factory else None))
+            elif command == "cleanup":
+                data = finish()
+                reply(dict(ok=True, report=data))
+                return 0
+            else:
+                reply(dict(ok=False, error="unknown supervisor command"))
+    except Exception as exc:
+        try:
+            finish()
+        except Exception:
+            pass
+        print(f"self-host supervisor failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
+class SupervisedProcess:
+    """Poll a factory launched by the dedicated supervisor process."""
+
+    def __init__(self, supervisor, pid: int):
+        self._supervisor = supervisor
+        self.pid = pid
+        self._returncode = None
+
+    def poll(self):
+        if self._returncode is None:
+            reply = self._supervisor._request(dict(cmd="poll"), timeout=5)
+            returncode = reply.get("returncode")
+            if returncode is not None:
+                self._returncode = int(returncode)
+        return self._returncode
+
+
+class SubreaperSupervisor:
+    """Client for a dedicated Linux subreaper owning the disposable tree."""
+
+    def __init__(self, *, marker: str, deadline_s: float, cleanup_budget_s: float,
+                 report_path: Path | None = None):
         if not sys.platform.startswith("linux"):
             raise RuntimeError("The self-host supervisor requires Linux.")
         self.marker = marker
@@ -362,10 +568,38 @@ class SubreaperSupervisor:
         self.procs = []
         self.roots = []
         self.reaped = set()
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error))
+        self._cleaned = False
+        self._report = None
+        if report_path is None:
+            fd, path = tempfile.mkstemp(prefix="tf-self-host-supervisor-", suffix=".json")
+            os.close(fd)
+            self._owns_report = True
+            report_path = Path(path)
+        else:
+            self._owns_report = False
+        self.report_path = Path(report_path)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self._process = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(Path(__file__).resolve()),
+                "supervise",
+                str(self.report_path),
+                str(self.deadline_s),
+                str(self.cleanup_budget_s),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            bufsize=1,
+        )
 
     def remaining(self) -> float:
         return max(0.0, self.deadline - time.monotonic())
@@ -377,128 +611,103 @@ class SubreaperSupervisor:
         if time.monotonic() >= self.deadline:
             raise TimeoutError(f"self-host journey exceeded {self.deadline_s:.0f}s")
 
+    def _stderr_tail(self) -> str:
+        try:
+            if self._process.stderr:
+                return self._process.stderr.read()[-2000:]
+        except Exception:
+            pass
+        return ""
+
+    def _request(self, message: dict, timeout: float = 10.0):
+        if self._process.poll() is not None:
+            raise RuntimeError(self._stderr_tail() or "self-host supervisor exited")
+        try:
+            self._process.stdin.write(json.dumps(message) + "\n")
+            self._process.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            raise RuntimeError(f"self-host supervisor pipe closed: {exc}") from None
+        ready, _w, _x = select.select([self._process.stdout], [], [], timeout)
+        if not ready:
+            raise TimeoutError("self-host supervisor did not respond")
+        line = self._process.stdout.readline()
+        if not line:
+            raise RuntimeError(self._stderr_tail() or "self-host supervisor closed stdout")
+        return json.loads(line)
+
     def launch(self, cmd, *, env, cwd, stdout, stderr=subprocess.STDOUT):
         self.check_deadline()
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-        )
+        log_path = getattr(stdout, "name", None)
+        if not isinstance(log_path, (str, Path)):
+            raise ValueError("self-host supervisor launch requires a log file")
+        reply = self._request(dict(
+            cmd="launch", argv=list(cmd), env=dict(env), cwd=str(cwd), log=str(log_path)
+        ))
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error", "self-host supervisor launch failed"))
+        proc = SupervisedProcess(self, int(reply["pid"]))
         self.procs.append(proc)
         self.roots.append(proc.pid)
         return proc
 
-    def _marker_pids(self):
-        needle = f"TF_SELF_HOST_RUN={self.marker}".encode()
-        pids = []
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
-            if pid == self.pid:
-                continue
-            try:
-                env = (entry / "environ").read_bytes().split(b"\0")
-            except OSError:
-                continue
-            if needle in env:
-                pids.append(pid)
-        return pids
-
-    def _descendants(self, roots):
-        children = {}
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            stat = _proc_stat(int(entry.name))
-            if stat:
-                children.setdefault(stat[1], []).append(int(entry.name))
-        found, stack = set(), list(roots)
-        while stack:
-            parent = stack.pop()
-            for child in children.get(parent, ()):
-                if child not in found:
-                    found.add(child)
-                    stack.append(child)
-        return found
-
-    def _reap(self, pids):
-        for proc in self.procs:
-            if proc.poll() is not None:
-                self.reaped.add(proc.pid)
-        for pid in list(pids):
-            try:
-                reaped, _status = os.waitpid(pid, os.WNOHANG)
-            except ChildProcessError:
-                continue
-            if reaped:
-                self.reaped.add(pid)
-
     def cleanup(self):
-        start = time.monotonic()
-        targets = set()
-        for proc in self.procs:
-            if proc.poll() is None:
-                try:
-                    os.kill(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-        graceful_until = min(self.deadline, start + min(4.0, self.cleanup_budget_s / 2))
-        while time.monotonic() < graceful_until:
-            self._reap(targets)
-            if all(proc.poll() is not None for proc in self.procs):
-                break
-            time.sleep(0.05)
-        budget_end = start + self.cleanup_budget_s
-        while time.monotonic() < budget_end:
-            targets.update(self.roots)
-            targets.update(self._descendants(self.roots))
-            targets.update(self._marker_pids())
-            for pid in list(targets):
-                stat = _proc_stat(pid)
-                if stat and stat[0] != "Z":
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            self._reap(targets)
-            cards = [pid for pid in targets if _proc_stat(pid) and pid not in self.reaped]
-            if not cards and all(proc.poll() is not None for proc in self.procs):
-                break
-            time.sleep(0.05)
-        self._reap(targets)
-        remaining = [pid for pid in targets if _proc_stat(pid) and pid not in self.reaped]
-        for proc in self.procs:
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=1)
-                except Exception:
-                    pass
-                if proc.poll() is not None:
-                    self.reaped.add(proc.pid)
-        return dict(
-            reaped=sorted(self.reaped),
-            remaining=remaining,
-            all_gone=not remaining and not any(_proc_stat(proc.pid) for proc in self.procs),
-            cleanup_seconds=round(time.monotonic() - start, 3),
-            cleanup_budget_s=self.cleanup_budget_s,
-            deadline_s=self.deadline_s,
-        )
+        if self._cleaned:
+            return self._report
+        self._cleaned = True
+        report = None
+        errors = []
+        if self._process.poll() is None:
+            try:
+                reply = self._request(dict(cmd="cleanup"), timeout=self.cleanup_budget_s + 5)
+                report = reply.get("report")
+            except Exception as exc:
+                errors.append(repr(exc))
+        try:
+            self._process.wait(timeout=max(1.0, self.cleanup_budget_s + 2))
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            try:
+                self._process.wait(timeout=2)
+            except Exception:
+                pass
+            errors.append("supervisor did not exit")
+        if report is None and self.report_path.exists():
+            try:
+                report = json.loads(self.report_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(repr(exc))
+        if report is None:
+            report = dict(
+                reaped=[], remaining=[], all_gone=False, cleanup_seconds=0.0,
+                cleanup_budget_s=self.cleanup_budget_s, deadline_s=self.deadline_s,
+            )
+        if errors:
+            report["supervisor_error"] = errors
+        if report.get("reaped"):
+            self.reaped.update(report["reaped"])
+        for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
+        if self._owns_report:
+            try:
+                self.report_path.unlink()
+            except OSError:
+                pass
+        self._report = report
+        return report
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) == 3 and argv[0] == "factory":
         return run_factory(argv[1], argv[2])
-    print("usage: self_host_launcher.py factory CONFIG READY", file=sys.stderr)
+    if len(argv) == 4 and argv[0] == "supervise":
+        return run_supervisor(argv[1], float(argv[2]), float(argv[3]))
+    print("usage: self_host_launcher.py factory CONFIG READY | supervise REPORT DEADLINE CLEANUP",
+          file=sys.stderr)
     return 2
 
 
