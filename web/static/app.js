@@ -3713,7 +3713,7 @@ function renderAdmin() {
   $('#app')?.classList.remove('detail-open');
   $('#app')?.classList.add('view-admin');
   const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics'], ['evals', 'Evals']];
-  const panel = (key, ...body) => tabPanel(key, S.adminTab === key, ADMIN_TABS, 'admin-panel', body);
+  const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
@@ -3835,7 +3835,7 @@ async function onSaveSettings(e) {
 }
 
 /* ---------- events and boot ---------- */
-
+const CONFIRMS = [['closeConfirm', '.close-btn', 'confirm-close', 'close-'], ['mergeConfirm', '.merge-btn', 'confirm-merge', 'merge-']];
 const isModifiedClick = (e) => e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0);
 const CLICK_ROUTES = [
   ['.pill', (e) => { if (!S.data?.paused) return false; e.preventDefault(); doPauseToggle(); }],

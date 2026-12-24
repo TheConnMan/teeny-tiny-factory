@@ -116,6 +116,52 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
             browser.close()
 
 
+def test_confirmations_dismiss_on_outside_click_and_escape(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    node.sync()
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            close = page.locator('[data-focus="close-7"]')
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(close).to_have_attribute("data-action", "arm-close")
+            expect(merge).to_have_attribute("data-action", "arm-merge")
+
+            close.click()
+            expect(close).to_have_attribute("data-action", "confirm-close")
+            page.locator(".thread-title").click()
+            expect(close).to_have_attribute("data-action", "arm-close")
+
+            merge.click()
+            expect(merge).to_have_attribute("data-action", "confirm-merge")
+            page.locator(".thread-title").click()
+            expect(merge).to_have_attribute("data-action", "arm-merge")
+
+            close.click()
+            expect(close).to_have_attribute("data-action", "confirm-close")
+            page.evaluate("document.activeElement?.blur()")
+            page.keyboard.press("Escape")
+            expect(close).to_have_attribute("data-action", "arm-close")
+            expect(close).to_be_focused()
+
+            merge.click()
+            expect(merge).to_have_attribute("data-action", "confirm-merge")
+            page.evaluate("document.activeElement?.blur()")
+            page.keyboard.press("Escape")
+            expect(merge).to_have_attribute("data-action", "arm-merge")
+            expect(merge).to_be_focused()
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_mobile_merge_rejects_new_head(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
