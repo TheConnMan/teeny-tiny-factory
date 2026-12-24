@@ -1,7 +1,7 @@
 use crate::engine::now_unix;
 use crate::ports::{
     AgentResult, Cluster, Comment, Forge, Gate, Issue, JobStatus, PrState, PublishOutcome,
-    PullRequest, Task, Workspace,
+    CiInfo, MergeOutcome, PullRequest, PullRequestDetails, Task, Workspace,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -32,6 +32,11 @@ pub struct FakeForge {
     pub fail_ci: AtomicBool,
     pub ci_error: Mutex<Option<String>>,
     pub published: Mutex<Vec<String>>,
+    pub merge_requests: Mutex<Vec<(u64, String)>>,
+    pub fail_merge: Mutex<Option<String>>,
+    pub mergeable: Mutex<Option<bool>>,
+    pub ci_has_workflows: AtomicBool,
+    pub ci_state_override: Mutex<Option<String>>,
 }
 
 impl FakeForge {
@@ -40,6 +45,8 @@ impl FakeForge {
             base_sha: Mutex::new("base-sha".into()),
             next_comment: Mutex::new(1),
             next_pr: Mutex::new(1),
+            ci_has_workflows: AtomicBool::new(true),
+            mergeable: Mutex::new(Some(true)),
             ..Default::default()
         }
     }
@@ -239,6 +246,90 @@ impl Forge for FakeForge {
             .find(|(_, p)| p.number == number)
             .map(|(_, p)| p.state)
             .ok_or_else(|| "The pull request was not found.".to_string())
+    }
+
+    async fn pr_details(&self, number: u64) -> Result<PullRequestDetails, String> {
+        if self.fail_pr_state.load(Ordering::SeqCst) {
+            return Err("GitHub pull request state could not be read.".into());
+        }
+        let prs = self.prs.lock().unwrap();
+        let (branch, pr) = prs
+            .iter()
+            .find(|(_, p)| p.number == number)
+            .ok_or_else(|| "The pull request was not found.".to_string())?;
+        Ok(PullRequestDetails {
+            number: pr.number,
+            url: pr.url.clone(),
+            state: pr.state,
+            head_sha: format!("head-{number}"),
+            mergeable: *self.mergeable.lock().unwrap(),
+            merge_state: String::new(),
+            base_ref: "main".into(),
+            head_ref: branch.clone(),
+        })
+    }
+
+    async fn merge_pr(
+        &self,
+        number: u64,
+        sha: &str,
+        branch: &str,
+        _title: &str,
+        _message: &str,
+    ) -> Result<MergeOutcome, String> {
+        if let Some(err) = self.fail_merge.lock().unwrap().clone() {
+            return Err(err);
+        }
+        let mut prs = self.prs.lock().unwrap();
+        let Some((b, pr)) = prs.iter_mut().find(|(_, p)| p.number == number) else {
+            return Err("The pull request was not found.".into());
+        };
+        if pr.state == PrState::Merged {
+            return Ok(MergeOutcome::AlreadyMerged);
+        }
+        if pr.state != PrState::Open {
+            return Err("The pull request is closed.".into());
+        }
+        if b != branch {
+            return Err("This pull request was not opened by the factory for this ticket.".into());
+        }
+        if sha != format!("head-{number}") {
+            return Err("The branch changed since you looked. Review it again.".into());
+        }
+        self.merge_requests.lock().unwrap().push((number, sha.to_string()));
+        pr.state = PrState::Merged;
+        Ok(MergeOutcome::Merged)
+    }
+
+    async fn ci_info(
+        &self,
+        _number: u64,
+        branch: &str,
+        _head_sha: &str,
+        pr_url: &str,
+    ) -> Result<CiInfo, String> {
+        if let Some(state) = self.ci_state_override.lock().unwrap().clone() {
+            return Ok(CiInfo {
+                has_workflows: self.ci_has_workflows.load(Ordering::SeqCst),
+                state,
+                url: format!("{}/checks", pr_url.trim_end_matches('/')),
+                note: String::new(),
+            });
+        }
+        let has = self.ci_has_workflows.load(Ordering::SeqCst);
+        let state = if !has {
+            "no_ci".to_string()
+        } else if self.ci_branches.lock().unwrap().iter().any(|b| b == branch) {
+            "passed".to_string()
+        } else {
+            String::new()
+        };
+        Ok(CiInfo {
+            has_workflows: has,
+            state,
+            url: if has { format!("{}/checks", pr_url.trim_end_matches('/')) } else { String::new() },
+            note: String::new(),
+        })
     }
 
     async fn run_ci(&self, branch: &str) -> Result<(), String> {

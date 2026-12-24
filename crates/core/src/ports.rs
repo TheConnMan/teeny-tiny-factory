@@ -46,6 +46,46 @@ pub struct PullRequest {
     pub state: PrState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestDetails {
+    pub number: u64,
+    pub url: String,
+    pub state: PrState,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
+    #[serde(default)]
+    pub merge_state: String,
+    #[serde(default)]
+    pub base_ref: String,
+    #[serde(default)]
+    pub head_ref: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeOutcome {
+    Merged,
+    AlreadyMerged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CiInfo {
+    pub has_workflows: bool,
+    pub state: String,
+    pub url: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentCheck {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub passed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PublishOutcome {
@@ -109,6 +149,8 @@ pub struct AgentResult {
     pub decisions: Vec<String>,
     #[serde(default)]
     pub unfinished: bool,
+    #[serde(default)]
+    pub check: Option<AgentCheck>,
 }
 
 #[async_trait]
@@ -132,6 +174,38 @@ pub trait Forge: Send + Sync {
     async fn find_pr(&self, branch: &str) -> PortResult<Option<PullRequest>>;
     async fn open_pr(&self, branch: &str, title: &str, body: &str) -> PortResult<PullRequest>;
     async fn pr_state(&self, number: u64) -> PortResult<PrState>;
+    async fn pr_details(&self, number: u64) -> PortResult<PullRequestDetails> {
+        let state = self.pr_state(number).await?;
+        Ok(PullRequestDetails {
+            number,
+            url: String::new(),
+            state,
+            head_sha: String::new(),
+            mergeable: None,
+            merge_state: String::new(),
+            base_ref: String::new(),
+            head_ref: String::new(),
+        })
+    }
+    async fn merge_pr(
+        &self,
+        _number: u64,
+        _sha: &str,
+        _branch: &str,
+        _title: &str,
+        _message: &str,
+    ) -> PortResult<MergeOutcome> {
+        Err("Merging is not available.".into())
+    }
+    async fn ci_info(
+        &self,
+        _number: u64,
+        _branch: &str,
+        _head_sha: &str,
+        _pr_url: &str,
+    ) -> PortResult<CiInfo> {
+        Ok(CiInfo::default())
+    }
     async fn run_ci(&self, branch: &str) -> PortResult<()>;
 }
 

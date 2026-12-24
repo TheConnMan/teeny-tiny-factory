@@ -115,6 +115,30 @@ pub struct Pr {
     pub number: u64,
     pub url: String,
     pub state: PrState,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
+    #[serde(default)]
+    pub merge_state: String,
+    #[serde(default)]
+    pub base_ref: String,
+    #[serde(default)]
+    pub head_ref: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Merged,
+    AlreadyMerged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CiInfo {
+    pub has_workflows: bool,
+    pub state: String,
+    pub url: String,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +174,8 @@ pub struct GitHub {
     bot: Mutex<Option<BotIdentity>>,
     default_branch: Mutex<Option<String>>,
     etags: StdMutex<HashMap<String, CachedGet>>,
+    workflows_cache: StdMutex<HashMap<String, (i64, bool, String)>>,
+    ci_denials: StdMutex<HashMap<String, (i64, String)>>,
 }
 
 impl GitHub {
@@ -180,6 +206,8 @@ impl GitHub {
             bot: Mutex::new(None),
             default_branch: Mutex::new(None),
             etags: StdMutex::new(HashMap::new()),
+            workflows_cache: StdMutex::new(HashMap::new()),
+            ci_denials: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -434,6 +462,95 @@ impl GitHub {
             }
         }
         Ok(items)
+    }
+
+    async fn get_paged_object(&self, first_url: &str, token: &str, key: &str) -> Result<Vec<Value>, Error> {
+        let mut items = Vec::new();
+        let mut next = Some(first_url.to_string());
+        let mut page = 1u64;
+        while let Some(url) = next.take() {
+            let (value, link) = self.get_cached(&url, token).await?;
+            let arr = if let Some(a) = value.as_array() {
+                a.clone()
+            } else if let Some(a) = value.get(key).and_then(|v| v.as_array()) {
+                a.clone()
+            } else {
+                Vec::new()
+            };
+            let len = arr.len();
+            items.extend(arr);
+            if let Some(next_url) = link.as_deref().and_then(next_link) {
+                next = Some(resolve_link(&self.api, &next_url));
+            } else if len >= 100 {
+                page += 1;
+                next = Some(with_page(&url, page));
+            }
+        }
+        Ok(items)
+    }
+
+    async fn workflows_at(&self, token: &str, ref_name: &str) -> Result<(Option<bool>, String), Error> {
+        let cache_key = format!("workflows:{ref_name}");
+        if let Some((at, has, note)) = self.workflows_cache.lock().unwrap().get(&cache_key).cloned() {
+            if unix_now() - at < 300 {
+                if note.is_empty() {
+                    return Ok((Some(has), String::new()));
+                }
+                return Ok((None, note));
+            }
+        }
+        let url = self.api_url(&format!(
+            "repos/{}/{}/contents/.github/workflows?ref={}",
+            enc(&self.owner),
+            enc(&self.name),
+            enc(ref_name)
+        ));
+        let req = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "tiny-factory");
+        let result = match self.send_checked(req, &[token]).await {
+            Ok(resp) => {
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|_| Error::Http("Could not read the response body".into()))?;
+                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let has = if let Some(items) = value.as_array() {
+                    items.iter().any(|item| {
+                        let name = item.get("name").and_then(as_str).unwrap_or("");
+                        let kind = item.get("type").and_then(as_str).unwrap_or("file");
+                        kind == "file" && (name.ends_with(".yml") || name.ends_with(".yaml"))
+                    })
+                } else if let Some(name) = value.get("name").and_then(as_str) {
+                    name.ends_with(".yml") || name.ends_with(".yaml")
+                } else {
+                    false
+                };
+                self.workflows_cache_insert(&cache_key, has, "");
+                return Ok((Some(has), String::new()));
+            }
+            Err(Error::Api { status: 404, .. }) => {
+                self.workflows_cache_insert(&cache_key, false, "");
+                return Ok((Some(false), String::new()));
+            }
+            Err(Error::Api { status: 403, .. }) => {
+                let note = "The bot isn't allowed to read workflow files; look on GitHub.".to_string();
+                self.workflows_cache_insert(&cache_key, true, &note);
+                return Ok((None, note));
+            }
+            Err(e) => Err(e),
+        };
+        result
+    }
+
+    fn workflows_cache_insert(&self, key: &str, has: bool, note: &str) {
+        self.workflows_cache
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (unix_now(), has, note.to_string()));
     }
 
     async fn default_branch(&self, token: &str) -> Result<String, Error> {
@@ -695,6 +812,10 @@ impl GitHub {
     }
 
     pub async fn pr_state(&self, number: u64) -> Result<PrState, Error> {
+        Ok(self.pr_details(number).await?.state)
+    }
+
+    pub async fn pr_details(&self, number: u64) -> Result<Pr, Error> {
         let token = self.installation_token().await?;
         let url = self.api_url(&format!(
             "repos/{}/{}/pulls/{}",
@@ -702,8 +823,249 @@ impl GitHub {
             enc(&self.name),
             number
         ));
-        let value = self.get_with_bearer(&url, &token).await?;
-        Ok(parse_pr(&value).state)
+        let (value, _) = self.get_cached(&url, &token).await?;
+        Ok(parse_pr(&value))
+    }
+
+    pub async fn merge_pr(
+        &self,
+        number: u64,
+        sha: &str,
+        branch: &str,
+        title: &str,
+        message: &str,
+    ) -> Result<MergeOutcome, Error> {
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await.unwrap_or_else(|_| "main".into());
+        let pr_url = self.api_url(&format!(
+            "repos/{}/{}/pulls/{}",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        let value = self.get_with_bearer(&pr_url, &token).await?;
+        let pr = parse_pr(&value);
+        if pr.state == PrState::Merged {
+            return Ok(MergeOutcome::AlreadyMerged);
+        }
+        if pr.state != PrState::Open {
+            return Err(Error::Refused("The pull request is closed".into()));
+        }
+        if pr.head_ref != branch || pr.base_ref != default {
+            return Err(Error::Refused(
+                "This pull request was not opened by the factory for this ticket from its own branch into the default branch"
+                    .into(),
+            ));
+        }
+        let repo_url = self.api_url(&format!("repos/{}/{}", enc(&self.owner), enc(&self.name)));
+        let repo = self.get_with_bearer(&repo_url, &token).await.unwrap_or_else(|_| json!({}));
+        let mut methods: Vec<&str> = Vec::new();
+        if repo.get("allow_squash_merge").and_then(as_bool).unwrap_or(true) {
+            methods.push("squash");
+        }
+        if repo.get("allow_merge_commit").and_then(as_bool).unwrap_or(true) {
+            methods.push("merge");
+        }
+        if repo.get("allow_rebase_merge").and_then(as_bool).unwrap_or(true) {
+            methods.push("rebase");
+        }
+        if methods.is_empty() {
+            return Err(Error::Refused(
+                "The repository does not allow any merge method for this pull request".into(),
+            ));
+        }
+        let merge_url = self.api_url(&format!(
+            "repos/{}/{}/pulls/{}/merge",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        let clean_title = strip_skip_ci(title);
+        let clean_message = strip_skip_ci(message);
+        let mut last_err = None;
+        for method in methods {
+            let payload = json!({
+                "commit_title": clean_title,
+                "commit_message": clean_message,
+                "sha": sha,
+                "merge_method": method,
+            });
+            match self.post_json(&merge_url, &token, &payload).await {
+                Ok(_) => return Ok(MergeOutcome::Merged),
+                Err(Error::Api { status, message: msg }) => {
+                    let low = msg.to_ascii_lowercase();
+                    if (status == 405 || status == 422)
+                        && (low.contains("merge method") || low.contains("not allowed") || low.contains("not enabled"))
+                        && !low.contains("not mergeable")
+                    {
+                        last_err = Some(Error::Api { status, message: msg });
+                        continue;
+                    }
+                    let fresh = self.get_with_bearer(&pr_url, &token).await.ok().map(|v| parse_pr(&v));
+                    if fresh.as_ref().is_some_and(|p| p.state == PrState::Merged) {
+                        return Ok(MergeOutcome::AlreadyMerged);
+                    }
+                    return map_merge_error(Error::Api { status, message: msg }, fresh.as_ref());
+                }
+                Err(e) => {
+                    let fresh = self.get_with_bearer(&pr_url, &token).await.ok().map(|v| parse_pr(&v));
+                    if fresh.as_ref().is_some_and(|p| p.state == PrState::Merged) {
+                        return Ok(MergeOutcome::AlreadyMerged);
+                    }
+                    return map_merge_error(e, fresh.as_ref());
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| Error::Refused("GitHub refused to merge this pull request".into())))
+    }
+
+    pub async fn ci_info(
+        &self,
+        number: u64,
+        branch: &str,
+        head_sha: &str,
+        pr_url: &str,
+    ) -> Result<CiInfo, Error> {
+        let token = self.installation_token().await?;
+        let checks_url = if pr_url.trim().is_empty() {
+            format!(
+                "https://github.com/{}/{}/pull/{}/checks",
+                self.owner, self.name, number
+            )
+        } else {
+            format!("{}/checks", pr_url.trim_end_matches('/'))
+        };
+        let default = self.default_branch(&token).await?;
+        let (def_has, def_note) = self.workflows_at(&token, &default).await?;
+        let (head_has, head_note) = if branch.is_empty() || branch == default {
+            (def_has, def_note.clone())
+        } else {
+            self.workflows_at(&token, branch).await?
+        };
+        if !def_note.is_empty() || !head_note.is_empty() {
+            let note = if !def_note.is_empty() { def_note } else { head_note };
+            return Ok(CiInfo {
+                has_workflows: true,
+                state: "unknown".into(),
+                url: checks_url,
+                note,
+            });
+        }
+        let has_workflows = def_has.unwrap_or(false) || head_has.unwrap_or(false);
+        if !has_workflows {
+            return Ok(CiInfo {
+                has_workflows: false,
+                state: "no_ci".into(),
+                url: String::new(),
+                note: String::new(),
+            });
+        }
+        let denial_key = format!("ci:{number}:{}", if head_sha.is_empty() { branch } else { head_sha });
+        if let Some((at, note)) = self.ci_denials.lock().unwrap().get(&denial_key).cloned() {
+            if unix_now() - at < 300 {
+                return Ok(CiInfo {
+                    has_workflows: true,
+                    state: "unknown".into(),
+                    url: checks_url,
+                    note,
+                });
+            }
+        }
+        let deny_note = "The bot isn't allowed to read CI results; look on GitHub.".to_string();
+        let runs_url = if !head_sha.is_empty() {
+            self.api_url(&format!(
+                "repos/{}/{}/actions/runs?head_sha={}&per_page=100&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                enc(head_sha)
+            ))
+        } else {
+            self.api_url(&format!(
+                "repos/{}/{}/actions/runs?branch={}&per_page=100&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                enc(branch)
+            ))
+        };
+        let runs = match self.get_paged_object(&runs_url, &token, "workflow_runs").await {
+            Ok(v) => v,
+            Err(Error::Api { status: 403, .. }) => {
+                self.ci_denials
+                    .lock()
+                    .unwrap()
+                    .insert(denial_key, (unix_now(), deny_note.clone()));
+                return Ok(CiInfo {
+                    has_workflows: true,
+                    state: "unknown".into(),
+                    url: checks_url,
+                    note: deny_note,
+                });
+            }
+            Err(Error::Api { status: 404, .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut checks = Vec::new();
+        if !head_sha.is_empty() {
+            let checks_api = self.api_url(&format!(
+                "repos/{}/{}/commits/{}/check-runs?per_page=100&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                enc(head_sha)
+            ));
+            match self.get_paged_object(&checks_api, &token, "check_runs").await {
+                Ok(v) => checks = v,
+                Err(Error::Api { status: 403, .. }) => {
+                    self.ci_denials
+                        .lock()
+                        .unwrap()
+                        .insert(denial_key, (unix_now(), deny_note.clone()));
+                    return Ok(CiInfo {
+                        has_workflows: true,
+                        state: "unknown".into(),
+                        url: checks_url,
+                        note: deny_note,
+                    });
+                }
+                Err(Error::Api { status: 404, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut any_running = false;
+        let mut any_failed = false;
+        let mut any_passed = false;
+        for item in runs.iter().chain(checks.iter()) {
+            let status = item.get("status").and_then(as_str).unwrap_or("").to_ascii_lowercase();
+            let conclusion = item
+                .get("conclusion")
+                .and_then(as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !status.is_empty() && status != "completed" {
+                any_running = true;
+            } else if matches!(
+                conclusion.as_str(),
+                "failure" | "cancelled" | "timed_out" | "action_required" | "startup_failure" | "stale"
+            ) {
+                any_failed = true;
+            } else if matches!(conclusion.as_str(), "success" | "skipped" | "neutral") {
+                any_passed = true;
+            }
+        }
+        let state = if any_running {
+            "running"
+        } else if any_failed {
+            "failed"
+        } else if any_passed {
+            "passed"
+        } else {
+            "not_run"
+        };
+        Ok(CiInfo {
+            has_workflows: true,
+            state: state.into(),
+            url: checks_url,
+            note: String::new(),
+        })
     }
 
     pub async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> Result<String, Error> {
@@ -1057,6 +1419,7 @@ impl GitHub {
             GIT_TIMEOUT,
         )
         .await?;
+        self.etags.lock().unwrap().clear();
         Ok(())
     }
 
@@ -1532,6 +1895,80 @@ fn parse_comment(value: &Value) -> Comment {
     }
 }
 
+fn strip_skip_ci(s: &str) -> String {
+    s.replace("[skip ci]", "")
+        .replace("[skip-ci]", "")
+        .replace("[skip_ci]", "")
+        .trim()
+        .to_string()
+}
+
+fn map_merge_error(err: Error, pr: Option<&Pr>) -> Result<MergeOutcome, Error> {
+    if let Error::Api { status, message } = &err {
+        let low = message.to_ascii_lowercase();
+        if low.contains("already merged") {
+            return Ok(MergeOutcome::AlreadyMerged);
+        }
+        if low.contains("conflict") {
+            return Err(Error::Refused(
+                "The pull request has conflicts that must be resolved".into(),
+            ));
+        }
+        if (low.contains("required") && (low.contains("check") || low.contains("status") || low.contains("review")))
+            || low.contains("protected branch")
+            || low.contains("blocked")
+            || low.contains("review is required")
+        {
+            return Err(Error::Refused(
+                "A required check or review is still needed".into(),
+            ));
+        }
+        if *status == 409
+            || low.contains("head branch was modified")
+            || low.contains("head sha")
+            || low.contains("sha does not match")
+            || low.contains("expected head")
+        {
+            return Err(Error::Refused(
+                "The branch changed since you looked. Review it again".into(),
+            ));
+        }
+        if *status == 403 || *status == 404 || low.contains("permission") || low.contains("forbidden") {
+            return Err(Error::Refused(
+                "The bot does not have permission to merge this pull request".into(),
+            ));
+        }
+    }
+    if let Some(pr) = pr {
+        match pr.merge_state.as_str() {
+            "dirty" => {
+                return Err(Error::Refused(
+                    "The pull request has conflicts that must be resolved".into(),
+                ))
+            }
+            "blocked" => {
+                return Err(Error::Refused(
+                    "A required check or review is still needed".into(),
+                ))
+            }
+            "behind" => {
+                return Err(Error::Refused(
+                    "The branch is behind the default branch and must be updated".into(),
+                ))
+            }
+            _ => {}
+        }
+    }
+    match err {
+        Error::Api { status, message } => Err(Error::Refused(format!(
+            "GitHub refused to merge this pull request ({}): {}",
+            status,
+            trim_sentence(&message)
+        ))),
+        other => Err(other),
+    }
+}
+
 fn parse_pr(value: &Value) -> Pr {
     let merged = value.get("merged").and_then(as_bool) == Some(true)
         || value.get("merged_at").map(|v| !v.is_null()).unwrap_or(false);
@@ -1551,6 +1988,30 @@ fn parse_pr(value: &Value) -> Pr {
             .unwrap_or("")
             .to_string(),
         state,
+        head_sha: value
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .and_then(as_str)
+            .unwrap_or("")
+            .to_string(),
+        mergeable: value.get("mergeable").and_then(as_bool),
+        merge_state: value
+            .get("mergeable_state")
+            .and_then(as_str)
+            .unwrap_or("")
+            .to_string(),
+        base_ref: value
+            .get("base")
+            .and_then(|b| b.get("ref"))
+            .and_then(as_str)
+            .unwrap_or("")
+            .to_string(),
+        head_ref: value
+            .get("head")
+            .and_then(|h| h.get("ref"))
+            .and_then(as_str)
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -1687,7 +2148,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::process::Command as StdCommand;
 
     fn test_key() -> String {
@@ -1709,6 +2170,11 @@ mod tests {
         not_modified: AtomicUsize,
         posts: AtomicUsize,
         prs: StdMutex<Vec<Value>>,
+        merge_calls: StdMutex<Vec<Value>>,
+        conflict: AtomicBool,
+        deny_ci: AtomicBool,
+        no_workflows: AtomicBool,
+        ci_requests: AtomicUsize,
     }
 
     async fn spawn_standin() -> (String, Arc<Standin>) {
@@ -1726,6 +2192,10 @@ mod tests {
             )
             .route("/repos/{owner}/{repo}/pulls", get(list_pulls).post(create_pull))
             .route("/repos/{owner}/{repo}/pulls/{number}", get(get_pull))
+            .route("/repos/{owner}/{repo}/pulls/{number}/merge", post(merge_pull))
+            .route("/repos/{owner}/{repo}/contents/.github/workflows", get(workflows))
+            .route("/repos/{owner}/{repo}/actions/runs", get(workflow_runs))
+            .route("/repos/{owner}/{repo}/commits/{sha}/check-runs", get(check_runs))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1748,7 +2218,7 @@ mod tests {
     }
 
     async fn repo() -> Json<Value> {
-        Json(json!({"default_branch": "main"}))
+        Json(json!({"default_branch": "main", "allow_squash_merge": true, "allow_merge_commit": true, "allow_rebase_merge": true}))
     }
 
     async fn issues(
@@ -1886,7 +2356,10 @@ mod tests {
             "html_url": format!("https://github.com/o/r/pull/{}", number),
             "state": "open",
             "merged": false,
-            "head": {"ref": body.get("head").and_then(as_str).unwrap_or("")},
+            "mergeable": true,
+            "mergeable_state": "clean",
+            "head": {"ref": body.get("head").and_then(as_str).unwrap_or(""), "sha": "head-12"},
+            "base": {"ref": body.get("base").and_then(as_str).unwrap_or("main")},
             "draft": body.get("draft").and_then(as_bool).unwrap_or(false)
         });
         state.prs.lock().unwrap().push(pr.clone());
@@ -1902,6 +2375,74 @@ mod tests {
             return Json(pr.clone()).into_response();
         }
         Json(json!({"number": number, "state": "closed", "merged": false})).into_response()
+    }
+
+    async fn merge_pull(
+        State(state): State<Arc<Standin>>,
+        AxPath((_owner, _repo, number)): AxPath<(String, String, u64)>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let mut prs = state.prs.lock().unwrap();
+        let Some(pr) = prs.iter_mut().find(|p| p.get("number").and_then(as_u64) == Some(number)) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
+        };
+        if pr.get("merged").and_then(as_bool) == Some(true) {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({"message": "Pull request is already merged"})),
+            )
+                .into_response();
+        }
+        if state.conflict.load(Ordering::SeqCst) {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({"message": "Pull Request is not mergeable: merge conflict"})),
+            )
+                .into_response();
+        }
+        let head = pr.pointer("/head/sha").and_then(as_str).unwrap_or("");
+        if body.get("sha").and_then(as_str) != Some(head) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"message": "Head branch was modified. Review and resubmit the pull request."})),
+            )
+                .into_response();
+        }
+        state.merge_calls.lock().unwrap().push(body);
+        pr["state"] = json!("closed");
+        pr["merged"] = json!(true);
+        Json(json!({"merged": true, "message": "Pull request successfully merged"})).into_response()
+    }
+
+    async fn workflows(State(state): State<Arc<Standin>>) -> Response {
+        if state.no_workflows.load(Ordering::SeqCst) {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
+        }
+        Json(json!([{"name": "ci.yml", "type": "file"}])).into_response()
+    }
+
+    async fn workflow_runs(State(state): State<Arc<Standin>>) -> Response {
+        state.ci_requests.fetch_add(1, Ordering::SeqCst);
+        if state.deny_ci.load(Ordering::SeqCst) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"message": "Resource not accessible by integration"})),
+            )
+                .into_response();
+        }
+        Json(json!({"total_count": 1, "workflow_runs": [{"status": "completed", "conclusion": "success"}]}))
+            .into_response()
+    }
+
+    async fn check_runs(State(state): State<Arc<Standin>>) -> Response {
+        if state.deny_ci.load(Ordering::SeqCst) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"message": "Resource not accessible by integration"})),
+            )
+                .into_response();
+        }
+        Json(json!({"total_count": 0, "check_runs": []})).into_response()
     }
 
     fn git_cmd(args: &[&str], cwd: &Path) -> String {
@@ -2127,4 +2668,55 @@ mod tests {
         );
         assert_eq!(git_cmd(&["--git-dir", git_dir.to_str().unwrap(), "rev-parse", "HEAD"], tmp.path()), base);
     }
+    #[tokio::test]
+    async fn merge_and_ci_against_standin_including_unkind_answers() {
+        let (api, state) = spawn_standin().await;
+        let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key()).unwrap();
+        let pr = gh.open_pr_once("feature/x", "Title", "Body").await.unwrap();
+        assert_eq!(pr.number, 12);
+        let details = gh.pr_details(12).await.unwrap();
+        assert_eq!(details.head_sha, "head-12");
+        assert_eq!(details.mergeable, Some(true));
+        assert_eq!(details.base_ref, "main");
+        assert_eq!(details.head_ref, "feature/x");
+
+        let err = gh.merge_pr(12, "old-sha", "feature/x", "T [skip ci]", "M [skip ci]").await.unwrap_err();
+        assert!(err.to_string().contains("branch changed"), "{err}");
+        state.conflict.store(true, Ordering::SeqCst);
+        let err = gh.merge_pr(12, "head-12", "feature/x", "T", "M").await.unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err}");
+        state.conflict.store(false, Ordering::SeqCst);
+        let err = gh.merge_pr(12, "head-12", "other-branch", "T", "M").await.unwrap_err();
+        assert!(err.to_string().contains("not opened by the factory"), "{err}");
+        let out = gh.merge_pr(12, "head-12", "feature/x", "T [skip ci]", "M [skip ci]").await.unwrap();
+        assert_eq!(out, MergeOutcome::Merged);
+        assert_eq!(gh.merge_pr(12, "head-12", "feature/x", "T", "M").await.unwrap(), MergeOutcome::AlreadyMerged);
+        let calls = state.merge_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one merge");
+        assert_eq!(calls[0]["sha"], "head-12");
+        assert_eq!(calls[0]["merge_method"], "squash");
+        assert!(!calls[0]["commit_title"].as_str().unwrap().contains("skip ci"));
+        assert!(!calls[0]["commit_message"].as_str().unwrap().contains("skip ci"));
+
+        let info = gh.ci_info(12, "feature/x", "head-12", &pr.url).await.unwrap();
+        assert!(info.has_workflows);
+        assert_eq!(info.state, "passed");
+        assert!(info.url.ends_with("/checks"));
+
+        let gh2 = GitHub::new(&api, "o", "r", "tf", 1, test_key()).unwrap();
+        state.deny_ci.store(true, Ordering::SeqCst);
+        let info = gh2.ci_info(12, "feature/x", "head-12", &pr.url).await.unwrap();
+        assert_eq!(info.state, "unknown");
+        assert_eq!(info.note, "The bot isn't allowed to read CI results; look on GitHub.");
+        let before = state.ci_requests.load(Ordering::SeqCst);
+        let _ = gh2.ci_info(12, "feature/x", "head-12", &pr.url).await.unwrap();
+        assert_eq!(state.ci_requests.load(Ordering::SeqCst), before, "403 is not retried every poll");
+
+        let gh3 = GitHub::new(&api, "o", "r", "tf", 1, test_key()).unwrap();
+        state.no_workflows.store(true, Ordering::SeqCst);
+        let info = gh3.ci_info(12, "feature/x", "head-12", &pr.url).await.unwrap();
+        assert!(!info.has_workflows);
+        assert_eq!(info.state, "no_ci");
+    }
+
 }

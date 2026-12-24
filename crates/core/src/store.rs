@@ -1,7 +1,7 @@
 use crate::ports::AgentResult;
 use crate::view::{OutputLine, Settings, TimelineEntry};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -55,6 +55,16 @@ pub struct RunRow {
     pub result_title: String,
     pub result_reason: String,
     pub job_started_at: i64,
+    pub head_sha: String,
+    pub mergeable: Option<bool>,
+    pub merge_note: String,
+    pub merged_by: String,
+    pub ci_state: String,
+    pub ci_url: String,
+    pub ci_note: String,
+    pub ci_has_workflows: bool,
+    pub check_command: String,
+    pub check_passed: bool,
 }
 
 #[derive(Clone)]
@@ -68,6 +78,161 @@ fn json_vec(v: &[String]) -> String {
 
 fn parse_vec(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
+}
+
+fn harness_line(s: &str) -> Option<(String, bool)> {
+    let t = s.trim();
+    let low = t.to_ascii_lowercase();
+    let rest = if low.starts_with("ran ") {
+        t[4..].trim()
+    } else if low.starts_with("run ") {
+        t[4..].trim()
+    } else {
+        return None;
+    };
+    let rest = rest.strip_prefix('`')?;
+    let end = rest.find('`')?;
+    let cmd = rest[..end].trim().to_string();
+    let tail = rest[end + 1..].trim().to_ascii_lowercase();
+    if !tail.starts_with(':') {
+        return None;
+    }
+    if tail.contains("pass") {
+        Some((cmd, true))
+    } else if tail.contains("fail") {
+        Some((cmd, false))
+    } else {
+        None
+    }
+}
+
+fn canonical_key(s: &str) -> String {
+    let mut clean = s.to_ascii_lowercase().replace('`', "");
+    while let (Some(a), Some(b)) = (clean.find('('), clean.find(')')) {
+        if b > a {
+            clean.replace_range(a..=b, " ");
+        } else {
+            break;
+        }
+    }
+    let words: Vec<String> = clean
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
+        .filter(|w| !w.is_empty())
+        .filter(|w| {
+            !matches!(
+                *w,
+                "ran" | "run" | "passed" | "passes" | "pass" | "failed" | "fails" | "failing"
+                    | "all" | "tests" | "test" | "suite" | "ok" | "success" | "the" | "and"
+                    | "with" | "that" | "for" | "it"
+            )
+        })
+        .map(String::from)
+        .collect();
+    words.join(" ")
+}
+
+fn plain_sentence(s: &str) -> String {
+    let clean = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('`', "");
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let mut out = clean.trim_end_matches(|c| c == '.' || c == '!' || c == '?').to_string();
+    let mut chars = out.chars();
+    if let Some(first) = chars.next() {
+        if first.is_ascii_lowercase() {
+            out = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+        }
+    }
+    if out.chars().count() > 160 {
+        let mut cut = 0usize;
+        for (i, ch) in out.char_indices() {
+            if i > 160 {
+                break;
+            }
+            if ch.is_whitespace() {
+                cut = i;
+            }
+        }
+        if cut > 0 {
+            out.truncate(cut);
+        } else {
+            out = out.chars().take(160).collect();
+        }
+        out = out.trim_end().to_string();
+        out.push('…');
+        return out;
+    }
+    if !out.ends_with('.') && !out.ends_with('!') && !out.ends_with('?') {
+        out.push('.');
+    }
+    out
+}
+
+pub fn normalize_checks(
+    tested: &[String],
+    untested: &[String],
+    check: Option<(String, bool)>,
+) -> (String, bool, Vec<String>, Vec<String>) {
+    let mut have_check = false;
+    let mut check_cmd = String::new();
+    let mut check_passed = false;
+    if let Some((cmd, passed)) = check {
+        let cmd = cmd.trim().replace('`', "");
+        if !cmd.is_empty() {
+            have_check = true;
+            check_cmd = cmd;
+            check_passed = passed;
+        }
+    }
+    if !have_check {
+        for item in tested {
+            if let Some((cmd, passed)) = harness_line(item) {
+                have_check = true;
+                check_cmd = cmd;
+                check_passed = passed;
+                break;
+            }
+        }
+    }
+    let check_key = if have_check { canonical_key(&check_cmd) } else { String::new() };
+    let mut seen = HashSet::new();
+    let mut out_tested = Vec::new();
+    for item in tested {
+        if harness_line(item).is_some() {
+            continue;
+        }
+        let key = canonical_key(item);
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        if have_check && !check_key.is_empty() && key == check_key {
+            continue;
+        }
+        seen.insert(key);
+        let s = plain_sentence(item);
+        if !s.is_empty() {
+            out_tested.push(s);
+        }
+    }
+    let mut seen_untested = HashSet::new();
+    let mut out_untested = Vec::new();
+    for item in untested {
+        let key = canonical_key(item);
+        if key.is_empty() || seen_untested.contains(&key) {
+            continue;
+        }
+        seen_untested.insert(key);
+        let s = plain_sentence(item);
+        if !s.is_empty() {
+            out_untested.push(s);
+        }
+    }
+    (check_cmd, check_passed, out_tested, out_untested)
 }
 
 impl Store {
@@ -110,7 +275,12 @@ impl Store {
                failure TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
                tested TEXT NOT NULL DEFAULT '[]', untested TEXT NOT NULL DEFAULT '[]',
                decisions TEXT NOT NULL DEFAULT '[]', result_title TEXT NOT NULL DEFAULT '',
-               result_reason TEXT NOT NULL DEFAULT '', job_started_at INTEGER NOT NULL DEFAULT 0);
+               result_reason TEXT NOT NULL DEFAULT '', job_started_at INTEGER NOT NULL DEFAULT 0,
+               head_sha TEXT NOT NULL DEFAULT '', mergeable INTEGER, merge_note TEXT NOT NULL DEFAULT '',
+               merged_by TEXT NOT NULL DEFAULT '', ci_state TEXT NOT NULL DEFAULT '',
+               ci_url TEXT NOT NULL DEFAULT '', ci_note TEXT NOT NULL DEFAULT '',
+               ci_has_workflows INTEGER NOT NULL DEFAULT 0, check_command TEXT NOT NULL DEFAULT '',
+               check_passed INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS stages (
                run INTEGER NOT NULL, stage TEXT NOT NULL, started_at INTEGER NOT NULL,
                PRIMARY KEY (run, stage));
@@ -123,8 +293,36 @@ impl Store {
                UNIQUE (ticket, seq));
              CREATE TABLE IF NOT EXISTS logs (
                run INTEGER NOT NULL, idx INTEGER NOT NULL, line TEXT NOT NULL,
-               PRIMARY KEY (run, idx));",
+               PRIMARY KEY (run, idx));
+             CREATE TABLE IF NOT EXISTS dismiss_undo (
+               ticket INTEGER PRIMARY KEY, at INTEGER NOT NULL);",
         )?;
+        for col in [
+            "head_sha TEXT NOT NULL DEFAULT ''",
+            "mergeable INTEGER",
+            "merge_note TEXT NOT NULL DEFAULT ''",
+            "merged_by TEXT NOT NULL DEFAULT ''",
+            "ci_state TEXT NOT NULL DEFAULT ''",
+            "ci_url TEXT NOT NULL DEFAULT ''",
+            "ci_note TEXT NOT NULL DEFAULT ''",
+            "ci_has_workflows INTEGER NOT NULL DEFAULT 0",
+            "check_command TEXT NOT NULL DEFAULT ''",
+            "check_passed INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = conn.execute(&format!("ALTER TABLE runs ADD COLUMN {col}"), []);
+        }
+        let _ = conn.execute_batch(
+            "UPDATE tickets SET updated_at = MAX(
+               COALESCE((SELECT MAX(at) FROM timeline WHERE timeline.ticket = tickets.number), 0),
+               COALESCE((SELECT ended_at FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1), 0),
+               COALESCE((SELECT MAX(started_at) FROM stages WHERE stages.run = (SELECT id FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1)), 0)
+             )
+             WHERE MAX(
+               COALESCE((SELECT MAX(at) FROM timeline WHERE timeline.ticket = tickets.number), 0),
+               COALESCE((SELECT ended_at FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1), 0),
+               COALESCE((SELECT MAX(started_at) FROM stages WHERE stages.run = (SELECT id FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1)), 0)
+             ) > 0",
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -281,21 +479,91 @@ impl Store {
         })
     }
 
-    pub fn set_dismissed(&self, number: u64, d: bool, now: i64) -> rusqlite::Result<()> {
+    pub fn set_dismissed(&self, number: u64, d: bool, _now: i64) -> rusqlite::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE tickets SET dismissed=?2, updated_at=?3 WHERE number=?1",
-                params![number, if d { 1 } else { 0 }, now],
+                "UPDATE tickets SET dismissed=?2 WHERE number=?1",
+                params![number, if d { 1 } else { 0 }],
             )?;
             Ok(())
         })
     }
 
-    pub fn set_ci(&self, number: u64, requested: bool, allowed: bool, now: i64) -> rusqlite::Result<()> {
+    pub fn dismiss_many(&self, tickets: &[u64], now: i64) -> rusqlite::Result<Vec<u64>> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut changed = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for &ticket in tickets {
+                if !seen.insert(ticket) {
+                    continue;
+                }
+                let row: Option<(i64, Option<String>)> = tx
+                    .query_row(
+                        "SELECT dismissed, (SELECT state FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1)
+                         FROM tickets WHERE number=?1",
+                        params![ticket],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((dismissed, Some(state))) = row else {
+                    continue;
+                };
+                if dismissed != 0
+                    || matches!(state.as_str(), "queued" | "running" | "publishing" | "merged" | "stopped")
+                {
+                    continue;
+                }
+                tx.execute("UPDATE tickets SET dismissed=1 WHERE number=?1", params![ticket])?;
+                tx.execute(
+                    "INSERT INTO dismiss_undo(ticket,at) VALUES(?1,?2)
+                     ON CONFLICT(ticket) DO UPDATE SET at=excluded.at",
+                    params![ticket, now],
+                )?;
+                changed.push(ticket);
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
+    pub fn undismiss_many(&self, tickets: &[u64], _now: i64) -> rusqlite::Result<Vec<u64>> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut changed = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for &ticket in tickets {
+                if !seen.insert(ticket) {
+                    continue;
+                }
+                let row: Option<(i64, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT dismissed, (SELECT at FROM dismiss_undo WHERE ticket=tickets.number)
+                         FROM tickets WHERE number=?1",
+                        params![ticket],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((dismissed, Some(_))) = row else {
+                    continue;
+                };
+                if dismissed == 0 {
+                    continue;
+                }
+                tx.execute("UPDATE tickets SET dismissed=0 WHERE number=?1", params![ticket])?;
+                tx.execute("DELETE FROM dismiss_undo WHERE ticket=?1", params![ticket])?;
+                changed.push(ticket);
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
+    pub fn set_ci(&self, number: u64, requested: bool, allowed: bool, _now: i64) -> rusqlite::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE tickets SET ci_requested=?2, ci_allowed=?3, updated_at=?4 WHERE number=?1",
-                params![number, if requested { 1 } else { 0 }, if allowed { 1 } else { 0 }, now],
+                "UPDATE tickets SET ci_requested=?2, ci_allowed=?3 WHERE number=?1",
+                params![number, if requested { 1 } else { 0 }, if allowed { 1 } else { 0 }],
             )?;
             Ok(())
         })
@@ -307,22 +575,22 @@ impl Store {
         count: i64,
         next_retry_at: i64,
         last_error: &str,
-        now: i64,
+        _now: i64,
     ) -> rusqlite::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE tickets SET error_count=?2, next_retry_at=?3, last_error=?4, updated_at=?5 WHERE number=?1",
-                params![number, count, next_retry_at, last_error, now],
+                "UPDATE tickets SET error_count=?2, next_retry_at=?3, last_error=?4 WHERE number=?1",
+                params![number, count, next_retry_at, last_error],
             )?;
             Ok(())
         })
     }
 
-    pub fn clear_ticket_error(&self, number: u64, now: i64) -> rusqlite::Result<()> {
+    pub fn clear_ticket_error(&self, number: u64, _now: i64) -> rusqlite::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE tickets SET error_count=0, next_retry_at=0, last_error='', updated_at=?2 WHERE number=?1",
-                params![number, now],
+                "UPDATE tickets SET error_count=0, next_retry_at=0, last_error='' WHERE number=?1",
+                params![number],
             )?;
             Ok(())
         })
@@ -363,7 +631,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE id=?1",
                 params![id],
                 Self::map_run,
@@ -405,6 +673,16 @@ impl Store {
             result_title: r.get(28)?,
             result_reason: r.get(29)?,
             job_started_at: r.get(30)?,
+            head_sha: r.get(31)?,
+            mergeable: r.get::<_, Option<i64>>(32)?.map(|v| v != 0),
+            merge_note: r.get(33)?,
+            merged_by: r.get(34)?,
+            ci_state: r.get(35)?,
+            ci_url: r.get(36)?,
+            ci_note: r.get(37)?,
+            ci_has_workflows: r.get::<_, i64>(38)? != 0,
+            check_command: r.get(39)?,
+            check_passed: r.get::<_, i64>(40)? != 0,
         })
     }
 
@@ -414,7 +692,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE ticket=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![ticket], Self::map_run)?;
@@ -432,7 +710,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE state=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![state], Self::map_run)?;
@@ -446,7 +724,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,mergeable,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
                  FROM runs WHERE state IN ('queued','running','publishing') ORDER BY id",
             )?;
             let rows = st.query_map([], Self::map_run)?;
@@ -462,7 +740,10 @@ impl Store {
                    question_comment_id=?12, question_at=?13, cost_usd=?14, planner_model=?15,
                    implementer_model=?16, unfinished=?17, summary=?18, recommendation=?19,
                    evidence=?20, failure=?21, plan=?22, tested=?23, untested=?24, decisions=?25,
-                   result_title=?26, result_reason=?27, job_started_at=?28
+                   result_title=?26, result_reason=?27, job_started_at=?28,
+                   head_sha=?29, mergeable=?30, merge_note=?31, merged_by=?32,
+                   ci_state=?33, ci_url=?34, ci_note=?35, ci_has_workflows=?36,
+                   check_command=?37, check_passed=?38
                  WHERE id=?1",
                 params![
                     r.id,
@@ -492,7 +773,17 @@ impl Store {
                     json_vec(&r.decisions),
                     r.result_title,
                     r.result_reason,
-                    r.job_started_at
+                    r.job_started_at,
+                    r.head_sha,
+                    r.mergeable.map(|v| if v { 1i64 } else { 0i64 }),
+                    r.merge_note,
+                    r.merged_by,
+                    r.ci_state,
+                    r.ci_url,
+                    r.ci_note,
+                    r.ci_has_workflows as i64,
+                    r.check_command,
+                    r.check_passed as i64
                 ],
             )?;
             Ok(())
@@ -505,8 +796,15 @@ impl Store {
         r.recommendation = res.recommendation.clone();
         r.evidence = res.evidence.clone();
         r.plan = res.plan.clone();
-        r.tested = res.tested.clone();
-        r.untested = res.untested.clone();
+        let supplied = res
+            .check
+            .as_ref()
+            .map(|c| (c.command.clone(), c.passed));
+        let (cmd, passed, tested, untested) = normalize_checks(&res.tested, &res.untested, supplied);
+        r.check_command = cmd;
+        r.check_passed = passed;
+        r.tested = tested;
+        r.untested = untested;
         r.decisions = res.decisions.clone();
         r.result_title = res.title.clone();
         r.result_reason = res.reason.clone();
@@ -546,6 +844,16 @@ impl Store {
             c.execute(
                 "UPDATE tickets SET updated_at = CASE WHEN updated_at > ?2 THEN updated_at ELSE ?2 END WHERE number=?1",
                 params![ticket, at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn replace_timeline_text(&self, ticket: u64, old: &str, new: &str) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE timeline SET text=?3 WHERE ticket=?1 AND text=?2",
+                params![ticket, old, new],
             )?;
             Ok(())
         })

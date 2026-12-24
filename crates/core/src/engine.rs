@@ -4,7 +4,7 @@ use crate::ports::{
 };
 use crate::store::{RunRow, Store};
 use crate::view::{
-    EngineError, Next, OutputEvent, OutputLine, Settings, SettingsInput, StageEntry, Ticket,
+    Check, EngineError, Next, OutputEvent, OutputLine, Settings, SettingsInput, StageEntry, Ticket,
     TimelineEntry,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,8 +60,41 @@ fn one_line(s: &str) -> String {
     if out.is_empty() {
         out = prefix.iter().collect();
     }
+    if matches!(out.chars().last(), Some('.' | '!' | '?')) {
+        return out;
+    }
     out.push('…');
     out
+}
+
+fn first_sentence(s: &str) -> String {
+    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let chars: Vec<char> = line.chars().collect();
+    for i in 0..chars.len() {
+        if matches!(chars[i], '.' | '!' | '?') {
+            let next = chars.get(i + 1).copied();
+            if next.is_none() || next.is_some_and(|c| c.is_whitespace()) {
+                let sentence: String = chars[..=i].iter().collect();
+                return one_line(&sentence);
+            }
+        }
+    }
+    one_line(line)
+}
+
+fn merge_note_from(mergeable: Option<bool>, merge_state: &str) -> String {
+    match mergeable {
+        Some(true) => String::new(),
+        None => "GitHub is still checking whether this pull request can be merged.".into(),
+        Some(false) => match merge_state {
+            "dirty" => "The pull request has conflicts that must be resolved.".into(),
+            "blocked" => "A required check or review is still needed.".into(),
+            "behind" => "The branch is behind the default branch and must be updated.".into(),
+            "unstable" => "A required check is failing.".into(),
+            "draft" => "The pull request is still a draft.".into(),
+            _ => "GitHub reports that this pull request cannot be merged yet.".into(),
+        },
+    }
 }
 
 fn is_allowed(settings: &Settings, login: &str) -> bool {
@@ -598,14 +631,52 @@ impl Engine {
         let pr_number = latest.pr_number;
         let ci = if pr_number == 0 {
             "none".to_string()
-        } else if t.ci_allowed {
-            "allowed".to_string()
-        } else if t.ci_requested {
+        } else if t.ci_requested && !t.ci_allowed {
             "requested".to_string()
+        } else if latest.ci_state == "unknown" {
+            "unknown".to_string()
+        } else if !latest.ci_has_workflows {
+            "no_ci".to_string()
+        } else if matches!(latest.ci_state.as_str(), "running" | "passed" | "failed") {
+            latest.ci_state.clone()
+        } else if t.ci_requested || t.ci_allowed {
+            "running".to_string()
         } else {
             "not_run".to_string()
         };
-        let can_run_ci = pr_number != 0 && !t.ci_requested && !t.ci_allowed;
+        let ci_url = if pr_number == 0 || ci == "no_ci" {
+            String::new()
+        } else {
+            latest.ci_url.clone()
+        };
+        let ci_note = if pr_number == 0 || ci == "no_ci" {
+            String::new()
+        } else {
+            latest.ci_note.clone()
+        };
+        let can_run_ci =
+            pr_number != 0 && latest.ci_has_workflows && !t.ci_requested && !t.ci_allowed;
+        let can_merge = latest.state == "pr_open"
+            && pr_number != 0
+            && !latest.head_sha.is_empty()
+            && latest.mergeable == Some(true);
+        let merge_note = if latest.state == "pr_open" {
+            latest.merge_note.clone()
+        } else {
+            String::new()
+        };
+        let no_pr_reason = latest.result_reason.trim().to_string();
+        let no_pr_summary = if latest.state == "no_pr" {
+            if !no_pr_reason.is_empty() {
+                first_sentence(&no_pr_reason)
+            } else if !latest.summary.trim().is_empty() {
+                first_sentence(&latest.summary)
+            } else {
+                "No pull request was opened.".to_string()
+            }
+        } else {
+            latest.summary.clone()
+        };
         let mut next = if active {
             if internal_status == "queued" {
                 Next {
@@ -629,43 +700,22 @@ impl Engine {
         } else {
             match latest.state.as_str() {
                 "question" => Next {
-                    text: if latest.question.is_empty() {
-                        "Answer the question on the ticket.".into()
-                    } else {
-                        one_line(&latest.question)
-                    },
+                    text: "Answer the question on the ticket.".into(),
                     action: "answer".into(),
                     url: t.url.clone(),
                 },
                 "failed" => Next {
-                    text: if failure.is_empty() {
-                        "The run failed.".into()
-                    } else {
-                        one_line(&failure)
-                    },
+                    text: "Retry the run, or clear it if it should not run again.".into(),
                     action: "retry".into(),
                     url: t.url.clone(),
                 },
                 "no_pr" => Next {
-                    text: {
-                        let s = if !latest.result_reason.is_empty() {
-                            latest.result_reason.clone()
-                        } else if !latest.summary.is_empty() {
-                            latest.summary.clone()
-                        } else {
-                            "No pull request was opened.".into()
-                        };
-                        one_line(&s)
-                    },
-                    action: "retry".into(),
-                    url: t.url.clone(),
+                    text: "Nothing to do. Clear it, or retry if you disagree.".into(),
+                    action: "clear".into(),
+                    url: String::new(),
                 },
                 "pr_open" => Next {
-                    text: if latest.summary.is_empty() {
-                        "Review the pull request.".into()
-                    } else {
-                        one_line(&latest.summary)
-                    },
+                    text: "Review the pull request.".into(),
                     action: "review".into(),
                     url: latest.pr_url.clone(),
                 },
@@ -678,9 +728,9 @@ impl Engine {
         };
         if latest.state == "pr_open" && !t.ci_allowed && !t.last_error.is_empty() {
             if t.ci_requested {
-                next.text = format!("CI push failed: {}. Retrying.", one_line(&t.last_error));
+                next.text = "Fix the CI push problem; CI will retry.".into();
             } else {
-                next.text = format!("CI push failed: {}", one_line(&t.last_error));
+                next.text = "Fix the CI push problem, then ask for CI again.".into();
             }
         }
         if active && t.error_count >= 3 && !t.last_error.is_empty() {
@@ -702,6 +752,13 @@ impl Engine {
         } else {
             latest.evidence.clone()
         };
+        let supplied = if latest.check_command.is_empty() {
+            None
+        } else {
+            Some((latest.check_command.clone(), latest.check_passed))
+        };
+        let (check_command, check_passed, tested, untested) =
+            crate::store::normalize_checks(&latest.tested, &latest.untested, supplied);
         Ok(Some(Ticket {
             number: t.number,
             title: t.title,
@@ -717,23 +774,30 @@ impl Engine {
             pr_url: latest.pr_url.clone(),
             thread_url: String::new(),
             pr_number,
+            can_merge,
+            head_sha: latest.head_sha.clone(),
+            merge_note,
+            merged_by: latest.merged_by.clone(),
             unfinished: latest.unfinished,
-            summary: latest.summary.clone(),
+            summary: no_pr_summary,
             question: latest.question.clone(),
             recommendation: latest.recommendation.clone(),
             evidence: evidence.clone(),
             failure,
             plan: latest.plan.clone(),
-            tested: latest.tested.clone(),
-            untested: latest.untested.clone(),
+            tested,
+            untested,
             decisions: latest.decisions.clone(),
             models,
+            check: Check { command: check_command, passed: check_passed },
             timeline,
             stages,
             can_stop,
             can_retry,
             can_dismiss,
             ci,
+            ci_url,
+            ci_note,
             can_run_ci,
             next,
         }))
@@ -906,11 +970,6 @@ impl Engine {
             &settings.implementer_model,
         ) {
             Ok(Some(run_id)) => {
-                if let Ok(Some(t)) = self.store.ticket(issue.number) {
-                    if t.dismissed {
-                        let _ = self.store.set_dismissed(issue.number, false, now);
-                    }
-                }
                 let _ = self.store.add_timeline(
                     issue.number,
                     run_id,
@@ -1216,6 +1275,9 @@ impl Engine {
             run.cost_usd = Some(s);
         }
         let _ = self.store.save_run(run);
+        if matches!(state, "question" | "no_pr" | "failed" | "pr_open" | "merged") {
+            let _ = self.store.set_dismissed(run.ticket, false, now);
+        }
         self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
         let _ = self.gate.revoke(run.id).await;
         let _ = self.store.clear_ticket_error(run.ticket, now);
@@ -1518,12 +1580,12 @@ impl Engine {
                     self.fail_run(run, "The agent declined without a reason.", now).await;
                     return;
                 }
-                let reason = one_line(raw);
-                let reason = if reason.ends_with('.') || reason.ends_with('!') || reason.ends_with('?') {
-                    reason
+                let full_reason = if raw.ends_with('.') || raw.ends_with('!') || raw.ends_with('?') {
+                    raw.to_string()
                 } else {
-                    format!("{reason}.")
+                    format!("{raw}.")
                 };
+                let reason = one_line(&full_reason);
                 let mut body = reason.clone();
                 if !res.evidence.trim().is_empty() {
                     body.push_str("\n\nEvidence: ");
@@ -1542,7 +1604,7 @@ impl Engine {
                 if self.is_cancelled(run.id) {
                     return;
                 }
-                run.result_reason = reason.clone();
+                run.result_reason = full_reason;
                 self.save_ending(&mut run, "no_pr", now).await;
                 let _ = self.store.add_timeline(run.ticket, run.id, now, &format!("No pull request: {reason}"));
                 let _ = self.store.touch_ticket(run.ticket, now);
@@ -1619,6 +1681,18 @@ impl Engine {
                             now,
                             &format!("Pull request #{} is open.", pr.number),
                         );
+                        if let Ok(details) = self.forge.pr_details(pr.number).await {
+                            if !details.head_sha.is_empty() {
+                                run.head_sha = details.head_sha;
+                            }
+                            run.mergeable = details.mergeable;
+                            run.merge_note = merge_note_from(details.mergeable, &details.merge_state);
+                            if !details.url.is_empty() {
+                                run.pr_url = details.url;
+                            }
+                            let _ = self.store.save_run(&run);
+                        }
+                        self.refresh_ci(&mut run, now).await;
                     }
                     PrState::Merged => {
                         self.save_ending(&mut run, "merged", now).await;
@@ -1630,8 +1704,10 @@ impl Engine {
                         );
                     }
                     PrState::Closed => {
-                        let reason = "The pull request was closed without merging.";
-                        self.fail_run(run, reason, now).await;
+                        let text = format!("Pull request #{} closed without merging.", pr.number);
+                        self.save_ending(&mut run, "stopped", now).await;
+                        let _ = self.store.add_timeline(run.ticket, run.id, now, &text);
+                        let _ = self.store.touch_ticket(run.ticket, now);
                         return;
                     }
                 }
@@ -1746,8 +1822,81 @@ impl Engine {
                         };
                         let _ = self.store.add_timeline(run.ticket, run.id, now, &text);
                         let _ = self.store.touch_ticket(run.ticket, now);
+                        if let Ok(details) = self.forge.pr_details(pr.number).await {
+                            if !details.head_sha.is_empty() {
+                                run.head_sha = details.head_sha;
+                            }
+                            run.mergeable = details.mergeable;
+                            run.merge_note = merge_note_from(details.mergeable, &details.merge_state);
+                            if !details.url.is_empty() {
+                                run.pr_url = details.url;
+                            }
+                            let _ = self.store.save_run(&run);
+                        }
+                        self.refresh_ci(&mut run, now).await;
                     }
                 }
+            }
+        }
+    }
+
+    async fn refresh_ci(&self, run: &mut RunRow, now: i64) {
+        let before = (
+            run.ci_state.clone(),
+            run.ci_url.clone(),
+            run.ci_note.clone(),
+            run.ci_has_workflows,
+        );
+        match self
+            .forge
+            .ci_info(run.pr_number, &run.branch, &run.head_sha, &run.pr_url)
+            .await
+        {
+            Ok(info) => {
+                run.ci_has_workflows = info.has_workflows;
+                if info.state == "unknown" || !info.note.is_empty() {
+                    run.ci_state = "unknown".into();
+                    run.ci_url = if info.url.is_empty() {
+                        format!("{}/checks", run.pr_url.trim_end_matches('/'))
+                    } else {
+                        info.url
+                    };
+                    run.ci_note = info.note;
+                } else if !info.has_workflows {
+                    run.ci_state = "no_ci".into();
+                    run.ci_url = String::new();
+                    run.ci_note = String::new();
+                } else {
+                    run.ci_url = info.url;
+                    run.ci_note = String::new();
+                    run.ci_state = if matches!(info.state.as_str(), "running" | "passed" | "failed") {
+                        info.state.clone()
+                    } else {
+                        "not_run".into()
+                    };
+                }
+            }
+            Err(err) => {
+                run.ci_state = "unknown".into();
+                run.ci_url = format!("{}/checks", run.pr_url.trim_end_matches('/'));
+                run.ci_note = format!("The bot could not read CI results: {}", plain_reason(&err));
+            }
+        }
+        let after = (
+            run.ci_state.clone(),
+            run.ci_url.clone(),
+            run.ci_note.clone(),
+            run.ci_has_workflows,
+        );
+        if before != after {
+            let _ = self.store.save_run(run);
+            if run.ci_state == "unknown" && run.ci_note != before.2 && !run.ci_note.is_empty() {
+                let _ = self.store.add_timeline(
+                    run.ticket,
+                    run.id,
+                    now,
+                    &format!("CI unknown: {}", run.ci_note),
+                );
             }
         }
     }
@@ -1770,30 +1919,57 @@ impl Engine {
             let run_id = run.id;
             self.spawn_keyed(format!("pr:{run_id}"), move |e| async move {
                 let mut run = run;
-                match e.forge.pr_state(run.pr_number).await {
+                match e.forge.pr_details(run.pr_number).await {
                     Err(err) => e.note_ticket_error(run.ticket, &err, now),
-                    Ok(PrState::Open) => e.clear_ticket_error(run.ticket, now),
-                    Ok(PrState::Merged) => {
-                        e.save_ending(&mut run, "merged", now).await;
-                        let _ = e.store.add_timeline(
-                            run.ticket,
-                            run.id,
-                            now,
-                            &format!("Pull request #{} merged.", run.pr_number),
-                        );
-                        let _ = e.store.touch_ticket(run.ticket, now);
-                    }
-                    Ok(PrState::Closed) => {
-                        let reason = "The pull request was closed without merging.";
-                        if let Err(err) = e.ensure_comment(run.ticket, run.id, "failed", reason).await {
-                            e.note_ticket_error(run.ticket, &err, now);
-                        } else {
-                            run.failure = reason.into();
-                            e.save_ending(&mut run, "failed", now).await;
-                            let _ = e.store.add_timeline(run.ticket, run.id, now, reason);
+                    Ok(details) => match details.state {
+                        PrState::Open => {
+                            let mut changed = false;
+                            if !details.head_sha.is_empty() && details.head_sha != run.head_sha {
+                                run.head_sha = details.head_sha;
+                                changed = true;
+                            }
+                            if details.mergeable != run.mergeable {
+                                run.mergeable = details.mergeable;
+                                changed = true;
+                            }
+                            let note = merge_note_from(details.mergeable, &details.merge_state);
+                            if note != run.merge_note {
+                                run.merge_note = note;
+                                changed = true;
+                            }
+                            if !details.url.is_empty() && details.url != run.pr_url {
+                                run.pr_url = details.url;
+                                changed = true;
+                            }
+                            if changed {
+                                let _ = e.store.save_run(&run);
+                            }
+                            e.refresh_ci(&mut run, now).await;
+                            e.clear_ticket_error(run.ticket, now);
+                        }
+                        PrState::Merged => {
+                            if !details.head_sha.is_empty() {
+                                run.head_sha = details.head_sha;
+                            }
+                            e.save_ending(&mut run, "merged", now).await;
+                            let _ = e.store.add_timeline(
+                                run.ticket,
+                                run.id,
+                                now,
+                                &format!("Pull request #{} merged.", run.pr_number),
+                            );
                             let _ = e.store.touch_ticket(run.ticket, now);
                         }
-                    }
+                        PrState::Closed => {
+                            if !details.head_sha.is_empty() {
+                                run.head_sha = details.head_sha;
+                            }
+                            let reason = format!("Pull request #{} closed without merging.", run.pr_number);
+                            e.save_ending(&mut run, "stopped", now).await;
+                            let _ = e.store.add_timeline(run.ticket, run.id, now, &reason);
+                            let _ = e.store.touch_ticket(run.ticket, now);
+                        }
+                    },
                 }
                 e.announce(ticket);
             });
@@ -1833,6 +2009,17 @@ impl Engine {
                         let _ = e.store.add_timeline(ticket, run_id, now, "CI allowed.");
                         let _ = e.store.set_meta(&format!("ci_errors:{ticket}"), "[]");
                         e.clear_ticket_error(ticket, now);
+                        if let Ok(Some(mut run)) = e.store.run(run_id) {
+                            if let Ok(details) = e.forge.pr_details(run.pr_number).await {
+                                if !details.head_sha.is_empty() {
+                                    run.head_sha = details.head_sha;
+                                }
+                                run.mergeable = details.mergeable;
+                                run.merge_note = merge_note_from(details.mergeable, &details.merge_state);
+                                let _ = e.store.save_run(&run);
+                            }
+                            e.refresh_ci(&mut run, now).await;
+                        }
                     }
                     Err(err) => e.note_ci_error(ticket, &err, now),
                 }
@@ -1977,11 +2164,118 @@ impl Engine {
         if view.group == "done" {
             return Err(EngineError::plain("This ticket is already done."));
         }
-        let run_id = self.store.latest_run(ticket).ok().flatten().map(|r| r.id).unwrap_or(0);
-        let _ = self.store.set_dismissed(ticket, true, now);
-        let _ = self.store.add_timeline(ticket, run_id, now, "Dismissed.");
+        let _ = self.store.dismiss_many(&[ticket], now);
         self.emit_diff(before);
         Ok(())
+    }
+
+    pub async fn merge(&self, ticket: u64, sha: &str, login: &str) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let Some(trow) = self.store.ticket(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no pull request to merge."));
+        };
+        let Some(mut run) = self.store.latest_run(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no pull request to merge."));
+        };
+        if run.state == "merged" {
+            if run.merged_by.is_empty() {
+                run.merged_by = login.to_string();
+                let _ = self.store.save_run(&run);
+                let timeline = self.store.timeline_for_ticket(ticket).unwrap_or_default();
+                let line = format!("Merged by {}.", login);
+                if timeline.iter().any(|e| e.text.starts_with("Merged by ")) {
+                } else if let Some(old) = timeline
+                    .iter()
+                    .find(|e| e.text.to_ascii_lowercase().contains("merged"))
+                    .map(|e| e.text.clone())
+                {
+                    let _ = self.store.replace_timeline_text(ticket, &old, &line);
+                } else {
+                    let _ = self.store.add_timeline(ticket, run.id, now, &line);
+                }
+                self.emit_diff(before);
+            }
+            return Ok(());
+        }
+        if run.state != "pr_open" || run.pr_number == 0 {
+            return Err(EngineError::plain("This ticket has no open pull request to merge."));
+        }
+        let expected_branch = format!("teeny-tiny/{}-{}", ticket, run.id);
+        if run.branch != expected_branch {
+            return Err(EngineError::plain(
+                "This pull request was not opened by the factory for this ticket.",
+            ));
+        }
+        if run.head_sha != sha {
+            return Err(EngineError::plain(
+                "The branch changed since you looked. Review it again.",
+            ));
+        }
+        if run.mergeable == Some(false) {
+            let note = if run.merge_note.is_empty() {
+                "GitHub reports that this pull request cannot be merged yet.".to_string()
+            } else {
+                run.merge_note.clone()
+            };
+            return Err(EngineError::plain(note));
+        }
+        let title = if !run.result_title.trim().is_empty() {
+            run.result_title.clone()
+        } else if !trow.title.trim().is_empty() {
+            trow.title.clone()
+        } else {
+            format!("Fix #{}", ticket)
+        };
+        let title = cap_chars(&title.replace("[skip ci]", "").replace("[skip-ci]", ""), PR_TITLE_MAX);
+        let body_summary = if !run.summary.trim().is_empty() {
+            run.summary.trim().to_string()
+        } else {
+            format!("Fixes #{}.", ticket)
+        };
+        let message = format!("Closes #{}\n\n{}", ticket, body_summary)
+            .replace("[skip ci]", "")
+            .replace("[skip-ci]", "");
+        match self
+            .forge
+            .merge_pr(run.pr_number, sha, &run.branch, &title, &message)
+            .await
+        {
+            Ok(_) => {
+                run.state = "merged".into();
+                run.merged_by = login.to_string();
+                run.merge_note.clear();
+                run.ended_at = if run.ended_at > 0 { run.ended_at } else { now };
+                run.updated_at = now;
+                let _ = self.store.save_run(&run);
+                let _ = self.store.set_dismissed(ticket, false, now);
+                let _ = self.store.add_timeline(ticket, run.id, now, &format!("Merged by {}.", login));
+                self.emit_diff(before);
+                Ok(())
+            }
+            Err(err) => Err(EngineError::plain(err)),
+        }
+    }
+
+    pub async fn dismiss_many(&self, tickets: &[u64], undo: bool) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let changed = if undo {
+            self.store.undismiss_many(tickets, now)
+        } else {
+            self.store.dismiss_many(tickets, now)
+        };
+        match changed {
+            Ok(list) => {
+                if !list.is_empty() {
+                    self.emit_diff(before);
+                }
+                Ok(())
+            }
+            Err(e) => Err(EngineError::plain(format!("Could not save the change: {e}"))),
+        }
     }
 
     pub async fn run_ci(&self, ticket: u64) -> Result<(), EngineError> {
@@ -1999,6 +2293,9 @@ impl Engine {
         }
         if t.ci_requested || t.ci_allowed {
             return Err(EngineError::plain("CI has already been requested for this ticket."));
+        }
+        if !latest.ci_has_workflows && latest.ci_state != "unknown" {
+            return Err(EngineError::plain("This repository has no CI workflows."));
         }
         let _ = self.store.clear_ticket_error(ticket, now);
         let _ = self.store.set_ci(ticket, true, false, now);
@@ -2248,7 +2545,7 @@ mod tests {
         engine2.run_ci(41).await.unwrap();
         assert_eq!(engine2.ticket(41).unwrap().ci, "requested");
         engine2.tick().await.unwrap();
-        assert_eq!(engine2.ticket(41).unwrap().ci, "allowed");
+        assert_eq!(engine2.ticket(41).unwrap().ci, "passed");
         assert_eq_vec(&f.forge.ci_branches.lock().unwrap(), &[format!("teeny-tiny/41-{run}")]);
 
         // Merge is noticed.
@@ -2291,7 +2588,7 @@ mod tests {
         assert_eq!(t.status, "question");
         assert_eq!(t.group, "needs");
         assert_eq!(t.next.action, "answer");
-        assert_eq!(t.next.text, "Which time zone should the report use?");
+        assert_eq!(t.next.text, "Answer the question on the ticket.");
         assert_eq!(t.question, "Which time zone should the report use?");
         let comments = f.forge.comments_for(43);
         assert_eq!(comments.len(), 1);
@@ -2331,7 +2628,7 @@ mod tests {
         assert_eq!(t.group, "needs");
         assert_eq!(t.failure, "The job ran out of memory.");
         assert_eq!(t.next.action, "retry");
-        assert_eq!(t.next.text, "The job ran out of memory.");
+        assert_eq!(t.next.text, "Retry the run, or clear it if it should not run again.");
         assert!(t.can_retry);
         assert!(t.can_dismiss);
         let comments = f.forge.comments_for(44);
@@ -2612,8 +2909,10 @@ mod tests {
         f.engine.tick().await.unwrap();
         let t = f.engine.ticket(62).unwrap();
         assert_eq!(t.status, "no_pr");
-        assert_eq!(t.next.action, "retry");
-        assert_eq!(t.next.text, "Nothing to change.");
+        assert_eq!(t.next.action, "clear");
+        assert_eq!(t.next.text, "Nothing to do. Clear it, or retry if you disagree.");
+        assert_eq!(t.summary, "Nothing to change.");
+        assert_eq!(t.evidence, "Nothing to change.");
         assert!(t.can_retry);
 
         f.engine.retry(62).await.unwrap();
@@ -2821,8 +3120,8 @@ mod tests {
         let sentence = format!("{} {}", "First sentence is here.".repeat(10), "Another sentence that goes on and on.".repeat(10));
         let cut = one_line(&sentence);
         assert!(cut.chars().count() <= 300);
-        assert!(cut.ends_with('…'));
-        assert!(cut.trim_end_matches('…').ends_with('.'));
+        assert!(cut.ends_with('.'));
+        assert!(!cut.ends_with('…'));
     }
 
     #[tokio::test]
@@ -2908,7 +3207,7 @@ mod tests {
         assert_eq!(t.ci, "not_run");
         assert!(t.can_run_ci);
         assert!(!t.timeline.iter().any(|e| e.text.contains("Retrying.") && e.text.contains("workflow")));
-        assert!(t.next.text.contains("CI push failed"));
+        assert!(t.next.text.contains("Fix the CI push problem"));
         assert!(!t.next.text.contains("Retrying"));
         let before = f.forge.ci_branches.lock().unwrap().len();
         f.engine.tick().await.unwrap();
@@ -2974,6 +3273,311 @@ mod tests {
         let t2 = engine2.ticket(41).unwrap();
         assert_eq!(t2.status, "pr_open");
         assert_eq!(t2.pr_url, "https://example.test/pull/1");
+    }
+
+    #[tokio::test]
+    async fn dismiss_batch_is_one_event_skips_non_needs_and_undo_survives_restart() {
+        let f = setup();
+        f.forge.push_issue(issue(70, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run70 = f.store.latest_run(70).unwrap().unwrap().id;
+        f.cluster.set_status(run70, JobStatus::Failed("exit code 137".into()));
+        f.engine.tick().await.unwrap();
+        let before = f.engine.ticket(70).unwrap();
+        let comments_before = f.forge.comments_for(70).len();
+        let mut rx = f.engine.subscribe_tickets();
+        while rx.try_recv().is_ok() {}
+        f.engine.dismiss_many(&[70, 999], false).await.unwrap();
+        let mut events = 0;
+        while rx.try_recv().is_ok() {
+            events += 1;
+        }
+        assert_eq!(events, 1, "one tickets event for the batch");
+        let t = f.engine.ticket(70).unwrap();
+        assert_eq!(t.group, "done");
+        assert!(!t.can_dismiss);
+        assert_eq!(t.updated_at, before.updated_at, "dismiss does not change updated_at");
+        assert_eq!(f.forge.comments_for(70).len(), comments_before, "nothing changes on GitHub");
+
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        engine2.dismiss_many(&[70], true).await.unwrap();
+        let t2 = engine2.ticket(70).unwrap();
+        assert_eq!(t2.group, "needs");
+        assert_eq!(t2.updated_at, before.updated_at, "undo does not change updated_at");
+    }
+
+    #[tokio::test]
+    async fn cleared_ticket_returns_only_when_a_later_run_ends() {
+        let f = setup();
+        f.forge.push_issue(issue(71, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(71).unwrap().unwrap().id;
+        f.workspace.set_result(
+            run,
+            AgentResult {
+                outcome: "question".into(),
+                question: "Which one?".into(),
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        f.engine.dismiss_many(&[71], false).await.unwrap();
+        assert_eq!(f.engine.ticket(71).unwrap().group, "done");
+        f.forge.add_comment(71, "alice", "Use this", false);
+        for _ in 0..3 {
+            f.engine.tick().await.unwrap();
+            assert_eq!(f.engine.ticket(71).unwrap().group, "done");
+        }
+        assert_eq!(f.store.runs_for_ticket(71).unwrap().len(), 1);
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        engine2.tick().await.unwrap();
+        assert_eq!(engine2.ticket(71).unwrap().group, "done");
+
+        f.forge.push_issue(issue(71, "alice", 2));
+        f.engine.tick().await.unwrap();
+        let run2 = f.store.latest_run(71).unwrap().unwrap().id;
+        f.workspace.set_result(
+            run2,
+            AgentResult {
+                outcome: "question".into(),
+                question: "Now?".into(),
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(run2, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(71).unwrap();
+        assert_eq!(t.group, "needs");
+        assert_eq!(t.status, "question");
+    }
+
+    #[tokio::test]
+    async fn closed_pull_request_leaves_needs_with_honest_line() {
+        let f = setup();
+        f.forge.push_issue(issue(72, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(72).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(72).unwrap().status, "pr_open");
+        f.forge.set_pr_state(1, PrState::Closed);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(72).unwrap();
+        assert_eq!(t.group, "done");
+        assert!(t.timeline.iter().any(|e| e.text.contains("closed without merging")), "{:?}", t.timeline);
+    }
+
+    #[tokio::test]
+    async fn store_open_repairs_damaged_updated_at_from_timeline_and_run_end() {
+        let path = std::env::temp_dir().join(format!(
+            "tf-repair-{}.db",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let store = Store::open(&path).unwrap();
+        let settings = Settings {
+            repo: "owner/repo".into(),
+            label: "teeny-tiny".into(),
+            channel: "dev".into(),
+            planner_model: "m".into(),
+            implementer_model: "m".into(),
+            spend_limit_usd: 5.0,
+            max_concurrent: 2,
+            people: vec![Person { github: "alice".into(), chat: "alice".into() }],
+        };
+        store.save_settings(&settings).unwrap();
+        store.upsert_issue(&issue(73, "alice", 1), 100).unwrap();
+        let run = store.create_run(73, "label:1", "failed", 100, "m", "m").unwrap().unwrap();
+        let mut row = store.run(run).unwrap().unwrap();
+        row.state = "failed".into();
+        row.ended_at = 200;
+        row.updated_at = 200;
+        store.save_run(&row).unwrap();
+        store.add_timeline(73, run, 150, "Run failed: The job ran out of memory.").unwrap();
+        store.touch_ticket(73, 999).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.ticket(73).unwrap().unwrap().updated_at, 200);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn no_pr_fields_have_distinct_jobs_and_no_trailing_ellipsis() {
+        let f = setup();
+        f.forge.push_issue(issue(74, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(74).unwrap().unwrap().id;
+        let reason = format!("{} This second sentence must stay only in evidence.", "First whole sentence is here.");
+        f.workspace.set_result(
+            run,
+            AgentResult {
+                outcome: "no_pr".into(),
+                reason: reason.clone(),
+                evidence: "The file already matches the request.".into(),
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(74).unwrap();
+        assert_eq!(t.summary, "First whole sentence is here.");
+        assert!(!t.summary.ends_with('…'));
+        assert!(t.evidence.contains(&reason));
+        assert!(t.evidence.contains("The file already matches the request."));
+        assert_eq!(t.next.action, "clear");
+        assert_eq!(t.next.text, "Nothing to do. Clear it, or retry if you disagree.");
+        assert!(!t.next.text.contains("First whole sentence"));
+        assert!(t.can_retry);
+    }
+
+    #[tokio::test]
+    async fn merge_is_idempotent_and_works_for_cleared_ticket() {
+        let f = setup();
+        f.forge.push_issue(issue(81, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(81).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(81).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(t.can_merge, "mergeable PR can merge");
+        assert!(!t.head_sha.is_empty());
+        let sha = t.head_sha.clone();
+        f.engine.dismiss_many(&[81], false).await.unwrap();
+        assert_eq!(f.engine.ticket(81).unwrap().group, "done");
+        f.engine.merge(81, &sha, "alice").await.unwrap();
+        let merged = f.engine.ticket(81).unwrap();
+        assert_eq!(merged.status, "merged");
+        assert_eq!(merged.group, "done");
+        assert_eq!(merged.merged_by, "alice");
+        assert_eq!(
+            merged.timeline.iter().filter(|e| e.text == "Merged by alice.").count(),
+            1
+        );
+        f.engine.merge(81, &sha, "alice").await.unwrap();
+        assert_eq!(f.forge.merge_requests.lock().unwrap().len(), 1, "one merge");
+        assert_eq!(
+            f.engine.ticket(81).unwrap().timeline.iter().filter(|e| e.text == "Merged by alice.").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_refuses_moved_branch_conflict_and_other_ticket_pr() {
+        let f = setup();
+        for n in [82u64, 83] {
+            f.forge.push_issue(issue(n, "alice", n));
+            f.engine.tick().await.unwrap();
+            let run = f.store.latest_run(n).unwrap().unwrap().id;
+            f.workspace.set_result(run, pr_result());
+            f.cluster.set_status(run, JobStatus::Succeeded);
+            f.engine.tick().await.unwrap();
+        }
+        let t82 = f.engine.ticket(82).unwrap();
+        let err = f.engine.merge(82, "stale-sha", "alice").await.unwrap_err();
+        assert!(err.error.contains("branch changed"), "{}", err.error);
+        let t83 = f.engine.ticket(83).unwrap();
+        let err = f.engine.merge(82, &t83.head_sha, "alice").await.unwrap_err();
+        assert!(err.error.contains("branch changed"), "{}", err.error);
+        *f.forge.mergeable.lock().unwrap() = Some(false);
+        f.engine.tick().await.unwrap();
+        let err = f.engine.merge(82, &t82.head_sha, "alice").await.unwrap_err();
+        assert!(!err.error.is_empty());
+        assert_eq!(f.engine.ticket(82).unwrap().status, "pr_open");
+    }
+
+    #[tokio::test]
+    async fn ci_reports_no_ci_and_unknown_without_false_no_ci() {
+        let f = setup();
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
+        f.forge.push_issue(issue(84, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(84).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(84).unwrap();
+        assert_eq!(t.ci, "no_ci");
+        assert!(!t.can_run_ci);
+        assert!(f.engine.run_ci(84).await.is_err());
+
+        let f = setup();
+        f.forge.ci_has_workflows.store(true, std::sync::atomic::Ordering::SeqCst);
+        *f.forge.ci_state_override.lock().unwrap() = Some("unknown".into());
+        f.forge.push_issue(issue(85, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(85).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(85).unwrap();
+        assert_eq!(t.ci, "unknown");
+        assert!(t.ci_url.ends_with("/checks"));
+        assert!(t.can_run_ci);
+    }
+
+    #[tokio::test]
+    async fn tested_untested_are_plain_deduped_sentences_with_check_first() {
+        let f = setup();
+        f.forge.push_issue(issue(86, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(86).unwrap().unwrap().id;
+        f.workspace.set_result(
+            run,
+            AgentResult {
+                outcome: "pr".into(),
+                title: "Fix".into(),
+                summary: "Fixed it.".into(),
+                tested: vec![
+                    "ran `python3 -m unittest`: passed".into(),
+                    "python3 -m unittest (all 14 tests pass)".into(),
+                    "added a unit test".into(),
+                    "Added a unit test.".into(),
+                ],
+                untested: vec!["manual browser check".into(), "Manual browser check.".into()],
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(86).unwrap();
+        assert_eq!(t.check.command, "python3 -m unittest");
+        assert!(t.check.passed);
+        assert_eq!(t.tested, vec!["Added a unit test."]);
+        assert_eq!(t.untested, vec!["Manual browser check."]);
+    }
+
+    #[tokio::test]
+    async fn merge_after_github_already_merged_records_once() {
+        let f = setup();
+        f.forge.push_issue(issue(87, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(87).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(87).unwrap();
+        let sha = t.head_sha.clone();
+        f.forge.set_pr_state(1, PrState::Merged);
+        f.engine.merge(87, &sha, "alice").await.unwrap();
+        let merged = f.engine.ticket(87).unwrap();
+        assert_eq!(merged.status, "merged");
+        assert_eq!(merged.merged_by, "alice");
+        assert_eq!(merged.timeline.iter().filter(|e| e.text == "Merged by alice.").count(), 1);
     }
 
 }

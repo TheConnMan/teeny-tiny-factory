@@ -394,6 +394,60 @@ impl Forge for ForgeAdapter {
         gh.pr_state(number).await.map(map_pr_state).map_err(|e| e.to_string())
     }
 
+    async fn pr_details(&self, number: u64) -> PortResult<tf_core::PullRequestDetails> {
+        let gh = self.gh(&self.configured_label())?;
+        let p = gh.pr_details(number).await.map_err(|e| e.to_string())?;
+        Ok(tf_core::PullRequestDetails {
+            number: p.number,
+            url: p.url,
+            state: map_pr_state(p.state),
+            head_sha: p.head_sha,
+            mergeable: p.mergeable,
+            merge_state: p.merge_state,
+            base_ref: p.base_ref,
+            head_ref: p.head_ref,
+        })
+    }
+
+    async fn merge_pr(
+        &self,
+        number: u64,
+        sha: &str,
+        branch: &str,
+        title: &str,
+        message: &str,
+    ) -> PortResult<tf_core::MergeOutcome> {
+        let gh = self.gh(&self.configured_label())?;
+        let out = gh
+            .merge_pr(number, sha, branch, title, message)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(match out {
+            tf_github::MergeOutcome::Merged => tf_core::MergeOutcome::Merged,
+            tf_github::MergeOutcome::AlreadyMerged => tf_core::MergeOutcome::AlreadyMerged,
+        })
+    }
+
+    async fn ci_info(
+        &self,
+        number: u64,
+        branch: &str,
+        head_sha: &str,
+        pr_url: &str,
+    ) -> PortResult<tf_core::CiInfo> {
+        let gh = self.gh(&self.configured_label())?;
+        let info = gh
+            .ci_info(number, branch, head_sha, pr_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::CiInfo {
+            has_workflows: info.has_workflows,
+            state: info.state,
+            url: info.url,
+            note: info.note,
+        })
+    }
+
     async fn run_ci(&self, branch: &str) -> PortResult<()> {
         let gh = self.gh(&self.configured_label())?;
         gh.run_ci(branch).await.map_err(|e| e.to_string())
@@ -754,6 +808,14 @@ impl Backend for BackendAdapter {
             }
         };
         r.map_err(engine_err)
+    }
+
+    async fn dismiss(&self, tickets: Vec<u64>, undo: bool) -> Result<(), UserError> {
+        self.engine.dismiss_many(&tickets, undo).await.map_err(engine_err)
+    }
+
+    async fn merge(&self, ticket: u64, sha: String, login: String) -> Result<(), UserError> {
+        self.engine.merge(ticket, &sha, &login).await.map_err(engine_err)
     }
 
     async fn output(&self, ticket: i64, after: i64) -> Vec<Value> {
@@ -1431,7 +1493,7 @@ mod talk_tests {
         assert!(!view42.evidence.is_empty());
         let reason_text = view42.evidence.split("\n\n").next().unwrap_or("").to_string();
         assert!(!reason_text.is_empty());
-        assert_eq!(view42.next.action, "retry");
+        assert_eq!(view42.next.action, "clear");
         assert!(view42.can_retry);
         let bot42: Vec<Value> = st
             .comments_for(42)

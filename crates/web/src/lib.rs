@@ -62,6 +62,18 @@ pub trait Backend: Send + Sync {
     async fn settings(&self) -> Value;
     async fn save_settings(&self, fields: HashMap<String, String>) -> Result<(), UserError>;
     async fn command(&self, command: &str, ticket: Option<i64>) -> Result<(), UserError>;
+    async fn merge(&self, _ticket: u64, _sha: String, _login: String) -> Result<(), UserError> {
+        Err(UserError::new("Merging is not available."))
+    }
+    async fn dismiss(&self, tickets: Vec<u64>, undo: bool) -> Result<(), UserError> {
+        if undo {
+            return Err(UserError::new("Undo is not available."));
+        }
+        for ticket in tickets {
+            self.command("dismiss", Some(ticket as i64)).await?;
+        }
+        Ok(())
+    }
     async fn output(&self, ticket: i64, after: i64) -> Vec<Value>;
     fn subscribe(&self) -> broadcast::Receiver<Event>;
 }
@@ -317,10 +329,13 @@ impl Web {
             .route("/api/state", get(api_state))
             .route("/api/settings", get(api_settings_get).post(api_settings_post))
             .route("/api/stop", post(cmd_stop))
+            .route("/api/merge", post(cmd_merge))
             .route("/api/retry", post(cmd_retry))
             .route("/api/pause", post(cmd_pause))
             .route("/api/resume", post(cmd_resume))
             .route("/tickets/{n}/dismiss", post(cmd_dismiss))
+            .route("/api/dismiss", post(api_dismiss))
+            .route("/api/undismiss", post(api_undismiss))
             .route("/tickets/{n}/run-ci", post(cmd_run_ci))
             .route("/api/output", get(api_output))
             .route("/api/stream", get(api_stream))
@@ -700,6 +715,27 @@ async fn cmd_retry(State(st): State<AppState>, Query(q): Query<HashMap<String, S
     run_command(&st, &headers, &body, "retry", Some(t)).await
 }
 
+async fn cmd_merge(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    let fields = parse_form(&body);
+    let sess = match check_post(&st, &headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
+    let sha = fields.get("sha").map(|s| s.trim().to_string()).unwrap_or_default();
+    if sha.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
+    }
+    user_result(st.backend.merge(t as u64, sha, sess.username).await)
+}
+
 async fn cmd_pause(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     run_command(&st, &headers, &body, "pause", None).await
 }
@@ -713,6 +749,43 @@ async fn cmd_dismiss(State(st): State<AppState>, AxPath(n): AxPath<String>, head
         return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
     };
     run_command(&st, &headers, &body, "dismiss", Some(t)).await
+}
+
+async fn batch_dismiss(st: &AppState, headers: &HeaderMap, body: &Bytes, undo: bool) -> Response {
+    let fields = parse_form(body);
+    if let Err(res) = check_post(st, headers, &fields) {
+        return res;
+    }
+    let raw = fields.get("t").map(String::as_str).unwrap_or("");
+    let mut tickets = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some(n) = parse_ticket(part) else {
+            return json_error(StatusCode::BAD_REQUEST, "Ticket numbers must be positive whole numbers.");
+        };
+        let n = n as u64;
+        if !tickets.contains(&n) {
+            tickets.push(n);
+        }
+    }
+    if tickets.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    }
+    if tickets.len() > 500 {
+        return json_error(StatusCode::BAD_REQUEST, "At most 500 tickets can be dismissed at once.");
+    }
+    user_result(st.backend.dismiss(tickets, undo).await)
+}
+
+async fn api_dismiss(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    batch_dismiss(&st, &headers, &body, false).await
+}
+
+async fn api_undismiss(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    batch_dismiss(&st, &headers, &body, true).await
 }
 
 async fn cmd_run_ci(State(st): State<AppState>, AxPath(n): AxPath<String>, headers: HeaderMap, body: Bytes) -> Response {

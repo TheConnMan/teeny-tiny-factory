@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -19,6 +20,11 @@ struct Gh {
     prs: Mutex<Vec<Value>>,
     next_comment: AtomicU64,
     next_pr: AtomicU64,
+    allow_ci: AtomicBool,
+    no_workflows: AtomicBool,
+    ci_fail: AtomicBool,
+    merge_conflict: AtomicBool,
+    merge_calls: Mutex<Vec<Value>>,
 }
 
 impl Gh {
@@ -108,12 +114,16 @@ async fn gh_list_pulls(
 }
 async fn gh_create_pull(State(st): State<Arc<Gh>>, Json(body): Json<Value>) -> Json<Value> {
     let n = st.next_pr.fetch_add(1, Ordering::SeqCst) + 1;
+    let branch = body.get("head").and_then(Value::as_str).unwrap_or("");
     let pr = json!({
         "number": n,
         "html_url": format!("https://example.test/o/r/pull/{n}"),
         "state": "open",
         "merged": false,
-        "head": {"ref": body.get("head").and_then(Value::as_str).unwrap_or("")},
+        "mergeable": true,
+        "mergeable_state": "clean",
+        "head": {"ref": branch, "sha": format!("sha-{n}")},
+        "base": {"ref": "main"},
         "draft": false
     });
     st.prs.lock().unwrap().push(pr.clone());
@@ -133,6 +143,74 @@ async fn gh_get_pull(
         return Json(pr.clone());
     }
     Json(json!({"number": n, "state": "closed", "merged": false}))
+}
+async fn gh_workflows(State(st): State<Arc<Gh>>) -> Response {
+    if st.no_workflows.load(Ordering::SeqCst) {
+        return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
+    }
+    Json(json!([{"name": "ci.yml", "type": "file"}])).into_response()
+}
+async fn gh_runs(State(st): State<Arc<Gh>>) -> Response {
+    if !st.allow_ci.load(Ordering::SeqCst) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"message": "Resource not accessible by integration"})),
+        )
+            .into_response();
+    }
+    let conclusion = if st.ci_fail.load(Ordering::SeqCst) { "failure" } else { "success" };
+    Json(json!({
+        "total_count": 1,
+        "workflow_runs": [{"status": "completed", "conclusion": conclusion}]
+    }))
+    .into_response()
+}
+async fn gh_checks(State(st): State<Arc<Gh>>) -> Response {
+    if !st.allow_ci.load(Ordering::SeqCst) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"message": "Resource not accessible by integration"})),
+        )
+            .into_response();
+    }
+    Json(json!({"total_count": 0, "check_runs": []})).into_response()
+}
+async fn gh_merge(
+    State(st): State<Arc<Gh>>,
+    AxPath((_o, _r, n)): AxPath<(String, String, u64)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut prs = st.prs.lock().unwrap();
+    let Some(pr) = prs.iter_mut().find(|p| p["number"].as_u64() == Some(n)) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
+    };
+    if pr["merged"].as_bool() == Some(true) {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({"message": "Pull request is already merged"})),
+        )
+            .into_response();
+    }
+    if st.merge_conflict.load(Ordering::SeqCst) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"message": "Merge conflict"})),
+        )
+            .into_response();
+    }
+    let head = pr["head"]["sha"].as_str().unwrap_or("");
+    let sha = body.get("sha").and_then(Value::as_str).unwrap_or("");
+    if sha != head {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"message": "Head branch was modified. Review and resubmit the pull request."})),
+        )
+            .into_response();
+    }
+    st.merge_calls.lock().unwrap().push(body);
+    pr["state"] = json!("closed");
+    pr["merged"] = json!(true);
+    Json(json!({"merged": true, "message": "Pull request successfully merged"})).into_response()
 }
 
 #[derive(Default)]
@@ -372,6 +450,10 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
             get(gh_list_pulls).post(gh_create_pull),
         )
         .route("/repos/{o}/{r}/pulls/{n}", get(gh_get_pull))
+        .route("/repos/{o}/{r}/pulls/{n}/merge", post(gh_merge))
+        .route("/repos/{o}/{r}/contents/.github/workflows", get(gh_workflows))
+        .route("/repos/{o}/{r}/actions/runs", get(gh_runs))
+        .route("/repos/{o}/{r}/commits/{sha}/check-runs", get(gh_checks))
         .with_state(gh.clone());
     let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gh_url = format!("http://{}", gh_listener.local_addr().unwrap());
@@ -659,7 +741,9 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     engine.tick().await.unwrap();
     let st = get_state(&c, &base_for_spawn, &cookie).await;
     assert_eq!(ticket(&st, 5).unwrap()["status"], "pr_open");
-    assert_eq!(ticket(&st, 5).unwrap()["ci"], "not_run");
+    assert_eq!(ticket(&st, 5).unwrap()["ci"], "unknown");
+    assert!(ticket(&st, 5).unwrap()["ci_note"].as_str().unwrap().contains("isn't allowed"));
+    assert!(ticket(&st, 5).unwrap()["ci_url"].as_str().unwrap().ends_with("/checks"));
     assert_eq!(post("/tickets/5/run-ci").await["ok"], true);
     let st = get_state(&c, &base_for_spawn, &cookie).await;
     assert_eq!(ticket(&st, 5).unwrap()["ci"], "requested");
@@ -674,11 +758,11 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     engine.tick().await.unwrap();
     let st = get_state(&c, &base_for_spawn, &cookie).await;
     assert_eq!(ticket(&st, 5).unwrap()["ci"], "requested");
-    assert!(ticket(&st, 5).unwrap()["next"]["text"].as_str().unwrap().contains("CI push failed"));
+    assert!(ticket(&st, 5).unwrap()["next"]["text"].as_str().unwrap().contains("Fix the CI push problem"));
     std::fs::remove_file(root.join("block-push")).unwrap();
     engine.tick().await.unwrap();
     let st = get_state(&c, &base_for_spawn, &cookie).await;
-    assert_eq!(ticket(&st, 5).unwrap()["ci"], "allowed");
+    assert_eq!(ticket(&st, 5).unwrap()["ci"], "unknown");
 
     // Stop on an existing PR says so instead of pretending.
     let body = post("/api/stop?t=5").await;
@@ -730,6 +814,71 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     let st = get_state(&c, &base_for_spawn, &cookie).await;
     assert_eq!(ticket(&st, 8).unwrap()["status"], "stopped");
     assert_eq!(post("/api/stop?t=7").await["ok"], true);
+
+    // Batch dismiss, undo, and merge over HTTP, including a cleared ticket.
+    let post_t = |url: String, t: String, sha: Option<String>| {
+        let c = c.clone();
+        let base = base_for_spawn.clone();
+        let cookie = cookie.clone();
+        let csrf = csrf.clone();
+        async move {
+            let mut form = vec![("csrf".to_string(), csrf), ("t".to_string(), t)];
+            if let Some(sha) = sha {
+                form.push(("sha".to_string(), sha));
+            }
+            c.post(format!("{base}{url}"))
+                .header("cookie", &cookie)
+                .header("origin", &base)
+                .form(&form)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(post_t("/api/undismiss".into(), "2".into(), None).await["ok"], true);
+    let st = get_state(&c, &base_for_spawn, &cookie).await;
+    assert_eq!(ticket(&st, 2).unwrap()["group"], "needs");
+    assert_eq!(post_t("/api/dismiss".into(), "2,5,999".into(), None).await["ok"], true);
+    let st = get_state(&c, &base_for_spawn, &cookie).await;
+    assert_eq!(ticket(&st, 2).unwrap()["group"], "done");
+    assert_eq!(ticket(&st, 5).unwrap()["group"], "done");
+    assert_eq!(post_t("/api/undismiss".into(), "2".into(), None).await["ok"], true);
+    let st = get_state(&c, &base_for_spawn, &cookie).await;
+    assert_eq!(ticket(&st, 2).unwrap()["group"], "needs");
+    assert_eq!(ticket(&st, 5).unwrap()["group"], "done");
+
+    let st = get_state(&c, &base_for_spawn, &cookie).await;
+    let t5 = ticket(&st, 5).unwrap();
+    let sha = t5["head_sha"].as_str().unwrap().to_string();
+    assert!(t5["can_merge"].as_bool().unwrap_or(false), "{t5}");
+    let body = post_t("/api/merge?t=5".into(), "5".into(), Some("stale".into())).await;
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].as_str().unwrap().contains("branch changed"), "{body}");
+    gh.merge_conflict.store(true, Ordering::SeqCst);
+    let body = post_t("/api/merge?t=5".into(), "5".into(), Some(sha.clone())).await;
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].as_str().unwrap().to_lowercase().contains("conflict"), "{body}");
+    gh.merge_conflict.store(false, Ordering::SeqCst);
+    let body = post_t("/api/merge?t=2".into(), "2".into(), Some(sha.clone())).await;
+    assert_eq!(body["ok"], false, "another ticket has no PR to merge");
+    let body = post_t("/api/merge?t=5".into(), "5".into(), Some(sha.clone())).await;
+    assert_eq!(body["ok"], true, "{body}");
+    let st = get_state(&c, &base_for_spawn, &cookie).await;
+    let t5 = ticket(&st, 5).unwrap();
+    assert_eq!(t5["status"], "merged");
+    assert_eq!(t5["group"], "done");
+    assert_eq!(t5["merged_by"], "alice");
+    assert!(t5["timeline"].as_array().unwrap().iter().any(|e| e["text"] == "Merged by alice."));
+    let body = post_t("/api/merge?t=5".into(), "5".into(), Some(sha)).await;
+    assert_eq!(body["ok"], true);
+    assert_eq!(gh.merge_calls.lock().unwrap().len(), 1, "two clicks merge once");
+    let merged_call = gh.merge_calls.lock().unwrap()[0].clone();
+    assert!(!merged_call["commit_title"].as_str().unwrap().contains("skip ci"));
+    assert!(!merged_call["commit_message"].as_str().unwrap().contains("skip ci"));
+    assert_eq!(merged_call["merge_method"], "squash");
 
     let _ = std::fs::remove_dir_all(&root);
 }

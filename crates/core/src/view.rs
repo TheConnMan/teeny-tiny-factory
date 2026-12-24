@@ -47,6 +47,12 @@ pub struct StageEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub command: String,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Next {
     pub text: String,
     pub action: String,
@@ -69,6 +75,10 @@ pub struct Ticket {
     pub pr_url: String,
     pub thread_url: String,
     pub pr_number: u64,
+    pub can_merge: bool,
+    pub head_sha: String,
+    pub merge_note: String,
+    pub merged_by: String,
     pub unfinished: bool,
     pub summary: String,
     pub question: String,
@@ -76,6 +86,7 @@ pub struct Ticket {
     pub evidence: String,
     pub failure: String,
     pub plan: String,
+    pub check: Check,
     pub tested: Vec<String>,
     pub untested: Vec<String>,
     pub decisions: Vec<String>,
@@ -86,6 +97,8 @@ pub struct Ticket {
     pub can_retry: bool,
     pub can_dismiss: bool,
     pub ci: String,
+    pub ci_url: String,
+    pub ci_note: String,
     pub can_run_ci: bool,
     pub next: Next,
 }
