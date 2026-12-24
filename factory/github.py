@@ -229,6 +229,24 @@ class GitHub:
             path = f"{self._root}/issues/{number}/comments"
             return _json(self._request("POST", path, token=token, json={"body": body}))
 
+    def create_issue(self, title, body, labels, marker):
+        if not title.strip() or not marker.strip():
+            raise ValueError("Missing issue title or marker.")
+        clean_labels = [label for label in (labels or []) if label]
+        params = dict(state="all", labels=",".join(clean_labels)) if clean_labels else dict(state="all")
+        with self._comment_lock:
+            for issue in self._pages("/issues", **params):
+                if "pull_request" in issue:
+                    continue
+                user = issue.get("user") or {}
+                if user.get("type") != "Bot" or user.get("login", "").casefold() != self.login.casefold():
+                    continue
+                if marker in (issue.get("body") or ""):
+                    return issue
+            full_body = body if marker in body else (f"{body}\n\n{marker}" if body else marker)
+            payload = {"title": title.strip()[:256], "body": full_body, "labels": clean_labels}
+            return _json(self._request("POST", f"{self._root}/issues", json=payload))
+
     def _pull(self, number):
         pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}"))
         if not self._owned(pull):

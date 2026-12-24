@@ -17,6 +17,7 @@ from .hooks import hooks
 from .linear import Linear
 from .notifications import Slack
 from .publish import Publisher
+from .slack import SlackBot
 from .store import Store
 from .web import create_app
 
@@ -52,7 +53,16 @@ def main():
     linear = Linear(linear_key, config["TF_LINEAR_TEAM"], json.loads(secret("linear-users.json"))) if linear_key else None
     slack_url = secret("slack-webhook")
     slack = Slack(slack_url, config["TF_PUBLIC_URL"]) if slack_url else None
-    engine = Engine(store, github, github, Publisher(github), Cluster(config), config, linear, bool(slack))
+    slack_bot_token = secret("slack-bot-token")
+    slack_app_token = secret("slack-app-token")
+    slack_channel = config.get("TF_SLACK_CHANNEL", "").strip()
+    slack_users = json.loads(secret("slack-users.json") or "{}") if (slack_bot_token and slack_app_token) else {}
+    slack_bot = (
+        SlackBot(slack_bot_token, slack_app_token, slack_channel, slack_users, config.get("TF_PUBLIC_URL", ""))
+        if slack_bot_token and slack_app_token and slack_channel else None
+    )
+    engine = Engine(store, github, github, Publisher(github), Cluster(config), config, linear,
+                    bool(slack), bool(slack_bot))
     app = create_app(engine, pool, config)
     webhook = secret("webhook-secret").encode()
     linear_hook = secret("linear-webhook-secret").encode() if linear else b""
@@ -61,6 +71,9 @@ def main():
         Thread(target=serve, args=(signed,), kwargs=dict(port=8083, threads=4), daemon=True).start()
     if slack:
         Thread(target=loop, args=(lambda: store.deliver(slack), 1), daemon=True).start()
+    if slack_bot:
+        Thread(target=loop, args=(lambda: store.deliver_slack(slack_bot), 1), daemon=True).start()
+        Thread(target=loop, args=(lambda: slack_bot.listen(engine.handle_slack), 2), daemon=True).start()
 
     @app.get("/ready")
     def ready():

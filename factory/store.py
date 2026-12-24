@@ -18,6 +18,14 @@ CREATE INDEX IF NOT EXISTS active_tickets ON inbox ((data->>'updated_at'),number
 CREATE TABLE IF NOT EXISTS logs(seq bigserial PRIMARY KEY, ticket bigint, run bigint,
  at bigint,kind text,body text);
 CREATE INDEX IF NOT EXISTS ticket_log ON logs(ticket,seq);
+CREATE TABLE IF NOT EXISTS slack_threads(
+ channel text NOT NULL, thread_ts text NOT NULL, ticket bigint NOT NULL UNIQUE,
+ PRIMARY KEY(channel, thread_ts));
+CREATE TABLE IF NOT EXISTS slack_runs(
+ ticket bigint NOT NULL, run int NOT NULL, channel text NOT NULL, thread_ts text,
+ message_ts text, payload jsonb NOT NULL, digest text NOT NULL, sent_digest text DEFAULT '',
+ attempts int DEFAULT 0, due timestamptz DEFAULT now(), sent_at timestamptz,
+ PRIMARY KEY(ticket, run));
 """
 
 
@@ -112,6 +120,79 @@ class Store:
 
     def delivered(self, c, delivery):
         return c.execute("INSERT INTO deliveries(id) VALUES(%s) ON CONFLICT DO NOTHING", (delivery,)).rowcount
+
+    def was_delivered(self, c, delivery):
+        return bool(c.execute("SELECT 1 FROM deliveries WHERE id=%s", (delivery,)).fetchone())
+
+    def slack_ticket(self, channel, thread_ts):
+        if not channel or not thread_ts:
+            return None
+        with self.pool.connection() as c:
+            row = c.execute("SELECT ticket FROM slack_threads WHERE channel=%s AND thread_ts=%s",
+                            (channel, thread_ts)).fetchone()
+            return row["ticket"] if row else None
+
+    def slack_thread(self, c, ticket):
+        row = c.execute("SELECT channel, thread_ts FROM slack_threads WHERE ticket=%s", (ticket,)).fetchone()
+        return (row["channel"], row["thread_ts"]) if row else ("", None)
+
+    def bind_slack_thread(self, c, channel, thread_ts, ticket):
+        c.execute("""INSERT INTO slack_threads(channel, thread_ts, ticket) VALUES(%s,%s,%s)
+                     ON CONFLICT DO NOTHING""", (channel, thread_ts, ticket))
+
+    def activity(self, c, ticket):
+        row = c.execute("""SELECT body FROM logs WHERE ticket=%s ORDER BY seq DESC LIMIT 1""", (ticket,)).fetchone()
+        if row and (row["body"] or "").strip():
+            return row["body"].strip().splitlines()[-1][:260]
+        job = c.execute("SELECT checkpoint->>'summary' AS summary, source IS NOT NULL AS prepared FROM jobs WHERE ticket=%s",
+                        (ticket,)).fetchone()
+        if not job:
+            return ""
+        if job["summary"]:
+            return job["summary"].strip().splitlines()[-1][:260]
+        return "Preparing repository" if not job["prepared"] else ""
+
+    def upsert_slack_run(self, c, ticket, run, channel, thread_ts, payload, digest, urgent=False, coalesce=2):
+        c.execute("""INSERT INTO slack_runs(ticket, run, channel, thread_ts, payload, digest, due)
+                     VALUES(%s,%s,%s,%s,%s,%s,now())
+                     ON CONFLICT(ticket, run) DO UPDATE SET
+                       channel=CASE WHEN slack_runs.channel='' THEN excluded.channel ELSE slack_runs.channel END,
+                       thread_ts=COALESCE(slack_runs.thread_ts, excluded.thread_ts),
+                       payload=excluded.payload,
+                       digest=excluded.digest,
+                       attempts=0,
+                       due=CASE WHEN %s THEN now()
+                                WHEN slack_runs.sent_digest <> slack_runs.digest AND slack_runs.due <= now()
+                                  THEN slack_runs.due
+                                ELSE GREATEST(now(), COALESCE(slack_runs.sent_at, to_timestamp(0))
+                                              + make_interval(secs => %s)) END
+                     WHERE slack_runs.digest IS DISTINCT FROM excluded.digest""",
+                  (ticket, run, channel, thread_ts, Jsonb(payload), digest, urgent, coalesce))
+
+    def deliver_slack(self, slack):
+        with self.pool.connection() as c:
+            row = c.execute("""SELECT * FROM slack_runs
+                               WHERE sent_digest <> digest AND attempts < 6 AND due <= now()
+                               ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            if not row:
+                return False
+            try:
+                channel_id, message_ts = slack.send_run(row)
+            except Exception as exc:
+                delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
+                c.execute("""UPDATE slack_runs SET attempts=attempts+1,
+                             due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""",
+                          (delay, row["ticket"], row["run"]))
+                if row["attempts"] == 5:
+                    print(f"Slack run update failed for ticket {row['ticket']}", flush=True)
+                return False
+            c.execute("""UPDATE slack_runs SET channel=%s, thread_ts=COALESCE(thread_ts, %s),
+                         message_ts=%s, sent_digest=%s, attempts=0, sent_at=now()
+                         WHERE ticket=%s AND run=%s""",
+                      (channel_id, message_ts, message_ts, row["digest"], row["ticket"], row["run"]))
+            if not row["thread_ts"]:
+                self.bind_slack_thread(c, channel_id, message_ts, row["ticket"])
+            return True
 
     def notify(self, c, ticket, reference, message):
         c.execute("INSERT INTO notices(ticket,reference,message) VALUES(%s,%s,%s)", (ticket, reference, message))

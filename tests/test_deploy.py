@@ -22,7 +22,8 @@ esac
     env = dict(PATH=f"{tmp_path}:{os.environ['PATH']}", CAPTURE=str(tmp_path),
                KUBECTL_CONTEXT="example", NAMESPACE="sample", IMAGE="app:v1", AGENT_IMAGE="agent:v2",
                TF_REPO="org/repo", TF_ORIGINS="https://factory.example.org", TF_ALLOWED_LOGINS="alex",
-               TF_MODEL_UPSTREAM="https://model.example.org/v1", TF_IMPORT_EXISTING="true")
+               TF_MODEL_UPSTREAM="https://model.example.org/v1", TF_IMPORT_EXISTING="true",
+               TF_SLACK_CHANNEL="#testing")
     bad = subprocess.run(["deploy/ship.sh"], env=dict(env, TF_REPO="org/repo\ninvalid"),
                          capture_output=True, timeout=10)
     assert bad.returncode and b"Invalid REPO" in bad.stderr
@@ -46,7 +47,7 @@ esac
     assert app["readinessProbe"]["httpGet"] == {"path": "/ready", "port": 8080}
     assert app["livenessProbe"]["httpGet"] == {"path": "/healthz", "port": 8080}
     values = {item["name"]: item["value"] for item in app["env"]}
-    for name in ("AGENT_IMAGE", "TF_REPO", "TF_ORIGINS", "TF_IMPORT_EXISTING", "TF_MODEL_UPSTREAM"):
+    for name in ("AGENT_IMAGE", "TF_REPO", "TF_ORIGINS", "TF_IMPORT_EXISTING", "TF_MODEL_UPSTREAM", "TF_SLACK_CHANNEL"):
         assert values[name] == env[name]
     service = resources["Service", "factory"]["spec"]
     assert service["selector"] == deployment["template"]["metadata"]["labels"]

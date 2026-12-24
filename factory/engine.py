@@ -14,8 +14,9 @@ def safe(text):
 
 
 class Engine:
-    def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False):
-        self.linear, self.notifications = linear, notifications
+    def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False, slack=False):
+        self.linear, self.notifications, self.slack = linear, notifications, bool(slack)
+        self.slack_coalesce = max(0, int(config.get("TF_SLACK_COALESCE_SECONDS", "2")))
         self.store, self.tracker, self.host = store, tracker, host
         self.publisher, self.cluster = publisher, cluster
         self.repo = config["TF_REPO"]
@@ -31,8 +32,8 @@ class Engine:
         self.revision = store.revision
 
     def save(self, c, t):
+        old = self.store.ticket(c, t["number"]) if (self.notifications or self.slack) else None
         if self.notifications:
-            old = self.store.ticket(c, t["number"])
             messages = {"pr_open": "has a pull request ready for review", "question": "needs an answer",
                         "failed": "failed", "merged": "merged", "no_pr": "finished without a PR"}
             message = messages.get(t["status"])
@@ -41,6 +42,100 @@ class Engine:
             if old and message and (old["status"], old.get("ci") == "failed") != (t["status"], t.get("ci") == "failed"):
                 self.store.notify(c, t["number"], t.get("identifier", f"#{t['number']}"), message)
         self.store.save(c, t)
+        if self.slack:
+            self._sync_slack(c, t, old)
+
+    def _sync_slack(self, c, t, old=None):
+        n = t["number"]
+        channel, thread_ts = self.store.slack_thread(c, n)
+        if t.get("run", 0) == 0 and t.get("status") != "queued" and not thread_ts:
+            return
+        run = t.get("run", 0) + 1 if t.get("status") == "queued" else max(t.get("run", 0), 1)
+        steps = [dict(name=s["name"], state=s["state"]) for s in t.get("steps", [])]
+        activity = ""
+        if t["status"] == "queued":
+            activity = "Paused" if self.store.get("paused") else "Waiting for worker slot"
+        elif t["status"] in ("running", "publishing"):
+            activity = self.store.activity(c, n)
+            if not activity:
+                live = next((s["name"] for s in steps if s["state"] == "live"), "")
+                activity = f"Working on {live}" if live else "Starting worker"
+        payload = dict(
+            ticket=n, reference=t.get("identifier", f"#{n}"), title=t.get("title", ""),
+            status=t["status"], run=run, steps=steps, activity=activity,
+            summary=t.get("summary", ""), question=t.get("question", ""), failure=t.get("failure", ""),
+            ticket_url=t.get("ticket_url", ""), pr_number=t.get("pr_number"), pr_url=t.get("pr_url", ""),
+            ci=t.get("ci", "none"), ci_url=t.get("ci_url", ""), cost_usd=round(float(t.get("cost_usd") or 0), 4),
+        )
+        digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
+        urgent = (not old or old.get("status") != t["status"]
+                  or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
+        self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, self.slack_coalesce)
+
+    def handle_slack(self, msg):
+        settings = self.settings()
+        allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
+        login = (msg.get("login") or "").strip()
+        if not login or login.lower() not in allowed:
+            return None
+        channel, ts = msg.get("channel", ""), msg.get("ts", "")
+        thread_ts, text = msg.get("thread_ts") or "", (msg.get("text") or "").strip()
+        if not channel or not ts or not text:
+            return None
+        event_key = f"slack:{channel}:{ts}"
+        ticket_num = self.store.slack_ticket(channel, thread_ts) if thread_ts else None
+        if ticket_num:
+            with self.store.lock(ticket_num) as c:
+                if not self.store.delivered(c, event_key):
+                    return None
+                t = self.store.ticket(c, ticket_num)
+                if not t:
+                    return None
+                v = view(t)
+                if v["can_answer"] or v["can_message"]:
+                    cmd = "answer" if v["can_answer"] else "message"
+                    self.change(c, t, cmd, {"id": event_key, "text": text}, login, None)
+                elif t["status"] not in ("merged", "closed", "merging"):
+                    identity = hashlib.sha256(f"{login}:{ticket_num}:{event_key}".encode()).hexdigest()
+                    marker = f"<!-- tf:local:{identity} -->"
+                    if t.get("linear_id"):
+                        if not self.linear:
+                            return None
+                        reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(text)}", marker)
+                    else:
+                        reply = self.tracker.comment(t.get("pr_number") or ticket_num,
+                                                     f"local:{safe(login)}\n{safe(text)}", marker, None)
+                    t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
+                    t["sent"] = (t.get("sent", []) + [identity])[-100:]
+                    t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
+                t["updated_at"] = now()
+                self.save(c, t)
+                return ticket_num
+        if not msg.get("mentioned"):
+            return None
+        lock_key = -((int(hashlib.sha256(event_key.encode()).hexdigest()[:15], 16) % (2**62 - 100)) + 100)
+        with self.store.lock(lock_key) as c:
+            if self.store.was_delivered(c, event_key):
+                return None
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            title = (lines[0] if lines else "Slack request")[:120]
+            marker = f"<!-- tf:local:slack:{channel}:{ts} -->"
+            body = f"{safe(login)}\n{safe(text)}"
+            issue = self.tracker.create_issue(title, body, [settings["label"]], marker)
+        n = issue["number"]
+        with self.store.lock(n) as c:
+            if not self.store.delivered(c, event_key):
+                return None
+            t = self.store.ticket(c, n)
+            if not t:
+                t = dict(number=n, title=issue["title"], body=issue.get("body") or "",
+                         created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"],
+                         started_by=login, run=0, updated_at=now(), status="no_pr", summary="",
+                         messages=thread(issue, [], self.tracker.login))
+            self.store.bind_slack_thread(c, channel, thread_ts or ts, n)
+            self.queue(t, login, text)
+            self.save(c, t)
+            return n
 
     def settings(self):
         settings = self.store.get("settings", self.defaults).copy()

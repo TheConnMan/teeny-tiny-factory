@@ -317,6 +317,24 @@ def test_safe_write_failure(github, code, kind):
     assert len(calls) == 2
 
 
+def test_create_issue_is_idempotent(github):
+    gh, pending, calls = github
+    marker = "<!-- tf:local:slack:C1:1700.1 -->"
+    existing = dict(
+        number=12,
+        title="Fix bug",
+        body="alex\nFix bug\n\n" + marker,
+        user=dict(login="factory[bot]", type="Bot"),
+    )
+    pending.extend([[], existing, [existing]])
+    first = gh.create_issue("Fix bug", "alex\nFix bug", ["teeny-tiny"], marker)
+    second = gh.create_issue("Fix bug", "alex\nFix bug", ["teeny-tiny"], marker)
+    assert first["number"] == second["number"] == 12
+    assert [c.method for c in calls] == ["GET", "POST", "GET"]
+    assert calls[1].url.path == ROOT + "/issues"
+    assert json.loads(calls[1].content)["labels"] == ["teeny-tiny"]
+
+
 def test_invalid_pem():
     gh = GitHub("owner/project", 42, "private")
     with pytest.raises(ValueError) as error:

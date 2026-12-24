@@ -9,7 +9,8 @@ Signed providers -> HTTPS proxy -> hooks :8083 ---------> Store
                                     Engine -> GitHub (Git, PRs, checks)
                                     Engine -> Kubernetes Job -> gate :8081 -> model
                                                                  |-> PostgreSQL
-                                    Slack delivery loop <- notices in PostgreSQL
+                                    Slack Socket Mode & Block Kit <-> slack_threads / slack_runs
+                                    Slack webhook loop <- notices in PostgreSQL
 ```
 
 ## Where to change things
