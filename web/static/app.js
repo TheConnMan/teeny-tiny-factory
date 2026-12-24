@@ -112,8 +112,7 @@ const stripAnsi = (s) => String(s ?? '').replace( /\x1b\][^\x07\x1b]*(?:\x07|\x1
 const workKey = (n, run) => `${n}:${run}`;
 const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true }); };
 const setMineOnly = (on) => {
-  S.mineOnly = !!on;
-  storeSet(KEYS.mine, S.mineOnly ? '1' : '0');
+  S.mineOnly = !!on; storeSet(KEYS.mine, S.mineOnly ? '1' : '0');
   renderInbox({ preserve: true });
 };
 const chatAtBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 40;
@@ -130,8 +129,7 @@ const ordinal = (n) => {
   return v + (['th', 'st', 'nd', 'rd'][(v % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][v % 100] || 'th');
 };
 const cycleIndex = (len, cur, key) => {
-  if (!len) return -1;
-  if (key === 'Home') return 0;
+  if (!len) return -1; if (key === 'Home') return 0;
   if (key === 'End') return len - 1;
   const d = (key === 'ArrowDown' || key === 'ArrowRight') ? 1 : -1;
   return (cur < 0 ? 0 : cur + d + len) % len;
@@ -144,8 +142,7 @@ function animateEl(el, frames, opts) {
 
 function appendKids(el, kids) {
   for (const kid of kids) {
-    if (kid == null || kid === false) continue;
-    if (Array.isArray(kid)) appendKids(el, kid);
+    if (kid == null || kid === false) continue; if (Array.isArray(kid)) appendKids(el, kid);
     else el.appendChild(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
 }
@@ -160,13 +157,11 @@ function h(spec, ...args) {
     for (const [k, v] of Object.entries(attrs)) {
       if (v == null || v === false) continue;
       if (k === 'class') names.push(...(Array.isArray(v) ? v : [v]).filter(Boolean).flatMap((x) => String(x).trim().split(/\s+/)).filter(Boolean));
-      else if (k === 'text') el.textContent = v;
-      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else if (k === 'text') el.textContent = v; else if (k === 'dataset') Object.assign(el.dataset, v);
       else el.setAttribute(k, v === true ? '' : String(v));
     }
   }
-  if (names.length) el.className = names.join(' ');
-  appendKids(el, args);
+  if (names.length) el.className = names.join(' '); appendKids(el, args);
   return el;
 }
 
@@ -204,8 +199,7 @@ function patchChildren(existing, desired) {
     if (!pick && byPos && !used.has(byPos) && !nodeKey(byPos) && !key
       && byPos.nodeType === want.nodeType
       && (byPos.nodeType !== 1 || byPos.tagName === want.tagName)) pick = byPos;
-    if (!pick) return want;
-    used.add(pick);
+    if (!pick) return want; used.add(pick);
     patchNode(pick, want);
     return pick;
   });
@@ -231,9 +225,7 @@ function patchNode(existing, desired) {
   const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   const focused = document.activeElement === existing;
   const skip = (name) => (isDetails && name === 'open') || (focused && isField && (name === 'value' || name === 'checked'));
-  for (const a of Array.from(existing.attributes)) {
-    if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name);
-  }
+  for (const a of Array.from(existing.attributes)) { if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name); }
   for (const a of Array.from(desired.attributes)) {
     if (!skip(a.name) && existing.getAttribute(a.name) !== a.value) existing.setAttribute(a.name, a.value);
   }
@@ -286,20 +278,16 @@ const setSr = (text) => {
 };
 const setAlert = (text) => { const el = $('#sr-alert'); if (el) el.textContent = text || ''; };
 function flashShow(el, text, ms, key, kind = 'info') {
-  if (!el) return;
-  ($('.toast-text', el) || el).textContent = text;
+  if (!el) return; ($('.toast-text', el) || el).textContent = text;
   if (el.id === 'toast') {
-    el.classList.toggle('error', kind === 'error');
-    if (kind === 'error') setAlert(text);
+    el.classList.toggle('error', kind === 'error'); if (kind === 'error') setAlert(text);
   }
-  el.hidden = false;
-  clearTimeout(S[key]);
+  el.hidden = false; clearTimeout(S[key]);
   S[key] = setTimeout(() => { el.hidden = true; }, ms);
 }
 const hideToast = () => {
   const el = $('#toast');
-  if (el) el.hidden = true;
-  clearTimeout(S.toastTimer);
+  if (el) el.hidden = true; clearTimeout(S.toastTimer);
 };
 const showToast = (msg, kind = 'info') =>
   flashShow($('#toast'), msg, kind === 'error' ? 8000 : 4000, 'toastTimer', kind);
@@ -317,30 +305,24 @@ function syncThemeUI() {
   if (!modeBtn) return;
   const dark = S.mode !== 'light';
   const label = dark ? 'Switch to light' : 'Switch to dark';
-  modeBtn.title = label;
-  modeBtn.setAttribute('aria-label', label);
+  modeBtn.title = label; modeBtn.setAttribute('aria-label', label);
   modeBtn.replaceChildren(icon(dark ? 'moon' : 'sun', 16));
 }
 
 function setThemeMode(mode, save = true) {
-  if (mode !== 'light' && mode !== 'dark') return;
-  S.mode = mode;
-  document.documentElement.setAttribute('data-look', 'dusk');
-  document.documentElement.setAttribute('data-mode', mode);
-  if (save) storeSet(KEYS.mode, mode);
-  syncThemeUI();
+  if (mode !== 'light' && mode !== 'dark') return; S.mode = mode;
+  document.documentElement.setAttribute('data-look', 'dusk'); document.documentElement.setAttribute('data-mode', mode);
+  if (save) storeSet(KEYS.mode, mode); syncThemeUI();
 }
 
 function toggleThemeMode() {
   const next = S.mode === 'light' ? 'dark' : 'light';
-  setThemeMode(next, true);
-  flashShow($('#theme-toast'), next === 'light' ? 'Light' : 'Dark', 1000, 'themeToastTimer');
+  setThemeMode(next, true); flashShow($('#theme-toast'), next === 'light' ? 'Light' : 'Dark', 1000, 'themeToastTimer');
 }
 
 function initThemeUI() {
   S.mode = document.documentElement.getAttribute('data-mode') === 'light' ? 'light' : 'dark';
-  $('[data-theme-mode-toggle]')?.addEventListener('click', (e) => { e.preventDefault(); toggleThemeMode(); });
-  syncThemeUI();
+  $('[data-theme-mode-toggle]')?.addEventListener('click', (e) => { e.preventDefault(); toggleThemeMode(); }); syncThemeUI();
   matchMedia('(prefers-color-scheme: light)')?.addEventListener?.('change', (e) => {
     if (!storeGet(KEYS.mode)) setThemeMode(e.matches ? 'light' : 'dark', false);
   });
@@ -377,8 +359,7 @@ const fmtFull = (ts) => (ts
 const fmtAge = (ts) => {
   if (!ts) return '';
   const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  if (d < 60) return 'now';
-  if (d < 3600) return Math.floor(d / 60) + 'm';
+  if (d < 60) return 'now'; if (d < 3600) return Math.floor(d / 60) + 'm';
   return d < 86400 ? Math.floor(d / 3600) + 'h' : Math.floor(d / 86400) + 'd';
 };
 const pad2 = (n) => String(n).padStart(2, '0');
@@ -457,10 +438,8 @@ function mdBlocks(text, depth = 0) {
     if (!para.length) return;
     const p = document.createElement('p');
     para.forEach((line, idx) => {
-      if (idx) p.appendChild(document.createElement('br'));
-      p.appendChild(mdInline(line));
-    });
-    frag.appendChild(p); para = [];
+      if (idx) p.appendChild(document.createElement('br')); p.appendChild(mdInline(line));
+    }); frag.appendChild(p); para = [];
   };
   const push = (node) => { flushPara(); frag.appendChild(node); };
   const readList = (start) => {
@@ -509,8 +488,7 @@ function mdBlocks(text, depth = 0) {
     }
     const hd = mdHeading(line);
     if (hd) {
-      push(h('h' + Math.min(4, hd[1].length) + '.md-h', mdInline(hd[2].replace(/\s+#+\s*$/, ''))));
-      i++; continue;
+      push(h('h' + Math.min(4, hd[1].length) + '.md-h', mdInline(hd[2].replace(/\s+#+\s*$/, '')))); i++; continue;
     }
     if (mdRule.test(line)) { push(document.createElement('hr')); i++; continue; }
     if (mdQuote.test(line)) {
@@ -587,8 +565,7 @@ function counts(tickets) {
   const c = { needs: 0, review: 0, merging: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
   for (const t of tickets) {
     const g = displayGroup(t);
-    if (c[g] !== undefined) c[g]++;
-    if (t.status === 'running') c.running++;
+    if (c[g] !== undefined) c[g]++; if (t.status === 'running') c.running++;
     if (isWaitingCi(t)) c.waiting++;
   }
   return c;
@@ -645,8 +622,7 @@ function statusIcon(t, withHidden) {
         + (showCi && st.ci.label ? ', ' + st.ci.label : '') + (t.behind === true ? ', Behind ' + st.branch : '')
     : STATUS_WORD[t.status] || t.status || 'unknown';
   const svg = icon(st.conflict ? 'prOpen' : statusIconName(t.status), 16);
-  svg.classList.add('status-svg');
-  if (t.status === 'running' && !st.conflict) svg.classList.add('is-spinning');
+  svg.classList.add('status-svg'); if (t.status === 'running' && !st.conflict) svg.classList.add('is-spinning');
   const cls = [st.conflict && 'is-conflict', st.updating && 'is-updating', showCi && st.ci.state === 'failed' && 'is-ci-failed'];
   return h('span.status-ico', {
     class: cls, 'data-state': st.conflict ? 'conflict' : t.status,
@@ -669,9 +645,7 @@ function mergeQueueFailure(t) {
 
 function mergeFailureWords(raw) {
   const s = String(raw || '');
-  if (/fatal:|MERGE_HEAD/i.test(s)) {
-    return { text: "the factory couldn't update this branch with main. Click Merge PR to try again.", raw: s };
-  }
+  if (/fatal:|MERGE_HEAD/i.test(s)) { return { text: "the factory couldn't update this branch with main. Click Merge PR to try again.", raw: s }; }
   if (/The branch changed since you looked/i.test(s)) {
     return { text: 'this PR changed after you clicked. Look again, then click Merge PR.', raw: s };
   }
@@ -693,10 +667,8 @@ function quickFuzzy(query, text) {
   let qi = 0, score = 0, last = -1;
   const indices = [];
   for (let i = 0; i < s.length && qi < q.length; i++) {
-    if (s[i] !== q[qi]) continue;
-    indices.push(i);
-    score += 1 + (i === last + 1 ? 2 : 0) + (i === 0 ? 3 : 0) + (i > 0 && /[\s#\-_/]/.test(s[i - 1]) ? 2 : 0);
-    last = i;
+    if (s[i] !== q[qi]) continue; indices.push(i);
+    score += 1 + (i === last + 1 ? 2 : 0) + (i === 0 ? 3 : 0) + (i > 0 && /[\s#\-_/]/.test(s[i - 1]) ? 2 : 0); last = i;
     qi++;
   }
   return qi < q.length ? null : { score: score - (s.length - q.length) * 0.01 - indices[0] * 0.05, indices };
@@ -809,8 +781,7 @@ function computeQuickItems() {
     const exact = [
       ...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, exactMatch(t, false), true)),
       ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, exactMatch(t, true), true))
-    ];
-    if (exact.length) return exact;
+    ]; if (exact.length) return exact;
   }
   const fuzzySort = (arr, fn) => arr.map(fn).filter(Boolean).sort((a, b) => b.match.score - a.match.score);
   return [
@@ -842,13 +813,10 @@ function quickItemContent(it) {
 
 function setQuickActive(idx) {
   const list = $('#quick-list');
-  if (!list) return;
-  S.quick.active = idx;
+  if (!list) return; S.quick.active = idx;
   $$('.quick-item', list).forEach((el, i) => {
-    el.classList.toggle('is-active', i === idx);
-    el.setAttribute('aria-selected', String(i === idx));
-  });
-  quickInputEl()?.setAttribute('aria-activedescendant', 'quick-opt-' + idx);
+    el.classList.toggle('is-active', i === idx); el.setAttribute('aria-selected', String(i === idx));
+  }); quickInputEl()?.setAttribute('aria-activedescendant', 'quick-opt-' + idx);
   $('.quick-item.is-active', list)?.scrollIntoView({ block: 'nearest' });
 }
 
@@ -857,8 +825,7 @@ function renderQuick() {
   const list = $('#quick-list');
   if (!input || !list) return;
   const items = computeQuickItems();
-  S.quick.items = items;
-  S.quick.active = Math.max(0, Math.min(S.quick.active, Math.max(0, items.length - 1)));
+  S.quick.items = items; S.quick.active = Math.max(0, Math.min(S.quick.active, Math.max(0, items.length - 1)));
   if (!items.length) {
     list.replaceChildren(h('div.quick-empty', { text: 'No matches' }));
     return input.removeAttribute('aria-activedescendant');
@@ -868,19 +835,15 @@ function renderQuick() {
     const opt = h('div.quick-item', {
       class: [it.exact && 'is-exact', it.kind === 'notice' && 'is-notice'],
       id: 'quick-opt-' + idx, role: 'option', 'data-quick-index': String(idx)
-    }, ...quickItemContent(it));
-    opt.addEventListener('mousedown', (e) => e.preventDefault());
-    opt.addEventListener('click', () => chooseQuick(idx));
-    frag.appendChild(opt);
-  });
-  list.replaceChildren(frag);
+    }, ...quickItemContent(it)); opt.addEventListener('mousedown', (e) => e.preventDefault());
+    opt.addEventListener('click', () => chooseQuick(idx)); frag.appendChild(opt);
+  }); list.replaceChildren(frag);
   setQuickActive(S.quick.active);
 }
 
 function chooseQuick(idx) {
   const it = S.quick.items[idx];
-  if (!it || it.kind === 'notice') return;
-  quickDialog.close();
+  if (!it || it.kind === 'notice') return; quickDialog.close();
   if (it.kind === 'missing') {
     try { open(it.url, '_blank', 'noopener,noreferrer'); } catch {}
   } else if (it.kind === 'ticket') {
@@ -894,8 +857,7 @@ function handleQuickKey(e) {
   const mod = e.ctrlKey || e.metaKey;
   const n = S.quick.items.length;
   if (e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'))) {
-    e.preventDefault();
-    if (n) setQuickActive((S.quick.active + 1) % n);
+    e.preventDefault(); if (n) setQuickActive((S.quick.active + 1) % n);
   } else if (e.key === 'ArrowUp' || (mod && !e.altKey && (e.key === 'p' || e.key === 'P'))) { e.preventDefault();
     if (n) setQuickActive((S.quick.active - 1 + n) % n);
   } else if (e.key === 'Enter') { e.preventDefault();
@@ -904,20 +866,16 @@ function handleQuickKey(e) {
 }
 
 function openQuick() {
-  if (quickDialog.open) return;
-  Object.assign(S.quick, { query: '', active: 0, items: [] });
+  if (quickDialog.open) return; Object.assign(S.quick, { query: '', active: 0, items: [] });
   const input = quickInputEl();
-  input.value = '';
-  input.placeholder = 'Jump to a ticket or command';
-  quickDialog.showModal();
-  renderQuick();
+  input.value = ''; input.placeholder = 'Jump to a ticket or command';
+  quickDialog.showModal(); renderQuick();
 }
 
 function initQuickUI() {
   $$('[data-quick-hint]').forEach((el) => { el.textContent = quickHintText(); });
   $('[data-quick-open]')?.addEventListener('click', (e) => {
-    e.preventDefault();
-    S.route === 'admin' ? requestLeaveAdmin() : openQuick();
+    e.preventDefault(); S.route === 'admin' ? requestLeaveAdmin() : openQuick();
   });
   quickDialog.onclick = (e) => { if (e.target === quickDialog) quickDialog.close(); };
   quickInputEl()?.addEventListener('input', (e) => { S.quick.query = e.target.value; S.quick.active = 0; renderQuick(); });
@@ -948,8 +906,7 @@ function initShellUI() {
   if (storeGet(KEYS.sidebarH) === '1') shell.classList.add('sidebar-hidden');
   const showBtn = $('[data-sidebar-toggle]');
   if (showBtn) {
-    showBtn.replaceChildren(icon('arrowRight', 16));
-    showBtn.hidden = !shell.classList.contains('sidebar-hidden');
+    showBtn.replaceChildren(icon('arrowRight', 16)); showBtn.hidden = !shell.classList.contains('sidebar-hidden');
     showBtn.addEventListener('click', toggleSidebar);
   }
   const resizer = $('[data-side-resizer]');
@@ -957,8 +914,7 @@ function initShellUI() {
     const getW = () => parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-w')) || 280;
     const setW = (n) => shell.style.setProperty('--sidebar-w', Math.max(220, Math.min(440, n)) + 'px');
     resizer.addEventListener('pointerdown', (e) => {
-      if (isMobile()) return;
-      e.preventDefault();
+      if (isMobile()) return; e.preventDefault();
       const sx = e.clientX, sw = getW(), ac = new AbortController(), { signal } = ac;
       try { resizer.setPointerCapture(e.pointerId); } catch {}
       const up = () => {
@@ -967,15 +923,12 @@ function initShellUI() {
         storeSet(KEYS.sidebarW, String(Math.round(getW())));
       };
       resizer.addEventListener('pointermove', (ev) => setW(sw + ev.clientX - sx), { signal });
-      resizer.addEventListener('pointerup', up, { signal });
-      resizer.addEventListener('pointercancel', up, { signal });
+      resizer.addEventListener('pointerup', up, { signal }); resizer.addEventListener('pointercancel', up, { signal });
     });
     resizer.addEventListener('keydown', (e) => {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault();
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return; e.preventDefault();
       const n = Math.max(220, Math.min(440, getW() + (e.key === 'ArrowRight' ? 16 : -16)));
-      setW(n);
-      storeSet(KEYS.sidebarW, String(n));
+      setW(n); storeSet(KEYS.sidebarW, String(n));
     });
   }
   const sideMain = $('#side-main');
@@ -987,8 +940,7 @@ function initShellUI() {
 const getWorkOpen = (t, run, isCur) => (typeof S.workOpen[workKey(t.number, run)] === 'boolean'
   ? S.workOpen[workKey(t.number, run)] : (!!isCur && t.status === 'running'));
 const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
-  line.classList.toggle('is-open', open);
-  $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
+  line.classList.toggle('is-open', open); $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
   for (const sel of ['.work-body', '.work-raw-toggle']) setIf($(sel, line), 'hidden', !open);
 });
 
@@ -996,10 +948,8 @@ const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-
 
 function updateChrome() {
   const d = S.data;
-  if (!d) return;
-  $$('[data-repo]').forEach((el) => setIf(el, 'textContent', d.repo || ''));
-  if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
-  $$('input[name="csrf"]').forEach((el) => setIf(el, 'value', d.csrf || ''));
+  if (!d) return; $$('[data-repo]').forEach((el) => setIf(el, 'textContent', d.repo || ''));
+  if (d.repo) setAttrIf($('.brand'), 'title', d.repo); $$('input[name="csrf"]').forEach((el) => setIf(el, 'value', d.csrf || ''));
   updateNav();
   const pill = $('.pill');
   if (pill) {
@@ -1010,8 +960,7 @@ function updateChrome() {
     const others = (d.online || []).filter((name) => name !== d.me);
     const title = (d.paused ? 'New work waits until you resume' : text)
       + (others.length ? ' · Online: ' + others.join(', ') : '');
-    setIf(pill, 'textContent', text);
-    setIf(pill, 'title', title);
+    setIf(pill, 'textContent', text); setIf(pill, 'title', title);
     setAttrIf(pill, 'aria-label', title);
     setIf(pill, 'className', 'pill' + (d.paused ? ' hold' : disc || d.sync_delayed ? ' bad' : live ? ' live' : ''));
   }
@@ -1021,11 +970,9 @@ function updateChrome() {
     setIf(pause, 'disabled', S.pausePending);
     const label = d.paused ? 'Resume' : 'Pause';
     const state = d.paused ? 'resume' : 'pause';
-    setIf(pause, 'title', label);
-    setAttrIf(pause, 'aria-label', label);
+    setIf(pause, 'title', label); setAttrIf(pause, 'aria-label', label);
     if (pause.dataset.state !== state) {
-      pause.dataset.state = state;
-      pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16));
+      pause.dataset.state = state; pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16));
     }
   }
   const lf = $('.logout-form');
@@ -1034,8 +981,7 @@ function updateChrome() {
 
 const updateNav = () => $$('[data-go="admin"]').forEach((a) => {
   const on = S.route !== 'inbox';
-  a.classList.toggle('is-on', on);
-  on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
+  a.classList.toggle('is-on', on); on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
 });
 
 const updateDocTitle = () => {
@@ -1076,21 +1022,16 @@ async function loadState(opts = {}) {
   try {
     const headers = (!opts.force && S.etag) ? { 'If-None-Match': S.etag } : {};
     const { status, data: json, res } = await fetchJson('/api/state', { headers });
-    if (status === 401) return false;
-    if (status === 304) return true;
+    if (status === 401) return false; if (status === 304) return true;
     const etag = res.headers.get('ETag');
     if (etag) S.etag = etag;
     const prev = S.data;
     const prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
-    S.data = json;
-    reconcileMergeState();
+    S.data = json; reconcileMergeState();
     const nowSel = S.selected != null ? findTicket(S.selected) : null;
-    if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') {
-      S.focusAnswerPending = nowSel.number;
-    }
+    if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') { S.focusAnswerPending = nowSel.number; }
     if (typeof json.now === 'number') S.clockOffset = json.now - Date.now() / 1000;
-    if (prev && !opts.initial) announceChange(prev, json);
-    updateChrome();
+    if (prev && !opts.initial) announceChange(prev, json); updateChrome();
     if (!opts.initial) refreshInbox();
     return true;
   } catch {
@@ -1130,8 +1071,7 @@ const stopLive = () => {
 function ensureOutputState(t) {
   const n = (t && S.route === 'inbox' && (!isMobile() || S.detailOpen)) ? t.number : null;
   if (S.output.ticket !== n || (n && S.output.run !== t.run)) {
-    if (n && S.stream.ticket === n) stopLive();
-    S.output = blankOutput(n, n ? !isActiveTicket(t) : true);
+    if (n && S.stream.ticket === n) stopLive(); S.output = blankOutput(n, n ? !isActiveTicket(t) : true);
     S.output.run = t?.run;
   } else if (t && S.output.finished !== !isActiveTicket(t)) {
     const done = !isActiveTicket(t);
@@ -1143,8 +1083,7 @@ function syncLive() {
   const ticket = isActiveTicket(t) ? t.number : null;
   if (!S.stream.es || S.stream.ticket !== ticket) openStream(ticket);
   if (t && !ticket && !S.output.finishedFetched) {
-    S.output.finishedFetched = true;
-    S.output.streamState = 'finished';
+    S.output.finishedFetched = true; S.output.streamState = 'finished';
     fetchOutput(t.number, false);
   }
 }
@@ -1157,29 +1096,23 @@ function mergeOutputLines(raw) {
   let changed = false;
   S.output.seen ||= new Set();
   for (const ln of incoming) {
-    if (!ln.seq) ln.seq = S.output.lastSeq + 1;
-    if (S.output.seen.has(ln.seq)) continue;
-    S.output.seen.add(ln.seq);
-    S.output.lines.push(ln);
+    if (!ln.seq) ln.seq = S.output.lastSeq + 1; if (S.output.seen.has(ln.seq)) continue;
+    S.output.seen.add(ln.seq); S.output.lines.push(ln);
     if (ln.seq > S.output.lastSeq) S.output.lastSeq = ln.seq;
-    if (/output cap|rest was left out/i.test(ln.text)) S.output.capped = true;
-    changed = true;
+    if (/output cap|rest was left out/i.test(ln.text)) S.output.capped = true; changed = true;
   }
-  if (changed) S.output.lines.sort((a, b) => a.seq - b.seq);
-  if (changed && !S.output.autoFollow) S.output.newSincePause = true;
+  if (changed) S.output.lines.sort((a, b) => a.seq - b.seq); if (changed && !S.output.autoFollow) S.output.newSincePause = true;
   return changed;
 }
 
 const scheduleLiveFlush = () => {
-  if (S.liveFlushPending) return;
-  S.liveFlushPending = true;
+  if (S.liveFlushPending) return; S.liveFlushPending = true;
   requestAnimationFrame(() => { S.liveFlushPending = false; tickLive(); updateLivePanelDom(); });
 };
 function handleOutputEvent(data) {
   let ln;
   try { ln = JSON.parse(data); } catch { return; }
-  if (!ln) return;
-  if ((Number(ln.seq) || 0) > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true, true);
+  if (!ln) return; if ((Number(ln.seq) || 0) > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true, true);
   if (mergeOutputLines([ln])) scheduleLiveFlush();
 }
 function handleTicketsEvent(data) {
@@ -1205,10 +1138,8 @@ function handleTicketsEvent(data) {
       S.data.tickets.push(nt);
     }
   }
-  S.data.now = Math.floor(nowSec());
-  reconcileMergeState();
-  updateChrome();
-  refreshInbox();
+  S.data.now = Math.floor(nowSec()); reconcileMergeState();
+  updateChrome(); refreshInbox();
   if (selChanged && selChanged.before !== selChanged.after) {
     if (selChanged.after === 'question' && selChanged.can_answer === true) { S.focusAnswerPending = selChanged.number; }
     setSr(`Ticket #${selChanged.number} is now ${STATUS_WORD[selChanged.after] || selChanged.after}. ${selChanged.summary || ''}`);
@@ -1222,12 +1153,9 @@ function openStream(n, reconnect = false) {
   const es = new EventSource('/api/stream' + (n ? '?ticket=' + n : ''));
   S.stream = { ticket: n, es, fallbackTimer: null, disconnected: reconnect };
   es.onopen = () => {
-    if (S.stream.es !== es) return;
-    stopFallback();
-    if (notice) notice.hidden = true;
-    if (n) S.output.streamState = 'live';
-    if (S.stream.disconnected || !S.data) loadState();
-    S.stream.disconnected = false;
+    if (S.stream.es !== es) return; stopFallback();
+    if (notice) notice.hidden = true; if (n) S.output.streamState = 'live';
+    if (S.stream.disconnected || !S.data) loadState(); S.stream.disconnected = false;
     updateLivePanelDom();
   };
   es.addEventListener('output', (ev) => { if (n && S.stream.es === es) handleOutputEvent(ev.data); });
@@ -1236,17 +1164,13 @@ function openStream(n, reconnect = false) {
   });
   es.addEventListener('online', (ev) => {
     if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); }
-  });
-  es.addEventListener('tickets', (ev) => { if (S.stream.es === es) handleTicketsEvent(ev.data); });
+  }); es.addEventListener('tickets', (ev) => { if (S.stream.es === es) handleTicketsEvent(ev.data); });
   es.onerror = () => {
-    if (S.stream.es !== es || S.stream.fallbackTimer) return;
-    S.stream.disconnected = true;
+    if (S.stream.es !== es || S.stream.fallbackTimer) return; S.stream.disconnected = true;
     if (notice) { notice.hidden = false; notice.textContent = 'Disconnected. Checking every 5 seconds.'; }
-    if (n) S.output.streamState = 'fallback';
-    updateLivePanelDom();
+    if (n) S.output.streamState = 'fallback'; updateLivePanelDom();
     S.stream.fallbackTimer = setInterval(() => {
-      loadState();
-      if (n) fetchOutput(n, true);
+      loadState(); if (n) fetchOutput(n, true);
       if (es.readyState === EventSource.CLOSED) openStream(n, true);
     }, 5000);
   };
@@ -1261,8 +1185,7 @@ async function fetchOutput(n, isFallback, full) {
       : Array.isArray(data?.lines) ? data.lines : Array.isArray(data?.output) ? data.output : [];
     if (S.output !== output || S.output.ticket !== n) return;
     const firstLoad = !output.lastSeq;
-    if (!mergeOutputLines(raw)) return;
-    if ((output.finished && !isFallback) || firstLoad) renderInbox({ preserve: true });
+    if (!mergeOutputLines(raw)) return; if ((output.finished && !isFallback) || firstLoad) renderInbox({ preserve: true });
     else scheduleLiveFlush();
   } catch {}
 }
@@ -1347,8 +1270,7 @@ function buildStepItems(t, run, lines, live) {
     }
     const kind = String(ln.kind || '');
     if (kind === 'say' || kind === 'plan') {
-      flush();
-      out.push({ type: 'say', key: 'step-' + ln.seq, kind, text: sayStepText(ln.text) });
+      flush(); out.push({ type: 'say', key: 'step-' + ln.seq, kind, text: sayStepText(ln.text) });
     } else if (kind === 'read' || kind === 'run') {
       if (group?.kind === kind) group.lines.push(ln);
       else { flush(); group = { kind, lines: [ln] }; }
@@ -1356,8 +1278,7 @@ function buildStepItems(t, run, lines, live) {
       out.push({ type: 'action', key: 'step-' + ln.seq, ...stepActionText(ln) });
     }
   }
-  flush();
-  if (live && out.length) out[out.length - 1].newest = true;
+  flush(); if (live && out.length) out[out.length - 1].newest = true;
   return out;
 }
 
@@ -1405,18 +1326,15 @@ function fillRawBox(box, items, emptyText) {
   if (!box) return;
   const seen = box._seenSeqs;
   if (!seen || !box._seeded || items.length < seen.size) {
-    box._seenSeqs = new Set(items.map((ln) => ln.seq));
-    box._seeded = true;
+    box._seenSeqs = new Set(items.map((ln) => ln.seq)); box._seeded = true;
     return box.replaceChildren(...(items.length ? items.map(buildRawRow) : [h('p.live-empty', { text: emptyText })]));
   }
   const fresh = items.filter((ln) => !seen.has(ln.seq));
-  if (!fresh.length) return;
-  $('.live-empty', box)?.remove();
+  if (!fresh.length) return; $('.live-empty', box)?.remove();
   const stepMs = fresh.length > 1 ? Math.min(45, 300 / (fresh.length - 1)) : 0;
   fresh.forEach((ln, i) => {
     const row = buildRawRow(ln);
-    seen.add(ln.seq);
-    box.appendChild(row);
+    seen.add(ln.seq); box.appendChild(row);
     animateEl(row,
       [{ opacity: 0, transform: 'translateY(5px)' }, { opacity: 1, transform: 'translateY(0)' }],
       { duration: 160, delay: i * stepMs, easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'backwards' });
@@ -1434,23 +1352,19 @@ function syncLivePanel(panel, t, run, lines, initial) {
   const oldTop = vp ? vp.scrollTop : 0;
   const wasBottom = out.autoFollow;
   renderStepList(stepsBox, t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
-  fillRawBox(rawBox, lines, lines.length ? 'No raw output.' : 'No output yet.');
-  if (stepsBox) stepsBox.hidden = rawOpen;
+  fillRawBox(rawBox, lines, lines.length ? 'No raw output.' : 'No output yet.'); if (stepsBox) stepsBox.hidden = rawOpen;
   if (rawBox) rawBox.hidden = !rawOpen;
   const toggle = $('.work-raw-toggle', panel.closest('.work-line') || panel);
   if (toggle) {
     toggle.setAttribute('aria-pressed', String(rawOpen));
-    setIf($('span', toggle), 'textContent', rawOpen ? 'Show steps' : 'Show raw log');
-    if (!initial) toggle.hidden = false;
+    setIf($('span', toggle), 'textContent', rawOpen ? 'Show steps' : 'Show raw log'); if (!initial) toggle.hidden = false;
   }
   const cap = $('.live-cap', panel);
   const newest = $('.live-new', panel);
-  if (cap) cap.hidden = !(out.capped && isCur);
-  if (newest) newest.hidden = !(isCur && out.newSincePause && !out.autoFollow);
+  if (cap) cap.hidden = !(out.capped && isCur); if (newest) newest.hidden = !(isCur && out.newSincePause && !out.autoFollow);
   setAttrIf(panel, 'data-stream-state', out.streamState);
   if (!initial && vp) {
-    vp.scrollTop = (isCur && wasBottom) ? vp.scrollHeight : oldTop;
-    if (isCur) out.scrollTop = vp.scrollTop;
+    vp.scrollTop = (isCur && wasBottom) ? vp.scrollHeight : oldTop; if (isCur) out.scrollTop = vp.scrollTop;
   }
 }
 
@@ -1511,19 +1425,16 @@ function runStats(t) {
     const mm = ev.text.match(/^Run (\d+) started\.?$/);
     if (!mm) continue;
     const r = Number(mm[1]);
-    maxRun = Math.max(maxRun, r);
-    starts.push([r, Number(ev.at) || 0]);
+    maxRun = Math.max(maxRun, r); starts.push([r, Number(ev.at) || 0]);
   }
-  for (const m of msgs) maxRun = Math.max(maxRun, Number(m.run) || 0);
-  if (maxRun < 1) return stats;
+  for (const m of msgs) maxRun = Math.max(maxRun, Number(m.run) || 0); if (maxRun < 1) return stats;
 
   const ks = new Array(maxRun + 1).fill(0);
   const knownEnd = new Array(maxRun + 1).fill(0);
   for (const [r, at] of starts) if (r <= maxRun && !ks[r]) ks[r] = at;
   for (const m of msgs) {
     const r = Number(m.run) || 0;
-    if (r < 1 || r > maxRun) continue;
-    if (m.who === 'person' && !ks[r]) ks[r] = Number(m.at) || 0;
+    if (r < 1 || r > maxRun) continue; if (m.who === 'person' && !ks[r]) ks[r] = Number(m.at) || 0;
     if (m.who === 'agent' && Number(m.at)) knownEnd[r] = Math.max(knownEnd[r], Number(m.at));
   }
   const curRun = Number(t.run) || 0;
@@ -1539,10 +1450,8 @@ function runStats(t) {
       const at = Number(l.at) || 0;
       if (r > 0) {
         const c = tagged.get(r) || { start: at, end: at, steps: 0 };
-        c.steps++;
-        if (at && (!c.start || at < c.start)) c.start = at;
-        if (at > c.end) c.end = at;
-        tagged.set(r, c);
+        c.steps++; if (at && (!c.start || at < c.start)) c.start = at;
+        if (at > c.end) c.end = at; tagged.set(r, c);
       } else if (at) untagged.push(l);
     }
     untagged.sort((a, b) => (Number(a.at) - Number(b.at)) || ((Number(a.seq) || 0) - (Number(b.seq) || 0)));
@@ -1552,8 +1461,7 @@ function runStats(t) {
       if (!cur || (at - cur.end > 30 && events.some((ev) => ev.at >= cur.end && ev.at <= at))) {
         sessions.push({ start: at, end: at, steps: 1 });
       } else {
-        cur.end = at;
-        cur.steps++;
+        cur.end = at; cur.steps++;
       }
     }
   }
@@ -1575,9 +1483,7 @@ function runStats(t) {
     let si = 0;
     for (let r = 1; r <= maxRun && si < sessions.length; r++) {
       const nextStart = r < maxRun ? ks[r + 1] : 0;
-      if (ks[r] && sessions[si].start >= ks[r] - 2 && (!nextStart || sessions[si].start < nextStart)) {
-        byRun.set(r, sessions[si++]);
-      }
+      if (ks[r] && sessions[si].start >= ks[r] - 2 && (!nextStart || sessions[si].start < nextStart)) { byRun.set(r, sessions[si++]); }
     }
     for (let r = 1; r <= maxRun && si < sessions.length; r++) if (!byRun.has(r)) byRun.set(r, sessions[si++]);
   }
@@ -1589,14 +1495,11 @@ function runStats(t) {
     let start = tg ? tg.start : (s?.start || 0);
     let end = tg ? tg.end : (s?.end || 0);
     const steps = (tg?.steps || 0) + (s?.steps || 0);
-    if (s?.start && (!start || s.start < start)) start = s.start;
-    if (s && s.end > end) end = s.end;
+    if (s?.start && (!start || s.start < start)) start = s.start; if (s && s.end > end) end = s.end;
     if (ks[r] && (!start || ks[r] < start)) start = ks[r];
     const near = end && events.find((ev) => ev.at >= end && ev.at <= end + 10 && completionRe.test(ev.text));
-    if (near) end = Math.max(end, Number(near.at) || 0);
-    if (knownEnd[r] > end) end = knownEnd[r];
-    if (r === curRun) end = Math.max(end, Number(t.ended_at || 0) || nowSec());
-    if (!start && end) start = end;
+    if (near) end = Math.max(end, Number(near.at) || 0); if (knownEnd[r] > end) end = knownEnd[r];
+    if (r === curRun) end = Math.max(end, Number(t.ended_at || 0) || nowSec()); if (!start && end) start = end;
     if (end < start) end = start;
     const runEvs = events.filter((ev) => ev.at >= start && ev.at <= end);
     stats.set(r, {
@@ -1695,9 +1598,7 @@ function computeTracker(t) {
     for (const key of keys) {
       const start = starts[key];
       if (start === undefined) { steps.push(step(key, labels[key], 'pending', 'muted')); continue; }
-      if (running && key === lastStarted && !fixingCi) {
-        steps.push(step(key, labels[key], 'live', 'accent', { liveSince: start })); continue;
-      }
+      if (running && key === lastStarted && !fixingCi) { steps.push(step(key, labels[key], 'live', 'accent', { liveSince: start })); continue; }
       const later = started.filter((x) => order.indexOf(x.key) > order.indexOf(key) && x.at >= start);
       let end = later.length ? Math.min(...later.map((x) => x.at)) : (ended || 0);
       if (runSt?.branchOnly && start >= runSt.start && end > runSt.sessionEnd) end = Math.max(start, runSt.sessionEnd || start);
@@ -1800,8 +1701,7 @@ function buildTracker(t) {
         h('span.tracker-focus-label', { text: f?.label || '' }),
         h('span.tracker-focus-time', { hidden: !ft, 'data-live-since': f?.state === 'live' && f.liveSince ? String(f.liveSince) : null, text: ft || null })),
       h('span.tracker-count', { text: f ? `${focusIdx + 1} of ${info.steps.length}` : '' })));
-  el._info = info;
-  layoutTracker(el);
+  el._info = info; layoutTracker(el);
   requestAnimationFrame(() => layoutTracker(el));
   return el;
 }
@@ -1848,8 +1748,7 @@ function buildChecksLine(t) {
     let label = ['running', 'passed', 'failed'].includes(ci.state) ? ci.label : (t.ci_note || ci.label || 'CI ' + ci.raw);
     let mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
     if (ci.state === 'not_run') {
-      label = t.ci_needs_ok === true ? 'CI needs your OK' : 'CI runs when you merge';
-      mark = null;
+      label = t.ci_needs_ok === true ? 'CI needs your OK' : 'CI runs when you merge'; mark = null;
     }
     const since = ci.state === 'running' ? ciSince(t) : 0;
     const url = safeUrl(t.ci_url);
@@ -1991,8 +1890,7 @@ function tabPanel(key, active, cfg, cls, body) {
 function syncTabSet(tabs, panels, key, cfg, focus) {
   for (const tab of tabs) {
     const on = tab.getAttribute(cfg.tab) === key;
-    tab.setAttribute('aria-selected', String(on)); tab.tabIndex = on ? 0 : -1;
-    if (on && focus) tab.focus({ preventScroll: true });
+    tab.setAttribute('aria-selected', String(on)); tab.tabIndex = on ? 0 : -1; if (on && focus) tab.focus({ preventScroll: true });
   }
   for (const panel of panels) panel.hidden = panel.getAttribute(cfg.panel) !== key;
 }
@@ -2010,17 +1908,14 @@ function handleTabKeys(e) {
 function selectThreadTab(key, focus) {
   const root = $('.main-pane');
   const b = root && $(`[data-tab="${key}"]`, root);
-  if (!b) return;
-  S.tabSelected = key;
-  storeSet(KEYS.tab, key);
-  syncTabSet($$('[role="tab"]', root), $$('[role="tabpanel"]', root), key, TICKET_TABS, focus);
+  if (!b) return; S.tabSelected = key;
+  storeSet(KEYS.tab, key); syncTabSet($$('[role="tab"]', root), $$('[role="tabpanel"]', root), key, TICKET_TABS, focus);
   const det = $('.detail-pane');
   if (det && S.currentTab) S.tabScroll[`${S.tabTicket || ''}:${S.currentTab}`] = det.scrollTop;
   S.currentTab = key;
   if (det) {
     const saved = S.tabScroll[`${S.tabTicket || ''}:${key}`];
-    det.scrollTop = (key === 'chat' && (saved === undefined || S.chatAtBottom)) ? det.scrollHeight : (saved ?? 0);
-    syncChatLatest(det);
+    det.scrollTop = (key === 'chat' && (saved === undefined || S.chatAtBottom)) ? det.scrollHeight : (saved ?? 0); syncChatLatest(det);
   }
 }
 
@@ -2198,17 +2093,14 @@ function buildThreadHeader(t) {
 
 function answerPlaceholder(t) {
   const n = t?.number !== undefined ? ticketRef(t) : 'this ticket';
-  if (t.status === 'question') return 'Answer ' + n;
-  if (t.status === 'pr_open') return 'Ask for a change on ' + n;
+  if (t.status === 'question') return 'Answer ' + n; if (t.status === 'pr_open') return 'Ask for a change on ' + n;
   if (['running', 'queued', 'waiting_ci'].includes(t.status)) return `Add something for ${n} when this finishes`;
   return ['failed', 'stopped', 'no_pr'].includes(t.status) ? `Add a note on ${n} and try again` : 'Add something for ' + n;
 }
 function autosizeAnswer(el) {
-  if (!el) return;
-  el.style.height = 'auto';
+  if (!el) return; el.style.height = 'auto';
   const max = (parseFloat(getComputedStyle(el).lineHeight) || 21) * 8 + 4;
-  el.style.height = Math.min(el.scrollHeight, max) + 'px';
-  el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
+  el.style.height = Math.min(el.scrollHeight, max) + 'px'; el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
 }
 
 function composerStatusText(t) {
@@ -2227,15 +2119,12 @@ function composerStatusText(t) {
 }
 
 function updateComposerPrimary(el, t, text) {
-  if (!el) return;
-  el.dataset.ticket = String(t.number);
+  if (!el) return; el.dataset.ticket = String(t.number);
   const stop = ['running', 'queued', 'waiting_ci'].includes(t.status) && t.can_stop !== false && !String(text || '').trim();
   const canSend = t.can_answer === true || t.can_message === true;
-  el.className = 'composer-send' + (stop ? ' is-stop' : '');
-  el.dataset.action = stop ? 'stop' : 'send-answer';
+  el.className = 'composer-send' + (stop ? ' is-stop' : ''); el.dataset.action = stop ? 'stop' : 'send-answer';
   el.disabled = stop ? S.pending.has(t.number) : (!canSend || !String(text || '').trim() || S.answerSending.has(t.number));
-  el.title = stop ? 'Stop' : 'Send';
-  el.setAttribute('aria-label', el.title);
+  el.title = stop ? 'Stop' : 'Send'; el.setAttribute('aria-label', el.title);
   el.replaceChildren(icon(stop ? 'stop' : 'arrowUp', 16));
 }
 
@@ -2271,10 +2160,8 @@ function buildComposer(t) {
     }, icon('retry', 14), actionLabel('Retry', 'Retry'))
   ].filter(Boolean);
   ta.addEventListener('input', () => {
-    if (S.selected !== t.number) return;
-    setDraft(t.number, ta.value);
-    autosizeAnswer(ta);
-    if (S.answerErrors.delete(t.number)) removeAnswerErrorNode();
+    if (S.selected !== t.number) return; setDraft(t.number, ta.value);
+    autosizeAnswer(ta); if (S.answerErrors.delete(t.number)) removeAnswerErrorNode();
     updateComposerPrimary(primary, findTicket(t.number) || t, ta.value);
   });
   ta.addEventListener('keydown', (e) => {
@@ -2307,13 +2194,10 @@ async function sendAnswer(n) {
   const snapshot = cloneTicket(t), now = Math.floor(nowSec());
   t.messages = (Array.isArray(t.messages) ? t.messages : [])
     .concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
-  if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false });
-  t.updated_at = now;
-  S.answerSending.add(n);
-  S.answerErrors.delete(n);
+  if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false }); t.updated_at = now;
+  S.answerSending.add(n); S.answerErrors.delete(n);
   Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
-  storeSet(KEYS.tab, 'chat');
-  setDraft(n, '');
+  storeSet(KEYS.tab, 'chat'); setDraft(n, '');
   if (ta) { ta.value = ''; ta.style.height = 'auto'; }
   renderInbox({ preserve: true });
   $(`.answer-input[data-focus="answer-${n}"]`)?.focus({ preventScroll: true });
@@ -2332,13 +2216,11 @@ async function sendAnswer(n) {
       if (box?.value === text) box.value = '';
     }
     setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`);
-    refreshInbox();
-    return;
+    refreshInbox(); return;
   }
   if (cur) Object.assign(cur, snapshot);
   const restore = !getDraft(n);
-  if (restore) setDraft(n, text);
-  S.answerErrors.set(n, res?.error || 'The server did not answer.');
+  if (restore) setDraft(n, text); S.answerErrors.set(n, res?.error || 'The server did not answer.');
   refreshInbox();
   if (restore) {
     const box = $(`.answer-input[data-focus="answer-${n}"]`);
@@ -2443,8 +2325,7 @@ function needsWindow(side, rows, top) {
     return el;
   };
   const nodes = rows.slice(first, end).map(buildRow);
-  if (first) nodes.unshift(spacer('above', first));
-  if (end < rows.length) nodes.push(spacer('below', rows.length - end));
+  if (first) nodes.unshift(spacer('above', first)); if (end < rows.length) nodes.push(spacer('below', rows.length - end));
   const height = innerHeight;
   side.onscroll = () => {
     if (height === innerHeight && Math.abs(Math.floor(side.scrollTop / ROW_PITCH) - start) < 6) return;
@@ -2477,8 +2358,7 @@ function renderInbox(opts = {}) {
       if (idx >= 0 && Math.abs(idx - Math.floor(target / ROW_PITCH)) > 10) target = idx * ROW_PITCH;
       nodes.push(...needsWindow(oldList, needsRows, target));
     }
-    patchChildren(oldList, h('div', ...nodes));
-    oldList.scrollTop = target;
+    patchChildren(oldList, h('div', ...nodes)); oldList.scrollTop = target;
     if (oldList.offsetParent !== null) S.listScroll = target;
   }
 
@@ -2546,38 +2426,32 @@ function renderInbox(opts = {}) {
     view.appendChild(detPane);
   }
 
-  if (oldView.parentNode) patchNode(oldView, view);
-  $('#app')?.classList.toggle('detail-open', !!S.detailOpen);
-  $('#app')?.classList.remove('view-admin');
-  $('.main-pane')?.classList.remove('is-admin');
+  if (oldView.parentNode) patchNode(oldView, view); $('#app')?.classList.toggle('detail-open', !!S.detailOpen);
+  $('#app')?.classList.remove('view-admin'); $('.main-pane')?.classList.remove('is-admin');
   const pane = $('.detail-pane');
   if (pane) {
     const saved = S.tabScroll[`${S.tabTicket || ''}:${S.currentTab || 'chat'}`];
     if (S.currentTab === 'chat') {
       const goEnd = !opts.preserve || !oldDet || opts.resetDetail
         || (oldChatBottom && oldTicket === S.tabTicket) || S.chatForceBottom;
-      pane.scrollTop = goEnd ? pane.scrollHeight : detTop;
-      S.chatForceBottom = false;
+      pane.scrollTop = goEnd ? pane.scrollHeight : detTop; S.chatForceBottom = false;
     } else pane.scrollTop = (opts.preserve && !opts.resetDetail && oldTicket === S.tabTicket) ? (saved ?? detTop) : (saved ?? 0);
     if (!pane._chatBound) {
       pane._chatBound = true;
       pane.addEventListener('scroll', () => {
-        if (S.currentTab !== 'chat') return;
-        S.chatAtBottom = chatAtBottom(pane);
+        if (S.currentTab !== 'chat') return; S.chatAtBottom = chatAtBottom(pane);
         syncChatLatest(pane);
       }, { passive: true });
     }
     syncChatLatest(pane);
   }
-  if (opts.resetWindow) scrollTo(0, 0);
-  else if (opts.preserve) scrollTo(0, winY);
+  if (opts.resetWindow) scrollTo(0, 0); else if (opts.preserve) scrollTo(0, winY);
   if (fk) {
     const el = $(`[data-focus="${fk}"]`);
     if (el) {
       el.focus({ preventScroll: true });
       if (caret && el.tagName === 'INPUT') { try { el.setSelectionRange(caret[0], caret[1]); } catch {} }
-    } else if (inDet) pane?.focus({ preventScroll: true });
-    else if (inList) oldList?.focus({ preventScroll: true });
+    } else if (inDet) pane?.focus({ preventScroll: true }); else if (inList) oldList?.focus({ preventScroll: true });
   }
   const ansBox = $('.answer-input', $('#view'));
   if (ansBox) autosizeAnswer(ansBox);
@@ -2587,8 +2461,7 @@ function renderInbox(opts = {}) {
   }
   const vp = $('.live-viewport', $('#view'));
   if (vp) {
-    vp.scrollTop = S.output.autoFollow ? vp.scrollHeight : S.output.scrollTop;
-    S.output.scrollTop = vp.scrollTop;
+    vp.scrollTop = S.output.autoFollow ? vp.scrollHeight : S.output.scrollTop; S.output.scrollTop = vp.scrollTop;
     vp.addEventListener('scroll', () => {
       S.output.scrollTop = vp.scrollTop;
       const bottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight < 24;
@@ -2600,10 +2473,8 @@ function renderInbox(opts = {}) {
       }
     }, { passive: true });
   }
-  updateChrome();
-  tickLive();
-  updateDocTitle();
-  syncLive();
+  updateChrome(); tickLive();
+  updateDocTitle(); syncLive();
   updateLivePanelDom();
 }
 
@@ -2623,8 +2494,7 @@ function parsePath() {
 
 function selectRouteTicket(ticket) {
   if (ticket !== null && findTicket(ticket)) {
-    S.missingTicket = null;
-    S.selected = ticket;
+    S.missingTicket = null; S.selected = ticket;
   } else { S.missingTicket = ticket;
     if (S.selected === null || (ticket === null && !findTicket(S.selected))) S.selected = pickDefault();
   }
@@ -2637,54 +2507,42 @@ function resetInboxRoute(push) {
 
 function openTicket(n, push) {
   const t = findTicket(n);
-  if (!t) return;
-  Object.assign(S, { missingTicket: null, selected: n, detailOpen: true });
+  if (!t) return; Object.assign(S, { missingTicket: null, selected: n, detailOpen: true });
   if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = n;
   if (push) { S.canGoBack = true; history.pushState({ fromInbox: true }, '', '/t/' + n); }
   renderInbox({ preserve: true, resetDetail: true, resetWindow: isMobile() });
-  if (isMobile()) $('.detail-pane')?.focus({ preventScroll: true });
-  updateDocTitle();
+  if (isMobile()) $('.detail-pane')?.focus({ preventScroll: true }); updateDocTitle();
   setSr(`Ticket #${n} opened. ${t.title || ''}`);
 }
 
 function goBackToList() {
-  if (S.canGoBack) return history.back();
-  history.pushState({}, '', '/');
-  resetInboxRoute(false);
-  renderInbox({ preserve: true });
-  updateNav();
-  setSr('Back to the inbox list.');
+  if (S.canGoBack) return history.back(); history.pushState({}, '', '/');
+  resetInboxRoute(false); renderInbox({ preserve: true });
+  updateNav(); setSr('Back to the inbox list.');
 }
 
 function setFilter(f) {
   if (S.route !== 'inbox' || S.detailOpen || location.pathname !== '/') {
-    $('.main-pane')?.classList.remove('is-admin');
-    resetInboxRoute(true);
+    $('.main-pane')?.classList.remove('is-admin'); resetInboxRoute(true);
   }
   S.missingTicket = null;
   if (f in S.shelves) { S.shelves[f] = true; saveShelfState(); }
-  updateNav();
-  renderInbox({ preserve: true, resetList: true, resetDetail: true });
+  updateNav(); renderInbox({ preserve: true, resetList: true, resetDetail: true });
   setSr('Showing ' + ({ merging: 'Merging', ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
 }
 
 function navigateInbox() {
-  resetInboxRoute(true);
-  if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
-  if (S.data) renderInbox({ preserve: true, resetWindow: isMobile() });
-  updateNav();
+  resetInboxRoute(true); if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
+  if (S.data) renderInbox({ preserve: true, resetWindow: isMobile() }); updateNav();
   updateDocTitle();
 }
 
 async function navigateAdmin() {
   if (S.route === 'admin' && location.pathname === '/admin') return;
   S.returnTicket = (S.route === 'inbox' && S.selected !== null && (S.detailOpen || !isMobile())) ? S.selected : null;
-  S.adminDirty = false;
-  history.pushState({}, '', '/admin');
-  Object.assign(S, { route: 'admin', detailOpen: false });
-  scrollTo(0, 0);
-  updateNav();
-  if (!S.settings) await loadSettings();
+  S.adminDirty = false; history.pushState({}, '', '/admin');
+  Object.assign(S, { route: 'admin', detailOpen: false }); scrollTo(0, 0);
+  updateNav(); if (!S.settings) await loadSettings();
   renderAdmin();
 }
 
@@ -2692,14 +2550,11 @@ function performLeaveAdmin(dest) {
   const ticket = dest?.ticket != null && findTicket(dest.ticket) ? Number(dest.ticket) : null;
   Object.assign(S, { adminDirty: false, discardTarget: null, route: 'inbox' });
   const bar = $('.discard-bar');
-  if (bar) bar.hidden = true;
-  $('#app')?.classList.remove('view-admin');
+  if (bar) bar.hidden = true; $('#app')?.classList.remove('view-admin');
   if (ticket !== null) {
     Object.assign(S, { selected: ticket, missingTicket: null, detailOpen: true, canGoBack: false });
-    history.pushState({}, '', '/t/' + ticket);
-    renderInbox({ preserve: true, resetDetail: true, resetWindow: isMobile() });
-    updateNav();
-    updateDocTitle();
+    history.pushState({}, '', '/t/' + ticket); renderInbox({ preserve: true, resetDetail: true, resetWindow: isMobile() });
+    updateNav(); updateDocTitle();
   } else navigateInbox();
 }
 
@@ -2716,14 +2571,11 @@ function requestLeaveAdmin(target) {
 function onPopState() {
   const r = parsePath();
   if (r.route === 'admin') {
-    Object.assign(S, { route: 'admin', detailOpen: false });
-    updateNav();
+    Object.assign(S, { route: 'admin', detailOpen: false }); updateNav();
     return S.settings ? renderAdmin() : loadSettings().then(renderAdmin);
   }
-  Object.assign(S, { route: 'inbox', canGoBack: false, detailOpen: r.ticket !== null });
-  selectRouteTicket(r.ticket);
-  if (S.data) renderInbox({ preserve: true });
-  updateNav();
+  Object.assign(S, { route: 'inbox', canGoBack: false, detailOpen: r.ticket !== null }); selectRouteTicket(r.ticket);
+  if (S.data) renderInbox({ preserve: true }); updateNav();
 }
 
 function moveSelection(delta) {
@@ -2731,21 +2583,16 @@ function moveSelection(delta) {
   if (!vis.length) return;
   const cur = Math.max(0, vis.findIndex((x) => x.number === S.selected));
   const t = vis[Math.max(0, Math.min(vis.length - 1, cur + delta))];
-  if (!t) return;
-  S.selected = t.number;
+  if (!t) return; S.selected = t.number;
   S.missingTicket = null;
-  if (S.route === 'inbox' && S.detailOpen && location.pathname !== '/t/' + t.number) {
-    history.replaceState(history.state, '', '/t/' + t.number);
-  }
+  if (S.route === 'inbox' && S.detailOpen && location.pathname !== '/t/' + t.number) { history.replaceState(history.state, '', '/t/' + t.number); }
   if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = t.number;
   if (isMobile() && S.detailOpen) {
-    renderInbox({ preserve: true, resetDetail: true, resetWindow: true });
-    $('.detail-pane')?.focus({ preventScroll: true });
+    renderInbox({ preserve: true, resetDetail: true, resetWindow: true }); $('.detail-pane')?.focus({ preventScroll: true });
     updateDocTitle();
   } else { renderInbox({ preserve: true, resetDetail: true, reveal: t.number });
     const row = $(`[data-focus="row-${t.number}"]`);
-    row?.focus({ preventScroll: true });
-    row?.scrollIntoView({ block: 'nearest' });
+    row?.focus({ preventScroll: true }); row?.scrollIntoView({ block: 'nearest' });
   }
   setSr(`Ticket ${ticketRef(t)}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
 }
@@ -2757,8 +2604,7 @@ const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
   updated_at: now, summary: text, next: { text, action: 'none', url: '' }, ...extra
 });
 const markCleared = (t, now) => {
-  setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
-  appendTimeline(t, now, 'Cleared by you');
+  setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false }); appendTimeline(t, now, 'Cleared by you');
 };
 const confirmReady = (kind, t) => {
   const c = S[kind];
@@ -2767,10 +2613,8 @@ const confirmReady = (kind, t) => {
 
 function cancelConfirm(kind, render) {
   const c = S[kind];
-  if (!c) return;
-  clearTimeout(c.timer);
-  S[kind] = null;
-  if (render && S.route === 'inbox') renderInbox({ preserve: true });
+  if (!c) return; clearTimeout(c.timer);
+  S[kind] = null; if (render && S.route === 'inbox') renderInbox({ preserve: true });
 }
 function armConfirm(kind, t) {
   cancelConfirm(kind, false);
@@ -2804,26 +2648,21 @@ async function confirmMerge(t) {
   const c = confirmReady('mergeConfirm', t);
   if (!c) return;
   if (!mergeShaReady(t) || t.head_sha !== c.sha || hasMergeConflict(t) !== c.conflict) {
-    cancelConfirm('mergeConfirm', false);
-    S.mergeErrors.set(t.number, 'The branch changed. Review it again.');
+    cancelConfirm('mergeConfirm', false); S.mergeErrors.set(t.number, 'The branch changed. Review it again.');
     return renderInbox({ preserve: true });
   }
-  cancelConfirm('mergeConfirm', false);
-  S.mergePending.add(t.number);
-  S.mergeErrors.delete(t.number);
-  S.mergeFadeFor = t.number;
+  cancelConfirm('mergeConfirm', false); S.mergePending.add(t.number);
+  S.mergeErrors.delete(t.number); S.mergeFadeFor = t.number;
   renderInbox({ preserve: true });
   const res = await postAction(
     (c.conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
     new URLSearchParams({ csrf: S.data?.csrf || '', sha: c.sha })
-  );
-  S.mergePending.delete(t.number);
+  ); S.mergePending.delete(t.number);
   if (!res?.ok) {
     S.mergeErrors.set(t.number, res?.error || 'The server did not answer.');
     return renderInbox({ preserve: true });
   }
-  if (res.merged_by) t.merged_by = res.merged_by;
-  if (res.ticket) Object.assign(t, res.ticket);
+  if (res.merged_by) t.merged_by = res.merged_by; if (res.ticket) Object.assign(t, res.ticket);
   const queued = !!(res.queued === true || res.status === 'merging' || res.queue_position !== undefined
     || res.queue_step || res.ticket?.status === 'merging' || res.ticket?.group === 'merging');
   if (queued) {
@@ -2833,15 +2672,13 @@ async function confirmMerge(t) {
         ...(res.queue_step && { queue_step: res.queue_step }), ...(res.queued_at && { queued_at: res.queued_at })
       });
     }
-    S.mergeMoment = null;
-    renderInbox({ preserve: true });
+    S.mergeMoment = null; renderInbox({ preserve: true });
     setSr(`Merge queued for ${ticketRef(t)}.`);
   } else if (c.conflict) { renderInbox({ preserve: true });
     setSr(`Fixing conflict for ${ticketRef(t)}.`);
     loadState({ force: true });
   } else { S.mergeMoment = { ticket: t.number };
-    renderInbox({ preserve: true });
-    setTimeout(() => finalizeMerge(t.number), reducedMotion() ? 0 : 600);
+    renderInbox({ preserve: true }); setTimeout(() => finalizeMerge(t.number), reducedMotion() ? 0 : 600);
   }
 }
 
@@ -2853,8 +2690,7 @@ function finalizeMerge(n) {
     Object.assign(t, {
       status: 'merged', group: 'done', can_merge: false, can_dismiss: false,
       can_retry: false, can_stop: false, updated_at: now
-    });
-    appendTimeline(t, now, 'Merged by you');
+    }); appendTimeline(t, now, 'Merged by you');
     setSr(`Merged #${n}.`);
   }
   renderInbox({ preserve: true });
@@ -2862,39 +2698,32 @@ function finalizeMerge(n) {
 
 async function cancelMergeQueue(n) {
   const t = findTicket(n);
-  if (!t || S.mergeCancelPending.has(n)) return;
-  S.mergeCancelPending.add(n);
-  S.mergeErrors.delete(n);
-  renderInbox({ preserve: true });
+  if (!t || S.mergeCancelPending.has(n)) return; S.mergeCancelPending.add(n);
+  S.mergeErrors.delete(n); renderInbox({ preserve: true });
   const res = await postAction('/api/merge/cancel?t=' + n,
     new URLSearchParams({ csrf: S.data?.csrf || '', sha: mergeShaReady(t) ? t.head_sha : '' }));
   S.mergeCancelPending.delete(n);
   if (res?.ok) {
     setSr(`Merge cancelled for #${n}.`);
-    renderInbox({ preserve: true });
-    loadState({ force: true });
+    renderInbox({ preserve: true }); loadState({ force: true });
   } else {
     const msg = res?.error || 'The server did not answer.';
-    S.mergeErrors.set(n, msg);
-    renderInbox({ preserve: true });
+    S.mergeErrors.set(n, msg); renderInbox({ preserve: true });
     showToast(`Could not cancel merge for #${n}. ${msg}`, 'error');
   }
 }
 
 async function confirmClose(t) {
   const c = confirmReady('closeConfirm', t);
-  if (!c) return;
-  cancelConfirm('closeConfirm', false);
-  S.closePending.add(t.number);
-  renderInbox({ preserve: true });
+  if (!c) return; cancelConfirm('closeConfirm', false);
+  S.closePending.add(t.number); renderInbox({ preserve: true });
   const res = await postAction('/api/close?t=' + t.number,
     new URLSearchParams({ csrf: S.data?.csrf || '', sha: c.sha || t.head_sha || '' }));
   S.closePending.delete(t.number);
   if (res?.ok) {
     Object.assign(t, res.ticket || {
       status: 'closed', group: 'done', can_close: false, can_reopen: true, updated_at: Math.floor(nowSec())
-    });
-    renderInbox({ preserve: true });
+    }); renderInbox({ preserve: true });
     setSr(`Closed ${ticketRef(t)}.`);
     loadState({ force: true });
   } else { renderInbox({ preserve: true });
@@ -2908,16 +2737,13 @@ async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyR
   if (!t || !can(t)) return;
   const snapshot = { ...t };
   const now = Math.floor(Date.now() / 1000);
-  S.pending.add(n);
-  mutate?.(t, now);
+  S.pending.add(n); mutate?.(t, now);
   renderInbox({ preserve: true });
   const res = await postAction(url, new URLSearchParams({ csrf: S.data?.csrf || '' }));
   S.pending.delete(n);
   if (res?.ok) {
-    applyRes?.(t, res);
-    setSr(okSr(n));
-    renderInbox({ preserve: true });
-    if (reload) loadState({ force: true });
+    applyRes?.(t, res); setSr(okSr(n));
+    renderInbox({ preserve: true }); if (reload) loadState({ force: true });
   } else { Object.assign(t, snapshot);
     renderInbox({ preserve: true });
     showToast(`Could not ${errVerb} #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
@@ -2930,8 +2756,7 @@ const doStop = (n) => ticketAction(n, {
     const text = 'Stopped by you. No PR was opened.';
     setOutcomeSummary(t, text, now, {
       group: 'done', status: 'stopped', can_stop: false, can_retry: true, can_dismiss: false, ended_at: now
-    });
-    appendTimeline(t, now, text);
+    }); appendTimeline(t, now, text);
   }
 });
 const doRetry = (n) => ticketAction(n, {
@@ -2941,8 +2766,7 @@ const doRetry = (n) => ticketAction(n, {
       status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1,
       can_retry: false, can_stop: false, can_dismiss: false,
       started_at: null, created_at: now, ended_at: 0, stages: []
-    });
-    appendTimeline(t, now, 'Retry queued by you');
+    }); appendTimeline(t, now, 'Retry queued by you');
   }
 });
 const doDismiss = (n) => ticketAction(n, {
@@ -2953,8 +2777,7 @@ const doRunCi = (n) => ticketAction(n, {
   can: (t) => t.can_run_ci, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
   okSr: (id) => `CI requested for #${id}.`,
   mutate: (t, now) => {
-    Object.assign(t, { ci: 'requested', can_run_ci: false, updated_at: now });
-    appendTimeline(t, now, 'CI requested by you');
+    Object.assign(t, { ci: 'requested', can_run_ci: false, updated_at: now }); appendTimeline(t, now, 'CI requested by you');
   }
 });
 const doReopen = (n) => ticketAction(n, {
@@ -2968,19 +2791,15 @@ const doReopen = (n) => ticketAction(n, {
 async function doPauseToggle() {
   if (S.pausePending || !S.data) return;
   const was = !!S.data.paused;
-  S.pausePending = true;
-  S.data.paused = !was;
-  updateChrome();
-  renderInbox({ preserve: true });
+  S.pausePending = true; S.data.paused = !was;
+  updateChrome(); renderInbox({ preserve: true });
   const res = await postAction(was ? '/api/resume' : '/api/pause');
-  S.pausePending = false;
-  if (res?.ok) setSr(S.data.paused ? 'New work paused.' : 'New work resumed.');
+  S.pausePending = false; if (res?.ok) setSr(S.data.paused ? 'New work paused.' : 'New work resumed.');
   else {
     S.data.paused = was;
     showToast(`Could not ${was ? 'resume' : 'pause'} new work. ${res?.error || 'The server did not answer.'}`, 'error');
   }
-  updateChrome();
-  renderInbox({ preserve: true });
+  updateChrome(); renderInbox({ preserve: true });
 }
 
 function updateUndoBar() {
@@ -2993,8 +2812,7 @@ function updateUndoBar() {
 function dropClearBatch(batch) {
   clearTimeout(batch.timer);
   const ids = Array.from(batch.ids);
-  if (S.clearBatch === batch) S.clearBatch = null;
-  ids.forEach((n) => { S.hiddenCleared.delete(n); S.pending.delete(n); });
+  if (S.clearBatch === batch) S.clearBatch = null; ids.forEach((n) => { S.hiddenCleared.delete(n); S.pending.delete(n); });
   updateUndoBar();
   return ids;
 }
@@ -3005,10 +2823,8 @@ function clearRows(nums, opts = {}) {
   if (!ids.length) return;
   const verb = opts.verb || 'Cleared';
   const batch = (S.clearBatch ||= { ids: new Set(), timer: null, verb });
-  batch.verb = verb;
-  ids.forEach((n) => { batch.ids.add(n); S.hiddenCleared.add(n); S.pending.add(n); S.rowErrors.delete(n); });
-  clearTimeout(batch.timer);
-  batch.timer = setTimeout(() => commitClearBatch(batch), 6000);
+  batch.verb = verb; ids.forEach((n) => { batch.ids.add(n); S.hiddenCleared.add(n); S.pending.add(n); S.rowErrors.delete(n); });
+  clearTimeout(batch.timer); batch.timer = setTimeout(() => commitClearBatch(batch), 6000);
   updateUndoBar();
   setSr(`${verb} ${ids.length} ${ids.length === 1 ? 'ticket' : 'tickets'}. Undo for 6 seconds.`);
   const rowEls = ids.map((n) => $(`.row[data-ticket="${n}"]`)).filter(Boolean);
@@ -3023,22 +2839,18 @@ function clearRows(nums, opts = {}) {
       animateEl(el,
         [{ height: el.getBoundingClientRect().height + 'px', opacity: 1 }, { height: '0px', opacity: 0 }],
         { duration: 180, delay: Math.min(i * 22, 220), easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'forwards' });
-    });
-    S.clearAnimTimer = setTimeout(finish, 180 + Math.min((rowEls.length - 1) * 22, 220));
+    }); S.clearAnimTimer = setTimeout(finish, 180 + Math.min((rowEls.length - 1) * 22, 220));
   } else finish();
 }
 function undoClear() {
-  if (!S.clearBatch) return;
-  clearTimeout(S.clearAnimTimer);
+  if (!S.clearBatch) return; clearTimeout(S.clearAnimTimer);
   const ids = dropClearBatch(S.clearBatch);
   if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
   setSr(`Restored ${ids.length} ${ids.length === 1 ? 'ticket' : 'tickets'}.`);
 }
 async function commitClearBatch(batch) {
-  if (!batch || S.clearBatch !== batch) return;
-  clearTimeout(batch.timer);
-  S.clearBatch = null;
-  updateUndoBar();
+  if (!batch || S.clearBatch !== batch) return; clearTimeout(batch.timer);
+  S.clearBatch = null; updateUndoBar();
   const ids = Array.from(batch.ids);
   const now = Math.floor(Date.now() / 1000);
   const results = await Promise.all(ids.map(async (n) => ({ n, res: await postAction(`/tickets/${n}/dismiss`) })));
@@ -3052,8 +2864,7 @@ async function commitClearBatch(batch) {
       S.rowErrors.set(n, r);
       showToast(`Could not clear #${n}. ${r}`, 'error');
     }
-    S.hiddenCleared.delete(n);
-    S.pending.delete(n);
+    S.hiddenCleared.delete(n); S.pending.delete(n);
   }
   if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
   failed ? setAlert(`Could not close ${failed} ${failed === 1 ? 'ticket' : 'tickets'}.`)
@@ -3087,12 +2898,9 @@ const ACTIONS = {
   'use-recommendation': (n, t) => {
     const ta = t?.recommendation && ($(`.answer-input[data-focus="answer-${n}"]`) || $('.answer-input'));
     if (ta) {
-      ta.value = t.recommendation;
-      setDraft(n, ta.value);
-      autosizeAnswer(ta);
-      S.answerErrors.delete(n);
-      removeAnswerErrorNode();
-      ta.focus({ preventScroll: true });
+      ta.value = t.recommendation; setDraft(n, ta.value);
+      autosizeAnswer(ta); S.answerErrors.delete(n);
+      removeAnswerErrorNode(); ta.focus({ preventScroll: true });
     }
   },
   'chat-latest': () => {
@@ -3126,8 +2934,7 @@ const handleAction = (el) => {
 async function loadSettings() {
   try {
     const { status, data } = await fetchJson('/api/settings');
-    if (status === 401 || status === 304) return false;
-    S.settings = data;
+    if (status === 401 || status === 304) return false; S.settings = data;
     return true;
   } catch { return false; }
 }
@@ -3146,13 +2953,11 @@ const adminSecHead = (title, desc) => h('div.form-sec-head',
   h('p', { text: desc }));
 async function refreshStartLabels() {
   const box = $('.label-options');
-  if (!box) return;
-  delete box.dataset.source;
+  if (!box) return; delete box.dataset.source;
   box.textContent = 'Loading labels…';
   try {
     const { data } = await fetchJson('/api/labels');
-    if (!data?.labels) throw Error();
-    box.dataset.source = data.source;
+    if (!data?.labels) throw Error(); box.dataset.source = data.source;
     box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
       h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved':String(data.selected.includes(name)) }),
       h('span', { text: name }))));
@@ -3261,12 +3066,10 @@ function buildWorkflowSection(set) {
       $('.wf-step-num', row).textContent = n + '.';
       for (const [key, label] of [['up', 'Move step % up'], ['down', 'Move step % down'], ['del', 'Delete step %']]) {
         const b = $(`[data-wf-${key}]`, row);
-        if (!b) continue;
-        b.setAttribute('aria-label', label.replace('%', n));
+        if (!b) continue; b.setAttribute('aria-label', label.replace('%', n));
         b.disabled = key === 'up' ? i === 0 : key === 'down' ? i === all.length - 1 : all.length <= 1;
       }
-    });
-    addBtn.disabled = all.length >= WF_MAX;
+    }); addBtn.disabled = all.length >= WF_MAX;
     resetBtn.hidden = !set.workflow_custom;
     const count = $('[data-wf-count]', editor);
     if (count) count.textContent = `${all.length} of ${WF_MAX}`;
@@ -3281,31 +3084,25 @@ function buildWorkflowSection(set) {
     if (b.hasAttribute('data-wf-del')) {
       if (rows().length <= 1) return;
       const next = row.nextElementSibling || row.previousElementSibling;
-      row.remove();
-      focus = next || rows()[0];
+      row.remove(); focus = next || rows()[0];
     } else if (b.hasAttribute('data-wf-up') && row.previousElementSibling) list.insertBefore(row, row.previousElementSibling);
-    else if (b.hasAttribute('data-wf-down') && row.nextElementSibling) list.insertBefore(row.nextElementSibling, row);
-    else return;
-    changed();
-    if (focus) $('[data-wf="name"]', focus)?.focus();
+    else if (b.hasAttribute('data-wf-down') && row.nextElementSibling) list.insertBefore(row.nextElementSibling, row); else return;
+    changed(); if (focus) $('[data-wf="name"]', focus)?.focus();
   });
   addBtn.onclick = () => {
     const all = rows();
     if (all.length >= WF_MAX) return;
     const row = wfRow(wfReadStep(), all.length, all.length + 1);
-    list.append(row);
-    changed();
+    list.append(row); changed();
     $('[data-wf="name"]', row)?.focus();
   };
   const setReset = (on) => {
     if (on) editor.dataset.wfReset = 'true'; else delete editor.dataset.wfReset;
-    list.hidden = on; addBtn.hidden = on; resetNote.hidden = !on;
-    resetBtn.hidden = on || !set.workflow_custom;
+    list.hidden = on; addBtn.hidden = on; resetNote.hidden = !on; resetBtn.hidden = on || !set.workflow_custom;
     if (on) setAdminDirty(true); else changed();
   };
   resetBtn.onclick = () => {
-    if (!confirm('Reset workflow steps to the repository version? Save changes to apply.')) return;
-    setReset(true);
+    if (!confirm('Reset workflow steps to the repository version? Save changes to apply.')) return; setReset(true);
   };
   $('[data-wf-cancel-reset]', resetNote).onclick = () => setReset(false);
   editor.append(defaultModel,
@@ -3333,14 +3130,10 @@ function providerSetup() {
     contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read'
   });
   const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.'));
-  const rows = h('div', 'Loading connections…');
-  const notice = h('p.hint', { role: 'status' });
+  const rows = h('div', 'Loading connections…'), notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false) => {
-    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), title);
-    b.onclick = run;
-    return b;
-  };
+  const button = (title, run, primary = false) =>
+    Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), title), { onclick: run });
   const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
   const copy = (title, value) => button(title, async () => {
     try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
@@ -3384,8 +3177,7 @@ function providerSetup() {
   ];
   function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
-      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
-          '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
+      if (action === 'disconnect' && !confirm(`Disconnect ${providerSpecs()[provider][0]}? This stops access here and clears saved credentials. Revoke tokens at the provider separately.`)) return;
       const controls = $$('button', rows), previous = data.tickets;
       const selection = $('select[aria-label="Ticket source"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
@@ -3402,16 +3194,13 @@ function providerSetup() {
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
           const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
-          if (rowStatus) rowStatus.textContent = 'Saved';
-          await loadSettings();
+          if (rowStatus) rowStatus.textContent = 'Saved'; await loadSettings();
           const field = $('#f-default_model');
-          if (field && S.settings) {
-            field.value = S.settings.default_model || '';
-            field.readOnly = field.disabled = Boolean(S.settings.model_provider);
-          }
+          if (field && S.settings) Object.assign(field, {
+            value: S.settings.default_model || '', readOnly: Boolean(S.settings.model_provider), disabled: Boolean(S.settings.model_provider)
+          });
         }
-        if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
-        showToast(notice.textContent);
+        if (next.tickets !== previous || provider === next.tickets) refreshStartLabels(); showToast(notice.textContent);
       } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
@@ -3424,29 +3213,27 @@ function providerSetup() {
           kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specs[name][0].split(' · ').pop())));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
       const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label }));
-      const rowStatus = h('span', { 'data-provider-status': '' });
-      const forms = {};
+      const rowStatus = h('span', { 'data-provider-status': '' }), forms = {};
       let open = null, apply = null;
       const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
       const row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
       for (const name of options) {
         const state = data[name], status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
-        const form = h('form.provider-form.field', ...(!shared ? specs[name][1] : [
+        const sharedNote = [
           h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
           h('p', '2. Select the labels that start work under Repository and save changes.'),
           h('p', '3. To switch, choose Linear in Tickets, connect your team, then select Use Linear for tickets.')
-        ]));
+        ];
+        const form = h('form.provider-form.field', ...(shared ? sharedNote : specs[name][1]));
         form.onsubmit = (e) => e.preventDefault();
         const inputs = {}, members = h('div.provider-members');
         const addMember = (id = '', login = '') => {
           const memberLabel = name === 'slack' ? 'Slack member ID' : 'Linear member ID';
           const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': 'GitHub login' },
-            h('option', { value: '' }, 'GitHub login'),
+          const select = h('select.in', { 'aria-label': 'GitHub login' }, h('option', { value: '' }, 'GitHub login'),
             ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = h('div.provider-actions',
-            h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
+          const memberRow = h('div.provider-actions', h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
             select, button('Remove', () => memberRow.remove()));
           members.append(memberRow);
         };
@@ -3467,8 +3254,7 @@ function providerSetup() {
             value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
           if (key === 'users') {
             const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
-            if (!saved.length) addMember();
-            for (const [id, login] of saved) addMember(id, login);
+            if (!saved.length) addMember(); for (const [id, login] of saved) addMember(id, login);
             form.append(members, button('Add member', () => addMember()));
           } else form.append(h('label', fieldLabel, input));
         }
@@ -3478,8 +3264,7 @@ function providerSetup() {
           if (inputs.users) {
             const pairs = [...members.children].map((memberRow) => [$('input', memberRow).value.trim(), $('select', memberRow).value]);
             if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
-              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
-              return;
+              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.'; return;
             }
             fields.users = JSON.stringify(Object.fromEntries(pairs));
           }
@@ -3489,32 +3274,27 @@ function providerSetup() {
         if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
           () => send('connect'), true));
         if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
-        form.append(h('div.provider-actions', ...actions), status);
-        form.hidden = true;
+        form.append(h('div.provider-actions', ...actions), status); form.hidden = true;
         forms[name] = form;
       }
       if (kind === 'tickets') {
-        apply = button('Apply', () => submit('tickets', 'select', { choice: picker.value }, notice));
-        row.append(apply);
+        apply = button('Apply', () => submit('tickets', 'select', { choice: picker.value }, notice)); row.append(apply);
       }
       const sync = () => {
         const choice = options.includes(picker.value) ? picker.value : active, state = data[choice];
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
         rowStatus.title = state.mounted ? 'Configured when the factory was installed.' : '';
         rowStatus.textContent = state.configured ? 'Configured' : 'Not set up';
-        toggle.textContent = state.configured ? 'Configure' : 'Set up';
-        toggle.setAttribute('aria-expanded', String(open === choice));
+        toggle.textContent = state.configured ? 'Configure' : 'Set up'; toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
         if (apply) {
           apply.hidden = choice === data.tickets || !state.configured;
           apply.textContent = 'Use ' + (choice === 'github' ? 'GitHub Issues' : 'Linear') + ' for tickets';
         }
       };
-      picker.addEventListener('change', () => { open = null; sync(); });
-      sync();
+      picker.addEventListener('change', () => { open = null; sync(); }); sync();
       return h('div.provider-card', { 'data-provider-row': kind }, row, ...Object.values(forms));
-    });
-    rows.replaceChildren(...cards);
+    }); rows.replaceChildren(...cards);
     if (!data.github.configured) notice.textContent = 'Set up GitHub for code before starting work.';
     else if (data.tickets === 'linear' && !data.linear.configured) notice.textContent = 'Set up Linear or switch tickets to GitHub Issues.';
   }
@@ -3523,7 +3303,6 @@ function providerSetup() {
   });
   return root;
 }
-
 const preciseCost = (v) => v === 0 ? '$0' : '$' + v.toFixed(v < 0.01 ? 4 : 3);
 const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued','publishing'].includes(t.status);
 function analyticsCharts() {
@@ -3533,8 +3312,7 @@ function analyticsCharts() {
   for (const t of runs.filter(settledCost)) for (const step of t.steps || []) {
     if (!Number.isFinite(step.cost_usd)) continue;
     const row = steps.get(step.name) || { sum: 0, count: 0 };
-    row.sum += step.cost_usd;
-    row.count++;
+    row.sum += step.cost_usd; row.count++;
     steps.set(step.name, row);
   }
   function chart(title, pairs, format = String) {
@@ -3607,8 +3385,7 @@ function evalsBody() {
   const byCat = new Map();
   for (const item of data.cases) {
     const cat = String(item?.category || 'uncategorized');
-    if (!byCat.has(cat)) byCat.set(cat, []);
-    byCat.get(cat).push(item);
+    if (!byCat.has(cat)) byCat.set(cat, []); byCat.get(cat).push(item);
   }
   const groups = [...byCat.entries()].map(([cat, cases]) => h('section.evals-group', { 'data-evals-group': cat },
     h('h3.evals-cat', { text: cat }),
@@ -3627,29 +3404,23 @@ function evalsBody() {
 }
 function syncEvalsPanel() { const slot = $('[data-evals-panel]'); if (slot) slot.replaceChildren(...evalsBody()); }
 async function loadEvals(force = false) {
-  if (S.evals.loading || (S.evals.data && !force)) return;
-  S.evals.loading = true; S.evals.error = '';
+  if (S.evals.loading || (S.evals.data && !force)) return; S.evals.loading = true; S.evals.error = '';
   syncEvalsPanel();
   try {
     const { status, data } = await fetchJson('/static/evals.json');
-    if (status === 401) return;
-    if (!data || !Array.isArray(data.cases)) throw Error('Unexpected response.');
+    if (status === 401) return; if (!data || !Array.isArray(data.cases)) throw Error('Unexpected response.');
     S.evals.data = data;
   } catch (err) { S.evals.error = err?.message || 'The server did not answer.'; }
   finally { S.evals.loading = false; syncEvalsPanel(); }
 }
 function selectAdminTab(name, focus) {
-  if (!['settings', 'analytics', 'evals'].includes(name)) return;
-  if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
-  S.adminTab = name;
-  syncTabSet($$('[data-admin-tab]'), $$('[data-admin-panel]'), name, ADMIN_TABS, focus);
-  if (name === 'analytics') updateAnalytics();
-  if (name === 'evals' && !S.evals.data && !S.evals.loading) loadEvals();
+  if (!['settings', 'analytics', 'evals'].includes(name)) return; if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
+  S.adminTab = name; syncTabSet($$('[data-admin-tab]'), $$('[data-admin-panel]'), name, ADMIN_TABS, focus);
+  if (name === 'analytics') updateAnalytics(); if (name === 'evals' && !S.evals.data && !S.evals.loading) loadEvals();
 }
 function updateAnalytics() {
   const panel = $('[data-analytics-panel]');
-  if (!panel || S.adminTab !== 'analytics') return;
-  $('.charts', panel).replaceChildren(...analyticsCharts());
+  if (!panel || S.adminTab !== 'analytics') return; $('.charts', panel).replaceChildren(...analyticsCharts());
   const m = analyticsMetrics();
   for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
 }
@@ -3704,14 +3475,10 @@ function buildAdminView() {
 }
 
 function renderAdmin() {
-  S.route = 'admin';
-  syncLive();
-  updateChrome();
-  updateNav();
-  renderInbox({ preserve: true });
-  $('.main-pane')?.classList.add('is-admin');
-  $('#app')?.classList.remove('detail-open');
-  $('#app')?.classList.add('view-admin');
+  S.route = 'admin'; syncLive();
+  updateChrome(); updateNav();
+  renderInbox({ preserve: true }); $('.main-pane')?.classList.add('is-admin');
+  $('#app')?.classList.remove('detail-open'); $('#app')?.classList.add('view-admin');
   const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics'], ['evals', 'Evals']];
   const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
@@ -3738,26 +3505,21 @@ function renderAdmin() {
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
   const scroll = $('.admin-wrap', old)?.scrollTop || 0;
-  if (old?.parentNode) old.replaceWith(view);
-  if (scroll && S.settings) $('.admin-wrap', view).scrollTop = scroll;
+  if (old?.parentNode) old.replaceWith(view); if (scroll && S.settings) $('.admin-wrap', view).scrollTop = scroll;
   if (S.settings) { setAdminDirty(false); refreshStartLabels(); }
-  updateDocTitle();
-  updateChrome();
+  updateDocTitle(); updateChrome();
 }
 
 function setAdminDirty(dirty, text) {
-  if (dirty && S.route !== 'admin') return;
-  S.adminDirty = dirty;
+  if (dirty && S.route !== 'admin') return; S.adminDirty = dirty;
   if (!dirty) S.discardTarget = null;
   const el = $('.save-state');
   const save = $('.admin-save');
   const bar = $('.discard-bar');
   if (el) {
-    el.textContent = dirty ? 'Unsaved changes' : (text || 'No unsaved changes');
-    el.classList.toggle('is-dirty', dirty);
+    el.textContent = dirty ? 'Unsaved changes' : (text || 'No unsaved changes'); el.classList.toggle('is-dirty', dirty);
   }
-  if (save) save.hidden = !dirty;
-  if (!dirty && bar) bar.hidden = true;
+  if (save) save.hidden = !dirty; if (!dirty && bar) bar.hidden = true;
 }
 
 const showFieldError = (node, text = '') => {
@@ -3779,12 +3541,10 @@ function clearSettingsErrors(form, field = null) {
 async function onSaveSettings(e) {
   e.preventDefault();
   const form = e.currentTarget;
-  if (S.saving) return;
-  clearSettingsErrors(form);
+  if (S.saving) return; clearSettingsErrors(form);
   S.saving = true;
   const saveBtn = $('[data-focus="save-btn"]'), label = saveBtn && $('.js-save-label', saveBtn);
-  if (saveBtn) saveBtn.disabled = true;
-  if (label) label.textContent = 'Saving…';
+  if (saveBtn) saveBtn.disabled = true; if (label) label.textContent = 'Saving…';
   const fd = new FormData(form), val = (name) => String(fd.get(name) ?? '').trim();
   const people = $$('.person', form)
     .map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() }))
@@ -3793,32 +3553,24 @@ async function onSaveSettings(e) {
   const params = new URLSearchParams({
     csrf: S.data?.csrf || '', repo: set.repo || '', channel: form.elements.channel ? val('channel') : (set.channel || ''),
     people: people.map((p) => `${p.github}, ${p.chat}`).join('\n')
-  });
-  for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name));
+  }); for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name));
   const box = $('.label-options', form);
   if (box?.dataset.source && box.querySelector('input:checked[data-saved=false], input[data-saved=true]:not(:checked)')) {
-    params.set('labels', JSON.stringify(fd.getAll('labels')));
-    params.set('label_source', box.dataset.source);
+    params.set('labels', JSON.stringify(fd.getAll('labels'))); params.set('label_source', box.dataset.source);
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
   params.set('workflow_revision', set.workflow_revision);
   params.set('default_model', val('default_model') || (set.model_provider ? set.default_model : ''));
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
   const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
-  if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {
-    params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
-  }
+  if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) { params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps)); }
   const res = await postAction('/api/settings', params);
-  S.saving = false;
-  if (saveBtn) saveBtn.disabled = false;
+  S.saving = false; if (saveBtn) saveBtn.disabled = false;
   if (label) label.textContent = 'Save changes';
   if (res?.ok) {
-    await loadSettings();
-    renderAdmin();
-    setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
-    setSr('Settings saved.');
-    showToast('Settings saved.');
-    return;
+    await loadSettings(); renderAdmin();
+    setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000)); setSr('Settings saved.');
+    showToast('Settings saved.'); return;
   }
   const entries = Object.entries(res?.fields || {});
   for (const [name, msg] of entries) {
@@ -3840,14 +3592,12 @@ const isModifiedClick = (e) => e.metaKey || e.ctrlKey || e.shiftKey || e.altKey 
 const CLICK_ROUTES = [
   ['.pill', (e) => { if (!S.data?.paused) return false; e.preventDefault(); doPauseToggle(); }],
   ['[data-go]', (e, el) => {
-    if (isModifiedClick(e)) return false;
-    e.preventDefault();
+    if (isModifiedClick(e)) return false; e.preventDefault();
     if (el.dataset.go === 'admin') return S.route === 'admin' ? requestLeaveAdmin() : navigateAdmin();
     return S.route === 'admin' ? requestLeaveAdmin({ ticket: S.returnTicket }) : navigateInbox();
   }], ['[data-discard-cancel]', (e) => { e.preventDefault();
     const b = $('.discard-bar');
-    if (b) b.hidden = true;
-    S.discardTarget = null;
+    if (b) b.hidden = true; S.discardTarget = null;
   }],
   ['[data-discard-confirm]', (e) => { e.preventDefault(); performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }],
   ['[data-undo-clear]', (e) => { e.preventDefault(); undoClear(); }],
@@ -3857,15 +3607,12 @@ const CLICK_ROUTES = [
     const key = el.dataset.shelfToggle;
     if (!(key in S.shelves)) return;
     if (el.querySelector('.shelf-count').textContent === '0') {
-      if (S.emptyOpen.has(key)) S.emptyOpen.delete(key);
-      else S.emptyOpen.add(key);
-    } else S.shelves[key] = !S.shelves[key];
-    saveShelfState();
+      if (S.emptyOpen.has(key)) S.emptyOpen.delete(key); else S.emptyOpen.add(key);
+    } else S.shelves[key] = !S.shelves[key]; saveShelfState();
     renderInbox({ preserve: true });
   }],
   ['.row', (e, el) => {
-    if (isModifiedClick(e)) return false;
-    e.preventDefault();
+    if (isModifiedClick(e)) return false; e.preventDefault();
     return S.route === 'admin' ? requestLeaveAdmin({ ticket: Number(el.dataset.ticket) })
       : openTicket(Number(el.dataset.ticket), true);
   }],
@@ -3875,21 +3622,18 @@ const CLICK_ROUTES = [
     const p = $('.people');
     if (!p) return;
     const r = personRow({ github: '', chat: '' }, $$('.person', p).length);
-    p.appendChild(r);
-    $('input', r)?.focus();
+    p.appendChild(r); $('input', r)?.focus();
     setAdminDirty(true);
   }],
   ['[data-remove-person]', (_, el) => {
     const r = el.closest('.person'), p = r?.parentElement;
-    r?.remove();
-    $('.person input', p)?.focus();
+    r?.remove(); $('.person input', p)?.focus();
     setAdminDirty(true);
   }], ['.work-toggle', (e, el) => { e.preventDefault();
     const line = el.closest('.work-line');
     const n = Number(line?.dataset.ticket || 0), run = Number(line?.dataset.workRun || 0);
     const open = el.getAttribute('aria-expanded') !== 'true';
-    S.workOpen[workKey(n, run)] = open;
-    storeSetJson(KEYS.workOpen, S.workOpen);
+    S.workOpen[workKey(n, run)] = open; storeSetJson(KEYS.workOpen, S.workOpen);
     applyWorkOpen(n, run, open);
   }],
   ['[data-evals-retry]', (e) => { e.preventDefault(); loadEvals(true); }],
@@ -3905,13 +3649,11 @@ function bindEvents() {
       S.mergeErrors.clear();
       $$('.merge-message').forEach((el) => {
         const line = el.parentElement;
-        el.remove();
-        if (line?.classList.contains('thread-head-line') && !line.children.length) line.parentElement?.remove();
+        el.remove(); if (line?.classList.contains('thread-head-line') && !line.children.length) line.parentElement?.remove();
       });
     }
     for (const [kind, cls, act] of CONFIRMS) {
-      if (!S[kind] || e.target.closest(cls)) continue;
-      cancelConfirm(kind, false);
+      if (!S[kind] || e.target.closest(cls)) continue; cancelConfirm(kind, false);
       setTimeout(() => {
         if (S.route === 'inbox' && S.data && !S[kind] && $(`[data-action="${act}"]`)) renderInbox({ preserve: true });
       }, 0);
@@ -3923,14 +3665,12 @@ function bindEvents() {
   });
   document.addEventListener('toggle', (e) => {
     const d = e.target;
-    if (!d?.matches?.('details[data-fold]')) return;
-    S.foldState[d.dataset.fold] = !!d.open;
+    if (!d?.matches?.('details[data-fold]')) return; S.foldState[d.dataset.fold] = !!d.open;
     storeSetJson(KEYS.folds, S.foldState);
   }, true);
   document.addEventListener('input', (e) => {
     const form = e.target.closest?.('#settings-form');
-    if (!form) return;
-    setAdminDirty(true);
+    if (!form) return; setAdminDirty(true);
     clearSettingsErrors(form, e.target);
   });
   document.addEventListener('keydown', (e) => {
@@ -3947,8 +3687,7 @@ function bindEvents() {
     for (const [kind, , , prefix] of CONFIRMS) if (S[kind] && e.key === 'Escape') {
       e.preventDefault();
       const n = S[kind].ticket;
-      cancelConfirm(kind, false);
-      renderInbox({ preserve: true });
+      cancelConfirm(kind, false); renderInbox({ preserve: true });
       return $(`[data-focus="${prefix}${n}"]`)?.focus({ preventScroll: true });
     }
     if ((e.key === '[' || e.key === ']') && !inField && !mod && !e.altKey) { e.preventDefault(); return toggleThemeMode(); }
@@ -3969,50 +3708,38 @@ function bindEvents() {
     else if (e.key === 'e') {
       const sel = S.selected != null ? findTicket(S.selected) : null;
       if (sel && sel.group === 'needs' && sel.can_dismiss !== false && !isClearedHidden(sel.number)) {
-        e.preventDefault();
-        clearRows([sel.number]);
+        e.preventDefault(); clearRows([sel.number]);
       }
     }
-  });
-  addEventListener('popstate', onPopState);
+  }); addEventListener('popstate', onPopState);
   addEventListener('pagehide', flushClearOnPageHide);
   addEventListener('resize', () => { $('#side-main')?.onscroll?.(); $$('[data-tracker]').forEach(layoutTracker); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
-    $$('[data-tracker]').forEach(layoutTracker);
-    if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
+    $$('[data-tracker]').forEach(layoutTracker); if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
   });
 }
 
 async function init() {
-  initThemeUI();
-  initQuickUI();
-  initShellUI();
-  loadShelfState();
-  S.foldState = storeJson(KEYS.folds);
-  S.workOpen = storeJson(KEYS.workOpen);
-  S.tabSelected = storeGet(KEYS.tab) || 'chat';
-  S.mineOnly = storeGet(KEYS.mine) === '1';
+  initThemeUI(); initQuickUI();
+  initShellUI(); loadShelfState();
+  S.foldState = storeJson(KEYS.folds); S.workOpen = storeJson(KEYS.workOpen);
+  S.tabSelected = storeGet(KEYS.tab) || 'chat'; S.mineOnly = storeGet(KEYS.mine) === '1';
   bindEvents();
   const r = parsePath();
   S.route = r.route;
   if (r.route === 'admin') {
-    updateNav();
-    if (!await loadState({ initial: true })) return renderLoadError();
-    if (S.data.role !== 'admin') return navigateInbox();
-    await loadSettings();
+    updateNav(); if (!await loadState({ initial: true })) return renderLoadError();
+    if (S.data.role !== 'admin') return navigateInbox(); await loadSettings();
     return renderAdmin();
   }
   const ok = await loadState({ initial: true });
   if (ok && S.data?.role === 'admin') await loadSettings();
   if (ok && S.data) {
-    S.detailOpen = !!r.detail;
-    selectRouteTicket(r.ticket);
+    S.detailOpen = !!r.detail; selectRouteTicket(r.ticket);
     const initTicket = S.selected != null ? findTicket(S.selected) : null;
-    if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
-    renderInbox();
+    if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number; renderInbox();
     updateNav();
   } else if (!S.data) renderLoadError();
 }
 
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-else init();
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();

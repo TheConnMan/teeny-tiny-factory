@@ -39,10 +39,6 @@ def model_url(raw):
         raise InvalidSetup("Enter a valid HTTPS base URL.") from None
     if parsed.scheme != "https" or not parsed.hostname:
         raise InvalidSetup("Use an HTTPS base URL.")
-    if parsed.username is not None or parsed.password is not None:
-        raise InvalidSetup("Remove credentials from the base URL.")
-    if parsed.query or parsed.fragment:
-        raise InvalidSetup("Remove the query string or fragment from the base URL.")
     if port is not None and not 1 <= port <= 65535:
         raise InvalidSetup("Enter a valid port in the base URL.")
     host = parsed.hostname.lower()

@@ -1085,3 +1085,96 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
             assert not errors
         finally:
             browser.close()
+
+
+def test_undo_prevents_pending_clear(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 90, "title": "Clear then undo", "status": "failed", "updated_at": now},
+    ])
+    requests = []
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.route("**/tickets/*/dismiss", lambda route: (
+                requests.append(route.request), route.fulfill(status=200, content_type="application/json",
+                                                             body=json.dumps({"ok": True}))))
+            expect(page.locator('#side-main .row[data-ticket="90"]')).to_have_count(1)
+            page.keyboard.press("Control+k")
+            page.get_by_role("combobox").fill("Clear finished")
+            page.keyboard.press("Enter")
+            expect(page.locator("#undo-bar")).to_be_visible()
+            expect(page.locator('#side-main .row[data-ticket="90"]')).to_have_count(0)
+            page.locator("[data-undo-clear]").click()
+            expect(page.locator("#undo-bar")).to_be_hidden()
+            expect(page.locator('#side-main .row[data-ticket="90"]')).to_have_count(1)
+            page.wait_for_timeout(6400)
+            assert requests == []
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_pagehide_submits_pending_clear_once(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 91, "title": "Clear on leave", "status": "failed", "updated_at": now},
+    ])
+    requests = []
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.route("**/tickets/*/dismiss", lambda route: (
+                requests.append(route.request), route.fulfill(status=200, content_type="application/json",
+                                                             body=json.dumps({"ok": True}))))
+            page.keyboard.press("Control+k")
+            page.get_by_role("combobox").fill("Clear finished")
+            page.keyboard.press("Enter")
+            expect(page.locator("#undo-bar")).to_be_visible()
+            page.evaluate("window.dispatchEvent(new Event('pagehide')); window.dispatchEvent(new Event('pagehide'));")
+            expect.poll(lambda: len(requests)).to_be(1)
+            assert requests[0].method == "POST" and "csrf=" in (requests[0].post_data or "")
+            page.wait_for_timeout(300)
+            assert len(requests) == 1
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_rejected_optimistic_stop_restores_row_and_controls(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 92, "title": "Stop then restore", "status": "running", "updated_at": now},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.route("**/api/stop**", lambda route: route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"ok": False, "error": "Stop denied."})))
+            page.goto(origin + "/t/92")
+            row = page.locator('.shelf[data-shelf="working"] .row[data-ticket="92"]')
+            expect(row).to_have_attribute("data-group", "working")
+            stop = page.locator("button.composer-send.is-stop")
+            expect(stop).to_be_enabled()
+            stop.click()
+            expect(page.locator("#toast")).to_contain_text("Could not stop #92. Stop denied.")
+            expect(row).to_have_count(1)
+            expect(row).to_have_attribute("data-group", "working")
+            expect(page.locator(".composer-status-text")).to_have_text("Working")
+            expect(stop).to_be_enabled()
+            assert not errors
+        finally:
+            browser.close()

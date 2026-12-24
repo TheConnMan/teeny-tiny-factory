@@ -103,18 +103,10 @@ class Engine:
                     cmd = "answer" if v["can_answer"] else "message"
                     self.change(c, t, cmd, {"id": event_key, "text": text}, login, None)
                 elif t["status"] not in ("merged", "closed", "merging"):
+                    if t.get("linear_id") and not self.linear:
+                        return None
                     identity = hashlib.sha256(f"{login}:{ticket_num}:{event_key}".encode()).hexdigest()
-                    marker = f"<!-- tf:local:{identity} -->"
-                    if t.get("linear_id"):
-                        if not self.linear:
-                            return None
-                        reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(text)}", marker)
-                    else:
-                        reply = self.tracker.comment(t.get("pr_number") or ticket_num,
-                                                     f"local:{safe(login)}\n{safe(text)}", marker, None)
-                    t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
-                    t["sent"] = (t.get("sent", []) + [identity])[-100:]
-                    t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
+                    self._comment_reply(t, t.get("pr_number") or ticket_num, login, text, identity)
                 t["updated_at"] = now()
                 self.save(c, t)
                 return ticket_num
@@ -258,18 +250,7 @@ class Engine:
                 return
             if not view(t)["can_" + cmd]:
                 raise ValueError("Refresh the ticket before replying.")
-            marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
-            text = body if token else f"local:{safe(login)}\n{safe(body)}"
-            if t.get("linear_id"):
-                if not self.linear:
-                    raise ValueError("Linear is disconnected.")
-                marker = f"<!-- tf:local:{identity} -->"
-                reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(body)}", marker)
-            else:
-                reply = self.tracker.comment(pr or n, text, marker, token)
-            t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=body))
-            t["sent"] = (t.get("sent", []) + [identity])[-100:]
-            t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
+            self._comment_reply(t, pr or n, login, body, identity, token)
             self.queue(c, t, login, body, "message" if cmd == "message" else "work")
         elif cmd == "stop" and t["status"] in ACTIVE:
             job = self.store.job(c, n)
@@ -309,6 +290,20 @@ class Engine:
                 raise ValueError("Check the current pull request before continuing.")
         else:
             raise ValueError("This action is no longer available.")
+
+    def _comment_reply(self, t, number, login, body, identity, token=None):
+        if t.get("linear_id"):
+            if not self.linear:
+                raise ValueError("Linear is disconnected.")
+            reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(body)}", f"<!-- tf:local:{identity} -->")
+        else:
+            marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
+            text = body if token else f"local:{safe(login)}\n{safe(body)}"
+            reply = self.tracker.comment(number, text, marker, token)
+        t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=body))
+        t["sent"] = (t.get("sent", []) + [identity])[-100:]
+        t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
+        return reply
 
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)

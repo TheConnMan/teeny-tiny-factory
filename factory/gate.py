@@ -346,20 +346,8 @@ def create_gate(db, config, providers=None):
         if type(tokens) is not int or tokens <= 0 or data.get("n", 1) != 1:
             abort(400)
         tokens = min(tokens, ceiling)
-        payload = {
-            k: data[k]
-            for k in (
-                "model",
-                "messages",
-                "temperature",
-                "tools",
-                "tool_choice",
-                "response_format",
-                "stop",
-                "top_p",
-            )
-            if k in data
-        }
+        keys = ("model", "messages", "temperature", "tools", "tool_choice", "response_format", "stop", "top_p")
+        payload = {k: data[k] for k in keys if k in data}
         payload.update(max_tokens=tokens)
         if not provider:
             payload["thinking"] = {"type": "disabled"}
@@ -421,7 +409,7 @@ def create_gate(db, config, providers=None):
     return app
 
 
-def upstream(base, key, encoded, deadline, method="POST", path="/chat/completions", auth=True):
+def _upstream_start(key, deadline, auth):
     headers = {"Accept-Encoding": "identity"}
     if auth:
         headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
@@ -429,6 +417,11 @@ def upstream(base, key, encoded, deadline, method="POST", path="/chat/completion
     remaining = end - time.time()
     if remaining <= 0:
         abort(401)
+    return headers, end, remaining
+
+
+def upstream(base, key, encoded, deadline, method="POST", path="/chat/completions", auth=True):
+    headers, end, remaining = _upstream_start(key, deadline, auth)
     with httpx.stream(
         method,
         base + path,
@@ -453,13 +446,7 @@ def upstream_public(provider, base, key, encoded, deadline, method="POST", path=
         ips = provider.model_addresses(host, port)
     except provider.invalid:
         abort(502)
-    end = min(time.time() + 120, deadline)
-    remaining = end - time.time()
-    if remaining <= 0:
-        abort(401)
-    headers = {"Accept-Encoding": "identity"}
-    if auth:
-        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    headers, end, remaining = _upstream_start(key, deadline, auth)
     conn = None
     try:
         for ip in ips:
