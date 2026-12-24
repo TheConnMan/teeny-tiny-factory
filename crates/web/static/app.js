@@ -73,7 +73,7 @@ const S = {
   data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
   detailOpen: false, pending: new Set(), pausePending: false, saving: false,
   adminDirty: false, returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
-  shelves: { review: true, merging: true, ci: true, working: true, done: false }, emptyOpen: new Set(), shelfExpanded: null, rowSections: new Map(),
+  shelves: { review: true, merging: true, ci: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
@@ -2588,27 +2588,14 @@ function renderInbox(opts = {}) {
     patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
       const rows = groupRows(all, key);
       if (!rows.length) open = S.emptyOpen.has(key);
-      const expanded = S.shelfExpanded === key;
-      const curHere = !!cur && rows.some((t) => t.number === cur.number);
-      const pinned = !open && curHere;
-      let shown = rows;
-      if (!open) shown = pinned ? [cur] : [];
-      else if (!expanded && rows.length > 4) {
-        shown = rows.slice(0, 4);
-        if (curHere && !shown.some((t) => t.number === cur.number)) shown = [cur, ...shown.slice(0, 3)];
-      }
-      const more = open && !expanded ? rows.length - shown.length : 0;
+      const pinned = !open && !!cur && rows.some((t) => t.number === cur.number);
       return h('section.shelf', { class: [open && 'is-open', pinned && 'is-pinned'], 'data-shelf': key },
         btn('button.shelf-head', { 'data-shelf-toggle': key, 'aria-expanded': String(open), 'data-focus': 'shelf-' + key },
           h('span.shelf-caret', icon('chevronRight', 12)), h('span.shelf-label', { text: label }),
           h('span.shelf-count', { text: String(rows.length) })),
-        (open || pinned) && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) : [
-          h('div.shelf-list', { class: [expanded && open && 'is-expanded', pinned && 'is-pinned'], 'data-shelf-list': key },
-            ...shown.map(buildRow)),
-          more > 0 && btn('button.shelf-more', {
-            'data-shelf-more': key, 'data-focus': 'shelf-more-' + key
-          }, h('span', { text: `${more} more` }))
-        ]));
+        (open || pinned) && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) :
+          h('div.shelf-list', { class: pinned && 'is-pinned', 'data-shelf-list': key },
+            ...(open ? rows : [cur]).map(buildRow))));
     })));
   }
 
@@ -3833,7 +3820,6 @@ const CLICK_ROUTES = [
   ['[data-discard-confirm]', (e) => { e.preventDefault(); performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }],
   ['[data-undo-clear]', (e) => { e.preventDefault(); undoClear(); }],
   ['[data-logout]', (e) => { e.preventDefault(); $('.logout-form')?.submit(); }],
-  ['[data-shelf-more]', (e, el) => { e.preventDefault(); S.shelfExpanded = el.dataset.shelfMore; renderInbox({ preserve: true }); }],
   ['[data-shelf-toggle]', (e, el) => {
     e.preventDefault();
     const key = el.dataset.shelfToggle;
@@ -3842,7 +3828,6 @@ const CLICK_ROUTES = [
       if (S.emptyOpen.has(key)) S.emptyOpen.delete(key);
       else S.emptyOpen.add(key);
     } else S.shelves[key] = !S.shelves[key];
-    if (S.shelfExpanded === key) S.shelfExpanded = null;
     saveShelfState();
     renderInbox({ preserve: true });
   }],

@@ -522,3 +522,30 @@ def test_missing_env_exits_nonzero_and_system_python3_works(tmp_path):
         srv.close()
     assert proc2.returncode == 0, proc2.stderr
     assert srv.results[-1]["status"] == "pr"
+
+
+def test_writable_steps_hand_off_before_publication(tmp_path):
+    task = base_task(check="test -f tests.txt && test -f implementation.txt")
+    task["steps"][0] = dict(name="Specify", do="Write failing tests.")
+    fake = write_fake_opencode(tmp_path / "fake-opencode", r"""
+set -e
+if [ ! -f tests.txt ]; then
+  echo "$8" | grep -q 'Later: Implement' || exit 1
+  touch tests.txt
+  printf '%s\n' '{"type":"text","part":{"type":"text","text":"{\"outcome\":\"continue\",\"summary\":\"Red tests ready\"}"}}'
+else
+  echo "$8" | grep -q 'Red tests ready' || exit 1
+  touch implementation.txt
+  printf '%s\n' '{"type":"text","part":{"type":"text","text":"{\"outcome\":\"pr\",\"summary\":\"Green\"}"}}'
+fi
+printf '%s\n' '{"type":"step_finish","part":{"reason":"stop"}}'
+""")
+    srv = FakeServer(task, make_tar_gz([("README.md", "demo", "file")]))
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert set(srv.checkpoints[0]["files"]) == {"tests.txt"}
+    assert set(srv.results[-1]["files"]) == {"tests.txt", "implementation.txt"}
+    assert srv.results[-1]["status"] == "pr"

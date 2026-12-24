@@ -333,6 +333,126 @@ def test_pinned_current_respects_filter_and_mobile(system, tmp_path):
             browser.close()
 
 
+def test_sidebar_shelves_fill_and_pin_current_at_960(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        *[{"number": i, "title": f"Review ticket {i}", "status": "pr_open", "updated_at": now + i}
+          for i in range(1, 13)],
+        {"number": 13, "title": "Working sibling", "status": "running", "updated_at": now + 13},
+        {"number": 14, "title": "Working current", "status": "running", "updated_at": now + 14},
+        *[{"number": i, "title": f"Needs ticket {i}", "status": "question", "updated_at": now + i}
+          for i in range(15, 19)],
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 960, errors)
+            page.set_viewport_size({"width": 960, "height": 1115})
+            page.goto(origin + "/t/14")
+            expect(page.locator("#side-main .row")).to_have_count(4)
+            expect(page.locator('.shelf[data-shelf="review"] .row')).to_have_count(12)
+            expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_count(2)
+
+            def layout():
+                return page.evaluate("""() => {
+                  const box = (el) => {
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    return { top: r.top, bottom: r.bottom, height: r.height, width: r.width };
+                  };
+                  const row = (el) => ({ ticket: el.dataset.ticket, ...box(el) });
+                  const shelf = (key) => {
+                    const el = document.querySelector('.shelf[data-shelf="' + key + '"]');
+                    const head = el.querySelector('.shelf-head');
+                    const list = el.querySelector('.shelf-list');
+                    return {
+                      ...box(el), list: box(list), head: box(head),
+                      expanded: head.getAttribute('aria-expanded'),
+                      pinned: el.classList.contains('is-pinned'),
+                      rows: [...el.querySelectorAll('.row')].map(row),
+                    };
+                  };
+                  return {
+                    height: innerHeight,
+                    main: box(document.querySelector('#side-main')),
+                    shelves: box(document.querySelector('#side-shelves')),
+                    footer: box(document.querySelector('#side-footer')),
+                    needs: [...document.querySelectorAll('#side-main .row')].map(row),
+                    review: shelf('review'),
+                    working: shelf('working'),
+                    done: shelf('done'),
+                  };
+                }""")
+
+            def visible(rows, clip, height=1115):
+                return [r for r in rows
+                        if r["height"] >= 40 and r["top"] >= clip["top"] - 1
+                        and r["bottom"] <= clip["bottom"] + 1
+                        and r["top"] >= 0 and r["bottom"] <= height]
+
+            def check_rows(state, rows, clip):
+                assert len(rows) and all(r["height"] >= 40 for r in rows), state
+                assert visible(rows, clip, state["height"]), state
+
+            state = layout()
+            assert state["height"] == 1115
+            check_rows(state, state["needs"], state["main"])
+            assert len(visible(state["needs"], state["main"])) == 4
+            check_rows(state, state["review"]["rows"], state["review"]["list"])
+            assert len(visible(state["review"]["rows"], state["review"]["list"])) >= 4
+            check_rows(state, state["working"]["rows"], state["working"]["list"])
+            assert len(visible(state["working"]["rows"], state["working"]["list"])) == 2
+            assert [r["ticket"] for r in state["working"]["rows"]] == ["14", "13"]
+
+            review = page.locator('.shelf[data-shelf="review"]')
+            review.locator(".shelf-head").click()
+            expect(review.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            state = layout()
+            assert state["review"]["expanded"] == "false"
+            assert not state["review"]["rows"]
+            assert 30 <= state["review"]["height"] <= 40
+            assert abs(state["done"]["bottom"] - state["footer"]["top"]) <= 2
+            assert state["footer"]["bottom"] <= state["height"] + 1
+            check_rows(state, state["needs"], state["main"])
+            assert len(visible(state["needs"], state["main"])) == 4
+            check_rows(state, state["working"]["rows"], state["working"]["list"])
+            assert len(visible(state["working"]["rows"], state["working"]["list"])) == 2
+
+            review.locator(".shelf-head").click()
+            expect(review.locator(".shelf-head")).to_have_attribute("aria-expanded", "true")
+            expect(review.locator(".row")).to_have_count(12)
+            state = layout()
+            assert state["review"]["expanded"] == "true"
+            assert state["review"]["top"] <= state["shelves"]["top"] + 2
+            assert state["review"]["height"] >= state["shelves"]["height"] * 0.55
+            check_rows(state, state["review"]["rows"], state["review"]["list"])
+            assert len(visible(state["review"]["rows"], state["review"]["list"])) >= 4
+            assert state["working"]["expanded"] == "true"
+            check_rows(state, state["working"]["rows"], state["working"]["list"])
+            assert len(visible(state["working"]["rows"], state["working"]["list"])) == 2
+            assert abs(state["done"]["bottom"] - state["footer"]["top"]) <= 2
+
+            working = page.locator('.shelf[data-shelf="working"]')
+            working.locator(".shelf-head").click()
+            expect(working.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(working.locator(".row")).to_have_count(1)
+            expect(working.locator(".row")).to_have_attribute("data-ticket", "14")
+            expect(working.locator(".row-link")).to_have_attribute("aria-current", "true")
+            state = layout()
+            assert state["working"]["expanded"] == "false"
+            assert state["working"]["pinned"]
+            assert [r["ticket"] for r in state["working"]["rows"]] == ["14"]
+            assert visible(state["working"]["rows"], state["working"]["list"], state["height"])
+            assert abs(state["done"]["bottom"] - state["footer"]["top"]) <= 2
+            assert state["footer"]["bottom"] <= state["height"] + 1
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_mobile_provider_setup(system, tmp_path, monkeypatch):
     from factory.main import provider_store
     from factory.linear import Linear

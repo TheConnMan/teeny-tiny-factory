@@ -390,8 +390,10 @@ class Engine:
                 self.tracker.comments(n) if issue.get("comments") else [])
             if pull:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
-                owned = (t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
-                         and t.get("run") and not t.get("dismissed") and t.get("started_by", "").lower() in allowed)
+                # pulls() only returns this app's branches in the configured repository.
+                imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
+                own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
+                owned = not t.get("dismissed") and (imported or (own_head and t["started_by"].lower() in allowed))
                 if not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
                         and t.get("head_sha") == pr["head"]["sha"]):
                     project_pr(t, pr)
@@ -440,7 +442,7 @@ class Engine:
                     request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
                                "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
                                + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(t, t["started_by"], request, kind)
+                    self.queue(t, actor if imported else t["started_by"], request, kind)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 
@@ -496,6 +498,7 @@ class Engine:
             return
         if not job["prepared"]:
             source, meta = self.publisher.prepare(n, t["branch"], t.get("head_sha", ""), t["kind"] == "conflict")
+            meta["repair_ci"] = t["kind"] == "ci"
             task = t.pop("task")
             task["conflict_files"] = meta["conflict_files"]
             self.store.prepare(c, n, source, meta, task, t["started_at"] + task["timeout"])

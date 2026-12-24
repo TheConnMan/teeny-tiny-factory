@@ -296,8 +296,8 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
     cur_prompt = (
         "You are working on an isolated source snapshot. The factory handles Git, credentials, "
         "branches, commits, pushing and PR creation outside this container. Never run git or gh. "
-        "For implementation, leave the edited files on disk and report outcome pr when ready for "
-        "publication. A missing .git directory is expected. Only choose no_pr when the requested "
+        "Leave edited files on disk. Follow the current step and its requested outcome. "
+        "A missing .git directory is expected. Only choose no_pr when the requested "
         "code change is unnecessary. If blocked, put the key fact, a recommendation and one "
         "alternative in the question field. Ask for one decision in under 80 words.\n\n" + prompt
     )
@@ -482,11 +482,16 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     return client.result(early[0], summary=early[1], question=early[2], tested=tested)
                 plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), str(ans.get("test_command") or planner_cmd).strip()
             else:
-                prompt = f"Implementer in {repo}.\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested."
+                later = [s["name"] for s in steps[i+1:] if not is_check(s) and not s.get("read_only")]
+                outcome = "continue" if later else "pr"
+                scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, "
+                         "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
+                prior = f"Prior work in this run: {summary}. Edits already made here count toward this PR, not the base."
+                prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
                 ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer")
                 if isinstance(ans.get("tested"), list):
                     tested.extend(str(x) for x in ans["tested"])
-                if early := _check_early(ans, "outcome", "pr", "implementer"):
+                if early := _check_early(ans, "outcome", outcome, "implementer"):
                     return client.result(early[0], summary=early[1], question=early[2], tested=tested)
                 summary = str(ans.get("summary") or summary)
             client.checkpoint(i + 1, summary, current_diff())

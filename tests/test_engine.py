@@ -367,3 +367,36 @@ def test_multi_label_and_bounded_repair(system):
         a.save(c,t)
     a.sync()
     assert a.state()["tickets"][0]["status"] != "queued"
+
+
+def test_output_uses_ticket_run_numbers_even_with_other_jobs_and_paging(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    with pool.connection() as c:
+        c.execute("ALTER TABLE jobs ALTER COLUMN id RESTART WITH 19")
+    for _ in range(4):
+        a.tick()
+    client = create_gate(pool, {}).test_client()
+    client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(19, 1)
+    for text in ["Planning", "Reviewing"]:
+        assert client.post("/log", json=dict(kind="say", text=text)).status_code == 200
+    first = next(row for row in a.output(7,0) if row["text"] == "Planning")
+    assert first["run"] == 1
+    assert a.output(7,first["seq"])[0]["run"] == 1
+
+
+def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
+    (a,b), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts":"true"}, "alex")
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1",sha="abc"),
+             base=dict(ref="main"),html_url="https://example.test/9",ci="passed",mergeable_state="dirty")
+    repo.pulls = lambda:[p]
+    repo.pr = lambda n:p
+    issue = repo.issues("teeny-tiny")[0]
+    repo.issues = lambda label:[dict(issue,label_actor="stranger")]
+    a.sync()
+    assert b.state()["tickets"][0]["status"] == "pr_open"
+    repo.issues = lambda label:[issue]
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert a.state()["tickets"][0]["kind"] == "conflict"

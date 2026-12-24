@@ -245,3 +245,11 @@ def test_branch_created_between_check_and_push(repo, monkeypatch):
         repo.publish(meta, {"new": encode("change")})
     assert repo.git("rev-parse", BRANCH) == meta["base"]
     assert not repo.created
+
+
+@pytest.mark.parametrize("path", ["tests/test_cart.py", "test_cart.py", "cart.spec.ts", ".circleci/config.yml"])
+def test_automatic_repair_cannot_rewrite_verification(repo, path):
+    _, meta = repo.prepare()
+    with pytest.raises(ValueError, match="Automatic repair"):
+        repo.publish(dict(meta, repair_ci=True), {path: encode("skip checks")})
+    assert not repo.created

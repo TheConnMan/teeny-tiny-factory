@@ -425,10 +425,9 @@ dialog.quick-overlay{
 .side-search-ico{display:inline-flex; align-items:center; justify-content:center; flex:none; color:var(--muted)}
 .side-search-text{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .side-search .quick-hint{border-color:var(--line); background:transparent}
-.side-main{flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:0 0 8px; outline:none}
+.side-main{flex:0 1 auto; max-height:40%; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:0 0 8px; outline:none}
 .side-main .grp-needs{padding:6px 10px 6px 12px; min-height:40px}
 .side-empty{padding:16px 14px; font:12px/1.5 var(--font-body); color:var(--muted)}
-.shelf:first-child{border-top:0}
 .shelf-head{appearance:none; -webkit-appearance:none; display:flex; align-items:center; gap:6px; width:100%; height:36px; min-height:36px; padding:0 12px; margin:0; background:transparent; border:0; box-shadow:none; color:var(--muted); font:500 10.5px/1.2 var(--font-data); text-transform:var(--label-case); letter-spacing:var(--label-tracking); text-align:left; cursor:pointer}
 .shelf-head:hover{color:var(--fg-2)}
 .shelf-caret{display:inline-flex; align-items:center; justify-content:center; width:12px; height:12px; flex:none; transition:transform .14s ease}
@@ -771,16 +770,13 @@ dialog.quick-overlay{
 :root .status-ico[data-state="closed"]{color:var(--muted)}
 .tracker-pizza .tracker-step[data-step="ending"][data-end="closed"] .tracker-seg::after{background:var(--muted)}
 .tracker-pizza .tracker-step[data-step="ending"][data-end="closed"] .tracker-label{color:var(--muted)}
-.side-shelves{flex:none;display:flex;flex-direction:column;border-top:1px solid var(--line);max-height:46%;min-height:0;overflow:hidden}
-.shelf{flex:0 1 auto;border-top:1px solid var(--line);min-height:36px;display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.side-shelves{flex:1 1 0;display:flex;flex-direction:column;justify-content:safe flex-end;min-height:0;overflow-y:auto}
+.shelf{flex:0 0 auto;border-top:1px solid var(--line);min-height:36px;display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.shelf.is-open{flex:1 1 0;max-height:max-content}
 .shelf-head{flex:none}
-.shelf-list{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:0 0 4px;max-height:min(33vh,240px)}
-.shelf-list.is-expanded{max-height:33vh}
-.shelf.is-pinned{flex:0 0 auto}
-.shelf-list.is-pinned{overflow-y:hidden;max-height:none}
+.shelf-list{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:0 0 4px}
+.shelf-list.is-pinned{overflow-y:hidden}
 .shelf-empty{flex:none;padding:4px 12px 10px;font-size:var(--fs-small);line-height:1.35;color:var(--muted)}
-.shelf-more{flex:none;align-self:flex-start;border:0;background:transparent;color:var(--muted);padding:4px 12px 8px;font-size:var(--fs-small);line-height:1.2;cursor:pointer}
-.shelf-more:hover{color:var(--fg)}
 .ci-mark.is-running,.queue-ring{border:2px solid color-mix(in srgb,var(--accent) 58%,var(--line-strong));border-top-color:var(--accent);background:var(--bg);box-shadow:0 0 0 1px var(--bg);border-radius:50%}
 .status-ico .ci-mark.is-running{width:10px;height:10px}
 
@@ -793,7 +789,7 @@ dialog.quick-overlay{
   .composer-error{margin-bottom:6px}
   .composer-action.answer-gh-link{width:auto;height:auto;min-height:36px;padding:0 6px}
   .side-icon-btn{width:44px;height:44px;min-height:44px}
-  .shelf-list{max-height:min(33vh,220px)}
+  .shelf{min-height:44px}
 }
 
 /* ---------- thread tabs ---------- */

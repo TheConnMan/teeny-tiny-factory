@@ -33,6 +33,12 @@ done
 3. Create a GitHub issue titled **Add a project description**. In the body write “Add the sentence ‘This is a factory trial.’ below the first heading in README.md. Change no other files. Verify the sentence occurs exactly once.” Apply `teeny-tiny` using the allowed GitHub account after the first sync.
 4. Watch **Working**, then open the ticket. Without webhooks the next sync normally starts within 90 seconds. Success means one PR with one sentence added and no unrelated changes. Close the PR without merging. If the issue never appears, verify the selected repository, label and login. If work fails, open the failed step and check the model name, spending limit and worker output.
 
+### Optional Slack demo
+
+1. In Slack, invite the app to the trial channel. Copy the channel ID from the channel details and your member ID from the profile menu. Follow [Slack permissions](#events-and-integrations) and reinstall the app after changing scopes.
+2. In Admin → Connections → Chat choose Slack. Enter the bot token, Socket Mode app token and channel ID. Pair your member ID with the GitHub login under People. Test the connection and connect. The connection test checks access without posting.
+3. Start the trial ticket above. Look for one Slack message whose steps update in place. Open the linked PR in GitHub. To test inbound work separately, mention the bot with a new small request and verify exactly one new issue. Replies belong in that message’s thread.
+
 ### Build and install
 
 1. From the checkout root set these example values to your own. Use a clean commit and immutable image tags. Build in an authorized build environment. Record both image digests and the configuration revision with the release.
@@ -67,14 +73,14 @@ factoryctl get endpointslices -l kubernetes.io/service-name=factory
 
 3. Route the private HTTPS origin to Service `factory` port 8080 via a proxy pod labeled `factory-access=web` in that namespace. Session cookies require HTTPS. Preserve Origin and allow unbuffered event streams. Agents alone reach 8081. The Service must exist before engine Pods start because they use its injected host address. Allow engine access to DNS, Kubernetes API, PostgreSQL, GitHub, the model and any enabled providers. Agent egress goes only to the gate. Do not add a broader policy that grants other access.
 4. Check both pods are Ready and on distinct nodes if host availability matters. Verify `curl -fsS "$TF_PUBLIC_URL/ready"` returns `ok`. With GitHub configured, readiness means a sync has succeeded at least once. Check current sync time separately. Sign in, verify repository, models, spend and people in Admin. Import mode suppresses existing GitHub labels on first sync only. New authorized labels can start immediately. On the disposable repo apply the label to one new issue, verify one Job, one outcome and the expected PR head. Confirm viewer access in a second browser. Keep merges manual.
-5. For webhooks follow [provider setup](README.md#events-and-integrations). Only forward the signed POST paths to 8083 from a separate same-namespace proxy labeled `factory-access=hooks`. The listener starts only with a signing secret. Verify a provider ping, the next sync and rejection of unsigned requests before relying on events.
+5. For webhooks follow [provider setup](#events-and-integrations). Only forward the signed POST paths to 8083 from a separate same-namespace proxy labeled `factory-access=hooks`. The listener starts only with a signing secret. Verify a provider ping, the next sync and rejection of unsigned requests before relying on events.
 
 Return to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
 
 ### Optional preconfigured connections
 
 1. Install a GitHub App on just the target repository. Give it read and write for contents, issues, pull requests and Actions (reruns), plus read for checks and metadata. Keep branch protection in place. Create the `teeny-tiny` label. Check the default branch's `tiny-factory.yaml` and ensure its setup and check commands work in the isolated worker without network downloads. The workflow's optional `image` key does not select the worker. Only `AGENT_IMAGE` does. Test first on a disposable repository.
-2. In a protected directory outside the checkout, create one file per [Secret key](README.md#run-it). Include only required files and keys for enabled integrations. For preconfigured GitHub the names are `app.json` (numeric `id` field), `app.pem`, `database-url`, `worker-secret`, `model-key` and `admin-login`. For two-way Slack Socket Mode add `slack-bot-token`, `slack-app-token` and `slack-users.json` alongside `TF_SLACK_CHANNEL`. Generate the worker key once with `openssl rand -hex 32`. Redirect its output to the protected file. Use separate local users for team access. Back up the keys separately. Keep optional integrations disabled until their destinations are approved.
+2. In a protected directory outside the checkout, create one file per [Secret key](#run-it). Include only required files and keys for enabled integrations. For preconfigured GitHub the names are `app.json` (numeric `id` field), `app.pem`, `database-url`, `worker-secret`, `model-key` and `admin-login`. For two-way Slack Socket Mode add `slack-bot-token`, `slack-app-token` and `slack-users.json` alongside `TF_SLACK_CHANNEL`. Generate the worker key once with `openssl rand -hex 32`. Redirect its output to the protected file. Use separate local users for team access. Back up the keys separately. Keep optional integrations disabled until their destinations are approved.
 
 ### Browser checks
 
@@ -115,3 +121,58 @@ For a real loss, block traffic and stop every writer, including old workers. Fen
 1. No ready endpoints? Inspect `factoryctl describe deployment factory`, Pod events and `factoryctl logs deployment/factory --tail=100` locally. Check database connectivity, GitHub installation scope and API quota. Never share Secret dumps.
 2. Stale inbox? Compare `meta.synced` to `meta.dirty` and inspect `meta.failures`. Verify proxy routing and provider delivery responses. Polling still works without hooks.
 3. Stalled worker? Check `factoryctl get jobs`, Pod scheduling, gate connectivity and job heartbeat. A missing Job can be recreated. A lost heartbeat allows replacement after three minutes. Stop from the inbox before a manual retry.
+
+## Working without the inbox
+
+After setup you can label an issue in GitHub, mention the app in a comment for a change, and review or merge on GitHub. In a connected Slack channel, mention the bot to open a new ticket. Reply to its progress message to answer a question or request a change. Reply `retry` after failure. A mention starts real work and can spend the configured budget. Use GitHub to merge and Admin to change connections, workflow or limits.
+
+## Run it
+
+Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforcement. Build both images from the root with the Dockerfiles in deploy and deploy/agent. Give the factory its own database and namespace. Two engine replicas serve the web app and coordinate work through PostgreSQL. Each agent runs in a separate Job without a Kubernetes service account token.
+
+Create a Secret named `factory` with these keys.
+
+1. Optional when connecting through Admin. Use `app.json` with the GitHub App id and `app.pem` with its signing key. Install the app on the selected repository with access to issues, pull requests, contents, checks and Actions.
+2. `database-url` with the PostgreSQL connection string, `worker-secret` with at least 32 random bytes encoded as text, and `model-key` for the model endpoint. Keep the same worker secret on all replicas.
+3. `admin-login` containing one username and password separated by a colon. Optional `team-logins` has one username, role and password per line separated by colons. Roles are admin, member and viewer. Restart the replicas after changes.
+4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Allowed GitHub users sign in as members and can post as themselves. Use a local admin account for settings or set TF_GITHUB_ADMIN to one allowed GitHub login. The sliders button opens Admin at the bottom of the sidebar. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
+5. Optional `webhook-secret` for signed requests at `/hooks/github`. When all enabled trackers have signing secrets, the engine reconciles every five minutes as a fallback. Otherwise it checks every 90 seconds. A cold import reads label histories and pull request checks, so large repositories need GitHub API headroom.
+
+Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS, TF_ORIGINS and TF_MODEL_UPSTREAM for `deploy/ship.sh`. Use an owner/repository pair, comma-separated login and HTTPS origin lists, and an OpenAI-compatible base URL including the API version. Route HTTPS to port 8080 from pods labeled `factory-access=web` in the same namespace. Keep port 8081 private to the workers. Check `/ready` before routing requests.
+
+## Admin connections
+
+Open Admin and choose Connections. Set up GitHub for the configured repository, then choose GitHub Issues or Linear as the ticket source. Pair each Linear or Slack member ID with an allowed GitHub login. Test connection checks access without saving. Connect stores encrypted settings shared by all replicas. Disconnect overrides mounted defaults and leaves ticket history intact. Revoke credentials at the provider separately.
+
+Back up the shared `provider-key` separately from PostgreSQL. Without that optional key the factory uses the shared worker secret for encryption. Keep the same key across upgrades and restores. Changing it without re-encrypting the saved settings prevents startup.
+
+## Workflow models
+
+In Admin, Workflow sets one default model. Each step can override it with a model available at the configured endpoint. Edit, reorder or reset steps here. Admin saves steps to PostgreSQL. Reset restores the repository workflow. Setup, check and timeout stay in tiny-factory.yaml. Running jobs retain their workflow and worker image across compatible rolling upgrades. Use immutable image tags and retain older images until their jobs finish. Changes to the worker protocol require a migration before rollout.
+
+In Connections, choose GitHub or Linear for tickets. Choose one or more start labels per source. Any selected label applied by an approved person can start work, including on existing tickets. Automatic CI and conflict repairs are opt-in and share one attempt per factory PR. The repair gets a fresh run budget and requires the last factory-published revision for tracked runs. An imported app PR can also enter repair when the start label was applied by an authorized user. Merge still requires approval. Dependabot triage needs alerts read permission. Admin shows up to 20 open alerts by severity with the first patched version when available. It never publishes advisory details to tickets or Slack. A mapped Slack user can reply `retry` to a failed run for a fresh attempt under current limits.
+
+## Events and integrations
+
+The dedicated listener on port 8083 accepts signed POST requests up to 4 MiB. Linear timestamps must be within 60 seconds of server time. Route it from pods labeled `factory-access=hooks`. Keep the UI and worker ports private. For GitHub, register `/hooks/github` on the configured repository with JSON payloads and the same secret. Subscribe to issues, issue comments, pull requests, check runs, workflow runs and pushes. A successful ping returns 202. Verify that `meta.synced` advances past `meta.dirty`. The listener verifies signatures and repository identity, deduplicates identical payloads for a day and requests a fresh read. It never runs instructions from a delivery. Worker coordination still checks PostgreSQL every second.
+
+Linear is optional and adds a single team alongside GitHub issues. Set TF_LINEAR_TEAM to the team key and mount `linear-key` for a dedicated account and `linear-users.json` mapping immutable Linear member UUIDs to allowed GitHub logins. An empty object disables automatic starts from Linear. Add `linear-webhook-secret` and register `/hooks/linear` for issues and comments to enable signed refreshes. Keep the signing key unique to this integration. Restart both replicas after changing secrets.
+
+Existing Linear tickets import without starting work. Apply the configured label as a mapped member for new work. Start follow-up comments with `@factory`. Replies from the inbox use the dedicated Linear account and include the sender's name. Code, PR comments, checks and merges stay on GitHub. The PR includes the Linear identifier and URL. Linear's own GitHub integration controls any automatic issue closure. Use only a team whose issue content is approved for the destination repository.
+
+For Slack, two modes are supported.
+
+1. Two-way Slack Socket Mode for one configured channel (such as `#testing`): set `TF_SLACK_CHANNEL` to the channel name or ID and mount `slack-bot-token` (bot OAuth token), `slack-app-token` (app-level Socket Mode token with `connections:write`) and `slack-users.json` (mapping immutable Slack user IDs to allowed GitHub logins; an empty object disables inbound starts). Grant the Slack app `app_mentions:read`, `channels:history`, `channels:read`, `groups:history`, `groups:read` and `chat:write`, subscribe to `app_mention` and channel/group `message` events, and invite the bot to the configured channel. Mentions from mapped, allowed users create an idempotent GitHub issue and start work. Each run maintains one Block Kit progress message updated in place with `chat.update` on a durable timestamp (inside the mention thread for Slack mentions, or as a channel parent post for GitHub-started runs), showing a compact live step checklist, current activity, questions or outcomes, and ticket, inbox, PR and check links. Edits are coalesced and retried safely across replicas and restarts. Replies in the thread feed the same inbox conversation, and bot or unmapped messages are ignored.
+2. One-way webhook notices: mount `slack-webhook` containing an incoming webhook URL bound to the desired channel and set `TF_PUBLIC_URL` to the team inbox origin. Notifications include only a ticket reference, outcome and inbox link. Pending deliveries survive restarts and back off for up to six attempts. A crash after Slack accepts a message can cause a duplicate.
+
+## Recovery
+
+When migrating, stop the old writer before enabling new work. Set TF_IMPORT_EXISTING to true to import preexisting labels without replaying them. Check the inbox before retrying work. The old SQLite store is a separate archive. Sessions, logs and in-flight jobs require a PostgreSQL backup to survive loss of the database. GitHub can reconstruct open labeled tickets and visible results, but cannot reconstruct unpublished work.
+
+Use a durable PostgreSQL endpoint and test backup restoration and primary failover separately. The application manifest does not deploy a database or elect a database primary. A single host, database or ingress can still interrupt service. The worker saves completed steps. Interrupted steps can repeat, so make setup and checks safe to retry. The workflow timeout defaults to 30 minutes and tops out at 24 hours. Heartbeat loss after three minutes triggers replacement, with at most three replacements. The idle limit is 30 minutes. Replacements share the original spending limit and deadline.
+
+The audit table keeps the last 10,000 actions. Finished job logs expire after seven days. Ticket state is shared, but each replica caches its own inbox projection. The first request and reconnections transfer a full snapshot. Normal updates send changed tickets.
+
+## Development
+
+Follow the [test setup](TESTING.md#local-suite) for Python, Chromium and the isolated database. Run `python3 deploy/check-size.py` before adding a dependency or feature. The permanent ceiling is 10,000 physical production lines, including the UI and deployment code.

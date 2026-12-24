@@ -332,6 +332,9 @@ class Publisher:
             ):
                 raise ValueError("Invalid or stale publication base.")
             tree, changed = _apply(git, directory, meta, files)
+            if meta.get("repair_ci") and any(_ci(p) or re.search(
+                    r"(?i)(^|[/_.-])(tests?|specs?|__tests__)([/_.-]|$)|Test\.[^.]+$", p) for p in changed):
+                raise ValueError("Automatic repair cannot edit tests or CI configuration.")
             parents = ["-p", base]
             if meta["conflict"] and git("merge-base", base, sha).decode().strip() != sha:
                 parents.extend(["-p", sha])

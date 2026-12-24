@@ -74,8 +74,17 @@ class Store:
 
     def output(self, n, after):
         with self.pool.connection() as c:
-            return c.execute("SELECT seq,run,at,kind,body AS text FROM logs WHERE ticket=%s AND seq>%s "
-                             "ORDER BY seq LIMIT 1000", (n, after)).fetchall()
+            return c.execute("""
+                WITH runs AS (
+                  SELECT run FROM logs WHERE ticket=%(n)s GROUP BY run
+                  UNION SELECT id FROM jobs WHERE ticket=%(n)s
+                ), ordinals AS (
+                  SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
+                  FROM runs JOIN inbox ON number=%(n)s
+                )
+                SELECT seq,ordinal AS run,at,kind,body AS text FROM logs JOIN ordinals USING(run)
+                WHERE ticket=%(n)s AND seq>%(after)s ORDER BY seq LIMIT 1000
+            """, dict(n=n, after=after)).fetchall()
 
     def dismiss(self, c, numbers, dismissed):
         for n in sorted(numbers):
@@ -93,7 +102,9 @@ class Store:
             return
         if c.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] >= limit:
             return
-        return c.execute("INSERT INTO jobs(ticket,touched) VALUES(%s,%s) RETURNING id", (n, ts)).fetchone()["id"]
+        job = c.execute("INSERT INTO jobs(ticket,touched) VALUES(%s,%s) RETURNING id", (n, ts)).fetchone()["id"]
+        c.execute("INSERT INTO logs(ticket,run,at,kind,body) VALUES(%s,%s,%s,'run','Preparing repository')", (n,job,ts))
+        return job
 
     def job(self, c, n):
         return c.execute("""SELECT id,attempt,deadline,touched,heartbeat,spent,meta,result,task,source IS NOT NULL AS prepared,
