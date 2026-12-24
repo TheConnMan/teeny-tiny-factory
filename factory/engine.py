@@ -419,9 +419,11 @@ class Engine:
                 if confirmed:
                     t.pop("failure", None)
                     t.pop("errors", None)
+                    for step in t["steps"]:
+                        step["state"] = "done"
                     end_steps(t, now())
                 if confirmed or not (t.get("status") in ("question", "failed", "stopped")
-                                     and pr["state"] == "open"):
+                                     and pr["state"] == "open" and t.get("head_sha") == pr["head"]["sha"]):
                     project_pr(t, pr)
                 replies = self.host.comments(pull["number"])
                 if linear_id:
