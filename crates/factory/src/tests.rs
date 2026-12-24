@@ -450,7 +450,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
             get(gh_list_pulls).post(gh_create_pull),
         )
         .route("/repos/{o}/{r}/pulls/{n}", get(gh_get_pull))
-        .route("/repos/{o}/{r}/pulls/{n}/merge", post(gh_merge))
+        .route("/repos/{o}/{r}/pulls/{n}/merge", axum::routing::put(gh_merge))
         .route("/repos/{o}/{r}/contents/.github/workflows", get(gh_workflows))
         .route("/repos/{o}/{r}/actions/runs", get(gh_runs))
         .route("/repos/{o}/{r}/commits/{sha}/check-runs", get(gh_checks))

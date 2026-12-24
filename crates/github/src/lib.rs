@@ -422,9 +422,23 @@ impl GitHub {
     }
 
     async fn post_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
+        self.request_json(reqwest::Method::POST, url, token, body).await
+    }
+
+    async fn put_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
+        self.request_json(reqwest::Method::PUT, url, token, body).await
+    }
+
+    async fn request_json(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        token: &str,
+        body: &Value,
+    ) -> Result<Value, Error> {
         let req = self
             .client
-            .post(url)
+            .request(method, url)
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "tiny-factory")
@@ -890,7 +904,7 @@ impl GitHub {
                 "sha": sha,
                 "merge_method": method,
             });
-            match self.post_json(&merge_url, &token, &payload).await {
+            match self.put_json(&merge_url, &token, &payload).await {
                 Ok(_) => return Ok(MergeOutcome::Merged),
                 Err(Error::Api { status, message: msg }) => {
                     let low = msg.to_ascii_lowercase();
@@ -1933,11 +1947,16 @@ fn map_merge_error(err: Error, pr: Option<&Pr>) -> Result<MergeOutcome, Error> {
                 "The branch changed since you looked. Review it again".into(),
             ));
         }
-        if *status == 403 || *status == 404 || low.contains("permission") || low.contains("forbidden") {
+        if *status == 403
+            && (low.contains("permission")
+                || low.contains("not accessible by integration")
+                || low.contains("forbidden"))
+        {
             return Err(Error::Refused(
                 "The bot does not have permission to merge this pull request".into(),
             ));
         }
+        return Err(Error::Refused(message.clone()));
     }
     if let Some(pr) = pr {
         match pr.merge_state.as_str() {
@@ -2192,7 +2211,7 @@ mod tests {
             )
             .route("/repos/{owner}/{repo}/pulls", get(list_pulls).post(create_pull))
             .route("/repos/{owner}/{repo}/pulls/{number}", get(get_pull))
-            .route("/repos/{owner}/{repo}/pulls/{number}/merge", post(merge_pull))
+            .route("/repos/{owner}/{repo}/pulls/{number}/merge", axum::routing::put(merge_pull))
             .route("/repos/{owner}/{repo}/contents/.github/workflows", get(workflows))
             .route("/repos/{owner}/{repo}/actions/runs", get(workflow_runs))
             .route("/repos/{owner}/{repo}/commits/{sha}/check-runs", get(check_runs))
