@@ -8,6 +8,7 @@ import math
 import re
 import socket
 import ssl
+import threading
 import time
 
 import httpx
@@ -18,10 +19,93 @@ from werkzeug.exceptions import HTTPException
 NOW = "floor(extract(epoch from clock_timestamp()))::bigint"
 LIVE = f"grant_hash=%s AND result IS NULL AND deadline>{NOW}"
 MAX_BODY = 4 * 1024 * 1024
+PRICE_TTL, PRICE_RETRY = 3600, 60
+PRICE_KEYS = {"prompt", "completion", "input_cache_read", "input_cache_write", "request",
+              "overrides", "discount", "min_prompt_tokens"}
 
 
 class SpendLimit(HTTPException):
     code = 402
+
+
+class PriceUnavailable(HTTPException):
+    code = 422
+
+
+def _rate(value, default=None):
+    if value is None and default is not None:
+        return default
+    if value is None or isinstance(value, bool):
+        raise ValueError
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError from None
+    if not math.isfinite(number) or number < 0:
+        raise ValueError
+    return number
+
+
+def _tier(raw, base=None):
+    if not isinstance(raw, dict) or any(k not in PRICE_KEYS and _rate(v) != 0 for k, v in raw.items()):
+        raise ValueError
+    prompt = _rate(raw.get("prompt"), base[0] if base else None)
+    completion = _rate(raw.get("completion"), base[1] if base else None)
+    read = _rate(raw.get("input_cache_read"), prompt)
+    write = _rate(raw.get("input_cache_write"), prompt)
+    fee = _rate(raw.get("request"), base[4] if base else 0.0)
+    return (prompt, completion, read, write, fee)
+
+
+def parse_price(raw):
+    try:
+        base = _tier(raw)
+        overrides = raw.get("overrides", [])
+        if not isinstance(overrides, list):
+            return None
+        tiers = [(_rate(item["min_prompt_tokens"]), _tier(item, base))
+                 for item in overrides if isinstance(item, dict) and "min_prompt_tokens" in item]
+        if len(tiers) != len(overrides):
+            return None
+        return (base, tiers)
+    except ValueError:
+        return None
+
+
+def reserve_for(price, inputs, outputs):
+    tiers = [price[0]] + [tier for minimum, tier in price[1] if minimum <= inputs]
+    return (inputs * max(max(tier[0], tier[2], tier[3]) for tier in tiers)
+            + outputs * max(tier[1] for tier in tiers) + max(tier[4] for tier in tiers))
+
+
+def usage_cost(price, usage):
+    if not isinstance(usage, dict):
+        return None
+    byok = bool(usage.get("is_byok"))
+    try:
+        cost = _rate(usage.get("cost"))
+    except ValueError:
+        cost = None
+    if cost is not None and not byok:
+        return cost
+    if byok:
+        details = usage.get("cost_details")
+        try:
+            return (cost + _rate(details.get("upstream_inference_cost"))
+                    if cost is not None and isinstance(details, dict) else None)
+        except ValueError:
+            return None
+    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    details = usage.get("prompt_tokens_details") or {}
+    if not isinstance(details, dict):
+        return None
+    hits = details.get("cached_tokens", 0)
+    writes = details.get("cache_write_tokens", details.get("cache_creation_input_tokens", 0))
+    if not all(type(n) is int and n >= 0 for n in (prompt, completion, hits, writes)) or hits + writes > prompt:
+        return None
+    tier = max([(-1, price[0])] + [(m, t) for m, t in price[1] if m <= prompt], key=lambda x: x[0])[1]
+    return ((prompt - hits - writes) * tier[0] + hits * tier[2] + writes * tier[3]
+            + completion * tier[1] + tier[4])
 
 
 def scrub(value):
@@ -87,12 +171,57 @@ def create_gate(db, config, providers=None):
         write(""", task=jsonb_set(task,'{budget_blocked}','true')""")
         return {"error": "Spending limit reached."}, 402
 
+    @app.errorhandler(PriceUnavailable)
+    def unpriceable(exc):
+        return {"error": "Live OpenRouter pricing is unavailable for this model. Check the model ID or try again later."}, 422
+
     @app.errorhandler(Exception)
     def error(exc):
         return {"error": "Request rejected"}, exc.code if isinstance(exc, HTTPException) else 500
 
     def model_provider():
         return providers.model() if providers else None
+
+    catalog = {"data": None, "at": 0.0, "next": 0.0, "busy": False}
+    catalog_cond = threading.Condition()
+
+    def lookup_price(model, provider, base, deadline):
+        while True:
+            with catalog_cond:
+                now = time.time()
+                data = catalog["data"]
+                fresh = data is not None and 0 <= now - catalog["at"] < PRICE_TTL
+                price = parse_price(data.get(model)) if fresh else None
+                if price is not None:
+                    return price
+                if catalog["busy"]:
+                    catalog_cond.wait()
+                    continue
+                if now < catalog["next"]:
+                    return None
+                catalog["busy"] = True
+            try:
+                end = min(deadline, time.time() + 10)
+                raw = (upstream_public(providers, base, None, None, end, "GET", "/api/v1/models", False)
+                       if provider else upstream(base, None, None, end, "GET", "/models", False))
+                result = json.loads(raw)
+                if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+                    raise ValueError
+                fetched = {item["id"]: item["pricing"] for item in result["data"]
+                           if isinstance(item, dict) and isinstance(item.get("id"), str)
+                           and isinstance(item.get("pricing"), dict)}
+            except Exception:
+                fetched = None
+            found = parse_price(fetched.get(model) if fetched is not None else None)
+            with catalog_cond:
+                now = time.time()
+                catalog["busy"] = False
+                if fetched is not None:
+                    catalog["data"] = fetched
+                    catalog["at"] = now
+                catalog["next"] = 0.0 if found is not None else now + PRICE_RETRY
+                catalog_cond.notify_all()
+                return found
 
     @app.before_request
     def authorize():
@@ -199,6 +328,7 @@ def create_gate(db, config, providers=None):
         up_base = provider["base_url"].rstrip("/") if provider else base
         if not up_key or not up_base:
             abort(503)
+        openrouter = up_base == "https://openrouter.ai/api/v1"
         messages = data.get("messages")
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             abort(400)
@@ -233,6 +363,8 @@ def create_gate(db, config, providers=None):
         payload.update(max_tokens=tokens)
         if not provider:
             payload["thinking"] = {"type": "disabled"}
+        if openrouter:
+            payload["usage"] = {"include": True}
         stream = data.get("stream") is True
         if stream:
             payload.update(stream=True, stream_options={"include_usage": True})
@@ -243,9 +375,16 @@ def create_gate(db, config, providers=None):
         if not math.isfinite(cap) or cap <= 0:
             raise SpendLimit
         # Reserve conservatively. Ambiguous failures retain the reservation.
-        inp, cached, out = prices
-        reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
-        write(", task=task-'budget_blocked', spent=spent+%s", (reserve,), "AND spent+%s<=%s", (reserve, cap), 402)
+        price = lookup_price(model, provider, up_base, g.job["deadline"]) if openrouter else None
+        if openrouter and price is None:
+            raise PriceUnavailable
+        if price is not None:
+            reserve = reserve_for(price, len(encoded) + 16, tokens)
+        else:
+            inp, cached, out = prices
+            reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
+        write(", task=task-'budget_blocked', reserved=reserved+%s", (reserve,),
+              "AND spent+reserved+%s<=%s", (reserve, cap), 402)
         try:
             raw = upstream_public(providers, up_base, up_key, encoded, g.job["deadline"]) if provider else upstream(
                 up_base, up_key, encoded, g.job["deadline"])
@@ -264,33 +403,35 @@ def create_gate(db, config, providers=None):
                 reply = scrub(chunks[0])
             if not chunks or not all(isinstance(c, dict) and "error" not in c for c in chunks):
                 abort(502)
-            usage = chunks[-1].get("usage") or {}
-            prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
-            hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-            actual = reserve
-            if all(type(n) is int and n >= 0 for n in (prompt, completion, hits)) and hits <= prompt:
-                actual = ((prompt - hits) * inp + hits * cached + completion * out) / 1e6
+            usage = next((c.get("usage") for c in reversed(chunks) if c.get("usage")), {})
+            if price is not None:
+                actual = usage_cost(price, usage)
+            else:
+                prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+                hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                actual = reserve
+                if all(type(n) is int and n >= 0 for n in (prompt, completion, hits)) and hits <= prompt:
+                    actual = ((prompt - hits) * inp + hits * cached + completion * out) / 1e6
         except (httpx.HTTPError, ValueError, RecursionError, AttributeError, OverflowError):
             abort(502)
-        write(", spent=greatest(0,spent+%s)", (actual - reserve,))
+        if actual is not None:
+            write(", reserved=greatest(0,reserved-%s), spent=spent+%s", (reserve, actual))
         return reply
 
     return app
 
 
-def upstream(base, key, encoded, deadline):
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Accept-Encoding": "identity",
-    }
+def upstream(base, key, encoded, deadline, method="POST", path="/chat/completions", auth=True):
+    headers = {"Accept-Encoding": "identity"}
+    if auth:
+        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     end = min(time.time() + 120, deadline)
     remaining = end - time.time()
     if remaining <= 0:
         abort(401)
     with httpx.stream(
-        "POST",
-        base + "/chat/completions",
+        method,
+        base + path,
         content=encoded,
         headers=headers,
         timeout=remaining,
@@ -306,9 +447,9 @@ def upstream(base, key, encoded, deadline):
         return bytes(raw)
 
 
-def upstream_public(provider, base, key, encoded, deadline):
+def upstream_public(provider, base, key, encoded, deadline, method="POST", path=None, auth=True):
     try:
-        host, port, path = provider.model_target(base)
+        host, port, target = provider.model_target(base)
         ips = provider.model_addresses(host, port)
     except provider.invalid:
         abort(502)
@@ -316,11 +457,9 @@ def upstream_public(provider, base, key, encoded, deadline):
     remaining = end - time.time()
     if remaining <= 0:
         abort(401)
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Accept-Encoding": "identity",
-    }
+    headers = {"Accept-Encoding": "identity"}
+    if auth:
+        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     conn = None
     try:
         for ip in ips:
@@ -333,7 +472,7 @@ def upstream_public(provider, base, key, encoded, deadline):
                 candidate.close()
         if conn is None:
             abort(502)
-        conn.request("POST", path, body=encoded, headers=headers)
+        conn.request(method, path or target, body=encoded, headers=headers)
         response = conn.getresponse()
         if not 200 <= response.status < 300:
             abort(429 if response.status == 429 else 502)
