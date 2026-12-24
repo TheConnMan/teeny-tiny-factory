@@ -62,8 +62,17 @@ pub trait Backend: Send + Sync {
     async fn settings(&self) -> Value;
     async fn save_settings(&self, fields: HashMap<String, String>) -> Result<(), UserError>;
     async fn command(&self, command: &str, ticket: Option<i64>) -> Result<(), UserError>;
-    async fn merge(&self, _ticket: u64, _sha: String, _login: String) -> Result<(), UserError> {
+    async fn merge(&self, _ticket: u64, _sha: String, _login: String) -> Result<Value, UserError> {
         Err(UserError::new("Merging is not available."))
+    }
+    async fn cancel_merge(&self, _ticket: u64) -> Result<(), UserError> {
+        Err(UserError::new("Cancelling a merge is not available."))
+    }
+    async fn close_pr(&self, _ticket: u64, _sha: String, _login: String) -> Result<(), UserError> {
+        Err(UserError::new("Closing pull requests is not available."))
+    }
+    async fn reopen_pr(&self, _ticket: u64, _login: String) -> Result<(), UserError> {
+        Err(UserError::new("Reopening pull requests is not available."))
     }
     async fn answer(
         &self,
@@ -351,6 +360,9 @@ impl Web {
             .route("/api/settings", get(api_settings_get).post(api_settings_post))
             .route("/api/stop", post(cmd_stop))
             .route("/api/merge", post(cmd_merge))
+            .route("/api/merge/cancel", post(cmd_merge_cancel))
+            .route("/api/close", post(cmd_close))
+            .route("/api/reopen", post(cmd_reopen))
             .route("/api/answer", post(cmd_answer))
             .route("/api/message", post(cmd_message))
             .route("/api/fix-conflict", post(cmd_fix_conflict))
@@ -757,7 +769,71 @@ async fn cmd_merge(
     if sha.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
     }
-    user_result(st.backend.merge(t as u64, sha, sess.username).await)
+    match st.backend.merge(t as u64, sha, sess.username).await {
+        Ok(v) => {
+            let mut obj = match v {
+                Value::Object(o) => o,
+                _ => serde_json::Map::new(),
+            };
+            obj.insert("ok".into(), Value::Bool(true));
+            json_resp(StatusCode::OK, Value::Object(obj))
+        }
+        Err(err) => user_result(Err(err)),
+    }
+}
+
+async fn cmd_close(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    let fields = parse_form(&body);
+    let sess = match check_post(&st, &headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
+    let sha = fields.get("sha").map(|s| s.trim().to_string()).unwrap_or_default();
+    if sha.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
+    }
+    user_result(st.backend.close_pr(t as u64, sha, sess.username).await)
+}
+
+async fn cmd_reopen(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    let fields = parse_form(&body);
+    let sess = match check_post(&st, &headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
+    user_result(st.backend.reopen_pr(t as u64, sess.username).await)
+}
+
+async fn cmd_merge_cancel(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    let fields = parse_form(&body);
+    if let Err(res) = check_post(&st, &headers, &fields) {
+        return res;
+    }
+    user_result(st.backend.cancel_merge(t as u64).await)
 }
 
 async fn cmd_answer(

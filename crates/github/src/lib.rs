@@ -125,6 +125,10 @@ pub struct Pr {
     pub base_ref: String,
     #[serde(default)]
     pub head_ref: String,
+    #[serde(default)]
+    pub additions: Option<i64>,
+    #[serde(default)]
+    pub deletions: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +468,10 @@ impl GitHub {
 
     async fn put_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
         self.request_json(reqwest::Method::PUT, url, token, body).await
+    }
+
+    async fn patch_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
+        self.request_json(reqwest::Method::PATCH, url, token, body).await
     }
 
     async fn request_json(
@@ -876,6 +884,65 @@ impl GitHub {
         ));
         let (value, _) = self.get_cached(&url, &token).await?;
         Ok(parse_pr(&value))
+    }
+
+    pub async fn close_pr(&self, number: u64, sha: &str, branch: &str) -> Result<(), Error> {
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await?;
+        let details = self.pr_details(number).await?;
+        if details.state != PrState::Open {
+            return Err(Error::Refused("This pull request is not open".into()));
+        }
+        if details.head_sha != sha {
+            return Err(Error::Refused(
+                "The branch changed since you looked. Review it again".into(),
+            ));
+        }
+        if details.head_ref != branch || details.base_ref != default {
+            return Err(Error::Refused(
+                "This pull request was not opened by the factory for this ticket".into(),
+            ));
+        }
+        let url = self.api_url(&format!(
+            "repos/{}/{}/pulls/{}",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        self.patch_json(&url, &token, &json!({"state": "closed"})).await?;
+        self.etags.lock().unwrap().remove(&url);
+        Ok(())
+    }
+
+    pub async fn reopen_pr(&self, number: u64, branch: &str) -> Result<(), Error> {
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await?;
+        let details = self.pr_details(number).await?;
+        if details.state == PrState::Merged {
+            return Err(Error::Refused("This pull request is already merged".into()));
+        }
+        if details.head_ref != branch || details.base_ref != default {
+            return Err(Error::Refused(
+                "This pull request was not opened by the factory for this ticket".into(),
+            ));
+        }
+        let url = self.api_url(&format!(
+            "repos/{}/{}/pulls/{}",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        match self.patch_json(&url, &token, &json!({"state": "open"})).await {
+            Ok(_) => {
+                self.etags.lock().unwrap().remove(&url);
+                Ok(())
+            }
+            Err(Error::Api { status: 422, message }) => Err(Error::Refused(format!(
+                "GitHub could not reopen the pull request: {}",
+                message
+            ))),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn merge_pr(
@@ -2892,6 +2959,32 @@ impl GitHub {
         Ok((PublishOutcome::Pushed { sha: new_sha }, skip_ci))
     }
 
+    pub async fn head_touches_ci_config(
+        &self,
+        pr_number: u64,
+        _branch: &str,
+        _head_sha: &str,
+    ) -> Result<bool, Error> {
+        let token = self.installation_token().await?;
+        let url = self.api_url(&format!(
+            "repos/{}/{}/pulls/{}/files?per_page=100&page=1",
+            enc(&self.owner),
+            enc(&self.name),
+            pr_number
+        ));
+        let files = match self.get_paged(&url, &token).await {
+            Ok(v) => v,
+            Err(Error::Api { status: 403, .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        Ok(files.iter().any(|f| {
+            f.get("filename")
+                .and_then(as_str)
+                .map(touches_ci_config)
+                .unwrap_or(false)
+        }))
+    }
+
     pub async fn workflow_text(&self) -> Result<String, Error> {
         let token = self.installation_token().await?;
         let default = self.default_branch(&token).await?;
@@ -3697,6 +3790,8 @@ fn parse_pr(value: &Value) -> Pr {
             .and_then(as_str)
             .unwrap_or("")
             .to_string(),
+        additions: value.get("additions").and_then(as_u64).map(|v| v as i64),
+        deletions: value.get("deletions").and_then(as_u64).map(|v| v as i64),
     }
 }
 

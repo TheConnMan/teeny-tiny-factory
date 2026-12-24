@@ -414,6 +414,8 @@ impl Forge for ForgeAdapter {
             merge_state: p.merge_state,
             base_ref: p.base_ref,
             head_ref: p.head_ref,
+            additions: p.additions,
+            deletions: p.deletions,
         })
     }
 
@@ -750,6 +752,28 @@ impl Forge for ForgeAdapter {
     async fn run_ci(&self, branch: &str) -> PortResult<()> {
         let gh = self.gh(&self.configured_label())?;
         gh.run_ci(branch).await.map_err(|e| e.to_string())
+    }
+
+    async fn close_pr(&self, number: u64, sha: &str, branch: &str) -> PortResult<()> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.close_pr(number, sha, branch).await.map_err(|e| e.to_string())
+    }
+
+    async fn reopen_pr(&self, number: u64, branch: &str) -> PortResult<()> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.reopen_pr(number, branch).await.map_err(|e| e.to_string())
+    }
+
+    async fn head_touches_ci_config(
+        &self,
+        pr_number: u64,
+        branch: &str,
+        head_sha: &str,
+    ) -> PortResult<bool> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.head_touches_ci_config(pr_number, branch, head_sha)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn workflow_text(&self) -> PortResult<String> {
@@ -1153,8 +1177,29 @@ impl Backend for BackendAdapter {
         self.engine.dismiss_many(&tickets, undo).await.map_err(engine_err)
     }
 
-    async fn merge(&self, ticket: u64, sha: String, login: String) -> Result<(), UserError> {
-        self.engine.merge(ticket, &sha, &login).await.map_err(engine_err)
+    async fn merge(&self, ticket: u64, sha: String, login: String) -> Result<Value, UserError> {
+        self.engine
+            .merge(ticket, &sha, &login)
+            .await
+            .map_err(engine_err)
+    }
+
+    async fn cancel_merge(&self, ticket: u64) -> Result<(), UserError> {
+        self.engine.cancel_merge(ticket).await.map_err(engine_err)
+    }
+
+    async fn close_pr(&self, ticket: u64, sha: String, login: String) -> Result<(), UserError> {
+        self.engine
+            .close_pr(ticket, &sha, &login)
+            .await
+            .map_err(engine_err)
+    }
+
+    async fn reopen_pr(&self, ticket: u64, login: String) -> Result<(), UserError> {
+        self.engine
+            .reopen_pr(ticket, &login)
+            .await
+            .map_err(engine_err)
     }
 
     async fn answer(

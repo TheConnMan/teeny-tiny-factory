@@ -959,6 +959,8 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     assert_eq!(ticket(&st, 2).unwrap()["group"], "needs");
     assert_eq!(ticket(&st, 5).unwrap()["group"], "done");
 
+    gh.no_workflows.store(true, Ordering::SeqCst);
+    gh.allow_ci.store(true, Ordering::SeqCst);
     let st = get_state(&c, &base_for_spawn, &cookie).await;
     let t5 = ticket(&st, 5).unwrap();
     let sha = t5["head_sha"].as_str().unwrap().to_string();
@@ -966,11 +968,6 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     let body = post_t("/api/merge?t=5".into(), "5".into(), Some("stale".into())).await;
     assert_eq!(body["ok"], false);
     assert!(body["error"].as_str().unwrap().contains("branch changed"), "{body}");
-    gh.merge_conflict.store(true, Ordering::SeqCst);
-    let body = post_t("/api/merge?t=5".into(), "5".into(), Some(sha.clone())).await;
-    assert_eq!(body["ok"], false);
-    assert!(body["error"].as_str().unwrap().to_lowercase().contains("conflict"), "{body}");
-    gh.merge_conflict.store(false, Ordering::SeqCst);
     let body = post_t("/api/merge?t=2".into(), "2".into(), Some(sha.clone())).await;
     assert_eq!(body["ok"], false, "another ticket has no PR to merge");
     let body = post_t("/api/merge?t=5".into(), "5".into(), Some(sha.clone())).await;

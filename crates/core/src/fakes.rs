@@ -63,6 +63,13 @@ pub struct FakeForge {
     pub ci_skipped: AtomicBool,
     pub last_auto_ci: Mutex<Option<bool>>,
     pub branch_moved_once: Mutex<HashMap<String, String>>,
+    pub head_touches_ci: AtomicBool,
+    pub ci_trigger_heads: Mutex<Vec<String>>,
+    pub pr_additions: Mutex<Option<i64>>,
+    pub pr_deletions: Mutex<Option<i64>>,
+    pub ci_branch_state: Mutex<HashMap<String, String>>,
+    pub fail_close: Mutex<Option<String>>,
+    pub fail_reopen: Mutex<Option<String>>,
     merge_counter: AtomicU64,
 }
 
@@ -204,6 +211,30 @@ impl FakeForge {
 
     pub fn set_ci_skipped(&self, skipped: bool) {
         self.ci_skipped.store(skipped, Ordering::SeqCst);
+    }
+
+    pub fn set_close_error(&self, error: &str) {
+        *self.fail_close.lock().unwrap() = Some(error.to_string());
+    }
+
+    pub fn set_reopen_error(&self, error: &str) {
+        *self.fail_reopen.lock().unwrap() = Some(error.to_string());
+    }
+
+    pub fn set_ci_branch_state(&self, branch: &str, state: &str) {
+        self.ci_branch_state
+            .lock()
+            .unwrap()
+            .insert(branch.to_string(), state.to_string());
+    }
+
+    pub fn set_pr_stats(&self, additions: Option<i64>, deletions: Option<i64>) {
+        *self.pr_additions.lock().unwrap() = additions;
+        *self.pr_deletions.lock().unwrap() = deletions;
+    }
+
+    pub fn set_head_touches_ci(&self, touches: bool) {
+        self.head_touches_ci.store(touches, Ordering::SeqCst);
     }
 
     pub fn move_branch_on_next_publish(&self, branch: &str, new_sha: &str) {
@@ -361,6 +392,8 @@ impl Forge for FakeForge {
             merge_state: self.merge_state.lock().unwrap().clone(),
             base_ref: "main".into(),
             head_ref: branch.clone(),
+            additions: *self.pr_additions.lock().unwrap(),
+            deletions: *self.pr_deletions.lock().unwrap(),
         })
     }
 
@@ -413,6 +446,15 @@ impl Forge for FakeForge {
             });
         }
         let has = self.ci_has_workflows.load(Ordering::SeqCst);
+        if let Some(state) = self.ci_branch_state.lock().unwrap().get(branch).cloned() {
+            return Ok(CiInfo {
+                has_workflows: has,
+                state,
+                url: if has { format!("{}/checks", pr_url.trim_end_matches('/')) } else { String::new() },
+                note: String::new(),
+                infra: self.ci_infra.load(Ordering::SeqCst),
+            });
+        }
         let state = if !has {
             "no_ci".to_string()
         } else if self.ci_branches.lock().unwrap().iter().any(|b| b == branch) {
@@ -811,6 +853,61 @@ impl Forge for FakeForge {
                 .unwrap_or_else(|| "CI could not be requested.".into()));
         }
         self.ci_branches.lock().unwrap().push(branch.to_string());
+        Ok(())
+    }
+
+    async fn head_touches_ci_config(
+        &self,
+        _pr_number: u64,
+        _branch: &str,
+        _head_sha: &str,
+    ) -> Result<bool, String> {
+        Ok(self.head_touches_ci.load(Ordering::SeqCst))
+    }
+
+    async fn close_pr(&self, number: u64, sha: &str, branch: &str) -> Result<(), String> {
+        if let Some(err) = self.fail_close.lock().unwrap().clone() {
+            return Err(err);
+        }
+        let mut prs = self.prs.lock().unwrap();
+        let Some((b, pr)) = prs.iter_mut().find(|(_, p)| p.number == number) else {
+            return Err("The pull request was not found.".into());
+        };
+        if pr.state != PrState::Open {
+            return Err("This pull request is not open.".into());
+        }
+        if b != branch {
+            return Err("This pull request was not opened by the factory for this ticket.".into());
+        }
+        let head = self
+            .branch_heads
+            .lock()
+            .unwrap()
+            .get(branch)
+            .cloned()
+            .unwrap_or_else(|| format!("head-{number}"));
+        if head != sha {
+            return Err("The branch changed since you looked. Review it again.".into());
+        }
+        pr.state = PrState::Closed;
+        Ok(())
+    }
+
+    async fn reopen_pr(&self, number: u64, branch: &str) -> Result<(), String> {
+        if let Some(err) = self.fail_reopen.lock().unwrap().clone() {
+            return Err(err);
+        }
+        let mut prs = self.prs.lock().unwrap();
+        let Some((b, pr)) = prs.iter_mut().find(|(_, p)| p.number == number) else {
+            return Err("The pull request was not found.".into());
+        };
+        if b != branch {
+            return Err("This pull request was not opened by the factory for this ticket.".into());
+        }
+        if pr.state == PrState::Merged {
+            return Err("This pull request is already merged.".into());
+        }
+        pr.state = PrState::Open;
         Ok(())
     }
 }

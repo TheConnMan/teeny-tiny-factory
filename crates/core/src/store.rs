@@ -75,6 +75,8 @@ pub struct RunRow {
     pub ci_started_at: i64,
     pub ci_waiting: bool,
     pub ci_working: bool,
+    pub additions: Option<i64>,
+    pub deletions: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +97,28 @@ pub struct SavedMessage {
 }
 
 pub const CHECK_JOB_BASE: u64 = 1_000_000_000;
+pub const QUEUE_JOB_BASE: u64 = 2_000_000_000;
+
+#[derive(Debug, Clone, Default)]
+pub struct MergeQueueRow {
+    pub id: u64,
+    pub ticket: u64,
+    pub approved_sha: String,
+    pub current_sha: String,
+    pub queued_at: i64,
+    pub step: String,
+    pub attempts: i64,
+    pub ci_started_at: i64,
+    pub check_job_started: bool,
+    pub merge_sent: bool,
+    pub login: String,
+}
+
+impl MergeQueueRow {
+    pub fn job_id(&self) -> u64 {
+        QUEUE_JOB_BASE + self.id
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AutoCheckRow {
@@ -342,7 +366,8 @@ impl Store {
                update_agent INTEGER NOT NULL DEFAULT 0, head_by TEXT NOT NULL DEFAULT '',
                merged_default_sha TEXT NOT NULL DEFAULT '', followup INTEGER NOT NULL DEFAULT 0,
                ci_attempt INTEGER NOT NULL DEFAULT 0, ci_started_at INTEGER NOT NULL DEFAULT 0,
-               ci_waiting INTEGER NOT NULL DEFAULT 0, ci_working INTEGER NOT NULL DEFAULT 0);
+               ci_waiting INTEGER NOT NULL DEFAULT 0, ci_working INTEGER NOT NULL DEFAULT 0,
+               additions INTEGER, deletions INTEGER);
              CREATE TABLE IF NOT EXISTS stages (
                run INTEGER NOT NULL, stage TEXT NOT NULL, started_at INTEGER NOT NULL,
                PRIMARY KEY (run, stage));
@@ -368,6 +393,13 @@ impl Store {
                at INTEGER NOT NULL, who TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL,
                status TEXT NOT NULL DEFAULT 'sent', client_id TEXT NOT NULL DEFAULT '',
                comment_pending INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS merge_queue (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, ticket INTEGER NOT NULL UNIQUE,
+               approved_sha TEXT NOT NULL DEFAULT '', current_sha TEXT NOT NULL DEFAULT '',
+               queued_at INTEGER NOT NULL, step TEXT NOT NULL DEFAULT 'updating',
+               attempts INTEGER NOT NULL DEFAULT 0, ci_started_at INTEGER NOT NULL DEFAULT 0,
+               check_job_started INTEGER NOT NULL DEFAULT 0, merge_sent INTEGER NOT NULL DEFAULT 0,
+               login TEXT NOT NULL DEFAULT '');
              CREATE TABLE IF NOT EXISTS auto_checks (
                id INTEGER PRIMARY KEY AUTOINCREMENT, ticket INTEGER NOT NULL UNIQUE,
                branch TEXT NOT NULL DEFAULT '', base_sha TEXT NOT NULL DEFAULT '',
@@ -397,6 +429,8 @@ impl Store {
             "ci_started_at INTEGER NOT NULL DEFAULT 0",
             "ci_waiting INTEGER NOT NULL DEFAULT 0",
             "ci_working INTEGER NOT NULL DEFAULT 0",
+            "additions INTEGER",
+            "deletions INTEGER",
         ] {
             let _ = conn.execute(&format!("ALTER TABLE runs ADD COLUMN {col}"), []);
         }
@@ -882,7 +916,7 @@ impl Store {
                        merge_state=?19, merge_note=?20, merged_by=?21, ci_state=?22, ci_url=?23,
                        ci_note=?24, ci_has_workflows=?25, check_command=?26, check_passed=?27,
                        update_agent=0, head_by=?28, merged_default_sha=?29, followup=?30,
-                       updated_at=?31
+                       additions=?31, deletions=?32, updated_at=?33
                      WHERE id=?1",
                     params![
                         run_id,
@@ -915,6 +949,8 @@ impl Store {
                         src.head_by,
                         src.merged_default_sha,
                         followup as i64,
+                        src.additions,
+                        src.deletions,
                         now
                     ],
                 )?;
@@ -925,6 +961,121 @@ impl Store {
             )?;
             tx.commit()?;
             Ok(Some(run_id))
+        })
+    }
+
+    fn map_merge_queue(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueRow> {
+        Ok(MergeQueueRow {
+            id: r.get(0)?,
+            ticket: r.get(1)?,
+            approved_sha: r.get(2)?,
+            current_sha: r.get(3)?,
+            queued_at: r.get(4)?,
+            step: r.get(5)?,
+            attempts: r.get(6)?,
+            ci_started_at: r.get(7)?,
+            check_job_started: r.get::<_, i64>(8)? != 0,
+            merge_sent: r.get::<_, i64>(9)? != 0,
+            login: r.get(10)?,
+        })
+    }
+
+    pub fn merge_queue_all(&self) -> rusqlite::Result<Vec<MergeQueueRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id,ticket,approved_sha,current_sha,queued_at,step,attempts,ci_started_at,check_job_started,merge_sent,login
+                 FROM merge_queue ORDER BY id",
+            )?;
+            let rows = st.query_map([], Self::map_merge_queue)?;
+            rows.collect()
+        })
+    }
+
+    pub fn merge_queue_for(&self, ticket: u64) -> rusqlite::Result<Option<MergeQueueRow>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT id,ticket,approved_sha,current_sha,queued_at,step,attempts,ci_started_at,check_job_started,merge_sent,login
+                 FROM merge_queue WHERE ticket=?1",
+                params![ticket],
+                Self::map_merge_queue,
+            )
+            .optional()
+        })
+    }
+
+    pub fn enqueue_merge(
+        &self,
+        ticket: u64,
+        approved_sha: &str,
+        login: &str,
+        now: i64,
+    ) -> rusqlite::Result<u64> {
+        self.with(|c| {
+            if let Some(id) = c
+                .query_row(
+                    "SELECT id FROM merge_queue WHERE ticket=?1",
+                    params![ticket],
+                    |r| r.get::<_, u64>(0),
+                )
+                .optional()?
+            {
+                return Ok(id);
+            }
+            c.execute(
+                "INSERT INTO merge_queue(ticket,approved_sha,current_sha,queued_at,step,attempts,ci_started_at,check_job_started,merge_sent,login)
+                 VALUES(?1,?2,?2,?3,'updating',0,0,0,0,?4)",
+                params![ticket, approved_sha, now, login],
+            )?;
+            Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    pub fn save_merge_queue(&self, r: &MergeQueueRow) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE merge_queue SET approved_sha=?2, current_sha=?3, queued_at=?4,
+                   step=?5, attempts=?6, ci_started_at=?7, check_job_started=?8,
+                   merge_sent=?9, login=?10 WHERE id=?1",
+                params![
+                    r.id,
+                    r.approved_sha,
+                    r.current_sha,
+                    r.queued_at,
+                    r.step,
+                    r.attempts,
+                    r.ci_started_at,
+                    r.check_job_started as i64,
+                    r.merge_sent as i64,
+                    r.login
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_merge_queue(&self, ticket: u64) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM merge_queue WHERE ticket=?1", params![ticket])?;
+            Ok(())
+        })
+    }
+
+    pub fn merge_queue_position(&self, ticket: u64) -> rusqlite::Result<u64> {
+        self.with(|c| {
+            let id: Option<u64> = c
+                .query_row(
+                    "SELECT id FROM merge_queue WHERE ticket=?1",
+                    params![ticket],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(id) = id else { return Ok(0) };
+            let n: u64 = c.query_row(
+                "SELECT COUNT(*) FROM merge_queue WHERE id <= ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            Ok(n)
         })
     }
 
@@ -944,7 +1095,7 @@ impl Store {
                    merge_state=?19, merge_note=?20, merged_by=?21, ci_state=?22, ci_url=?23,
                    ci_note=?24, ci_has_workflows=?25, check_command=?26, check_passed=?27,
                    update_agent=0, head_by=?28, merged_default_sha=?29, followup=?30,
-                   updated_at=?31
+                   additions=?31, deletions=?32, updated_at=?33
                  WHERE id=?1",
                 params![
                     run_id,
@@ -977,6 +1128,8 @@ impl Store {
                     src.head_by,
                     src.merged_default_sha,
                     followup as i64,
+                    src.additions,
+                    src.deletions,
                     now
                 ],
             )?;
@@ -1117,7 +1270,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions
                  FROM runs WHERE trigger=?1",
                 params![trigger],
                 Self::map_run,
@@ -1298,7 +1451,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions
                  FROM runs WHERE id=?1",
                 params![id],
                 Self::map_run,
@@ -1360,6 +1513,8 @@ impl Store {
             ci_started_at: r.get(48)?,
             ci_waiting: r.get::<_, i64>(49)? != 0,
             ci_working: r.get::<_, i64>(50)? != 0,
+            additions: r.get(51)?,
+            deletions: r.get(52)?,
         })
     }
 
@@ -1369,7 +1524,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions
                  FROM runs WHERE ticket=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![ticket], Self::map_run)?;
@@ -1387,7 +1542,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions
                  FROM runs WHERE state=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![state], Self::map_run)?;
@@ -1401,7 +1556,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions
                  FROM runs WHERE state IN ('queued','running','publishing') ORDER BY id",
             )?;
             let rows = st.query_map([], Self::map_run)?;
@@ -1422,7 +1577,8 @@ impl Store {
                    merged_by=?34, ci_state=?35, ci_url=?36, ci_note=?37, ci_has_workflows=?38,
                    check_command=?39, check_passed=?40,
                    update_agent=?41, head_by=?42, merged_default_sha=?43, followup=?44,
-                   ci_attempt=?45, ci_started_at=?46, ci_waiting=?47, ci_working=?48
+                   ci_attempt=?45, ci_started_at=?46, ci_waiting=?47, ci_working=?48,
+                   additions=?49, deletions=?50
                  WHERE id=?1",
                 params![
                     r.id,
@@ -1472,7 +1628,9 @@ impl Store {
                     r.ci_attempt,
                     r.ci_started_at,
                     r.ci_waiting as i64,
-                    r.ci_working as i64
+                    r.ci_working as i64,
+                    r.additions,
+                    r.deletions
                 ],
             )?;
             Ok(())

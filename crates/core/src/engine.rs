@@ -2,7 +2,7 @@ use crate::ports::{
     Cluster, Comment, Forge, Gate, Issue, JobStatus, PrState, PublishOutcome, Task, TaskComment,
     Workspace,
 };
-use crate::store::{AutoCheckRow, RunRow, Store};
+use crate::store::{AutoCheckRow, MergeQueueRow, RunRow, Store};
 use crate::view::{
     Check, EngineError, Message, Next, OutputEvent, OutputLine, Settings, SettingsInput, StageEntry,
     Ticket, TimelineEntry,
@@ -913,22 +913,32 @@ impl Engine {
         let is_conflict_run = latest.trigger.starts_with("conflict:");
         let updating = active && (is_update_run || is_conflict_run);
         let waiting_ci = latest.state == "pr_open" && latest.ci_waiting;
-        let status = if internal_status == "publishing" {
+        let queue_row = self.store.merge_queue_for(t.number).ok().flatten();
+        let queue_position = if queue_row.is_some() {
+            self.store.merge_queue_position(t.number).unwrap_or(1)
+        } else {
+            0
+        };
+        let mut status = if internal_status == "publishing" {
             "running".to_string()
         } else if waiting_ci {
             "waiting_ci".to_string()
         } else {
             internal_status.clone()
         };
-        let group = if active {
+        let mut group = if active {
             "working"
-        } else if t.dismissed || matches!(internal_status.as_str(), "merged" | "stopped") {
+        } else if t.dismissed || matches!(internal_status.as_str(), "merged" | "stopped" | "closed") {
             "done"
         } else if waiting_ci {
             "ci"
         } else {
             "needs"
         };
+        if queue_row.is_some() {
+            status = "merging".into();
+            group = "merging";
+        }
         let timeline: Vec<TimelineEntry> = self.store.timeline_for_ticket(t.number)?;
         let ordinals: HashMap<u64, u64> = runs
             .iter()
@@ -1002,14 +1012,28 @@ impl Engine {
         } else {
             latest.ci_note.clone()
         };
-        let can_run_ci =
-            pr_number != 0 && latest.ci_has_workflows && !t.ci_requested && !t.ci_allowed;
+        let auto_ci = self.store.get_settings().auto_ci;
+        let ci_touched = self
+            .store
+            .get_meta(&format!("ci_config_touched:{}", t.number))
+            == "1";
+        let ci_not_run = !matches!(
+            latest.ci_state.as_str(),
+            "running" | "passed" | "failed"
+        ) && !t.ci_requested
+            && !t.ci_allowed;
+        let ci_needs_ok = pr_number != 0
+            && latest.ci_has_workflows
+            && ci_not_run
+            && (ci_touched || !auto_ci);
+        let can_run_ci = ci_needs_ok;
         let conflict = matches!(latest.state.as_str(), "pr_open" | "running" | "queued" | "publishing")
             && latest.mergeable == Some(false)
             && (latest.merge_state == "dirty"
                 || latest.merge_state == "conflict"
                 || latest.merge_note.starts_with("Conflicts with "));
-        let can_merge = latest.state == "pr_open"
+        let can_merge = queue_row.is_none()
+            && latest.state == "pr_open"
             && !updating
             && pr_number != 0
             && !latest.head_sha.is_empty()
@@ -1098,6 +1122,11 @@ impl Engine {
                     action: "review".into(),
                     url: latest.pr_url.clone(),
                 },
+                "closed" => Next {
+                    text: "Reopen the pull request or leave it closed.".into(),
+                    action: "none".into(),
+                    url: latest.pr_url.clone(),
+                },
                 _ => Next {
                     text: String::new(),
                     action: "none".into(),
@@ -1125,11 +1154,29 @@ impl Engine {
             next.action = "none".into();
             next.url = String::new();
         }
+        if let Some(qr) = &queue_row {
+            next.text = match qr.step.as_str() {
+                "updating" => "Updating with the base branch.".into(),
+                "waiting_ci" => "Waiting for CI.".into(),
+                _ => "Merging the pull request.".into(),
+            };
+            next.action = "none".into();
+            next.url = String::new();
+        }
         let can_stop = active || waiting_ci;
         let can_retry = !active && !t.dismissed && matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr");
         let can_dismiss = group == "needs" && !t.dismissed;
         let can_answer = matches!(latest.state.as_str(), "question" | "no_pr" | "failed" | "stopped");
-        let can_message = !matches!(latest.state.as_str(), "merged" | "stopped") && !can_answer;
+        let can_message = !matches!(latest.state.as_str(), "merged" | "stopped" | "closed") && !can_answer;
+        let queue_merge_sent = queue_row.as_ref().is_some_and(|q| q.merge_sent);
+        let open_factory_pr = pr_number != 0
+            && !latest.branch.is_empty()
+            && self.factory_branch_ok(t.number, &latest.branch);
+        let can_close = !queue_merge_sent
+            && open_factory_pr
+            && (latest.state == "pr_open"
+                || (active && latest.pr_number != 0));
+        let can_reopen = latest.state == "closed" && pr_number != 0;
         let evidence = if latest.state == "no_pr" {
             let reason = latest.result_reason.trim();
             let ev = latest.evidence.trim();
@@ -1206,9 +1253,20 @@ impl Engine {
             can_dismiss,
             can_answer,
             can_message,
+            can_close,
+            can_reopen,
             ci_attempt: latest.ci_attempt,
             ci_started_at: latest.ci_started_at,
             behind,
+            queue_position,
+            queue_step: queue_row
+                .as_ref()
+                .map(|q| q.step.clone())
+                .unwrap_or_default(),
+            queued_at: queue_row.as_ref().map(|q| q.queued_at).unwrap_or(0),
+            ci_needs_ok,
+            additions: latest.additions,
+            deletions: latest.deletions,
             ci,
             ci_url,
             ci_note,
@@ -1236,6 +1294,7 @@ impl Engine {
             self.wait_background().await;
             let _ = self.poll_default_branch(now).await;
             self.advance_ci(now).await;
+            self.advance_merge_queue(now).await;
             if !paused {
                 self.start_checks(now).await;
                 self.start_queued(&settings, now);
@@ -1251,6 +1310,7 @@ impl Engine {
             if !paused {
                 self.maybe_ci(now);
             }
+            self.maybe_fill_pr_stats();
             self.retry_pending_failure_comments();
             self.retry_pending_answer_comments();
             self.retry_pending_message_comments();
@@ -1643,6 +1703,9 @@ impl Engine {
             if latest.id != run.id || latest.state != "pr_open" {
                 continue;
             }
+            if self.store.merge_queue_for(run.ticket).ok().flatten().is_some() {
+                continue;
+            }
             if latest.pr_number == 0 || latest.head_sha.is_empty() || latest.branch.is_empty() {
                 continue;
             }
@@ -1696,6 +1759,9 @@ impl Engine {
             .filter(|r| r.state == "merge")
             .collect();
         for mut rec in merge_records {
+            if self.store.merge_queue_for(rec.ticket).ok().flatten().is_some() {
+                continue;
+            }
             let Ok(Some(latest)) = self.store.latest_run(rec.ticket) else {
                 self.cancel_auto_check(&rec).await;
                 continue;
@@ -4242,7 +4308,7 @@ impl Engine {
                     }
                     PrState::Closed => {
                         let text = format!("Pull request #{} closed without merging.", pr.number);
-                        self.save_ending(&mut run, "stopped", now).await;
+                        self.save_ending(&mut run, "closed", now).await;
                         let _ = self.store.add_timeline(run.ticket, run.id, now, &text);
                         let _ = self.store.touch_ticket(run.ticket, now);
                         return;
@@ -4389,6 +4455,17 @@ impl Engine {
         }
     }
 
+    async fn record_head_ci_config(&self, run: &RunRow) {
+        let touches = self
+            .forge
+            .head_touches_ci_config(run.pr_number, &run.branch, &run.head_sha)
+            .await
+            .unwrap_or(false);
+        let _ = self
+            .store
+            .set_meta(&format!("ci_config_touched:{}", run.ticket), if touches { "1" } else { "0" });
+    }
+
     async fn finish_pr_change(
         &self,
         run: &mut RunRow,
@@ -4398,6 +4475,7 @@ impl Engine {
         now: i64,
     ) -> bool {
         self.refresh_ci(run, now).await;
+        self.record_head_ci_config(run).await;
         let auto_ci = self.store.get_settings().auto_ci;
         let will_run = auto_ci && !ci_skipped && run.ci_has_workflows;
         if will_run {
@@ -4854,6 +4932,14 @@ impl Engine {
             run.pr_url = details.url.clone();
             changed = true;
         }
+        if details.additions.is_some() && details.additions != run.additions {
+            run.additions = details.additions;
+            changed = true;
+        }
+        if details.deletions.is_some() && details.deletions != run.deletions {
+            run.deletions = details.deletions;
+            changed = true;
+        }
         if changed {
             let _ = self.store.save_run(run);
         }
@@ -4900,7 +4986,7 @@ impl Engine {
             }
             PrState::Closed => {
                 let reason = format!("Pull request #{} closed without merging.", run.pr_number);
-                self.save_ending(&mut run, "stopped", now).await;
+                self.save_ending(&mut run, "closed", now).await;
                 let _ = self.store.add_timeline(run.ticket, run.id, now, &reason);
                 let _ = self.store.touch_ticket(run.ticket, now);
                 self.emit_diff(before);
@@ -4962,6 +5048,12 @@ impl Engine {
                             if !details.head_sha.is_empty() {
                                 run.head_sha = details.head_sha;
                             }
+                            if details.additions.is_some() {
+                                run.additions = details.additions;
+                            }
+                            if details.deletions.is_some() {
+                                run.deletions = details.deletions;
+                            }
                             e.save_ending(&mut run, "merged", now).await;
                             let _ = e.store.add_timeline(
                                 run.ticket,
@@ -4976,8 +5068,14 @@ impl Engine {
                             if !details.head_sha.is_empty() {
                                 run.head_sha = details.head_sha;
                             }
+                            if details.additions.is_some() {
+                                run.additions = details.additions;
+                            }
+                            if details.deletions.is_some() {
+                                run.deletions = details.deletions;
+                            }
                             let reason = format!("Pull request #{} closed without merging.", run.pr_number);
-                            e.save_ending(&mut run, "stopped", now).await;
+                            e.save_ending(&mut run, "closed", now).await;
                             let _ = e.store.add_timeline(run.ticket, run.id, now, &reason);
                             let _ = e.store.touch_ticket(run.ticket, now);
                         }
@@ -5353,7 +5451,7 @@ impl Engine {
             .unwrap_or_default()
             .iter()
             .any(|e| e.text.contains("closed without merging"));
-        if latest.state == "merged" || closed {
+        if latest.state == "merged" || latest.state == "closed" || closed {
             return Err(EngineError::plain("This ticket is closed."));
         }
         if latest.state == "question" {
@@ -5573,61 +5671,918 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn merge(&self, ticket: u64, sha: &str, login: &str) -> Result<(), EngineError> {
+    async fn cleanup_queue_workspace(&self, q: &MergeQueueRow) {
+        let job_id = q.job_id();
+        self.delete_job(job_id, Some(JOB_DELETE_TIMEOUT)).await;
+        let _ = tokio::time::timeout(WORKSPACE_REMOVE_TIMEOUT, self.workspace.remove(job_id)).await;
+    }
+
+    async fn drop_queue_entry(&self, q: &MergeQueueRow, reason: &str, now: i64) {
+        let ticket = q.ticket;
+        self.cleanup_queue_workspace(q).await;
+        let _ = self.store.remove_merge_queue(ticket);
+        let run_id = self
+            .store
+            .latest_run(ticket)
+            .ok()
+            .flatten()
+            .map(|r| r.id)
+            .unwrap_or(0);
+        let _ = self
+            .store
+            .set_meta(&format!("queue_last_error:{ticket}"), reason);
+        let _ = self
+            .store
+            .add_timeline(ticket, run_id, now, &format!("Merge queue: {reason}"));
+        let _ = self.store.touch_ticket(ticket, now);
+        self.announce(ticket);
+    }
+
+    async fn finalize_queue_merged(&self, q: &MergeQueueRow, now: i64) {
+        let ticket = q.ticket;
+        if let Ok(Some(mut run)) = self.store.latest_run(ticket) {
+            run.state = "merged".into();
+            run.merged_by = q.login.clone();
+            run.merge_note.clear();
+            run.failure.clear();
+            run.ci_waiting = false;
+            run.ci_working = false;
+            run.ci_started_at = 0;
+            run.ended_at = if run.ended_at > 0 { run.ended_at } else { now };
+            run.updated_at = now;
+            let _ = self.store.save_run(&run);
+            let _ = self.store.set_dismissed(ticket, false, now);
+            let _ = self.store.add_timeline(
+                ticket,
+                run.id,
+                now,
+                &format!("Merged by {}.", q.login),
+            );
+            let _ = self.store.set_meta(&format!("ci_hold_note:{ticket}"), "");
+            let _ = self.store.touch_ticket(ticket, now);
+        }
+        self.cleanup_queue_workspace(q).await;
+        let _ = self.store.remove_merge_queue(ticket);
+        let _ = self
+            .store
+            .set_meta(&format!("queue_last_error:{ticket}"), "");
+        self.announce(ticket);
+        let _ = self.poll_default_branch(now).await;
+        let settings = self.store.get_settings();
+        self.start_queued(&settings, now);
+    }
+
+    fn maybe_fill_pr_stats(&self) {
+        let tickets = match self.store.all_tickets() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let mut candidates = Vec::new();
+        for t in tickets {
+            let Ok(Some(run)) = self.store.latest_run(t.number) else {
+                continue;
+            };
+            if run.pr_number == 0 || (run.additions.is_some() && run.deletions.is_some()) {
+                continue;
+            }
+            let key = format!("pr_stats_done:{}:{}", t.number, run.pr_number);
+            if self.store.get_meta(&key) == "1" {
+                continue;
+            }
+            candidates.push((t.number, run.pr_number));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        self.spawn_keyed("prstats".into(), move |e| async move {
+            for (ticket, pr_number) in candidates {
+                if let Ok(details) = e.forge.pr_details(pr_number).await {
+                    if details.additions.is_some() || details.deletions.is_some() {
+                        if let Ok(Some(mut run)) = e.store.latest_run(ticket) {
+                            if run.pr_number == pr_number {
+                                if details.additions.is_some() {
+                                    run.additions = details.additions;
+                                }
+                                if details.deletions.is_some() {
+                                    run.deletions = details.deletions;
+                                }
+                                let _ = e.store.save_run(&run);
+                                let _ = e.store.touch_ticket(ticket, now_unix());
+                                e.announce(ticket);
+                            }
+                        }
+                    }
+                }
+                let _ = e
+                    .store
+                    .set_meta(&format!("pr_stats_done:{}:{}", ticket, pr_number), "1");
+            }
+        });
+    }
+
+    async fn advance_merge_queue(&self, now: i64) {
+        if self.store.paused() {
+            return;
+        }
+        loop {
+            let entries = self.store.merge_queue_all().unwrap_or_default();
+            let Some(mut q) = entries.into_iter().next() else {
+                return;
+            };
+            let Ok(Some(mut run)) = self.store.latest_run(q.ticket) else {
+                self.cleanup_queue_workspace(&q).await;
+                let _ = self.store.remove_merge_queue(q.ticket);
+                continue;
+            };
+            if run.state == "merged" {
+                self.cleanup_queue_workspace(&q).await;
+                let _ = self.store.remove_merge_queue(q.ticket);
+                continue;
+            }
+            if run.state != "pr_open"
+                || run.pr_number == 0
+                || !self.factory_branch_ok(q.ticket, &run.branch)
+            {
+                self.drop_queue_entry(&q, "This pull request is not open.", now)
+                    .await;
+                continue;
+            }
+            if run.head_sha != q.current_sha {
+                self.drop_queue_entry(
+                    &q,
+                    "The branch changed since you looked. Review it again.",
+                    now,
+                )
+                .await;
+                continue;
+            }
+            let default_head = self.store.get_meta("default_head");
+            let behind = !default_head.is_empty()
+                && default_head != run.merged_default_sha
+                && default_head != run.base_sha;
+            if behind {
+                let external = q.step != "updating" || q.attempts > 0;
+                if external && q.attempts >= 3 {
+                    self.drop_queue_entry(
+                        &q,
+                        "The default branch kept moving while this pull request waited in the merge queue.",
+                        now,
+                    )
+                    .await;
+                    continue;
+                }
+                if external {
+                    q.attempts += 1;
+                }
+                let job_id = q.job_id();
+                let repo_dir = self.data_dir.join("runs").join(job_id.to_string()).join("repo");
+                let git_dir = self.data_dir.join("git").join(job_id.to_string());
+                let auto_ci = self.store.get_settings().auto_ci;
+                match self
+                    .forge
+                    .merge_default_into_branch_ci(
+                        &run.branch,
+                        &run.head_sha,
+                        &repo_dir,
+                        &git_dir,
+                        auto_ci,
+                    )
+                    .await
+                {
+                    Ok((res, ci_skipped)) => {
+                        if !res.clean {
+                            self.cleanup_queue_workspace(&q).await;
+                            let _ = self.store.remove_merge_queue(q.ticket);
+                            let base_branch = self.cached_base_branch();
+                            let _ = self.store.set_meta(
+                                &format!("queue_last_error:{}", q.ticket),
+                                &format!("Conflicts with {base_branch}."),
+                            );
+                            let conflict_note = if !res.conflict_files.is_empty() {
+                                format!(
+                                    "Conflicts with {base_branch} in {}.",
+                                    res.conflict_files.join(", ")
+                                )
+                            } else {
+                                format!("Conflicts with {base_branch}.")
+                            };
+                            run.mergeable = Some(false);
+                            run.merge_state = "dirty".into();
+                            run.merge_note = conflict_note;
+                            run.updated_at = now;
+                            let _ = self.store.save_run(&run);
+                            let _ = self.store.add_timeline(
+                                q.ticket,
+                                run.id,
+                                now,
+                                &format!(
+                                    "Merge queue: conflicts with {base_branch}; asking the agent to fix them."
+                                ),
+                            );
+                            let _ = self.store.touch_ticket(q.ticket, now);
+                            let settings = self.store.get_settings();
+                            if self.queue_update_agent(
+                                &run,
+                                &q.current_sha,
+                                &res.default_sha,
+                                now,
+                                false,
+                                "",
+                            ) {
+                                self.start_queued(&settings, now);
+                            }
+                            continue;
+                        }
+                        if !res.new_sha.is_empty() && res.new_sha != run.head_sha {
+                            run.prev_head_sha = run.head_sha.clone();
+                            run.head_sha = res.new_sha.clone();
+                            self.remember_factory_head(&run, &res.new_sha);
+                            run.merged_default_sha = res.default_sha.clone();
+                            run.head_by = "factory".into();
+                            run.mergeable = Some(true);
+                            run.merge_state.clear();
+                            run.merge_note.clear();
+                            run.failure.clear();
+                            run.check_command.clear();
+                            run.check_passed = false;
+                            run.tested.clear();
+                            run.untested.clear();
+                            run.updated_at = now;
+                            let _ = self.store.save_run(&run);
+                            self.record_head_ci_config(&run).await;
+                            q.current_sha = res.new_sha.clone();
+                            let _ = self
+                                .store
+                                .set_meta(&format!("queue_ci_triggered_head:{}", q.ticket), "");
+                            let _ = self.store.set_meta(
+                                &format!("queue_head_no_skip:{}", q.ticket),
+                                if ci_skipped { "0" } else { "1" },
+                            );
+                        } else if !res.default_sha.is_empty() {
+                            run.merged_default_sha = res.default_sha.clone();
+                            run.updated_at = now;
+                            let _ = self.store.save_run(&run);
+                        }
+                        q.step = "updating".into();
+                        q.ci_started_at = 0;
+                        q.check_job_started = false;
+                        q.merge_sent = false;
+                        let _ = self.store.save_merge_queue(&q);
+                        continue;
+                    }
+                    Err(e) => {
+                        q.attempts += 1;
+                        let _ = self.store.save_merge_queue(&q);
+                        if q.attempts >= 3 {
+                            let note = format!(
+                                "Could not update with {}: {}",
+                                self.cached_base_branch(),
+                                plain_reason(&e).trim_end_matches('.')
+                            );
+                            self.drop_queue_entry(&q, &note, now).await;
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            }
+            let head_changed = q.current_sha != q.approved_sha;
+            let info = match self
+                .forge
+                .ci_info(run.pr_number, &run.branch, &run.head_sha, &run.pr_url)
+                .await
+            {
+                Ok(i) => i,
+                Err(_) => return,
+            };
+            if info.has_workflows {
+                match info.state.as_str() {
+                    "passed" => {
+                        q.step = "merging".into();
+                        q.check_job_started = false;
+                        let _ = self.store.save_merge_queue(&q);
+                    }
+                    "failed" => {
+                        self.cleanup_queue_workspace(&q).await;
+                        let _ = self.store.remove_merge_queue(q.ticket);
+                        let _ = self.store.set_meta(
+                            &format!("queue_last_error:{}", q.ticket),
+                            "CI failed.",
+                        );
+                        let ticket = q.ticket;
+                        let base_branch = self.cached_base_branch();
+                        run.ci_state = "failed".into();
+                        run.ci_note = info.note.clone();
+                        run.ci_waiting = false;
+                        run.ci_working = false;
+                        run.updated_at = now;
+                        let _ = self.store.save_run(&run);
+                        let _ = self.store.add_timeline(
+                            ticket,
+                            run.id,
+                            now,
+                            "Merge queue: CI failed; removed from queue.",
+                        );
+                        let _ = self.store.touch_ticket(ticket, now);
+                        let _ = base_branch;
+                        self.handle_ci_failure(run, info.infra, now).await;
+                        continue;
+                    }
+                    "unknown" => {
+                        q.step = "merging".into();
+                        q.check_job_started = false;
+                        let _ = self.store.save_merge_queue(&q);
+                    }
+                    "running" => {
+                        if q.step != "waiting_ci" {
+                            q.step = "waiting_ci".into();
+                            q.ci_started_at = now;
+                            q.check_job_started = false;
+                            let _ = self.store.save_merge_queue(&q);
+                        }
+                        if q.ci_started_at == 0 {
+                            q.ci_started_at = now;
+                            let _ = self.store.save_merge_queue(&q);
+                        }
+                        let key = format!("queue_ci_running_at:{}", q.ticket);
+                        let started: i64 = self.store.get_meta(&key).parse().unwrap_or(0);
+                        let started = if started == 0 {
+                            let _ = self.store.set_meta(&key, &now.to_string());
+                            now
+                        } else {
+                            started
+                        };
+                        if now - started >= 20 * 60 {
+                            let note = "CI has been running for over 20 minutes.";
+                            let _ = self
+                                .store
+                                .set_meta(&format!("ci_hold_note:{}", q.ticket), note);
+                            run.ci_note = note.into();
+                            let _ = self.store.save_run(&run);
+                            self.drop_queue_entry(&q, note, now).await;
+                            continue;
+                        }
+                        return;
+                    }
+                    _ => {
+                        let triggered = self
+                            .store
+                            .get_meta(&format!("queue_ci_triggered_head:{}", q.ticket));
+                        let ticket_row = self.store.ticket(q.ticket).ok().flatten();
+                        let touches = self
+                            .forge
+                            .head_touches_ci_config(run.pr_number, &run.branch, &run.head_sha)
+                            .await
+                            .unwrap_or(false);
+                        let _ = self
+                            .store
+                            .set_meta(&format!("ci_config_touched:{}", q.ticket), if touches { "1" } else { "0" });
+                        let allowed_by_click = ticket_row
+                            .as_ref()
+                            .is_some_and(|t| t.ci_allowed || t.ci_requested);
+                        if touches && !allowed_by_click {
+                            let note = "This patch touches CI configuration; run CI first.";
+                            let _ = self
+                                .store
+                                .set_meta(&format!("ci_hold_note:{}", q.ticket), note);
+                            self.drop_queue_entry(&q, note, now).await;
+                            continue;
+                        }
+                        if triggered != q.current_sha {
+                            match self.forge.run_ci(&run.branch).await {
+                                Ok(()) => {
+                                    if let Ok(d) = self.forge.pr_details(run.pr_number).await {
+                                        if !d.head_sha.is_empty() && d.head_sha != run.head_sha {
+                                            run.prev_head_sha = run.head_sha.clone();
+                                            run.head_sha = d.head_sha.clone();
+                                            self.remember_factory_head(&run, &d.head_sha);
+                                            q.current_sha = d.head_sha.clone();
+                                            run.updated_at = now;
+                                            let _ = self.store.save_run(&run);
+                                        }
+                                    }
+                                    let _ = self.store.set_meta(
+                                        &format!("queue_ci_triggered_head:{}", q.ticket),
+                                        &q.current_sha,
+                                    );
+                                    q.step = "waiting_ci".into();
+                                    q.ci_started_at = now;
+                                    q.check_job_started = false;
+                                    let _ = self.store.save_merge_queue(&q);
+                                    let _ = self
+                                        .store
+                                        .set_meta(&format!("queue_ci_running_at:{}", q.ticket), "");
+                                    return;
+                                }
+                                Err(e) => {
+                                    let note = format!(
+                                        "CI could not be started: {}",
+                                        plain_reason(&e)
+                                    );
+                                    self.drop_queue_entry(&q, &note, now).await;
+                                    continue;
+                                }
+                            }
+                        }
+                        if q.step != "waiting_ci" {
+                            q.step = "waiting_ci".into();
+                            q.ci_started_at = now;
+                            q.check_job_started = false;
+                            let _ = self.store.save_merge_queue(&q);
+                        }
+                        if q.ci_started_at == 0 {
+                            q.ci_started_at = now;
+                            let _ = self.store.save_merge_queue(&q);
+                        }
+                        if now - q.ci_started_at >= 180 {
+                            let note = "CI did not start within 3 minutes.";
+                            let _ = self
+                                .store
+                                .set_meta(&format!("ci_hold_note:{}", q.ticket), note);
+                            run.ci_note = note.into();
+                            let _ = self.store.save_run(&run);
+                            self.drop_queue_entry(&q, note, now).await;
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            } else if head_changed {
+                let job_id = q.job_id();
+                if !q.check_job_started {
+                    let run_dir = self.data_dir.join("runs").join(job_id.to_string());
+                    if std::fs::create_dir_all(&run_dir).is_err()
+                        || std::fs::write(run_dir.join("checkout.done"), b"ok").is_err()
+                    {
+                        self.drop_queue_entry(
+                            &q,
+                            "Could not prepare the merge check folder.",
+                            now,
+                        )
+                        .await;
+                        continue;
+                    }
+                    let Some(trow) = self.store.ticket(q.ticket).ok().flatten() else {
+                        self.drop_queue_entry(&q, "This ticket is missing.", now)
+                            .await;
+                        continue;
+                    };
+                    let task = Task {
+                        run: job_id,
+                        number: q.ticket,
+                        title: trow.title.clone(),
+                        body: trow.body.clone(),
+                        comments: Vec::new(),
+                        planner_model: String::new(),
+                        implementer_model: String::new(),
+                        gate_url: String::new(),
+                        proxy_url: self.proxy_url.clone(),
+                        scripted: self.scripted,
+                        kind: "check".into(),
+                        conflict_files: Vec::new(),
+                        conflicting_files: Vec::new(),
+                        pr_summary: String::new(),
+                        summary: String::new(),
+                        default_changes: Vec::new(),
+                        default_branch_changes: Vec::new(),
+                        conflict_retry: false,
+                        earlier_plan: String::new(),
+                        request: String::new(),
+                        ci_failures: String::new(),
+                    };
+                    if self.workspace.write_task(job_id, &task).await.is_err()
+                        || self.cluster.start_job(job_id, "").await.is_err()
+                    {
+                        self.drop_queue_entry(&q, "Could not start the merge check.", now)
+                            .await;
+                        continue;
+                    }
+                    q.step = "merging".into();
+                    q.check_job_started = true;
+                    let _ = self.store.save_merge_queue(&q);
+                    return;
+                }
+                let status = match self.cluster.job_status(job_id).await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                match status {
+                    JobStatus::Pending | JobStatus::Running => return,
+                    JobStatus::Missing => {
+                        let _ = self.cluster.start_job(job_id, "").await;
+                        return;
+                    }
+                    JobStatus::Succeeded | JobStatus::Failed(_) => {
+                        let result = self.workspace.read_result(job_id).await.ok().flatten();
+                        let mut passed = false;
+                        let mut reason = String::new();
+                        if let Some(res) = result.as_ref() {
+                            let supplied =
+                                res.check.as_ref().map(|c| (c.command.clone(), c.passed));
+                            let (cmd, norm_passed, _, _) = crate::store::normalize_checks(
+                                &res.tested,
+                                &res.untested,
+                                supplied,
+                            );
+                            let check_ok = if let Some(c) = &res.check {
+                                c.passed
+                            } else if !cmd.is_empty() {
+                                norm_passed
+                            } else {
+                                true
+                            };
+                            if res.outcome == "pr" && check_ok {
+                                passed = true;
+                            } else if !res.reason.trim().is_empty() {
+                                reason = plain_reason(&res.reason);
+                            } else {
+                                reason = "The check failed.".into();
+                            }
+                        } else {
+                            reason = "The check failed.".into();
+                        }
+                        if passed {
+                            self.cleanup_queue_workspace(&q).await;
+                            q.step = "merging".into();
+                            q.check_job_started = false;
+                            let _ = self.store.save_merge_queue(&q);
+                        } else {
+                            self.cleanup_queue_workspace(&q).await;
+                            let _ = self.store.remove_merge_queue(q.ticket);
+                            let _ = self.store.add_timeline(
+                                q.ticket,
+                                run.id,
+                                now,
+                                &format!("Merge queue: check failed ({reason}); asking the agent to fix it."),
+                            );
+                            let _ = self.store.touch_ticket(q.ticket, now);
+                            let base_sha = if run.merged_default_sha.is_empty() {
+                                default_head.clone()
+                            } else {
+                                run.merged_default_sha.clone()
+                            };
+                            let settings = self.store.get_settings();
+                            if self.queue_update_agent(
+                                &run,
+                                &q.current_sha,
+                                &base_sha,
+                                now,
+                                true,
+                                &reason,
+                            ) {
+                                self.start_queued(&settings, now);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                q.step = "merging".into();
+                q.check_job_started = false;
+                let _ = self.store.save_merge_queue(&q);
+            }
+            // Merge step, pinned to q.current_sha.
+            if let Ok(d) = self.forge.pr_details(run.pr_number).await {
+                match d.state {
+                    PrState::Merged => {
+                        self.finalize_queue_merged(&q, now).await;
+                        continue;
+                    }
+                    PrState::Closed => {
+                        self.drop_queue_entry(&q, "The pull request is closed.", now)
+                            .await;
+                        continue;
+                    }
+                    PrState::Open => {
+                        if !d.head_sha.is_empty() && d.head_sha != q.current_sha {
+                            self.drop_queue_entry(
+                                &q,
+                                "The branch changed since you looked. Review it again.",
+                                now,
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !q.merge_sent {
+                q.merge_sent = true;
+                let _ = self.store.save_merge_queue(&q);
+            }
+            let trow = self.store.ticket(q.ticket).ok().flatten();
+            let title = if !run.result_title.trim().is_empty() {
+                run.result_title.clone()
+            } else if let Some(tr) = &trow {
+                if !tr.title.trim().is_empty() {
+                    tr.title.clone()
+                } else {
+                    format!("Fix #{}", q.ticket)
+                }
+            } else {
+                format!("Fix #{}", q.ticket)
+            };
+            let title = cap_chars(
+                &title.replace("[skip ci]", "").replace("[skip-ci]", ""),
+                PR_TITLE_MAX,
+            );
+            let body_summary = if !run.summary.trim().is_empty() {
+                run.summary.trim().to_string()
+            } else {
+                format!("Fixes #{}.", q.ticket)
+            };
+            let message = format!("Closes #{}\n\n{}", q.ticket, body_summary)
+                .replace("[skip ci]", "")
+                .replace("[skip-ci]", "");
+            match self
+                .forge
+                .merge_pr(run.pr_number, &q.current_sha, &run.branch, &title, &message)
+                .await
+            {
+                Ok(_) => {
+                    self.finalize_queue_merged(&q, now).await;
+                    continue;
+                }
+                Err(e) => {
+                    if let Ok(d) = self.forge.pr_details(run.pr_number).await {
+                        match d.state {
+                            PrState::Merged => {
+                                self.finalize_queue_merged(&q, now).await;
+                                continue;
+                            }
+                            PrState::Closed => {
+                                self.drop_queue_entry(&q, "The pull request is closed.", now)
+                                    .await;
+                                continue;
+                            }
+                            PrState::Open => {
+                                if !d.head_sha.is_empty() && d.head_sha != q.current_sha {
+                                    self.drop_queue_entry(
+                                        &q,
+                                        "The branch changed since you looked. Review it again.",
+                                        now,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let low = e.to_ascii_lowercase();
+                    if low.contains("conflict") || low.contains("not mergeable") {
+                        self.cleanup_queue_workspace(&q).await;
+                        let _ = self.store.remove_merge_queue(q.ticket);
+                        let base_branch = self.cached_base_branch();
+                        let _ = self.store.set_meta(
+                            &format!("queue_last_error:{}", q.ticket),
+                            &plain_reason(&e),
+                        );
+                        run.mergeable = Some(false);
+                        run.merge_state = "dirty".into();
+                        run.merge_note = format!("Conflicts with {base_branch}.");
+                        run.updated_at = now;
+                        let _ = self.store.save_run(&run);
+                        let _ = self.store.add_timeline(
+                            q.ticket,
+                            run.id,
+                            now,
+                            "Merge queue: conflict; asking the agent to fix it.",
+                        );
+                        let _ = self.store.touch_ticket(q.ticket, now);
+                        let settings = self.store.get_settings();
+                        let base_sha = if run.merged_default_sha.is_empty() {
+                            default_head.clone()
+                        } else {
+                            run.merged_default_sha.clone()
+                        };
+                        if self.queue_update_agent(
+                            &run,
+                            &q.current_sha,
+                            &base_sha,
+                            now,
+                            false,
+                            "",
+                        ) {
+                            self.start_queued(&settings, now);
+                        }
+                        continue;
+                    }
+                    if low.contains("not allowed")
+                        || low.contains("forbidden")
+                        || low.contains("refused")
+                        || low.contains("no permission")
+                    {
+                        self.drop_queue_entry(&q, &plain_reason(&e), now).await;
+                        continue;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    pub async fn cancel_merge(&self, ticket: u64) -> Result<(), EngineError> {
         let _guard = self.lock.lock().await;
         let before = self.tickets();
         let now = now_unix();
-        let Some(trow) = self.store.ticket(ticket).ok().flatten() else {
+        let Some(q) = self.store.merge_queue_for(ticket).ok().flatten() else {
+            return Err(EngineError::plain(
+                "This ticket is not in the merge queue.",
+            ));
+        };
+        if q.merge_sent {
+            return Err(EngineError::plain(
+                "The merge call was already sent and cannot be cancelled.",
+            ));
+        }
+        self.cleanup_queue_workspace(&q).await;
+        let _ = self.store.remove_merge_queue(ticket);
+        let run_id = self
+            .store
+            .latest_run(ticket)
+            .ok()
+            .flatten()
+            .map(|r| r.id)
+            .unwrap_or(0);
+        let _ = self
+            .store
+            .add_timeline(ticket, run_id, now, "Merge cancelled.");
+        let _ = self.store.touch_ticket(ticket, now);
+        self.emit_diff(before);
+        Ok(())
+    }
+
+    pub async fn close_pr(
+        &self,
+        ticket: u64,
+        sha: &str,
+        login: &str,
+    ) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let Some(run) = self.store.latest_run(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no pull request to close."));
+        };
+        if run.pr_number == 0 || matches!(run.state.as_str(), "merged" | "closed") {
+            return Err(EngineError::plain("This ticket has no open pull request to close."));
+        }
+        if !self.factory_branch_ok(ticket, &run.branch) {
+            return Err(EngineError::plain(
+                "This pull request was not opened by the factory for this ticket.",
+            ));
+        }
+        if run.head_sha != sha {
+            return Err(EngineError::plain(
+                "The branch changed since you looked. Review it again.",
+            ));
+        }
+        if let Some(q) = self.store.merge_queue_for(ticket).ok().flatten() {
+            if q.merge_sent {
+                return Err(EngineError::plain(
+                    "The merge call was already sent and cannot be cancelled.",
+                ));
+            }
+            self.cleanup_queue_workspace(&q).await;
+            let _ = self.store.remove_merge_queue(ticket);
+            let _ = self.store.add_timeline(ticket, run.id, now, "Merge queue: cancelled by closing the pull request.");
+        }
+        let active = matches!(run.state.as_str(), "queued" | "running" | "publishing");
+        if active {
+            let _ = self
+                .stop_ticket(ticket, "Pull request closed by a person.")
+                .await;
+        }
+        let Some(cur) = self.store.latest_run(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no open pull request to close."));
+        };
+        if cur.pr_number == 0 {
+            return Err(EngineError::plain("This ticket has no open pull request to close."));
+        }
+        if let Err(e) = self
+            .forge
+            .close_pr(cur.pr_number, sha, &cur.branch)
+            .await
+        {
+            return Err(EngineError::plain(e));
+        }
+        let mut latest = self.store.latest_run(ticket).ok().flatten().unwrap_or(cur);
+        latest.state = "closed".into();
+        latest.ci_waiting = false;
+        latest.ci_working = false;
+        latest.ci_started_at = 0;
+        latest.ended_at = now;
+        latest.updated_at = now;
+        latest.merge_note.clear();
+        let _ = self.store.save_run(&latest);
+        let _ = self.store.delete_queued_updates(ticket);
+        if let Ok(Some(rec)) = self.store.auto_check(ticket) {
+            self.cancel_auto_check(&rec).await;
+        }
+        let _ = self
+            .store
+            .set_meta(&format!("messages_held:{ticket}"), "1");
+        let _ = self.store.set_meta(&format!("ci_hold_note:{ticket}"), "");
+        let _ = self.store.add_timeline(
+            ticket,
+            latest.id,
+            now,
+            &format!("Pull request #{} closed by {}.", latest.pr_number, login),
+        );
+        let _ = self.store.touch_ticket(ticket, now);
+        self.emit_diff(before);
+        Ok(())
+    }
+
+    pub async fn reopen_pr(&self, ticket: u64, login: &str) -> Result<(), EngineError> {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let Some(mut run) = self.store.latest_run(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no closed pull request to reopen."));
+        };
+        if run.state != "closed" || run.pr_number == 0 {
+            return Err(EngineError::plain("This ticket has no closed pull request to reopen."));
+        }
+        if !self.factory_branch_ok(ticket, &run.branch) {
+            return Err(EngineError::plain(
+                "This pull request was not opened by the factory for this ticket.",
+            ));
+        }
+        if let Err(e) = self.forge.reopen_pr(run.pr_number, &run.branch).await {
+            return Err(EngineError::plain(e));
+        }
+        if let Ok(d) = self.forge.pr_details(run.pr_number).await {
+            if !d.head_sha.is_empty() {
+                run.head_sha = d.head_sha.clone();
+                self.remember_factory_head(&run, &d.head_sha);
+            }
+            run.mergeable = d.mergeable;
+            run.merge_state = d.merge_state.clone();
+            run.merge_note = merge_note_from(d.mergeable, &d.merge_state, &self.cached_base_branch());
+            if d.additions.is_some() {
+                run.additions = d.additions;
+            }
+            if d.deletions.is_some() {
+                run.deletions = d.deletions;
+            }
+        }
+        run.state = "pr_open".into();
+        run.ended_at = 0;
+        run.updated_at = now;
+        run.failure.clear();
+        run.ci_waiting = false;
+        run.ci_working = false;
+        run.ci_started_at = 0;
+        let _ = self.store.save_run(&run);
+        let _ = self.store.set_meta(&format!("messages_held:{ticket}"), "");
+        let _ = self.store.set_meta(&format!("ci_hold_note:{ticket}"), "");
+        let _ = self.store.add_timeline(
+            ticket,
+            run.id,
+            now,
+            &format!("Pull request #{} reopened by {}.", run.pr_number, login),
+        );
+        let _ = self.store.touch_ticket(ticket, now);
+        self.emit_diff(before);
+        Ok(())
+    }
+
+    pub async fn merge(
+        &self,
+        ticket: u64,
+        sha: &str,
+        login: &str,
+    ) -> Result<serde_json::Value, EngineError> {
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let Some(_trow) = self.store.ticket(ticket).ok().flatten() else {
             return Err(EngineError::plain("This ticket has no pull request to merge."));
         };
         let Some(mut run) = self.store.latest_run(ticket).ok().flatten() else {
             return Err(EngineError::plain("This ticket has no pull request to merge."));
         };
-        if run.trigger.starts_with("update:") || run.trigger.starts_with("conflict:") {
-            if run.state == "queued" {
-                loop {
-                    if run.trigger.starts_with("update:") {
-                        let _ = self.store.delete_queued_updates(ticket);
-                    } else {
-                        let _ = self.store.delete_run(run.id);
-                    }
-                    let Some(prev) = self.store.latest_run(ticket).ok().flatten() else {
-                        return Err(EngineError::plain("This ticket has no open pull request to merge."));
-                    };
-                    run = prev;
-                    if !(run.state == "queued"
-                        && (run.trigger.starts_with("update:")
-                            || run.trigger.starts_with("conflict:")))
-                    {
-                        break;
-                    }
-                }
-            } else if matches!(run.state.as_str(), "running" | "publishing") {
-                return Err(EngineError::plain(format!(
-                    "This pull request is being updated with {} right now and cannot be merged until the update finishes.",
-                    self.cached_base_branch()
-                )));
-            }
-        }
         if run.state == "merged" {
             if run.merged_by.is_empty() {
                 run.merged_by = login.to_string();
                 let _ = self.store.save_run(&run);
                 let timeline = self.store.timeline_for_ticket(ticket).unwrap_or_default();
                 let line = format!("Merged by {}.", login);
-                if timeline.iter().any(|e| e.text.starts_with("Merged by ")) {
-                } else if let Some(old) = timeline
-                    .iter()
-                    .find(|e| e.text.to_ascii_lowercase().contains("merged"))
-                    .map(|e| e.text.clone())
-                {
-                    let _ = self.store.replace_timeline_text(ticket, &old, &line);
-                } else {
-                    let _ = self.store.add_timeline(ticket, run.id, now, &line);
+                if !timeline.iter().any(|e| e.text.starts_with("Merged by ")) {
+                    if let Some(old) = timeline
+                        .iter()
+                        .find(|e| e.text.to_ascii_lowercase().contains("merged"))
+                        .map(|e| e.text.clone())
+                    {
+                        let _ = self.store.replace_timeline_text(ticket, &old, &line);
+                    } else {
+                        let _ = self.store.add_timeline(ticket, run.id, now, &line);
+                    }
                 }
                 self.emit_diff(before);
             }
-            return Ok(());
+            return Ok(serde_json::json!({"merged_by": login, "queued": false}));
         }
         if run.state != "pr_open" || run.pr_number == 0 {
             return Err(EngineError::plain("This ticket has no open pull request to merge."));
@@ -5650,48 +6605,52 @@ impl Engine {
             };
             return Err(EngineError::plain(note));
         }
-        let title = if !run.result_title.trim().is_empty() {
-            run.result_title.clone()
-        } else if !trow.title.trim().is_empty() {
-            trow.title.clone()
-        } else {
-            format!("Fix #{}", ticket)
-        };
-        let title = cap_chars(&title.replace("[skip ci]", "").replace("[skip-ci]", ""), PR_TITLE_MAX);
-        let body_summary = if !run.summary.trim().is_empty() {
-            run.summary.trim().to_string()
-        } else {
-            format!("Fixes #{}.", ticket)
-        };
-        let message = format!("Closes #{}\n\n{}", ticket, body_summary)
-            .replace("[skip ci]", "")
-            .replace("[skip-ci]", "");
-        match self
-            .forge
-            .merge_pr(run.pr_number, sha, &run.branch, &title, &message)
-            .await
-        {
-            Ok(_) => {
-                run.state = "merged".into();
-                run.merged_by = login.to_string();
-                run.merge_note.clear();
-                run.ended_at = if run.ended_at > 0 { run.ended_at } else { now };
-                run.updated_at = now;
-                let _ = self.store.save_run(&run);
-                let _ = self.store.set_dismissed(ticket, false, now);
-                let _ = self.store.add_timeline(ticket, run.id, now, &format!("Merged by {}.", login));
-                let created_updates = self.poll_default_branch(now).await;
-                if created_updates {
-                    let settings = self.store.get_settings();
-                    self.start_queued(&settings, now);
-                }
-                self.poll_prs(now);
-                self.wait_background().await;
-                self.emit_diff(before);
-                Ok(())
-            }
-            Err(err) => Err(EngineError::plain(err)),
+        let qid = self
+            .store
+            .enqueue_merge(ticket, sha, login, now)
+            .map_err(|e| EngineError::plain(format!("Could not queue the merge: {e}")))?;
+        let _ = qid;
+        let _ = self
+            .store
+            .set_meta(&format!("queue_last_error:{ticket}"), "");
+        let _ = self.store.add_timeline(ticket, run.id, now, "Merge queued.");
+        let _ = self.store.touch_ticket(ticket, now);
+        self.advance_merge_queue(now).await;
+        self.emit_diff(before.clone());
+        if let Some(q) = self.store.merge_queue_for(ticket).ok().flatten() {
+            let pos = self.store.merge_queue_position(ticket).unwrap_or(1);
+            return Ok(serde_json::json!({
+                "queued": true,
+                "queue_position": pos,
+                "queue_step": q.step,
+                "queued_at": q.queued_at,
+            }));
         }
+        let latest_state = self
+            .store
+            .latest_run(ticket)
+            .ok()
+            .flatten()
+            .map(|r| r.state)
+            .unwrap_or_default();
+        if latest_state != "merged" {
+            let note = self.store.get_meta(&format!("queue_last_error:{ticket}"));
+            let msg = if note.trim().is_empty() {
+                "The merge could not be completed.".to_string()
+            } else {
+                note
+            };
+            self.emit_diff(before);
+            return Err(EngineError::plain(msg));
+        }
+        let merged_by = self
+            .store
+            .latest_run(ticket)
+            .ok()
+            .flatten()
+            .map(|r| r.merged_by)
+            .unwrap_or_else(|| login.to_string());
+        Ok(serde_json::json!({"merged_by": merged_by, "queued": false}))
     }
 
     pub async fn dismiss_many(&self, tickets: &[u64], undo: bool) -> Result<(), EngineError> {
@@ -6937,6 +7896,7 @@ mod tests {
         let sha = t.head_sha.clone();
         f.engine.dismiss_many(&[81], false).await.unwrap();
         assert_eq!(f.engine.ticket(81).unwrap().group, "done");
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
         f.engine.merge(81, &sha, "alice").await.unwrap();
         let merged = f.engine.ticket(81).unwrap();
         assert_eq!(merged.status, "merged");
@@ -7050,6 +8010,7 @@ mod tests {
         f.engine.tick().await.unwrap();
         let t = f.engine.ticket(87).unwrap();
         let sha = t.head_sha.clone();
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
         f.forge.set_pr_state(1, PrState::Merged);
         f.engine.merge(87, &sha, "alice").await.unwrap();
         let merged = f.engine.ticket(87).unwrap();
@@ -8524,6 +9485,305 @@ mod tests {
         assert_eq!(pushes[0].1, "moved-head", "published on the refetched head");
         assert_eq!(f.engine.ticket(41).unwrap().status, "pr_open");
         assert_eq!(f.forge.prs().len(), 1);
+    }
+
+
+    #[tokio::test]
+    async fn merge_queue_five_merge_in_order_with_one_ci_run_each() {
+        let f = setup();
+        let mut tickets = Vec::new();
+        for n in 41..=45 {
+            let (run, _) = open_pr_ticket(&f, n).await;
+            tickets.push((n, f.store.run(run).unwrap().unwrap().head_sha));
+        }
+        for (n, sha) in &tickets {
+            let res = f.engine.merge(*n, sha, "alice").await.unwrap();
+            assert!(res.get("queued").is_some() || res.get("merged_by").is_some());
+        }
+        for _ in 0..10 {
+            f.engine.tick().await.unwrap();
+            if f.store.merge_queue_all().unwrap().is_empty()
+                && tickets.iter().all(|(n, _)| f.engine.ticket(*n).unwrap().status == "merged")
+            {
+                break;
+            }
+        }
+        for (n, _) in &tickets {
+            let t = f.engine.ticket(*n).unwrap();
+            assert_eq!(t.status, "merged", "ticket {n}");
+            assert_eq!(t.group, "done");
+            assert_eq!(t.queue_position, 0);
+        }
+        assert_eq!(f.forge.merge_requests.lock().unwrap().len(), 5);
+        let runs = f.forge.ci_branches.lock().unwrap().clone();
+        assert_eq!(runs.len(), 5, "one CI run each: {:?}", runs);
+    }
+
+    #[tokio::test]
+    async fn merge_queue_conflict_middle_next_continues_and_needs_new_click() {
+        let f = setup();
+        save_update_prs(&f, "when_needed").await;
+        let mut prs = Vec::new();
+        for n in 41..=43 {
+            let (run, _) = open_pr_ticket(&f, n).await;
+            let row = f.store.run(run).unwrap().unwrap();
+            prs.push((n, row.branch.clone(), row.head_sha.clone()));
+        }
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
+        f.forge.set_branch_contains(&prs[0].1, "main-head-2");
+        f.forge.set_branch_clean(&prs[1].1, false);
+        f.forge.set_branch_contains(&prs[2].1, "main-head-2");
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
+        f.engine.merge(41, &prs[0].2, "alice").await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().status, "merged");
+        let err = f.engine.merge(42, &prs[1].2, "alice").await.unwrap_err();
+        assert!(err.error.to_lowercase().contains("conflict"), "{}", err.error);
+        let t42 = f.engine.ticket(42).unwrap();
+        assert_eq!(t42.status, "running");
+        assert_eq!(t42.group, "working");
+        assert!(f.store.merge_queue_for(42).unwrap().is_none());
+        let upd = f.store.latest_run(42).unwrap().unwrap();
+        assert!(upd.trigger.starts_with("update:"));
+        f.engine.tick().await.unwrap();
+        f.engine.merge(43, &prs[2].2, "alice").await.unwrap();
+        assert_eq!(f.engine.ticket(43).unwrap().status, "merged");
+        assert_eq!(f.forge.merge_requests.lock().unwrap().len(), 2);
+        f.workspace.set_result(upd.id, pr_result());
+        f.cluster.set_status(upd.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t42 = f.engine.ticket(42).unwrap();
+        assert_eq!(t42.status, "pr_open");
+        assert_eq!(t42.group, "needs");
+        assert!(f.store.merge_queue_for(42).unwrap().is_none(), "needs a new click");
+    }
+
+    #[tokio::test]
+    async fn merge_queue_ci_failure_middle_next_continues() {
+        let f = setup();
+        let (r41, _) = open_pr_ticket(&f, 41).await;
+        let (r42, _) = open_pr_ticket(&f, 42).await;
+        let b41 = f.store.run(r41).unwrap().unwrap().branch;
+        let b42 = f.store.run(r42).unwrap().unwrap().branch;
+        let s41 = f.engine.ticket(41).unwrap().head_sha;
+        let s42 = f.engine.ticket(42).unwrap().head_sha;
+        f.forge.set_ci_branch_state(&b41, "failed");
+        f.forge.set_ci_branch_state(&b42, "passed");
+        let _ = f.engine.merge(41, &s41, "alice").await;
+        let _ = f.engine.merge(42, &s42, "alice").await;
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(42).unwrap().status, "merged");
+        let t41 = f.engine.ticket(41).unwrap();
+        assert_eq!(t41.status, "running");
+        assert_eq!(t41.group, "working");
+        assert!(f.store.merge_queue_for(41).unwrap().is_none());
+        let fix = f.store.latest_run(41).unwrap().unwrap();
+        assert!(fix.trigger.starts_with("ci_fix:"));
+        assert_eq!(f.forge.merge_requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_queue_cancel_outside_push_and_restart_waiting_ci() {
+        let f = setup();
+        let (r41, _) = open_pr_ticket(&f, 41).await;
+        let (r42, _) = open_pr_ticket(&f, 42).await;
+        let b41 = f.store.run(r41).unwrap().unwrap().branch;
+        let b42 = f.store.run(r42).unwrap().unwrap().branch;
+        let s41 = f.engine.ticket(41).unwrap().head_sha;
+        let s42 = f.engine.ticket(42).unwrap().head_sha;
+        f.forge.set_ci_branch_state(&b41, "running");
+        f.forge.set_ci_branch_state(&b42, "running");
+        f.engine.merge(41, &s41, "alice").await.unwrap();
+        f.engine.merge(42, &s42, "alice").await.unwrap();
+        let t41 = f.engine.ticket(41).unwrap();
+        assert_eq!(t41.status, "merging");
+        assert_eq!(t41.group, "merging");
+        assert_eq!(t41.queue_position, 1);
+        assert_eq!(t41.queue_step, "waiting_ci");
+        assert!(t41.queued_at > 0);
+        assert_eq!(f.engine.ticket(42).unwrap().queue_position, 2);
+        // Cancel the waiting second; it leaves the queue.
+        f.engine.cancel_merge(42).await.unwrap();
+        assert!(f.store.merge_queue_for(42).unwrap().is_none());
+        // Restart while front waits CI, then pass it.
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        f.forge.set_ci_branch_state(&b41, "passed");
+        engine2.tick().await.unwrap();
+        assert_eq!(engine2.ticket(41).unwrap().status, "merged");
+        // Outside push after click drops the queue without merging.
+        let (r43, _) = open_pr_ticket(&f, 43).await;
+        let b43 = f.store.run(r43).unwrap().unwrap().branch;
+        let s43 = f.engine.ticket(43).unwrap().head_sha;
+        f.forge.set_ci_branch_state(&b43, "running");
+        f.engine.merge(43, &s43, "alice").await.unwrap();
+        assert_eq!(f.engine.ticket(43).unwrap().status, "merging");
+        f.forge.branch_heads.lock().unwrap().insert(b43.clone(), "outside-push".into());
+        let mut row = f.store.latest_run(43).unwrap().unwrap();
+        row.head_sha = "outside-push".into();
+        f.store.save_run(&row).unwrap();
+        f.engine.tick().await.unwrap();
+        let t43 = f.engine.ticket(43).unwrap();
+        assert_eq!(t43.status, "pr_open");
+        assert_eq!(t43.group, "needs");
+        assert!(f.store.merge_queue_for(43).unwrap().is_none());
+        assert!(t43.timeline.iter().any(|e| e.text.contains("Merge queue: The branch changed")));
+        assert!(!f.forge.merge_requests.lock().unwrap().iter().any(|(n, _)| *n == f.engine.ticket(43).unwrap().pr_number));
+    }
+
+    #[tokio::test]
+    async fn merge_queue_main_moves_three_times_then_drops() {
+        let f = setup();
+        save_update_prs(&f, "when_needed").await;
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let row = f.store.run(run).unwrap().unwrap();
+        let branch = row.branch.clone();
+        let sha = row.head_sha.clone();
+        f.forge.set_ci_branch_state(&branch, "running");
+        f.forge.set_branch_clean(&branch, true);
+        f.engine.merge(41, &sha, "alice").await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().queue_step, "waiting_ci");
+        for i in 2..=5 {
+            let head = format!("main-head-{i}");
+            *f.forge.default_head.lock().unwrap() = head.clone();
+            observe_default(&f, &head).await;
+            f.engine.tick().await.unwrap();
+        }
+        assert!(f.store.merge_queue_for(41).unwrap().is_none());
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(t.timeline.iter().any(|e| e.text.contains("kept moving")), "{:?}", t.timeline);
+    }
+
+    #[tokio::test]
+    async fn pr_stats_refresh_and_background_fill_and_ci_needs_ok() {
+        let f = setup();
+        f.forge.set_pr_stats(Some(12), Some(3));
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.additions, Some(12));
+        assert_eq!(t.deletions, Some(3));
+        assert!(t.ci_needs_ok, "auto_ci off and CI has not run asks for Run CI");
+        assert!(t.can_run_ci);
+        f.forge.set_pr_stats(Some(20), Some(5));
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.additions, Some(20));
+        assert_eq!(t.deletions, Some(5));
+        // Merged keeps the last value.
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
+        let sha = t.head_sha.clone();
+        f.engine.merge(41, &sha, "alice").await.unwrap();
+        f.forge.set_pr_stats(None, None);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "merged");
+        assert_eq!(t.additions, Some(20));
+        assert_eq!(t.deletions, Some(5));
+        // Background fill for an existing ticket whose stats were unknown (merged included).
+        let (run42, _) = open_pr_ticket(&f, 42).await;
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
+        let s42 = f.engine.ticket(42).unwrap().head_sha;
+        f.engine.merge(42, &s42, "alice").await.unwrap();
+        let mut row = f.store.run(run42).unwrap().unwrap();
+        row.additions = None;
+        row.deletions = None;
+        f.store.save_run(&row).unwrap();
+        let _ = f.store.set_meta(&format!("pr_stats_done:42:{}", row.pr_number), "");
+        f.forge.set_pr_stats(Some(9), Some(1));
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(42).unwrap();
+        assert_eq!(t.additions, Some(9));
+        assert_eq!(t.deletions, Some(1));
+        // auto_ci on: not-run CI does not ask; .github touch does.
+        let g = setup();
+        save_auto_ci(&g, true).await;
+        let (_, _) = open_agent_pr(&g, 51).await;
+        let t = g.engine.ticket(51).unwrap();
+        assert!(!t.ci_needs_ok);
+        assert!(!t.can_run_ci);
+        let h = setup();
+        save_auto_ci(&h, true).await;
+        h.forge.set_head_touches_ci(true);
+        let _ = open_agent_pr(&h, 52).await;
+        let t = h.engine.ticket(52).unwrap();
+        assert!(t.ci_needs_ok);
+        assert!(t.can_run_ci);
+        let _ = run;
+    }
+
+
+    #[tokio::test]
+    async fn close_stops_agent_removes_queue_and_reopen_restores_pr_open() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let row = f.store.run(run).unwrap().unwrap();
+        let branch = row.branch.clone();
+        let sha = f.engine.ticket(41).unwrap().head_sha.clone();
+        f.forge.set_ci_branch_state(&branch, "running");
+        f.engine.merge(41, &sha, "alice").await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().status, "merging");
+        let t = f.engine.ticket(41).unwrap();
+        assert!(t.can_close);
+        f.engine.close_pr(41, &sha, "alice").await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "closed");
+        assert_eq!(t.group, "done");
+        assert!(!t.can_close);
+        assert!(t.can_reopen);
+        assert!(f.store.merge_queue_for(41).unwrap().is_none());
+        assert_eq!(f.forge.pr_state(1).await.unwrap(), PrState::Closed);
+        assert!(t.timeline.iter().any(|e| e.text.contains("closed by alice")));
+        // Closed PR gets no updates, CI fixes or messages.
+        f.forge.set_ci_branch_state(&branch, "failed");
+        f.forge.set_ci_failure(&["test"], "boom", "");
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "closed");
+        let err = f.engine.message(41, "hello", "m1", "alice").await.unwrap_err();
+        assert!(err.error.to_lowercase().contains("closed"));
+        // Reopen makes it pr_open again and it follows normal rules.
+        f.engine.reopen_pr(41, "alice").await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert!(t.can_close);
+        assert!(!t.can_reopen);
+        assert!(t.timeline.iter().any(|e| e.text.contains("reopened by alice")));
+
+        // An active agent run on a PR is stopped before closing.
+        let (run42, _) = open_pr_ticket(&f, 42).await;
+        let sha42 = f.engine.ticket(42).unwrap().head_sha.clone();
+        f.engine.message(42, "change it", "m2", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let active = f.store.latest_run(42).unwrap().unwrap();
+        assert_eq!(active.state, "running");
+        let t42 = f.engine.ticket(42).unwrap();
+        assert!(t42.can_close, "active agent run on PR can be closed");
+        f.engine.close_pr(42, &sha42, "alice").await.unwrap();
+        let t42 = f.engine.ticket(42).unwrap();
+        assert_eq!(t42.status, "closed");
+        assert_eq!(t42.group, "done");
+        assert!(f.store.active_runs().unwrap().iter().all(|r| r.ticket != 42));
+        let _ = run42;
+
+        // A PR closed directly on GitHub ends in the same closed status.
+        let (run43, _) = open_pr_ticket(&f, 43).await;
+        let t43 = f.engine.ticket(43).unwrap();
+        let prn = t43.pr_number;
+        f.forge.set_pr_state(prn, PrState::Closed);
+        f.engine.tick().await.unwrap();
+        let t43 = f.engine.ticket(43).unwrap();
+        assert_eq!(t43.status, "closed");
+        assert_eq!(t43.group, "done");
+        assert!(t43.can_reopen);
+        let _ = run43;
     }
 
 

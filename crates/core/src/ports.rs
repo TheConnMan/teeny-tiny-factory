@@ -61,6 +61,10 @@ pub struct PullRequestDetails {
     pub base_ref: String,
     #[serde(default)]
     pub head_ref: String,
+    #[serde(default)]
+    pub additions: Option<i64>,
+    #[serde(default)]
+    pub deletions: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +261,8 @@ pub trait Forge: Send + Sync {
             merge_state: String::new(),
             base_ref: String::new(),
             head_ref: String::new(),
+            additions: None,
+            deletions: None,
         })
     }
     async fn merge_pr(
@@ -361,6 +367,20 @@ pub trait Forge: Send + Sync {
     }
     async fn ci_rerun(&self, _head_sha: &str, _branch: &str) -> PortResult<()> {
         Err("Rerunning CI is not available.".into())
+    }
+    async fn head_touches_ci_config(
+        &self,
+        _pr_number: u64,
+        _branch: &str,
+        _head_sha: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    async fn close_pr(&self, _number: u64, _sha: &str, _branch: &str) -> PortResult<()> {
+        Err("Closing pull requests is not available.".into())
+    }
+    async fn reopen_pr(&self, _number: u64, _branch: &str) -> PortResult<()> {
+        Err("Reopening pull requests is not available.".into())
     }
     /// CI-aware commit variants; the bool result is true when CI was skipped by the guard.
     async fn publish_ci(
