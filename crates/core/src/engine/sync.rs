@@ -7,6 +7,14 @@ fn factory_branch(branch: &str) -> Option<(u64, u64)> {
     (ticket > 0 && id > 0 && branch == format!("teeny-tiny/{ticket}-{id}")).then_some((ticket, id))
 }
 
+fn addressed(body: &str, login: &str) -> bool {
+    let Some(text) = body.trim_start().strip_prefix('@') else { return false };
+    let Some((name, rest)) = text.split_once([' ', '\n', '\t', '\r', ':', ',']) else { return false };
+    !name.is_empty() && !rest.trim().is_empty()
+        && (name.eq_ignore_ascii_case(login)
+            || name.eq_ignore_ascii_case(login.strip_suffix("[bot]").unwrap_or(login)))
+}
+
 fn factory_reply(c: &Comment, login: &str) -> Option<RunRow> {
     if !c.is_bot || !c.author.eq_ignore_ascii_case(login) {
         return None;
@@ -179,7 +187,9 @@ impl Engine {
         runs.iter().any(|r| {
             !r.trigger.starts_with("conflict:")
                 && !r.trigger.starts_with("update:")
-                && format!("teeny-tiny/{}-{}", ticket, r.id) == branch
+                && (format!("teeny-tiny/{}-{}", ticket, r.id) == branch
+                    || (r.trigger.starts_with("label:") && r.followup && r.pr_number != 0
+                        && r.branch == branch && factory_branch(branch).is_some_and(|(n, _)| n == ticket)))
         })
     }
 
@@ -500,36 +510,25 @@ impl Engine {
             }
             self.store.set_started_by(number, &ev.actor).map_err(|e| e.to_string())?;
             if self.store.latest_run(number).map_err(|e| e.to_string())?.is_none() {
+                if known.as_ref().is_some_and(|t| now < t.next_retry_at) {
+                    continue;
+                }
                 // Read PR history once per batch of previously unseen tickets.
                 let index = match &mut prs {
                     Some(index) => index,
                     None => prs.insert(self.factory_outcomes().await?),
                 };
-                let mut outcome = index.remove(&number);
-                if listed.has_comments {
-                    let comments = self.tracker.comments(number).await?;
-                    let login = self.tracker.own_login().await?;
-                    if login.is_empty() {
-                        return Err("Cannot verify the factory bot.".into());
-                    }
-                    for c in comments {
-                        if let Some(row) = factory_reply(&c, &login) {
-                            if outcome.as_ref().is_none_or(|old| old.id < row.id) {
-                                outcome = Some(row);
-                            }
+                match self.recover_issue(number, &trigger, index.remove(&number), listed.has_comments, settings, now).await {
+                    Ok(restored) => {
+                        self.clear_ticket_error(number, now);
+                        if restored {
+                            continue;
                         }
                     }
-                }
-                if let Some(mut row) = outcome {
-                    row.ticket = number;
-                    row.trigger = trigger;
-                    if row.ended_at == 0 {
-                        row.ended_at = now;
+                    Err(err) => {
+                        self.note_ticket_error(number, &err, now);
+                        continue;
                     }
-                    row.created_at = row.ended_at;
-                    row.updated_at = now;
-                    self.store.restore_run(&row).map_err(|e| format!("Cannot restore ticket #{number}: {e}"))?;
-                    continue;
                 }
             }
             fresh.push((number, trigger, ev.actor.clone()));
@@ -539,6 +538,66 @@ impl Engine {
             self.accept_issue(settings, number, &trigger, &actor, now)?;
         }
         Ok(())
+    }
+
+    async fn recover_issue(
+        &self, number: u64, trigger: &str, mut outcome: Option<RunRow>,
+        has_comments: bool, settings: &Settings, now: i64,
+    ) -> Result<bool, String> {
+        if has_comments {
+            let comments = self.tracker.comments(number).await?;
+            let login = self.tracker.own_login().await?;
+            if login.is_empty() {
+                return Err("Cannot verify the factory bot.".into());
+            }
+            let latest = comments.iter().filter_map(|c| factory_reply(c, &login)).max_by_key(|r| r.id);
+            if let Some(mut reply) = latest.filter(|r| outcome.as_ref().is_none_or(|pr| pr.id < r.id)) {
+                if let Some(pr) = outcome.as_ref().filter(|_| reply.state == "failed") {
+                    // A failed followup does not close or replace the existing PR.
+                    reply = RunRow { id: reply.id, followup: true, ..pr.clone() };
+                } else if let Some(pr) = outcome.as_ref().filter(|_| reply.state == "question") {
+                    // Followup pushes reuse the original branch. Its run ID never
+                    // advances, so don't replay an answer already in the history.
+                    let answered = comments.iter().any(|c| {
+                        if c.id <= reply.question_comment_id {
+                            return false;
+                        }
+                        if c.is_bot {
+                            return c.author.eq_ignore_ascii_case(&login) && c.body.starts_with("<!-- tf:answer:");
+                        }
+                        is_allowed(settings, &c.author) && (addressed(&c.body, &login)
+                            || (c.body.contains("\n\n<!-- tf:answer:") && c.body.ends_with(" -->")))
+                    });
+                    if pr.state != "pr_open" || answered {
+                        // Reserve the newer question ID even when showing the PR.
+                        reply = RunRow { id: reply.id, followup: true, ..pr.clone() };
+                    } else {
+                        reply.branch = pr.branch.clone();
+                        reply.pr_number = pr.pr_number;
+                        reply.pr_url = pr.pr_url.clone();
+                        reply.followup = true;
+                    }
+                }
+                outcome = Some(reply);
+            }
+        }
+        let Some(mut row) = outcome else { return Ok(false) };
+        row.ticket = number;
+        row.trigger = trigger.into();
+        if row.ended_at == 0 {
+            row.ended_at = now;
+        }
+        row.created_at = row.ended_at;
+        row.updated_at = now;
+        self.store.restore_run(&row).map_err(|e| format!("Cannot restore ticket #{number}: {e}"))?;
+        Ok(true)
+    }
+
+    pub(super) async fn answer_follows_pr(&self, latest: &RunRow) -> Result<bool, String> {
+        if latest.pr_number == 0 || latest.branch.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.forge.pr_state(latest.pr_number).await? == PrState::Open)
     }
 
     fn accept_issue(&self, settings: &Settings, number: u64, trigger: &str, actor: &str, now: i64) -> Result<(), String> {
@@ -592,6 +651,28 @@ impl Engine {
             let Ok(Some(latest)) = self.store.latest_run(t.number) else {
                 continue;
             };
+            if latest.state == "pr_open" && latest.pr_number != 0 {
+                let ticket = t.number;
+                let settings = settings.clone();
+                self.spawn_keyed(format!("discussion:{ticket}"), move |e| async move {
+                    let Ok(login) = e.tracker.own_login().await else { return };
+                    let mut changed = false;
+                    for number in [ticket, latest.pr_number] {
+                        let Ok(comments) = e.tracker.comments(number).await else { continue };
+                        for c in comments {
+                            if c.is_bot || !is_allowed(&settings, &c.author)
+                                || e.trusted_tf_marker(ticket, &c, &settings, &login) {
+                                continue;
+                            }
+                            let text = neutralize_person_text(c.body.trim());
+                            changed |= e.store.record_github_answer(ticket, c.id, &c.author,
+                                &text, latest.id, c.created_at).unwrap_or(false);
+                        }
+                    }
+                    if changed { e.announce(ticket); }
+                });
+                continue;
+            }
             let no_pr = latest.state == "no_pr";
             if latest.state != "question" && !no_pr {
                 continue;
@@ -601,7 +682,11 @@ impl Engine {
             self.spawn_keyed(format!("answer:{ticket}"), move |e| async move {
                 let outcome = match e.tracker.comments(ticket).await {
                     Ok(comments) => {
-                        let own_login = e.tracker.own_login().await.unwrap_or_default();
+                        let own_login = match e.tracker.own_login().await {
+                            Ok(login) if !login.is_empty() => login,
+                            Ok(_) => return e.note_ticket_error(ticket, "Cannot verify the factory bot.", now),
+                            Err(err) => return e.note_ticket_error(ticket, &err, now),
+                        };
                         let no_pr_marker = format!("<!-- tf:run:{}:no_pr -->", latest.id);
                         let no_pr_floor = comments
                             .iter()
@@ -609,7 +694,7 @@ impl Engine {
                             .map(|c| c.id)
                             .max()
                             .unwrap_or(0);
-                        let chosen = comments.into_iter().find(|c| {
+                        let eligible = comments.iter().filter(|&c| {
                             if c.is_bot {
                                 return false;
                             }
@@ -620,14 +705,27 @@ impl Engine {
                                 return false;
                             }
                             if no_pr {
-                                c.id > no_pr_floor
+                                no_pr_floor > 0 && c.id > no_pr_floor
                             } else if latest.question_comment_id > 0 {
                                 c.id > latest.question_comment_id
                             } else {
                                 c.created_at > latest.question_at
                             }
                         });
+                        let mut chosen = None;
+                        for c in eligible {
+                            if addressed(&c.body, &own_login) {
+                                chosen.get_or_insert(c);
+                            } else {
+                                let safe = neutralize_person_text(c.body.trim());
+                                let _ = e.store.record_github_answer(ticket, c.id, &c.author, &safe, latest.id, c.created_at);
+                            }
+                        }
                         if let Some(c) = chosen {
+                            let followup = match e.answer_follows_pr(&latest).await {
+                                Ok(open) => open,
+                                Err(err) => return e.note_ticket_error(ticket, &err, now),
+                            };
                             let trigger = format!("answer:{}", c.id);
                             let id = format!("gh:{}", c.id);
                             let safe = neutralize_person_text(c.body.trim());
@@ -644,6 +742,9 @@ impl Engine {
                                 &settings.implementer_model,
                             ) {
                                 if saved.created {
+                                    if followup {
+                                        let _ = e.store.copy_followup_fields(saved.run, &latest, true, now);
+                                    }
                                     let _ = e.prepare_run_config(saved.run, now).await;
                                 }
                             }

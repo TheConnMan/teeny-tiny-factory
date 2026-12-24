@@ -153,3 +153,14 @@ fn failed_migration_rolls_back_instead_of_losing_message_deduplication() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn historical_ids_do_not_collide_with_new_jobs_after_a_wipe() {
+    let db = Store::open_memory().unwrap();
+    db.reserve_run_ids(75).unwrap();
+    db.restore_run(&RunRow { id: 2, ticket: 101, trigger: "label:22".into(),
+        state: "pr_open".into(), ..Default::default() }).unwrap();
+    db.reserve_run_ids(20).unwrap();
+    assert_eq!(db.create_run(102, "label:23", "queued", 1, "", "").unwrap(), Some(76));
+    assert_eq!(db.latest_run(101).unwrap().unwrap().id, 2);
+}

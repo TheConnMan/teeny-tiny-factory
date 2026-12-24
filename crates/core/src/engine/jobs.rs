@@ -394,11 +394,6 @@ impl Engine {
         } else {
             Vec::new()
         };
-        if is_conflict || run.followup {
-            let run_dir = self.data_dir.join("runs").join(run_id.to_string());
-            let _ = std::fs::create_dir_all(&run_dir);
-            let _ = std::fs::write(run_dir.join("checkout.done"), b"ok");
-        }
         let task = Task {
             run: run.id,
             number: run.ticket,
@@ -427,7 +422,7 @@ impl Engine {
             check_command,
             setup_command,
         };
-        let Some(write_res) = self.cancellable(run_id, self.workspace.write_task(run_id, &task)).await else {
+        let Some(write_res) = self.cancellable(run_id, self.workspace.write_task(run_id, &task, is_conflict || run.followup)).await else {
             let _ = self.gate.revoke(run_id).await;
             return;
         };
@@ -440,10 +435,10 @@ impl Engine {
             let _ = self.workspace.remove(run_id).await;
             return;
         }
-        self.dispatch_job(run, now).await;
+        self.dispatch_job(run, now, 0).await;
     }
 
-    pub(super) async fn dispatch_job(&self, run: RunRow, now: i64) {
+    pub(super) async fn dispatch_job(&self, run: RunRow, now: i64, losses: u32) {
         let run_id = run.id;
         let timeout_secs = self.remaining_time(&run, now);
         if timeout_secs == 0 {
@@ -452,10 +447,6 @@ impl Engine {
         }
         // A new pod starts its logs at zero. Keep the original run's output and grant.
         let offset = self.store.max_log_index(run_id).unwrap_or(0);
-        if self.store.set_meta(&format!("job_log_offset:{run_id}"), &offset.to_string()).is_err() {
-            self.note_ticket_error(run.ticket, "Could not save the job log position.", now);
-            return;
-        }
         let start_res = self
             .cancellable(run_id, self.cluster.start_job(run.id, &run.gate_token, timeout_secs))
             .await;
@@ -469,6 +460,13 @@ impl Engine {
                 if self.is_cancelled(run_id) {
                     let _ = self.cluster.delete_job(run.id).await;
                     let _ = self.gate.revoke(run_id).await;
+                    return;
+                }
+                if self.store.set_meta(&format!("job_log_offset:{run_id}"), &offset.to_string())
+                    .and_then(|_| self.store.set_meta(&format!("job_progress:{run_id}"), &now.to_string()))
+                    .and_then(|_| self.store.set_meta(&format!("job_losses:{run_id}"), &losses.to_string())).is_err()
+                {
+                    self.note_ticket_error(run.ticket, "Could not save the job position.", now);
                     return;
                 }
                 self.clear_ticket_error(run.ticket, now);
@@ -671,13 +669,19 @@ mod durability {
         drop(first);
 
         let resumed = engine();
+        cluster.fail_logs.store(true, Ordering::SeqCst);
         cluster.set_status(id, JobStatus::Failed("evicted".into()));
         resumed.advance_running_run(row(1), start + 1900).await;
         assert_eq!(cluster.status(id), None);
+        cluster.fail_start.store(true, Ordering::SeqCst);
         resumed.advance_running_run(row(1), start + 1901).await;
-        assert_eq!(cluster.timeout_for(id), Some(16099));
+        assert_eq!(store.get_meta(&format!("job_losses:{id}")), "0");
+        cluster.fail_start.store(false, Ordering::SeqCst);
+        resumed.advance_running_run(row(1), start + 1980).await;
+        assert_eq!(cluster.timeout_for(id), Some(16020));
         assert!(cluster.token(id).is_some_and(|t| t == grant));
         assert_eq!(row(1).cost_usd, Some(3.5));
+        cluster.fail_logs.store(false, Ordering::SeqCst);
         cluster.push_log(id, "second");
         resumed.advance_running_run(row(1), start + 2000).await;
         assert_eq!(store.logs_for_run(id).unwrap(), ["first", "second"]);

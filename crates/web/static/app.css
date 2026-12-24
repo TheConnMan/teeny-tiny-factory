@@ -1934,3 +1934,7 @@ h1{font-size:28px;line-height:1.12}
   .work-line .live-step.is-newest .step-text,
   .work-line .live-step-group.is-newest > summary .step-text{animation:none}
 }
+
+@media (max-width: 720px) {
+  .thread-head .thread-title { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+}

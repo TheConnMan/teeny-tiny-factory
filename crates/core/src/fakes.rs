@@ -433,6 +433,7 @@ impl CodeHost for FakeForge {
             .cloned()
             .unwrap_or_else(|| format!("head-{number}"));
         Ok(PullRequestDetails {
+            merged_by: if pr.state == PrState::Merged { "external".into() } else { String::new() },
             number: pr.number,
             url: pr.url.clone(),
             state: pr.state,
@@ -1045,7 +1046,7 @@ impl FakeWorkspace {
 
 #[async_trait]
 impl Workspace for FakeWorkspace {
-    async fn write_task(&self, run: u64, task: &Task) -> Result<(), String> {
+    async fn write_task(&self, run: u64, task: &Task, _checkout_ready: bool) -> Result<(), String> {
         self.tasks.lock().unwrap().insert(run, task.clone());
         Ok(())
     }

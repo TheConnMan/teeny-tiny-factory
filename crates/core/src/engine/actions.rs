@@ -221,6 +221,7 @@ impl Engine {
         if !matches!(latest.state.as_str(), "question" | "no_pr" | "failed" | "stopped") {
             return Err(EngineError::plain("This ticket cannot be answered right now."));
         }
+        let followup = self.answer_follows_pr(&latest).await.map_err(EngineError::plain)?;
         let safe = neutralize_person_text(trimmed);
         let trigger = format!("answer:app:{}", id);
         let settings = self.store.get_settings();
@@ -246,12 +247,8 @@ impl Engine {
             self.spawn_answer_comment(ticket, id.to_string(), login.to_string(), safe);
             return Ok(());
         }
-        if latest.pr_number != 0 && !latest.branch.is_empty() {
-            if matches!(self.forge.pr_state(latest.pr_number).await, Ok(PrState::Open)) {
-                let _ = self
-                    .store
-                    .copy_followup_fields(saved.run, &latest, true, now);
-            }
+        if followup {
+            let _ = self.store.copy_followup_fields(saved.run, &latest, true, now);
         }
         let _ = self
             .store
@@ -563,11 +560,11 @@ impl Engine {
         self.announce(ticket);
     }
 
-    pub(super) async fn finalize_queue_merged(&self, q: &MergeQueueRow, now: i64) {
+    pub(super) async fn finalize_queue_merged(&self, q: &MergeQueueRow, actor: &str, now: i64) {
         let ticket = q.ticket;
         if let Ok(Some(mut run)) = self.store.latest_run(ticket) {
             run.state = "merged".into();
-            run.merged_by = q.login.clone();
+            run.merged_by = actor.to_owned();
             run.merge_note.clear();
             run.failure.clear();
             run.ci_waiting = false;
@@ -577,12 +574,12 @@ impl Engine {
             run.updated_at = now;
             let _ = self.store.save_run(&run);
             let _ = self.store.set_dismissed(ticket, false, now);
-            let _ = self.store.add_timeline(
-                ticket,
-                run.id,
-                now,
-                &format!("Merged by {}.", q.login),
-            );
+            let note = if actor.is_empty() {
+                "Merged on GitHub.".to_owned()
+            } else {
+                format!("Merged by {actor}.")
+            };
+            let _ = self.store.add_timeline(ticket, run.id, now, &note);
             let _ = self.store.set_meta(&format!("ci_hold_note:{ticket}"), "");
             let _ = self.store.touch_ticket(ticket, now);
         }

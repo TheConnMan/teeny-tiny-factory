@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -20,6 +21,7 @@ static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
 unsafe extern "C" {
+    fn killpg(group: i32, signal: i32) -> i32;
     fn signal(sig: std::os::raw::c_int, handler: extern "C" fn(std::os::raw::c_int)) -> usize;
 }
 
@@ -1108,46 +1110,114 @@ fn run_workflow_check(
 
 type Snapshot = BTreeMap<String, (u64, u64)>;
 
+const CHECKPOINT_LIMIT: u64 = 16 * 1024 * 1024;
+
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
     run: i64,
+    number: i64,
+    workflow: u64,
     before: Snapshot,
+    setup: Option<SetupState>,
     outcome: Outcome,
     test_command: String,
 }
 
-fn resume_workflow(r: &mut Runner, task: &Task, before: Snapshot) -> Result<(Snapshot, String), String> {
-    let path = r.work.join("checkpoint.json");
-    if !path.try_exists().map_err(|e| e.to_string())? {
-        return Ok((before, String::new()));
+fn workflow_id(task: &Task) -> u64 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    task.kind.hash(&mut hash);
+    task.setup_command.hash(&mut hash);
+    task.check_command.hash(&mut hash);
+    for step in effective_steps(task) {
+        (&step.key, &step.name, step.read_only, &step.do_text).hash(&mut hash);
     }
-    let data = read_untrusted(&path, 16 * 1024 * 1024)?;
-    let saved: Checkpoint = serde_json::from_str(&data).map_err(|e| e.to_string())?;
-    if saved.run != task.run || !saved.outcome.steps.iter().map(|s| (&s.key, &s.name))
-        .eq(r.out.steps.iter().map(|s| (&s.key, &s.name))) {
-        return Err("The checkpoint belongs to another workflow.".into());
-    }
-    r.out = saved.outcome;
-    Ok((saved.before, saved.test_command))
+    hash.finish()
 }
 
-fn run_workflow_real(
-    r: &mut Runner,
-    task: &Task,
-    temp_git: bool,
-    before: Snapshot,
-    setup_guard: &mut Option<SetupGuard>,
-) -> i32 {
+impl Checkpoint {
+    fn save(&mut self, r: &Runner, command: &str) -> Result<(), String> {
+        self.outcome = redact_outcome(&r.out, &model_token());
+        self.test_command = redact_secret(command, &model_token());
+        let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        if data.len() as u64 > CHECKPOINT_LIMIT {
+            return Err("Workflow checkpoint exceeds the size limit.".into());
+        }
+        atomic_write(&r.work, "checkpoint.json", &data).map_err(|e| e.to_string())
+    }
+}
+
+fn resume_workflow(r: &mut Runner, task: &Task) -> Result<Checkpoint, String> {
+    let path = r.work.join("checkpoint.json");
+    let has_setup = !task.setup_command.trim().is_empty();
+    let mut saved = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Checkpoint {
+            run: task.run,
+            number: task.number,
+            workflow: workflow_id(task),
+            before: snapshot(&r.repo),
+            setup: None,
+            outcome: r.out.clone(),
+            test_command: String::new(),
+        },
+        Ok(meta) if meta.is_file() && meta.len() <= CHECKPOINT_LIMIT => {
+            let data = read_untrusted(&path, CHECKPOINT_LIMIT)?;
+            let mut saved: Checkpoint = serde_json::from_str(&data)
+                .map_err(|_| "Invalid workflow checkpoint data.")?;
+            let mut pending = false;
+            if saved.run != task.run || saved.number != task.number
+                || saved.workflow != workflow_id(task) || has_setup != saved.setup.is_some()
+                || saved.outcome.steps.len() != r.out.steps.len()
+                || !saved.outcome.steps.iter().zip(&r.out.steps).all(|(step, expected)| {
+                    pending |= step.outcome == "not_reported";
+                    step.key == expected.key && step.name == expected.name
+                        && (step.outcome == "not_reported" || (!pending && step.outcome == "done"))
+                })
+            {
+                return Err("The checkpoint belongs to another workflow or has invalid steps.".into());
+            }
+            if let Some(state) = &mut saved.setup {
+                if state.after.is_none() {
+                    if saved.outcome.steps.iter().any(|s| s.outcome == "done") {
+                        return Err("Incomplete setup with completed steps.".into());
+                    }
+                    // No workflow step could have started during this setup attempt.
+                    state.load_backup(&r.work, &saved.before)?;
+                    state.restore(&r.repo, &saved.before)?;
+                } else {
+                    state.validate(&r.repo, &saved.before)?;
+                }
+            }
+            r.out = saved.outcome.clone();
+            saved
+        }
+        _ => return Err("Invalid workflow checkpoint file.".into()),
+    };
+    if has_setup && saved.setup.as_ref().is_none_or(|s| s.after.is_none()) {
+        let mut state = SetupState::start(&r.repo, &saved.before)?;
+        state.save_backup(&r.work)?;
+        saved.setup = Some(SetupState::default());
+        saved.save(r, "")?;
+        execute_setup(r, task)?;
+        state.complete(&r.repo, &saved.before);
+        saved.setup = Some(state);
+        saved.save(r, "")?;
+        let _ = fs::remove_file(r.work.join("setup.backup"));
+    }
+    Ok(saved)
+}
+
+fn run_workflow_real(r: &mut Runner, task: &Task, temp_git: bool) -> i32 {
     let steps = effective_steps(task);
     let ticket = ticket_text(task);
-    let (before, mut last_plan_test_cmd) = match resume_workflow(r, task, before) {
+    let mut checkpoint = match resume_workflow(r, task) {
         Ok(state) => state,
         Err(e) => {
             cleanup_temp_git(&r.repo, &temp_git);
-            r.fail(&format!("Cannot resume the workflow: {e}"), true);
+            r.fail(&format!("Cannot start or resume the workflow: {e}"), true);
             return 1;
         }
     };
+    let mut last_plan_test_cmd = checkpoint.test_command.clone();
     let mut current_plan = r.out.plan.clone();
     let mut summaries: Vec<(String, String)> = Vec::new();
     let test_cmd = task.check_command.trim();
@@ -1160,16 +1230,7 @@ fn run_workflow_real(
             }
             continue;
         }
-        // Only completed steps are durable. Repeat an interrupted step against the retained tree.
-        let checkpoint = Checkpoint {
-            run: task.run,
-            before: before.clone(),
-            outcome: redact_outcome(&r.out, &model_token()),
-            test_command: redact_secret(&last_plan_test_cmd, &model_token()),
-        };
-        let saved = serde_json::to_vec(&checkpoint).map_err(std::io::Error::from)
-            .and_then(|data| atomic_write(&r.work, "checkpoint.json", &data));
-        if let Err(e) = saved {
+        if let Err(e) = checkpoint.save(r, &last_plan_test_cmd) {
             cleanup_temp_git(&r.repo, &temp_git);
             r.fail(&format!("Cannot save workflow progress: {e}"), true);
             return 1;
@@ -1379,9 +1440,18 @@ fn run_workflow_real(
         r.step_event(&step.key, &step.name, "done", &summary);
         summaries.push((step.name.clone(), summary));
     }
-    if let Some(g) = setup_guard.as_ref() {
-        g.restore();
+    // A crash during cleanup must resume cleanup without running the check again.
+    if let Err(e) = checkpoint.save(r, &last_plan_test_cmd).and_then(|()| {
+        if let Some(setup) = &checkpoint.setup {
+            setup.restore(&r.repo, &checkpoint.before)?;
+        }
+        Ok(())
+    }) {
+        cleanup_temp_git(&r.repo, &temp_git);
+        r.fail(&format!("Cannot finalize workflow: {e}"), true);
+        return 1;
     }
+    let before = checkpoint.before;
     let after = snapshot(&r.repo);
     if after == before {
         cleanup_temp_git(&r.repo, &temp_git);
@@ -1509,9 +1579,14 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
         return 1;
     }
     let temp_git = prepare_temp_git(&r.repo);
-    let before = snapshot(&r.repo);
-    let mut setup_guard = match run_setup(r, task) {
-        Ok(g) => g,
+    if task.kind.is_empty() {
+        return run_workflow_real(r, task, temp_git);
+    }
+    let checkpoint = match resume_workflow(r, task).and_then(|mut saved| {
+        saved.save(r, "")?;
+        Ok(saved)
+    }) {
+        Ok(saved) => saved,
         Err(e) => {
             cleanup_temp_git(&r.repo, &temp_git);
             r.out_line("say", &e);
@@ -1519,10 +1594,8 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
             return 1;
         }
     };
-    if task.kind.is_empty() {
-        return run_workflow_real(r, task, temp_git, before, &mut setup_guard);
-    }
 
+    let before = checkpoint.before;
     let mut ticket = ticket_text(task);
     if task.kind == "conflict" {
         append_conflict_fix(&mut ticket, task);
@@ -1754,8 +1827,12 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
         }
     }
 
-    if let Some(g) = setup_guard.as_ref() {
-        g.restore();
+    if let Some(setup) = checkpoint.setup {
+        if let Err(e) = setup.restore(&r.repo, &before) {
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.fail(&e, true);
+            return 1;
+        }
     }
     let after = snapshot(&r.repo);
     if after == before {
@@ -2114,63 +2191,174 @@ fn restore_full(repo: &Path, snap: &std::collections::BTreeMap<String, (Vec<u8>,
     Ok(())
 }
 
-struct SetupGuard {
-    repo: PathBuf,
-    baseline: std::collections::BTreeMap<String, (Vec<u8>, u32)>,
-    after: std::collections::BTreeMap<String, (u64, u64)>,
-    before: std::collections::BTreeMap<String, (u64, u64)>,
+#[derive(Default, Serialize, Deserialize)]
+struct SetupState {
+    originals: BTreeMap<String, (Vec<u8>, u32)>,
+    // None means setup was interrupted before any workflow step started.
+    after: Option<Snapshot>,
 }
 
-impl SetupGuard {
-    fn restore(&self) {
-        let current = snapshot(&self.repo);
-        for (path, h) in &self.after {
-            if !self.before.contains_key(path) && current.get(path) == Some(h) {
-                let _ = fs::remove_file(self.repo.join(path));
-                continue;
-            }
-            if self.before.get(path) == Some(h) {
-                continue;
-            }
-            if self.before.contains_key(path) {
-                if current.get(path) == Some(h) {
-                    if let Some((bytes, mode)) = self.baseline.get(path) {
-                        let p = self.repo.join(path);
-                        if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
-                        let _ = fs::write(&p, bytes);
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(*mode));
-                    }
-                }
-            }
+fn setup_path(repo: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut path = repo.to_owned();
+    if is_generated_agent_path(rel) || rel.contains('\\')
+        || !fs::symlink_metadata(repo).is_ok_and(|m| m.is_dir())
+    {
+        return Err("Invalid setup path.".into());
+    }
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if matches!(part, "" | "." | ".." | ".git") {
+            return Err("Invalid setup path.".into());
         }
-        for path in self.before.keys() {
-            if !self.after.contains_key(path) && !current.contains_key(path) {
-                if let Some((bytes, mode)) = self.baseline.get(path) {
-                    let p = self.repo.join(path);
-                    if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
-                    let _ = fs::write(&p, bytes);
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(*mode));
-                }
-            }
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if parts.peek().is_some() && m.is_dir() => {}
+            Ok(m) if parts.peek().is_none() && m.is_file() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("Unsafe setup path.".into()),
         }
     }
+    Ok(path)
+}
+
+impl SetupState {
+    fn start(repo: &Path, before: &Snapshot) -> Result<Self, String> {
+        let mut originals = BTreeMap::new();
+        for rel in before.keys() {
+            let path = setup_path(repo, rel)?;
+            let mode = fs::symlink_metadata(&path).map_err(|e| e.to_string())?.permissions().mode() & 0o777;
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            originals.insert(rel.clone(), (bytes, mode));
+        }
+        let state = Self { originals, after: None };
+        state.validate(repo, before)?;
+        Ok(state)
+    }
+
+    // During setup alone, keep a binary backup outside the published tree.
+    // Its layout comes from the sorted original snapshot, never a supplied path.
+    fn save_backup(&self, work: &Path) -> Result<(), String> {
+        let mut data = Vec::new();
+        for (bytes, mode) in self.originals.values() {
+            data.extend_from_slice(&mode.to_le_bytes());
+            data.extend_from_slice(bytes);
+        }
+        if data.len() > 256 * 1024 * 1024 {
+            return Err("Setup backup exceeds the size limit.".into());
+        }
+        atomic_write(work, "setup.backup", &data).map_err(|e| e.to_string())
+    }
+
+    fn load_backup(&mut self, work: &Path, before: &Snapshot) -> Result<(), String> {
+        let path = work.join("setup.backup");
+        let size = before.values().try_fold(0u64, |n, (len, _)| n.checked_add(*len)?.checked_add(4))
+            .ok_or("Invalid setup backup length.")?;
+        if !self.originals.is_empty() || size > 256 * 1024 * 1024
+            || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == size)
+        {
+            return Err("Invalid setup backup.".into());
+        }
+        let mut file = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path)
+            .map_err(|e| e.to_string())?;
+        for (rel, (len, _)) in before {
+            let mut mode = [0; 4];
+            let mut bytes = vec![0; *len as usize];
+            file.read_exact(&mut mode).and_then(|_| file.read_exact(&mut bytes))
+                .map_err(|e| e.to_string())?;
+            self.originals.insert(rel.clone(), (bytes, u32::from_le_bytes(mode)));
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, repo: &Path, before: &Snapshot) {
+        let mut after = snapshot(repo);
+        self.originals.retain(|k, _| before.get(k) != after.get(k));
+        after.retain(|k, v| before.get(k) != Some(v));
+        self.after = Some(after);
+    }
+
+    fn validate(&self, repo: &Path, before: &Snapshot) -> Result<(), String> {
+        for rel in before.keys().chain(self.after.iter().flat_map(|a| a.keys())) {
+            setup_path(repo, rel)?;
+        }
+        for (rel, (bytes, mode)) in &self.originals {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            mode.hash(&mut hash);
+            for chunk in bytes.chunks(8192) {
+                chunk.hash(&mut hash);
+            }
+            if *mode > 0o777 || before.get(rel) != Some(&(bytes.len() as u64, hash.finish())) {
+                return Err("Invalid setup original.".into());
+            }
+        }
+        if let Some(after) = &self.after {
+            for (rel, digest) in after {
+                if before.get(rel) == Some(digest) || before.contains_key(rel) != self.originals.contains_key(rel) {
+                    return Err("Invalid setup ownership.".into());
+                }
+            }
+        } else if self.originals.len() != before.len() {
+            return Err("Incomplete setup backup.".into());
+        }
+        Ok(())
+    }
+
+    fn restore(&self, repo: &Path, before: &Snapshot) -> Result<(), String> {
+        self.validate(repo, before)?;
+        let current = snapshot(repo);
+        let after = self.after.as_ref().unwrap_or(&current);
+        for (rel, digest) in after {
+            if !before.contains_key(rel) && current.get(rel) == Some(digest) {
+                fs::remove_file(setup_path(repo, rel)?).map_err(|e| e.to_string())?;
+            }
+        }
+        for (rel, (bytes, mode)) in &self.originals {
+            if current.get(rel) != after.get(rel) || current.get(rel) == before.get(rel) {
+                continue;
+            }
+            let path = setup_path(repo, rel)?;
+            let parent = path.parent().unwrap();
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            // Replace the entry atomically, never write through a link.
+            let tmp = repo.parent().unwrap().join(format!(".tf-restore-{}", std::process::id()));
+            let _ = fs::remove_file(&tmp);
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)
+                .map_err(|e| e.to_string())?;
+            file.write_all(bytes)
+                .and_then(|_| file.set_permissions(fs::Permissions::from_mode(*mode)))
+                .and_then(|_| file.sync_all())
+                .and_then(|_| fs::rename(&tmp, &path))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+struct SetupGuard {
+    repo: PathBuf,
+    before: Snapshot,
+    state: SetupState,
 }
 
 impl Drop for SetupGuard {
     fn drop(&mut self) {
-        self.restore();
+        let _ = self.state.restore(&self.repo, &self.before);
     }
 }
 
 fn run_setup(r: &mut Runner, task: &Task) -> Result<Option<SetupGuard>, String> {
-    let cmd = task.setup_command.trim();
-    if cmd.is_empty() {
+    if task.setup_command.trim().is_empty() {
         return Ok(None);
     }
     let before = snapshot(&r.repo);
-    let baseline = snapshot_full(&r.repo);
+    let mut state = SetupState::start(&r.repo, &before)?;
+    execute_setup(r, task)?;
+    state.complete(&r.repo, &before);
+    Ok(Some(SetupGuard { repo: r.repo.clone(), before, state }))
+}
+
+fn execute_setup(r: &Runner, task: &Task) -> Result<(), String> {
+    let cmd = task.setup_command.trim();
     r.out_line("run", "Running setup.");
     let (ok, out) = run_shell_timeout(cmd, &r.repo, &r.env_proxy, test_timeout_ms());
     if !ok {
@@ -2178,8 +2366,7 @@ fn run_setup(r: &mut Runner, task: &Task) -> Result<Option<SetupGuard>, String> 
         let end = end.split_whitespace().collect::<Vec<_>>().join(" ");
         return Err(format!("Setup failed: {}", end));
     }
-    let after = snapshot(&r.repo);
-    Ok(Some(SetupGuard { repo: r.repo.clone(), baseline, after, before }))
+    Ok(())
 }
 
 fn opencode_bin() -> String {
@@ -2230,7 +2417,7 @@ fn run_opencode(
     if std::env::var("HOME").is_err() {
         cmd.env("HOME", "/home/agent");
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    cmd.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start opencode ({bin}): {e}"))?;
@@ -2263,11 +2450,12 @@ fn run_opencode(
     });
     let timeout = Duration::from_millis(opencode_timeout_ms());
     let start = Instant::now();
+    let mut progress = CommandProgress::default();
     let mut timed_out = false;
     let mut terminated: Option<i32> = None;
     let status = loop {
         if let Some(sig) = signal_received() {
-            let _ = child.kill();
+            stop_command(&mut child);
             let _ = child.wait();
             terminated = Some(sig);
             break None;
@@ -2276,10 +2464,13 @@ fn run_opencode(
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
+                    stop_command(&mut child);
                     let _ = child.wait();
                     timed_out = true;
                     break None;
+                }
+                if progress.active(start.elapsed(), child.id()) {
+                    print_out("run", "The command is still doing work.");
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -2811,6 +3002,41 @@ fn extract_json(s: &str) -> Result<Value, String> {
 
 // ---------- test command / git / snapshot ----------
 
+fn stop_command(child: &mut std::process::Child) {
+    // Both commands lead their own group. Descendants can hold the pipes open.
+    unsafe { killpg(child.id() as i32, 9) };
+    let _ = child.kill();
+}
+
+// A live PID alone can be a hung command. Sample CPU time for the command
+// group, including reaped children, so quiet builds still show progress.
+#[derive(Default)]
+struct CommandProgress {
+    sampled: Duration,
+    ticks: u64,
+}
+
+impl CommandProgress {
+    fn active(&mut self, elapsed: Duration, group: u32) -> bool {
+        if elapsed.saturating_sub(self.sampled) < Duration::from_secs(60) {
+            return false;
+        }
+        self.sampled = elapsed;
+        let Ok(entries) = fs::read_dir("/proc") else { return false };
+        let ticks = entries.flatten().filter_map(|entry| {
+            entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+            if fields.nth(2)?.parse::<u32>().ok()? != group {
+                return None;
+            }
+            // Fields 14 through 17 are utime, stime, cutime and cstime.
+            Some(fields.skip(8).take(4).filter_map(|v| v.parse::<u64>().ok()).sum::<u64>())
+        }).sum::<u64>();
+        ticks > std::mem::replace(&mut self.ticks, ticks)
+    }
+}
+
 fn capture_command_output(mut pipe: impl Read) -> String {
     let mut output = Vec::new();
     let mut buf = [0; 8192];
@@ -2840,7 +3066,7 @@ fn run_shell_timeout(
     apply_env(&mut c, env);
     c.env_remove("MODEL_TOKEN");
     c.env("PYTHONDONTWRITEBYTECODE", "1");
-    c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    c.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return (false, format!("could not start test command: {e}")),
@@ -2851,11 +3077,12 @@ fn run_shell_timeout(
     let e_t = std::thread::spawn(move || stderr.map(capture_command_output).unwrap_or_default());
     let timeout = Duration::from_millis(timeout_ms);
     let start = Instant::now();
+    let mut progress = CommandProgress::default();
     let mut timed_out = false;
     let mut terminated: Option<i32> = None;
     let ok = loop {
         if let Some(sig) = signal_received() {
-            let _ = child.kill();
+            stop_command(&mut child);
             let _ = child.wait();
             terminated = Some(sig);
             break false;
@@ -2864,10 +3091,13 @@ fn run_shell_timeout(
             Ok(Some(st)) => break st.success(),
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
+                    stop_command(&mut child);
                     let _ = child.wait();
                     timed_out = true;
                     break false;
+                }
+                if progress.active(start.elapsed(), child.id()) {
+                    print_out("run", "The command is still doing work.");
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -3000,6 +3230,7 @@ fn walk_snapshot(root: &Path, dir: &Path, map: &mut BTreeMap<String, (u64, u64)>
                 continue;
             }
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (meta.permissions().mode() & 0o777).hash(&mut hasher);
             if let Ok(mut f) = File::open(&p) {
                 let mut buf = [0u8; 8192];
                 loop {
@@ -3218,7 +3449,7 @@ EOF
   printf '%s\n' '{"type":"text","timestamp":1798068456272,"sessionID":"ses_test","part":{"id":"prt_3","type":"text","text":"{\"decision\":\"build\"}"}}'
   printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_test","part":{"id":"prt_4","type":"step-finish","reason":"stop","cost":0.001,"tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}'
 else
-  printf 'changed\n' >> "$out/repo/changed.txt"
+  printf 'changed\n' > "$out/repo/changed.txt"
   cat > "$out/implement.json" <<'EOF'
 {"outcome":"pr","title":"Fix the thing","summary":"changed it","tested":["unit"],"untested":[],"decisions":[],"unfinished":false,"question":"","recommendation":"","evidence":"","reason":""}
 EOF
@@ -3231,21 +3462,23 @@ fi
         );
         let mut t = base_task();
         t["scripted"] = json!(false);
+        t["setup_command"] = json!("echo setup > changed.txt; echo scratch >> artifact; echo temporary > README.md");
+        t["check_command"] = json!("if [ ! -f ../interrupted ]; then touch ../interrupted; kill -TERM $PPID; fi; test -f changed.txt");
         write_task(&work, t);
         setenv("TF_WORK_DIR", &work);
         setenv("OPENCODE_BIN", &bin);
         setenv("TF_AGENT_GATE_WAIT_MS", "0");
         let code = block_on(run());
-        assert_eq!(code, 0, "result: {:?}", read_result(&work));
-        let res = read_result(&work);
-        assert_eq!(res["outcome"], "pr");
-        assert_eq!(res["summary"], "changed it");
-        // Simulate loss after the implementation checkpoint, before result publication.
-        fs::remove_file(work.join("result.json")).unwrap();
+        assert_eq!(code, 143);
+        assert!(!work.join("result.json").exists());
+        assert_eq!(fs::read_to_string(repo.join("artifact")).unwrap(), "scratch\n");
         fs::remove_file(&bin).unwrap();
         assert_eq!(block_on(run()), 0, "{:?}", read_result(&work));
         let resumed = read_result(&work);
         assert_eq!(resumed["outcome"], "pr");
+        assert!(!repo.join("artifact").exists());
+        assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# Demo\n");
+        assert_eq!(resumed["summary"], "changed it");
         assert_eq!(resumed["plan"], "- change readme");
         assert!(resumed["tested"].as_array().unwrap().iter()
             .any(|v| v.as_str().unwrap().contains("test -f changed.txt")));
@@ -3714,6 +3947,85 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_
     }
 
     #[test]
+    fn interrupted_setup_rolls_back_before_retry_and_rejects_foreign_replay() {
+        let _g = LOCK.lock().unwrap();
+        disable_network_check();
+        let work = temp_dir("setup-retry");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("original"), "old").unwrap();
+        let mut task = workflow_task(
+            json!([{"key": "check", "name": "Check"}]),
+            "test -f original && test ! -f scratch || exit 2; rm original; touch scratch; if [ ! -f ../once ]; then touch ../once; kill -TERM $PPID; fi",
+            "test -f scratch && echo done > change",
+        );
+        task["scripted"] = json!(false);
+        write_task(&work, task.clone());
+        assert_eq!(block_on(run_in(&work)), 143);
+        assert!(repo.join("scratch").exists());
+        let checkpoint = fs::read(work.join("checkpoint.json")).unwrap();
+        for field in ["run", "number", "setup_command"] {
+            let mut other = task.clone();
+            other[field] = if field == "setup_command" { json!("touch bad") } else { json!(999) };
+            write_task(&work, other);
+            assert_eq!(block_on(run_in(&work)), 1);
+            assert!(read_result(&work)["reason"].as_str().unwrap().contains("another workflow"));
+            assert!(!repo.join("bad").exists());
+            assert!(repo.join("scratch").exists());
+            assert_eq!(fs::read(work.join("checkpoint.json")).unwrap(), checkpoint);
+            fs::remove_file(work.join("result.json")).unwrap();
+        }
+        write_task(&work, task);
+        assert_eq!(block_on(run_in(&work)), 0, "{:?}", read_result(&work));
+        assert_eq!(fs::read_to_string(repo.join("original")).unwrap(), "old");
+        assert!(!repo.join("scratch").exists());
+        assert!(!work.join("setup.backup").exists());
+        assert!(repo.join("change").exists());
+        let _ = fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn setup_ownership_rejects_unsafe_paths_and_corrupt_originals() {
+        let work = temp_dir("setup-paths");
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(work.join("outside"), "untouched").unwrap();
+        fs::write(repo.join("file"), "original").unwrap();
+        std::os::unix::fs::symlink(&work, repo.join("link")).unwrap();
+        let before = snapshot(&repo);
+        let mut state = SetupState::start(&repo, &before).unwrap();
+        fs::write(repo.join("file"), "scratch").unwrap();
+        state.complete(&repo, &before);
+        for rel in ["../outside", "/outside", ".git/config", "link/outside", "a/../b", "a\\b"] {
+            state.after.as_mut().unwrap().insert(rel.into(), (1, 2));
+            assert!(state.restore(&repo, &before).is_err());
+            state.after.as_mut().unwrap().remove(rel);
+        }
+        state.originals.get_mut("file").unwrap().0.clear();
+        assert!(state.restore(&repo, &before).is_err());
+        assert_eq!(fs::read_to_string(repo.join("file")).unwrap(), "scratch");
+        assert_eq!(fs::read_to_string(work.join("outside")).unwrap(), "untouched");
+        let _ = fs::remove_dir_all(work);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quiet_command_reports_work_at_most_once_per_minute_and_stops_when_idle() {
+        let mut child = Command::new("sh").args(["-c", "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done; echo ready; exec sleep 10"])
+            .process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        let mut progress = CommandProgress::default();
+        assert!(!progress.active(Duration::from_secs(59), child.id()));
+        assert!(progress.active(Duration::from_secs(60), child.id()));
+        assert!(!progress.active(Duration::from_secs(61), child.id()));
+        assert!(!progress.active(Duration::from_secs(120), child.id()));
+        stop_command(&mut child);
+        child.wait().unwrap();
+    }
+
+    #[test]
     fn interrupted_agent_preserves_checkpoint_without_a_terminal_failure() {
         let _g = LOCK.lock().unwrap();
         let work = temp_dir("interrupted");
@@ -3728,6 +4040,9 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_
         };
         let checkpoint = Checkpoint {
             run: 7,
+            number: 1,
+            workflow: 0,
+            setup: None,
             outcome: Outcome::default(),
             before: Snapshot::new(),
             test_command: String::new(),

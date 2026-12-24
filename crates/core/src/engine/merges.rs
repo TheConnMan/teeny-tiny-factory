@@ -38,7 +38,7 @@ impl Engine {
             };
             match details.state {
                 PrState::Merged => {
-                    self.finalize_queue_merged(&q, now).await;
+                    self.finalize_queue_merged(&q, &details.merged_by, now).await;
                     continue;
                 }
                 PrState::Closed => {
@@ -227,8 +227,13 @@ impl Engine {
                 )
                 .await
             {
-                Ok(_) => {
-                    self.finalize_queue_merged(&q, now).await;
+                Ok(outcome) => {
+                    let actor = match outcome {
+                        crate::MergeOutcome::Merged => q.login.clone(),
+                        crate::MergeOutcome::AlreadyMerged => self.forge.pr_details(run.pr_number)
+                            .await.map(|d| d.merged_by).unwrap_or_default(),
+                    };
+                    self.finalize_queue_merged(&q, &actor, now).await;
                     continue;
                 }
                 Err(e) => {
@@ -236,7 +241,7 @@ impl Engine {
                     if let Some(d) = &fresh {
                         match d.state {
                             PrState::Merged => {
-                                self.finalize_queue_merged(&q, now).await;
+                                self.finalize_queue_merged(&q, &d.merged_by, now).await;
                                 continue;
                             }
                             PrState::Closed => {
@@ -481,28 +486,10 @@ impl Engine {
         let Some(_trow) = self.store.ticket(ticket).ok().flatten() else {
             return Err(EngineError::plain("This ticket has no pull request to merge."));
         };
-        let Some(mut run) = self.store.latest_run(ticket).ok().flatten() else {
+        let Some(run) = self.store.latest_run(ticket).ok().flatten() else {
             return Err(EngineError::plain("This ticket has no pull request to merge."));
         };
         if run.state == "merged" {
-            if run.merged_by.is_empty() {
-                run.merged_by = login.to_string();
-                let _ = self.store.save_run(&run);
-                let timeline = self.store.timeline_for_ticket(ticket).unwrap_or_default();
-                let line = format!("Merged by {}.", login);
-                if !timeline.iter().any(|e| e.text.starts_with("Merged by ")) {
-                    if let Some(old) = timeline
-                        .iter()
-                        .find(|e| e.text.to_ascii_lowercase().contains("merged"))
-                        .map(|e| e.text.clone())
-                    {
-                        let _ = self.store.replace_timeline_text(ticket, &old, &line);
-                    } else {
-                        let _ = self.store.add_timeline(ticket, run.id, now, &line);
-                    }
-                }
-                self.emit_diff(before);
-            }
             return Ok(serde_json::json!({"merged_by": run.merged_by, "queued": false}));
         }
         if run.state != "pr_open" || run.pr_number == 0 {

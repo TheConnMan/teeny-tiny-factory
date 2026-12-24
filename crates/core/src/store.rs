@@ -1,5 +1,6 @@
 use crate::ports::{AgentResult, WorkflowStep};
 use crate::view::{OutputLine, Settings, TimelineEntry};
+pub use rusqlite::Error as StoreError;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
@@ -423,7 +424,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // WAL retains committed writes across process crashes. NORMAL can
         // lose recent commits if the machine itself loses power.
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         Self::init(conn)
     }
 
@@ -449,7 +450,8 @@ impl Store {
 
     fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS action_log (id INTEGER PRIMARY KEY, event TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS tickets (
                number INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
                url TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0,
@@ -649,6 +651,14 @@ impl Store {
                    OR key = 'update_attempts'",
                 [],
             )?;
+            Ok(())
+        })
+    }
+
+    pub fn record_action(&self, event: &str) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute("INSERT INTO action_log(event) VALUES(?1)", [event])?;
+            c.execute("DELETE FROM action_log WHERE id <= (SELECT max(id) FROM action_log) - 10000", [])?;
             Ok(())
         })
     }
@@ -1528,12 +1538,12 @@ impl Store {
             let inserted = tx.execute(
                 "INSERT INTO runs(id,ticket,trigger,state,created_at,ended_at,updated_at,
                     branch,pr_number,pr_url,question,question_comment_id,question_at,
-                    result_reason,failure,recommendation,evidence)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                    result_reason,failure,recommendation,evidence,followup)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
                  ON CONFLICT(trigger) DO NOTHING",
                 params![r.id, r.ticket, r.trigger, r.state, r.created_at, r.ended_at, r.updated_at,
                     r.branch, r.pr_number, r.pr_url, r.question, r.question_comment_id, r.question_at,
-                    r.result_reason, r.failure, r.recommendation, r.evidence],
+                    r.result_reason, r.failure, r.recommendation, r.evidence, r.followup],
             )?;
             let reply = match r.state.as_str() {
                 "failed" => &r.failure,
@@ -1546,6 +1556,18 @@ impl Store {
                     params![r.ticket, r.id, r.ended_at, reply],
                 )?;
             }
+            tx.commit()
+        })
+    }
+
+    /// New work must never adopt an older job, grant or workspace after restoring a database.
+    /// Explicit GitHub recovery IDs can still be inserted below this floor.
+    pub fn reserve_run_ids(&self, through: u64) -> rusqlite::Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("INSERT INTO sqlite_sequence(name,seq) SELECT 'runs',?1
+                        WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='runs')", [through])?;
+            tx.execute("UPDATE sqlite_sequence SET seq=?1 WHERE name='runs' AND seq<?1", [through])?;
             tx.commit()
         })
     }

@@ -50,3 +50,36 @@ async fn discovery_checks_identity_repo_and_pagination_and_reuses_unchanged_labe
     assert_eq!(prs.len(), 1);
     assert_eq!((prs[0].number, &prs[0].state), (7, &PrState::Merged));
 }
+
+#[tokio::test]
+async fn full_final_page_needs_no_probe_and_failed_event_sweep_resumes() {
+    use axum::extract::Path as Route;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pages = calls.clone();
+    let events = Arc::new(AtomicUsize::new(0));
+    let seen = events.clone();
+    let app = Router::new()
+        .route("/repos/o/r/issues", get(move |Query(q): Query<HashMap<String, String>>| {
+            pages.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if q["per_page"] != "100" || q["page"] != "1" { return Json(vec![]); }
+                Json((1..=100).map(|n| json!({"number":n,"updated_at":"2026-01-01T00:00:00Z"})).collect())
+            }
+        }))
+        .route("/repos/o/r/issues/{n}/events", get(move |Route(n): Route<u64>| {
+            let count = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if count == 49 { return (StatusCode::SERVICE_UNAVAILABLE, Json(json!([]))); }
+                (StatusCode::OK, Json(json!([{"event":"labeled","id":n,"actor":{"login":"alice"},"label":{"name":"tf"}}])))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gh = GitHub::new(url, "o", "r", "tf", 1, "").unwrap();
+    *gh.token.lock().await = Some(CachedToken { token: "fixture".into(), expires_at: unix_now()+3600 });
+    assert!(gh.labelled_issues().await.is_err());
+    assert_eq!(gh.labelled_issues().await.unwrap().len(), 100);
+    assert_eq!(events.load(Ordering::SeqCst), 101);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

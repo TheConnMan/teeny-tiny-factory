@@ -68,7 +68,7 @@ impl GitHub {
             return Err(Error::Refused(format!("Could not merge the default branch: {}", line)));
         }
         let clean = out.status.success();
-        let raw = String::from_utf8_lossy(&out.stdout);
+        let raw = std::str::from_utf8(&out.stdout).map_err(|_| Error::Git("Invalid merge-tree output".into()))?;
         let mut parts = raw.split('\0');
         let tree = parts.next().unwrap_or("").trim().to_string();
         let mut conflicts = Vec::new();
@@ -80,7 +80,7 @@ impl GitHub {
                 conflicts.push(part.to_string());
             }
         }
-        if tree.is_empty() {
+        if tree.is_empty() || (!clean && conflicts.is_empty()) {
             return Err(Error::Git("git merge-tree returned no tree".into()));
         }
         Ok((clean, tree, conflicts))
@@ -108,45 +108,6 @@ impl GitHub {
             .collect())
     }
 
-    pub(super) async fn added_lines_in_diff(
-        &self,
-        git_dir: &Path,
-        from: &str,
-        to: &str,
-        path: &str,
-    ) -> Result<Vec<String>, Error> {
-        let out = self
-            .git_run(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["diff", "--unified=0", "--no-color", "--no-ext-diff", from, to, "--", path],
-                ),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await?;
-        if !out.status.success() {
-            return Ok(Vec::new());
-        }
-        let raw = String::from_utf8_lossy(&out.stdout);
-        let mut lines = Vec::new();
-        for line in raw.split('\n') {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.starts_with("+++ b/") || !line.starts_with('+') {
-                continue;
-            }
-            let content = &line[1..];
-            if content.trim().is_empty() {
-                continue;
-            }
-            lines.push(content.to_string());
-        }
-        Ok(lines)
-    }
-
     pub(super) async fn tree_file_lines(
         &self,
         git_dir: &Path,
@@ -154,11 +115,11 @@ impl GitHub {
         path: &str,
     ) -> Result<Vec<String>, Error> {
         let out = self
-            .git_run(
+            .git(
                 &git_base_args_with(
                     Some(git_dir),
                     None,
-                    &["show", &format!("{}:{}", treeish, path)],
+                    &["cat-file", "blob", &format!("{treeish}:{path}")],
                 ),
                 None,
                 None,
@@ -166,14 +127,12 @@ impl GitHub {
                 30,
             )
             .await?;
-        if !out.status.success() {
-            return Ok(Vec::new());
+        let text = std::str::from_utf8(&out)
+            .map_err(|_| Error::Refused(format!("Cannot verify non-UTF-8 file {path}")))?;
+        if text.contains('\0') {
+            return Err(Error::Refused(format!("Cannot verify binary file {path}")));
         }
-        let raw = String::from_utf8_lossy(&out.stdout);
-        Ok(raw
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-            .collect())
+        Ok(text.split_inclusive('\n').map(str::to_owned).collect())
     }
 
     pub(super) async fn ls_tree_entries(
@@ -205,78 +164,69 @@ impl GitHub {
         new_tree: &str,
         merge_tree: &str,
         conflict_files: &[String],
-        merge_base_override: Option<&str>,
     ) -> Result<Vec<String>, Error> {
-        let merge_base = match merge_base_override {
-            Some(mb) => mb.to_string(),
-            None => self.git_merge_base(git_dir, base_sha, default_sha).await?,
-        };
         let mut lost: Vec<String> = Vec::new();
         let new_entries = self.ls_tree_entries(git_dir, new_tree).await?;
         let merged_entries = self.ls_tree_entries(git_dir, merge_tree).await?;
         for (path, entry) in &merged_entries {
-            if conflict_files.contains(path) || is_generated_path(path) || new_entries.get(path) == Some(entry) {
+            if conflict_files.contains(path)
+                || is_generated_path(path)
+                || new_entries.get(path) == Some(entry)
+            {
                 continue;
             }
             // A newly supported value may need inserting in an existing expected list.
             // Require unchanged mode, line count, surrounding code, and prior values in order.
-            if !path.starts_with(".github/") && entry.0 == "100644" && new_entries.get(path).is_some_and(|e| e.0 == entry.0) {
+            if !path.starts_with(".github/")
+                && entry.0 == "100644"
+                && new_entries.get(path).is_some_and(|e| e.0 == entry.0)
+            {
                 let before = self.tree_file_lines(git_dir, merge_tree, path).await?;
                 let after = self.tree_file_lines(git_dir, new_tree, path).await?;
-                if !before.is_empty() && before.len() == after.len()
-                    && before.iter().zip(&after).all(|(a,b)| a == b || extends_string_list(a,b)) {
+                let mut changes = before.iter().zip(&after).filter(|(a, b)| a != b);
+                if before.len() == after.len()
+                    && changes
+                        .next()
+                        .is_some_and(|(a, b)| extends_string_list(a, b))
+                    && changes.next().is_none()
+                {
                     continue;
                 }
             }
             lost.push(format!("{}: merged content was lost", path));
         }
+        let pr = self.ls_tree_entries(git_dir, base_sha).await?;
+        let main = self.ls_tree_entries(git_dir, default_sha).await?;
         for path in conflict_files {
-            let resolved = self.tree_file_lines(git_dir, new_tree, path).await?;
-            let pr_file = self.tree_file_lines(git_dir, base_sha, path).await?;
-            let main_file = self.tree_file_lines(git_dir, default_sha, path).await?;
-            let mut side_lines: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for l in &pr_file { side_lines.insert(l.as_str()); }
-            for l in &main_file { side_lines.insert(l.as_str()); }
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for line in &resolved {
-                *counts.entry(line.as_str()).or_insert(0) += 1;
+            let Some((mode, _)) = merged_entries.get(path) else {
+                return Err(Error::Refused(format!("Unsupported conflict in {path}")));
+            };
+            if !matches!(mode.as_str(), "100644" | "100755")
+                || [&pr, &main, &new_entries]
+                    .iter()
+                    .any(|tree| tree.get(path).map(|e| &e.0) != Some(mode))
+            {
+                lost.push(format!("{path}: missing file or incompatible modes"));
+                continue;
             }
-            let merged_candidates: Vec<&str> = resolved
-                .iter()
-                .map(String::as_str)
-                .filter(|l| !side_lines.contains(l))
-                .collect();
-            let pr_lines = self.added_lines_in_diff(git_dir, &merge_base, base_sha, path).await?;
-            let main_lines = self.added_lines_in_diff(git_dir, &merge_base, default_sha, path).await?;
-            for side in [pr_lines, main_lines] {
-                let mut need: HashMap<&str, usize> = HashMap::new();
-                for line in &side {
-                    *need.entry(line.as_str()).or_insert(0) += 1;
+            // Only Git may introduce conflict markers. A literal marker in a parent
+            // would make the boundaries ambiguous.
+            for side in [base_sha, default_sha] {
+                let lines = self.tree_file_lines(git_dir, side, path).await?;
+                if lines.iter().any(|line| marker(line))
+                    || lines.last().is_some_and(|l| !l.ends_with('\n'))
+                {
+                    return Err(Error::Refused(format!(
+                        "Cannot verify conflict boundaries in {path}"
+                    )));
                 }
-                for (line, count) in need {
-                    let have = counts.get(line).copied().unwrap_or(0);
-                    if have >= count {
-                        continue;
-                    }
-                    let stripped = strip_ws(line);
-                    if resolved.iter().filter(|l| strip_ws(l) == stripped).count() >= count {
-                        continue;
-                    }
-                    let tokens = word_tokens(line);
-                    if count == 1 && line.trim_start().starts_with("from ") && line.contains(" import ") && !tokens.is_empty()
-                        && merged_candidates.iter().any(|cand| {
-                            if !cand.starts_with(line.split_once(" import ").unwrap().0) || !cand.contains(" import ") { return false; }
-                            let ct = word_tokens(cand);
-                            tokens.iter().all(|t| ct.contains(t))
-                        })
-                    {
-                        continue;
-                    }
-                    let item = format!("{}: {}", path, line.trim());
-                    if !lost.iter().any(|x| x == &item) {
-                        lost.push(item);
-                    }
-                }
+            }
+            let merged = self.tree_file_lines(git_dir, merge_tree, path).await?;
+            let resolved = self.tree_file_lines(git_dir, new_tree, path).await?;
+            if !preserves_merge(&merged, &resolved, base_sha, default_sha) {
+                lost.push(format!(
+                    "{path}: expected both pull request and main changes and all surrounding lines"
+                ));
             }
         }
         Ok(lost)
@@ -322,7 +272,6 @@ impl GitHub {
                 new_tree,
                 &merge_tree,
                 &conflicts,
-                base_override.as_deref(),
             )
             .await?;
         if !lost.is_empty() {
@@ -565,25 +514,145 @@ impl GitHub {
     }
 }
 
+fn marker(line: &str) -> bool {
+    ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
+        .iter()
+        .any(|m| line.starts_with(m))
+}
+
+// Consume the entire result in order. An occurrence in another hunk (or in
+// unchanged context) cannot stand in for a missing line here.
+fn preserves_merge(mut merged: &[String], mut result: &[String], pr: &str, main: &str) -> bool {
+    let start = format!("<<<<<<< {pr}\n");
+    let end = format!(">>>>>>> {main}\n");
+    let mut saw_conflict = false;
+    while let Some((line, rest)) = merged.split_first() {
+        if !marker(line) {
+            if result.first() != Some(line) {
+                return false;
+            }
+            result = &result[1..];
+            merged = rest;
+            continue;
+        }
+        if line != &start {
+            return false;
+        }
+        let Some(mid) = rest.iter().position(|l| marker(l)) else {
+            return false;
+        };
+        let left = &rest[..mid];
+        let rest = &rest[mid + 1..];
+        let Some(stop) = rest.iter().position(|l| marker(l)) else {
+            return false;
+        };
+        let right = &rest[..stop];
+        if merged[mid + 1] != "=======\n"
+            || rest[stop] != end
+            || left.is_empty()
+            || right.is_empty()
+        {
+            return false;
+        }
+        saw_conflict = true;
+        merged = &rest[stop + 1..];
+        if let Some(tail) = result
+            .strip_prefix(left)
+            .and_then(|r| r.strip_prefix(right))
+            .or_else(|| {
+                result
+                    .strip_prefix(right)
+                    .and_then(|r| r.strip_prefix(left))
+            })
+        {
+            result = tail;
+        } else if let ([a], [b], [candidate, tail @ ..]) = (left, right, result)
+            && combined_line(a, b, candidate)
+        {
+            result = tail;
+        } else {
+            return false;
+        }
+    }
+    saw_conflict && result.is_empty()
+}
+
+fn combined_line(a: &str, b: &str, candidate: &str) -> bool {
+    // Only normalize spaces in simple numeric assignments, never indentation or strings.
+    fn assignment(line: &str) -> bool {
+        line.split_once('=').is_some_and(|(name, value)| {
+            identifier(name.trim_end_matches(' '))
+                && !value.trim().is_empty()
+                && value.trim().bytes().all(|c| c.is_ascii_digit())
+        })
+    }
+    fn identifier(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }
+    if (candidate == a || candidate == b)
+        && assignment(a)
+        && assignment(b)
+        && strip_ws(a) == strip_ws(b)
+    {
+        return true;
+    }
+    fn import(line: &str) -> Option<(&str, &str)> {
+        let (module, names) = line
+            .strip_suffix('\n')?
+            .strip_prefix("from ")?
+            .split_once(" import ")?;
+        (identifier(module) && names.split(", ").all(identifier)).then_some((module, names))
+    }
+    let (Some((ma, x)), Some((mb, y)), Some((mc, z))) = (import(a), import(b), import(candidate))
+    else {
+        return false;
+    };
+    let mut names = word_tokens(x);
+    names.extend(word_tokens(y));
+    ma == mb
+        && mb == mc
+        && [x, y, z]
+            .iter()
+            .all(|items| word_tokens(items).len() == items.split(", ").count())
+        && names == word_tokens(z)
+}
+
 fn extends_string_list(before: &str, after: &str) -> bool {
-    fn list(line: &str) -> Option<(&str, Vec<String>, &str)> {
-        let start = line.find('[')?;
-        let end = line.rfind(']')?;
-        let items = serde_json::from_str(line.get(start..=end)?).ok()?;
-        Some((&line[..start], items, &line[end+1..]))
+    // A whole assertion with a simple actual value and a final literal list.
+    // Compare raw elements: decoding escapes can erase source-level changes.
+    fn list(line: &str) -> Option<(&str, Vec<&str>, &str)> {
+        let (prefix, rest) = line.split_once('[')?;
+        let (items, suffix) = rest.split_once(']')?;
+        let call = prefix.trim_start();
+        let actual = call
+            .strip_prefix("self.assertEqual(")
+            .or_else(|| call.strip_prefix("assert_eq("))?
+            .strip_suffix(", ")?;
+        let name = actual.strip_suffix("()").unwrap_or(actual);
+        if !matches!(suffix, ")" | ")\n" | ")\r\n")
+            || !name.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+        {
+            return None;
+        }
+        let values: Vec<_> = items.split(", ").collect();
+        for value in &values {
+            let text = value.strip_prefix('"')?.strip_suffix('"')?;
+            if text.is_empty() || text.contains(['"', '\\']) || text.chars().any(char::is_control) {
+                return None;
+            }
+        }
+        Some((prefix, values, suffix))
     }
     let (Some((prefix, old, suffix)), Some((head, new, tail))) = (list(before), list(after)) else {
         return false;
     };
-    let assertion = prefix.trim_start();
-    if !(assertion.starts_with("self.assertEqual(") || assertion.starts_with("assert_eq(")) {
+    if prefix != head || suffix != tail || new.len() != old.len() + 1 {
         return false;
     }
-    if prefix != head || suffix != tail || old.is_empty() || old.len() >= new.len() {
-        return false;
-    }
-    let mut remaining = new.iter();
-    old.iter().all(|item| remaining.any(|next| next == item))
+    let i = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    !old.contains(&new[i]) && old[i..] == new[i + 1..]
 }
 
 #[cfg(test)]
@@ -591,13 +660,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_ambiguous_list_edits() {
+        let before = r#"self.assertEqual(cart.values(), ["a", "b"])"#;
+        assert!(extends_string_list(
+            before,
+            r#"self.assertEqual(cart.values(), ["a", "new", "b"])"#
+        ));
+        for after in [
+            r#"self.assertEqual(cart.values(), ["a", "a", "b"])"#,
+            r#"self.assertEqual(cart.values(), ["a", "c", "d", "b"])"#,
+            r#"self.assertEqual(cart.values(), ["\u0061", "c", "b"])"#,
+        ] {
+            assert!(!extends_string_list(before, after));
+        }
+        for line in [
+            r#"self.assertEqual(run(["a"]), expected)"#,
+            r#"assert_eq(["a"], value)"#,
+        ] {
+            assert!(!extends_string_list(
+                line,
+                &line.replace("[", r#"["new", "#)
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_conflicts_and_lossy_combinations() {
+        for text in [
+            "no markers\n",
+            "<<<<<<< pr\nx\n=======\ny\n",
+            "<<<<<<< pr\n=======\ny\n>>>>>>> main\n",
+        ] {
+            let lines: Vec<_> = text.split_inclusive('\n').map(str::to_owned).collect();
+            assert!(!preserves_merge(&lines, &["y\n".into()], "pr", "main"));
+        }
+        assert!(!combined_line("x = 'a b'\n", "x = 'ab'\n", "x = 'ab'\n"));
+        assert!(!combined_line(
+            "from m import a\n",
+            "from m import b\n",
+            "from m import a # b\n"
+        ));
+        assert!(!combined_line(
+            "from m import a, a\n",
+            "from m import b\n",
+            "from m import a, b\n"
+        ));
+    }
+
+    #[test]
     fn list_extensions_preserve_expected_values_and_assertions() {
         for i in 0..100 {
             let old = format!(r#"assert_eq(values(), ["a", "{i}", "b"])"#);
             let added = old.replace("[", r#"["more", "#);
             assert!(extends_string_list(&old, &added));
-            for bad in [added.replace("assert_eq","skip"), added.replace(&format!(r#""{i}""#), r#""x""#),
-                        added.replace(r#""a""#,r#""b""#), added.replace("values()", "[]")] {
+            for bad in [
+                added.replace("assert_eq", "skip"),
+                added.replace(&format!(r#""{i}""#), r#""x""#),
+                added.replace(r#""a""#, r#""b""#),
+                added.replace("values()", "[]"),
+            ] {
                 assert!(!extends_string_list(&old, &bad));
             }
         }

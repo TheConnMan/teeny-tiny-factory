@@ -95,6 +95,7 @@ pub enum Event {
 
 #[async_trait]
 pub trait Backend: Send + Sync {
+    fn record_action(&self, event: Value);
     async fn state(&self) -> Value;
     async fn settings(&self) -> Value;
     async fn save_settings(&self, fields: HashMap<String, String>) -> Result<(), UserError>;
@@ -235,9 +236,14 @@ impl Login for PasswordLogin {
     async fn authenticate(&self, username: &str, password: &str) -> LoginResult {
         let now = now();
         let expected = self.users.get(username);
-        // Share one throttle bucket across unknown names, bounding memory by account count.
-        let key = expected.map(|_| username).unwrap_or("");
+        let key = username;
         let mut map = self.attempts.lock().unwrap();
+        if !map.contains_key(key) && map.len() >= 1024 {
+            map.retain(|_, a| a.locked_until > now || now - a.first_at <= self.window_secs);
+            if map.len() >= 1024 {
+                return LoginResult::Throttled;
+            }
+        }
         let entry = map.entry(key.to_owned()).or_insert(Attempts {
             failures: 0,
             first_at: now,
@@ -1012,6 +1018,7 @@ async fn api_state(State(st): State<AppState>, headers: HeaderMap) -> Response {
         obj.insert("role".into(), json!(st.role(&sess)));
         let online = st.streams.lock().unwrap();
         obj.insert("online".into(), json!(online.keys().collect::<Vec<_>>()));
+        obj.insert("comment_author".into(), json!(sess.comment_author()));
         obj.insert("me".into(), json!(sess.username));
         obj.insert("csrf".into(), json!(sess.csrf));
         if !obj.contains_key("now") || obj.get("now").and_then(Value::as_i64).unwrap_or(0) == 0 {
@@ -1041,6 +1048,7 @@ async fn api_state(State(st): State<AppState>, headers: HeaderMap) -> Response {
 // Ticket numbers are positive. Zero serializes factory-wide changes.
 // Drop releases the entire batch even if the client disconnects mid-request.
 struct Action<'a> {
+    backend: &'a dyn Backend,
     busy: &'a Mutex<HashSet<u64>>,
     tickets: Vec<u64>,
     actor: String,
@@ -1061,6 +1069,7 @@ impl<'a> Action<'a> {
         }
         busy.extend(keys);
         Ok(Self {
+            backend: st.backend.as_ref(),
             busy: &st.busy,
             tickets: keys.to_vec(),
             actor: sess.username.clone(),
@@ -1085,7 +1094,7 @@ impl Drop for Action<'_> {
             }
         }
         // Do not log request fields, response text, cookies or provider errors.
-        eprintln!("{}", json!({
+        self.backend.record_action(json!({
             "at": now(), "actor": self.actor, "github": self.github,
             "action": self.name, "tickets": self.tickets, "outcome": self.outcome
         }));
@@ -1640,6 +1649,7 @@ mod tests {
 
     #[async_trait]
     impl Backend for FakeBackend {
+        fn record_action(&self, _: Value) {}
         async fn state(&self) -> Value {
             let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
             let title = if self.changed.load(Ordering::SeqCst) { "New title" } else { "Same title" };

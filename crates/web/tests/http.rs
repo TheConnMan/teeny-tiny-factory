@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 struct Fake {
+    audit: Mutex<Vec<Value>>,
     tx: broadcast::Sender<Event>,
     messages: Mutex<Vec<(u64, String)>>,
     entered: tokio::sync::Notify,
@@ -30,6 +31,7 @@ impl Fake {
         let (tx, _) = broadcast::channel(64);
         Arc::new(Self {
             tx,
+            audit: Mutex::default(),
             messages: Mutex::default(),
             entered: Default::default(),
             release: Default::default(),
@@ -67,6 +69,7 @@ impl Fake {
 
 #[async_trait]
 impl Backend for Fake {
+    fn record_action(&self, event: Value) { self.audit.lock().unwrap().push(event); }
     async fn state(&self) -> Value {
         json!({
             "repo": "acme/widgets",
@@ -863,6 +866,13 @@ async fn team_roles_attribution_and_overlapping_actions() {
     assert_eq!(*fake.messages.lock().unwrap(), vec![(41, "local:bob".into())]);
     assert_eq!(*fake.commands.lock().unwrap(), vec![("retry".into(), Some(42)), ("stop".into(), Some(41))]);
 
+    {
+        let audit = fake.audit.lock().unwrap();
+        assert_eq!(audit.len(), 3);
+        assert_eq!(audit[1]["actor"], "bob");
+        assert_eq!(audit[1]["tickets"], json!([41]));
+        assert_eq!(audit[1]["outcome"], "ok");
+    }
     let stream = |cookie: &str| c.get(format!("{base}/api/stream")).header("cookie", cookie).send();
     let mut reader = SseReader::new(stream(&alice).await.unwrap());
     let _second_tab = stream(&alice).await.unwrap();

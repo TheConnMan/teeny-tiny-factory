@@ -229,13 +229,13 @@ async fn question_then_answer_and_stranger_ignored() {
     assert!(comments[0].body.contains("Which time zone"));
 
     // Stranger comment does not start a run.
-    f.forge.add_comment(43, "bob", "Use PST", false);
+    f.forge.add_comment(43, "bob", "@factory-bot Use PST", false);
     f.engine.tick().await.unwrap();
     assert_eq!(f.store.runs_for_ticket(43).unwrap().len(), 1);
     assert_eq!(f.engine.ticket(43).unwrap().status, "question");
 
     // Allowed answer starts the next run with conversation in task.json.
-    f.forge.add_comment(43, "alice", "Use UTC please", false);
+    f.forge.add_comment(43, "alice", "@factory-bot Use UTC please", false);
     f.engine.tick().await.unwrap();
     let t = f.engine.ticket(43).unwrap();
     assert_eq!(t.run, 2);
@@ -566,11 +566,11 @@ async fn no_pr_ticket_is_retryable_and_accepts_comment() {
     f.engine.tick().await.unwrap();
     assert_eq!(f.engine.ticket(62).unwrap().status, "no_pr");
 
-    f.forge.add_comment(62, "bob", "Try this instead", false);
+    f.forge.add_comment(62, "bob", "@factory-bot Try this instead", false);
     f.engine.tick().await.unwrap();
     assert_eq!(f.store.runs_for_ticket(62).unwrap().len(), 2);
 
-    f.forge.add_comment(62, "alice", "Please try again", false);
+    f.forge.add_comment(62, "alice", "@factory-bot Please try again", false);
     f.engine.tick().await.unwrap();
     let runs = f.store.runs_for_ticket(62).unwrap();
     assert_eq!(runs.len(), 3);
@@ -1227,8 +1227,10 @@ async fn merge_after_github_already_merged_records_once() {
     f.engine.merge(87, &sha, "alice").await.unwrap();
     let merged = f.engine.ticket(87).unwrap();
     assert_eq!(merged.status, "merged");
-    assert_eq!(merged.merged_by, "alice");
-    assert_eq!(merged.timeline.iter().filter(|e| e.text == "Merged by alice.").count(), 1);
+    assert_eq!(merged.merged_by, "external");
+    assert!(!merged.timeline.iter().any(|e| e.text == "Merged by alice."));
+    let repeated = f.engine.merge(87, &sha, "bob").await.unwrap();
+    assert_eq!(repeated["merged_by"], "external");
 }
 
 async fn make_question_ticket(f: &Fx, number: u64) -> u64 {
@@ -1325,19 +1327,20 @@ async fn answer_comment_retries_after_crash_and_never_posts_twice() {
 async fn answer_app_and_github_at_once_share_one_run_with_both() {
     let f = setup();
     make_question_ticket(&f, 103).await;
-    f.forge.add_comment(103, "alice", "From GitHub", false);
+    let github_text = neutralize_person_text("@factory-bot From GitHub");
+    f.forge.add_comment(103, "alice", "@factory-bot From GitHub", false);
     f.engine.answer(103, "From app", "ans-3", "alice").await.unwrap();
     f.engine.tick().await.unwrap();
     let runs = f.store.runs_for_ticket(103).unwrap();
     assert_eq!(runs.len(), 2, "one run gets both answers");
     let task = f.workspace.tasks.lock().unwrap().get(&runs[1].id).cloned().unwrap();
     assert_eq!(task.comments.iter().filter(|c| c.text == "From app").count(), 1);
-    assert_eq!(task.comments.iter().filter(|c| c.text == "From GitHub").count(), 1);
-    assert!(task.comments.iter().any(|c| c.author == "alice" && c.text == "From GitHub" && c.answer && c.allowed));
+    assert_eq!(task.comments.iter().filter(|c| c.text == github_text).count(), 1);
+    assert!(task.comments.iter().any(|c| c.author == "alice" && c.text == github_text && c.answer && c.allowed));
     let t = f.engine.ticket(103).unwrap();
     let people: Vec<_> = t.messages.iter().filter(|m| m.who == "person").collect();
     assert!(people.iter().any(|m| m.name == "alice" && m.text == "From app"));
-    assert!(people.iter().any(|m| m.name == "alice" && m.text == "From GitHub"));
+    assert!(people.iter().any(|m| m.name == "alice" && m.text == github_text));
 }
 
 #[tokio::test]
@@ -2639,7 +2642,7 @@ async fn workflow_file_change_only_affects_new_runs_and_old_runs_keep_their_step
         "check: echo two\nworkflow:\n  - name: Second step\n    read_only: true\n    do: second\n  - name: Second build\n    do: build two\n",
     );
     *f.forge.default_head.lock().unwrap() = "sha-2".into();
-    f.forge.add_comment(301, "alice", "Use the new steps.", false);
+    f.forge.add_comment(301, "alice", "@factory-bot Use the new steps.", false);
     f.engine.tick().await.unwrap();
     let t = f.engine.ticket(301).unwrap();
     assert_eq!(t.run, 2);

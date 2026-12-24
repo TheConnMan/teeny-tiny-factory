@@ -504,7 +504,7 @@ function quickCommandsList() {
   cmds.push({ id: 'cmd-working', label: 'Working', icon: 'play', run: () => setFilter('working') });
   cmds.push({ id: 'cmd-done', label: 'Done', icon: 'check', run: () => setFilter('done') });
   if (S.data && S.data.role === 'admin') cmds.push({ id: 'cmd-admin', label: 'Admin', icon: 'sliders', run: () => navigateAdmin() });
-  cmds.push({ id: 'cmd-clear-finished', label: 'Clear finished', icon: 'checkAll', run: () => clearFinished() });
+  if (!isViewer()) cmds.push({ id: 'cmd-clear-finished', label: 'Clear finished', icon: 'checkAll', run: () => clearFinished() });
   const paused = !!(S.data && S.data.paused);
   if (S.data && S.data.role === 'admin') cmds.push({ id: 'cmd-pause', label: paused ? 'Resume' : 'Pause', icon: paused ? 'play' : 'pause', run: () => doPauseToggle() });
   if (hasStartedBy()) {
@@ -2022,6 +2022,8 @@ function renderStepList(box, t, run, lines, live) {
           h('span', { class: 'step-text', text: a.label, title: a.full })
         ));
       }
+      det.dataset.fold = workRunKey(t.number, run) + ':' + it.key;
+      det.open = !!S.foldState[det.dataset.fold];
       det.appendChild(body);
       frag.appendChild(det);
     }
@@ -2543,9 +2545,11 @@ function isMobile() {
   return window.matchMedia('(max-width: 859px)').matches;
 }
 
+function isViewer() { return S.data?.role === 'viewer'; }
+
 function baseBranch() {
   const b = S.settings && typeof S.settings.base_branch === 'string' ? S.settings.base_branch.trim() : '';
-  return b || 'main';
+  return b || S.data?.base_branch || 'main';
 }
 
 function setText(sel, text) {
@@ -2978,7 +2982,7 @@ function buildChecksLine(t, compact) {
       ? h('a', { class: 'text-link', href: url, target: '_blank', rel: 'noopener noreferrer' }, ...kids, icon('external', 12))
       : h('span', { class: 'ci-text' }, ...kids);
     const itemKids = [mark, textNode];
-    if (!compact && t.ci_needs_ok === true) {
+    if (!isViewer() && !compact && t.ci_needs_ok === true) {
       const pending = S.pending.has(t.number);
       itemKids.push(h('button', {
         class: 'btn sm quiet tests-run-ci', type: 'button', 'data-action': 'run-ci', 'data-ticket': String(t.number),
@@ -3360,8 +3364,8 @@ function buildThreadMessage(m) {
   const text = who === 'agent' ? stripStaleConflictSentence(m.text || '') : (m.text || '');
   if (who === 'agent' && !text) return null;
   const meta = h('div', { class: 'msg-meta' });
-  const me = S.data && S.data.me;
-  const whoText = who === 'person' ? ((!m.name || m.name === me) ? 'You' : m.name) : (m.name || (who === 'agent' ? 'Agent' : 'Ticket'));
+  const me = S.data?.comment_author;
+  const whoText = who === 'person' ? ((!m.name || m.name === me) ? 'You' : m.name.replace(/^local:/, '')) : (m.name || (who === 'agent' ? 'Agent' : 'Ticket'));
   meta.appendChild(h('span', { class: 'msg-who', text: whoText }));
   if (m.at) meta.appendChild(h('span', { class: 'msg-at', text: fmtTime(m.at), title: fmtFull(m.at) }));
   if (Number(m.run) > 1) meta.appendChild(h('span', { class: 'msg-run', text: 'run ' + m.run }));
@@ -3973,17 +3977,17 @@ function buildThreadHeader(t) {
   header.appendChild(main);
   const acts = h('div', { class: 'thread-actions' });
   const pending = S.pending.has(t.number);
-  if (displayGroup(t) === 'needs') acts.appendChild(buildCloseButton(t));
+  if (!isViewer() && displayGroup(t) === 'needs') acts.appendChild(buildCloseButton(t));
   const viewPr = safeUrl(t.pr_url);
   if (viewPr) {
     acts.appendChild(h('a', { class: 'btn sm quiet view-pr-btn', 'data-key': 'view-pr-btn', href: viewPr, target: '_blank', rel: 'noopener noreferrer', title: 'View PR' + (t.pr_number ? ' #' + t.pr_number : ''), 'aria-label': 'View PR' + (t.pr_number ? ' #' + t.pr_number : ''), 'data-focus': 'thread-review' },
       icon('external', 14), actionLabel('View PR', 'View PR')));
   }
-  if (t.status === 'closed' && t.can_reopen === true) {
+  if (!isViewer() && t.status === 'closed' && t.can_reopen === true) {
     acts.appendChild(h('button', { class: 'btn sm quiet reopen-btn', type: 'button', 'data-key': 'reopen-btn', 'data-action': 'reopen', 'data-ticket': String(t.number), 'data-focus': 'reopen-' + t.number, disabled: pending, title: 'Reopen pull request' },
       actionLabel('Reopen', 'Reopen')));
   }
-  if (isMergeStatus(t) || isMergingQueue(t)) {
+  if (!isViewer() && (isMergeStatus(t) || isMergingQueue(t))) {
     acts.appendChild(updateMergeButton(getMergeButton(t), t, pending));
   }
   if (acts.children.length) header.appendChild(acts);
@@ -3997,7 +4001,7 @@ function removeAnswerErrorNode() {
 }
 
 function composerVisible(t) {
-  return !!(t && t.status !== 'merged' && t.status !== 'closed');
+  return !isViewer() && !!(t && t.status !== 'merged' && t.status !== 'closed');
 }
 
 function composerStatusText(t) {
@@ -4099,7 +4103,7 @@ function buildComposer(t) {
   });
   let draft = getDraft(t.number);
   const msgs = Array.isArray(t.messages) ? t.messages : [];
-  const lastMine = msgs.slice().reverse().find((m) => m && m.who === 'person' && (!m.name || m.name === (S.data && S.data.me)));
+  const lastMine = msgs.slice().reverse().find((m) => m && m.who === 'person' && (!m.name || m.name === S.data?.comment_author));
   if (draft && lastMine && draft.trim() === String(lastMine.text || '').trim()) { setDraft(t.number, ''); draft = ''; }
   ta.value = draft;
   const primary = h('button', { class: 'composer-send', type: 'button' });
@@ -4792,6 +4796,7 @@ function updateUndoBar() {
 }
 
 function clearRows(nums, opts = {}) {
+  if (isViewer()) return;
   if (!S.data) return;
   const ids = [];
   for (const raw of nums) {
@@ -5873,10 +5878,9 @@ async function init() {
 
   if (r.route === 'admin') {
     updateNav();
-    const [okState] = await Promise.all([loadState({ initial: true }), loadSettings()]);
-    if (!okState && !S.data) {
-      // still render admin with what we have; settings may have loaded
-    }
+    if (!await loadState({ initial: true })) return renderLoadError();
+    if (S.data.role !== 'admin') return navigateInbox();
+    await loadSettings();
     renderAdmin();
   } else {
     const ok = await loadState({ initial: true });

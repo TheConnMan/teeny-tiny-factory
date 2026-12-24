@@ -132,6 +132,7 @@ impl Demo {
 
 #[async_trait]
 impl Backend for Demo {
+    fn record_action(&self, event: Value) { eprintln!("{event}"); }
     async fn state(&self) -> Value {
         let paused = *self.paused.lock().unwrap();
         json!({

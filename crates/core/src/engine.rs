@@ -893,7 +893,7 @@ impl Engine {
         }
     }
 
-    fn build_ticket(&self, t: crate::store::TicketRow) -> rusqlite::Result<Option<Ticket>> {
+    fn build_ticket(&self, t: crate::store::TicketRow) -> Result<Option<Ticket>, crate::store::StoreError> {
         let base_branch = self.cached_base_branch();
         let runs = self.store.runs_for_ticket(t.number)?;
         let Some(latest) = runs.last() else {

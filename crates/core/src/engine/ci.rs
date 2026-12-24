@@ -473,6 +473,7 @@ impl Engine {
                 }
             },
             PrState::Merged => {
+                run.merged_by = details.merged_by;
                 self.save_ending(&mut run, "merged", now).await;
                 let _ = self.store.add_timeline(
                     run.ticket,
@@ -554,6 +555,7 @@ impl Engine {
                             if details.deletions.is_some() {
                                 run.deletions = details.deletions;
                             }
+                            run.merged_by = details.merged_by;
                             e.save_ending(&mut run, "merged", now).await;
                             let _ = e.store.add_timeline(
                                 run.ticket,

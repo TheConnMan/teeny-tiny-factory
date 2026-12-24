@@ -27,19 +27,17 @@ IMAGE=$IMAGE_REPO:$SHORT-$HASH
 CTX="kubectl --context $KUBECTL_CONTEXT"
 $CTX create namespace "$NAMESPACE" --dry-run=client -o yaml | $CTX apply -f -
 if [ -n "${SECRET_DIR:-}" ]; then
-  TEAM_ARG=
-  if [ -f "$SECRET_DIR/team-logins" ]; then
-    TEAM_ARG="--from-file=team-logins=$SECRET_DIR/team-logins"
-  fi
-  OAUTH_ARG=
-  if [ -f "$SECRET_DIR/github-client-secret" ]; then
-    OAUTH_ARG="--from-file=github-client-secret=$SECRET_DIR/github-client-secret"
-  fi
+  set --
+  for file in github-client-secret team-logins webhook-secret; do
+    if [ -f "$SECRET_DIR/$file" ]; then
+      set -- "$@" "--from-file=$file=$SECRET_DIR/$file"
+    fi
+  done
   $CTX -n "$NAMESPACE" create secret generic factory --dry-run=client -o yaml \
     --from-file=app.json="$SECRET_DIR/app.json" \
     --from-file=app.pem="$SECRET_DIR/app.pem" \
     --from-file=model-key="$SECRET_DIR/model-key" \
-    --from-file=admin-login="$SECRET_DIR/admin-login" $OAUTH_ARG $TEAM_ARG \
+    --from-file=admin-login="$SECRET_DIR/admin-login" "$@" \
   | $CTX apply -f -
 fi
 BUILD_DIR=$(mktemp -d)

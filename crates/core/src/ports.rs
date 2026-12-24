@@ -48,6 +48,8 @@ pub struct PullRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestDetails {
+    #[serde(default)]
+    pub merged_by: String,
     pub number: u64,
     pub url: String,
     pub state: PrState,
@@ -308,6 +310,7 @@ pub trait CodeHost: Send + Sync {
     async fn pr_details(&self, number: u64) -> PortResult<PullRequestDetails> {
         let state = self.pr_state(number).await?;
         Ok(PullRequestDetails {
+            merged_by: String::new(),
             number,
             url: String::new(),
             state,
@@ -518,7 +521,7 @@ pub trait Gate: Send + Sync {
 
 #[async_trait]
 pub trait Workspace: Send + Sync {
-    async fn write_task(&self, run: u64, task: &Task) -> PortResult<()>;
+    async fn write_task(&self, run: u64, task: &Task, checkout_ready: bool) -> PortResult<()>;
     /// Untrusted result.json; None when absent or unreadable.
     async fn read_result(&self, run: u64) -> PortResult<Option<AgentResult>>;
     async fn remove(&self, run: u64) -> PortResult<()>;

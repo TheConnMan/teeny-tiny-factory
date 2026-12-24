@@ -1118,5 +1118,82 @@ async fn real_git_guards_refuse_main_tree_and_lost_conflict_lines() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn merge_guard_preserves_existing_tests_and_duplicate_lines_in_real_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path();
+    let git = |args: &[&str]| git_cmd(args, repo);
+    git(&["init", "-b", "main"]);
+    let dir = repo.join(".git");
+    let gh = GitHub::new("", "o", "r", "tf", 1, "").unwrap();
+    let paths: Vec<_> = (0..32).map(|i| format!("test_{i}.py")).collect();
+    let tree = |version: &str| {
+        for (i, path) in paths.iter().enumerate() {
+            let test = format!("def test_existing_{i}():\n    assert check({i})\n");
+            let duplicate = "    assert valid()\n";
+            let prefix = duplicate.repeat(1 + i / 4);
+            let left = format!("    assert left({i})\n{duplicate}");
+            let right = format!("    assert right({i})\n");
+            let (first, last) = match version {
+                "base" => ("    pass\n".into(), "    pass\n".into()),
+                "pr" => (left.clone(), right.clone()),
+                "main" => (right.clone(), left.clone()),
+                _ if i % 2 == 1 => (format!("{right}{left}"), format!("{left}{right}")),
+                _ => (format!("{left}{right}"), format!("{right}{left}")),
+            };
+            let end = test.replace("existing", "tail");
+            let mut body =
+                format!("def test_a():\n{prefix}{first}\n{test}\ndef test_b():\n{last}\n{end}");
+            if version == "lost" {
+                body = match i % 4 {
+                    0 => body.replacen(&test, "", 1),
+                    1 => body.replacen(duplicate, "", 1),
+                    2 => body.replacen(&left, "", 1),
+                    _ => body.trim_end_matches(&end).to_owned(),
+                };
+            }
+            fs::write(repo.join(path), body).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["write-tree"])
+    };
+    let base = git(&["commit-tree", &tree("base"), "-m", "base"]);
+    let pr = git(&["commit-tree", &tree("pr"), "-p", &base, "-m", "pr"]);
+    let main = git(&["commit-tree", &tree("main"), "-p", &base, "-m", "main"]);
+    let (clean, merged, conflicts) = gh
+        .merge_tree_probe_with_base(&dir, &pr, &main, None)
+        .await
+        .unwrap();
+    assert!(!clean);
+    assert_eq!(conflicts.len(), paths.len());
+    gh.guard_merge_result(&dir, &pr, &main, &tree("good"), None)
+        .await
+        .unwrap();
+    let lost = gh
+        .conflict_lost_items(&dir, &pr, &main, &tree("lost"), &merged, &conflicts)
+        .await
+        .unwrap();
+    for path in paths {
+        assert!(
+            lost.iter()
+                .any(|item| item.starts_with(&format!("{path}:"))),
+            "accepted loss in {path}"
+        );
+    }
+}
 
-
+#[tokio::test]
+async fn merge_guard_rejects_failed_git_reads_and_unsupported_blobs() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path();
+    git_cmd(&["init", "-b", "main"], repo);
+    let dir = repo.join(".git");
+    let gh = GitHub::new("", "o", "r", "tf", 1, "").unwrap();
+    assert!(gh.tree_file_lines(&dir, "missing", "test").await.is_err());
+    for data in [b"a\0b", b"a\xffb"] {
+        fs::write(repo.join("test"), data).unwrap();
+        git_cmd(&["add", "test"], repo);
+        let tree = git_cmd(&["write-tree"], repo);
+        assert!(gh.tree_file_lines(&dir, &tree, "test").await.is_err());
+    }
+}

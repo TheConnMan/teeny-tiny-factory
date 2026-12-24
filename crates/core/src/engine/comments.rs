@@ -165,7 +165,7 @@ impl Engine {
             .map(|line| format!("> {line}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let body = format!("**{}** answered in the factory:\n\n{}", name, quote);
+        let body = format!("**{}** answered in the factory:\n\n{}", name.strip_prefix("local:").unwrap_or(name), quote);
         match self.ensure_marker_comment(ticket, &marker, &body).await {
             Ok(c) => {
                 let _ = self.store.record_answer_comment(id, c.id, &marker);
@@ -236,7 +236,7 @@ impl Engine {
             .map(|line| format!("> {line}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let body = format!("**{}** sent a message in the factory:\n\n{}", name, quote);
+        let body = format!("**{}** sent a message in the factory:\n\n{}", name.strip_prefix("local:").unwrap_or(name), quote);
         match self.ensure_marker_comment(ticket, &marker, &body).await {
             Ok(c) => {
                 let _ = self.store.record_message_comment(id, c.id, &marker);
@@ -410,10 +410,9 @@ impl Engine {
                     run.steps = fresh.steps;
                 }
             }
-            Err(e) => {
-                self.note_ticket_error(run.ticket, &e, now);
-                return;
-            }
+            // An evicted node may have lost its log endpoint. The controller
+            // and durable result can still tell us how the run ended.
+            Err(_) => {}
         }
         if self.is_cancelled(run.id) {
             return;
@@ -433,7 +432,7 @@ impl Engine {
         }
         // The job may have been collected after atomically writing its final result.
         if matches!(status, JobStatus::Failed(_))
-            || (status == JobStatus::Missing && is_workflow_trigger(&run.trigger) && !run.followup)
+            || (status == JobStatus::Missing && offset.is_some())
         {
             match self.cancellable(run.id, self.workspace.read_result(run.id)).await {
                 Some(Ok(Some(_))) => return self.finish_run(run, now).await,
@@ -470,11 +469,7 @@ impl Engine {
                     self.fail_run(run, "The agent was lost repeatedly.", now).await;
                     return;
                 }
-                if self.store.set_meta(&key, &(losses + 1).to_string()).is_err() {
-                    self.note_ticket_error(run.ticket, "Could not record the agent restart.", now);
-                    return;
-                }
-                self.dispatch_job(run, now).await;
+                self.dispatch_job(run, now, losses + 1).await;
             }
             JobStatus::Failed(reason) if matches!(reason.as_str(), "evicted" | "crashed") => {
                 // Wait for deletion to finish before reusing the job name.

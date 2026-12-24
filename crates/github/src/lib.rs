@@ -140,6 +140,7 @@ pub enum PrState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pr {
+    pub merged_by: String,
     pub number: u64,
     pub url: String,
     pub state: PrState,
@@ -531,47 +532,28 @@ impl GitHub {
     }
 
     async fn get_paged(&self, first_url: &str, token: &str) -> Result<Vec<Value>, Error> {
-        let mut items = Vec::new();
-        let mut next = Some(first_url.to_string());
-        let mut page = 1u64;
-        while let Some(url) = next.take() {
-            let (value, link) = self.get_cached(&url, token).await?;
-            let arr = value
-                .as_array()
-                .ok_or_else(|| Error::Invalid("GitHub returned a list response that was not a list".into()))?;
-            let len = arr.len();
-            items.extend(arr.iter().cloned());
-            if let Some(next_url) = link.as_deref().and_then(next_link) {
-                next = Some(resolve_link(&self.api, &next_url));
-            } else if len >= 100 {
-                page += 1;
-                next = Some(with_page(&url, page));
-            }
-        }
-        Ok(items)
+        self.get_paged_object(first_url, token, "").await
     }
 
     async fn get_paged_object(&self, first_url: &str, token: &str, key: &str) -> Result<Vec<Value>, Error> {
         let mut items = Vec::new();
-        let mut next = Some(first_url.to_string());
-        let mut page = 1u64;
-        while let Some(url) = next.take() {
-            let (value, link) = self.get_cached(&url, token).await?;
-            let arr = if let Some(a) = value.as_array() {
-                a.clone()
-            } else if let Some(a) = value.get(key).and_then(|v| v.as_array()) {
-                a.clone()
-            } else {
-                Vec::new()
-            };
-            let len = arr.len();
-            items.extend(arr);
-            if let Some(next_url) = link.as_deref().and_then(next_link) {
-                next = Some(resolve_link(&self.api, &next_url));
-            } else if len >= 100 {
-                page += 1;
-                next = Some(with_page(&url, page));
+        let mut seen = HashSet::new();
+        let api = reqwest::Url::parse(&self.api).map_err(|_| Error::Invalid("Invalid API URL".into()))?;
+        let mut url = first_url.to_owned();
+        loop {
+            if !seen.insert(url.clone()) {
+                return Err(Error::Invalid("GitHub returned a pagination loop".into()));
             }
+            let (value, link) = self.get_cached(&url, token).await?;
+            let arr = value.as_array().or_else(|| value.get(key).and_then(Value::as_array))
+                .ok_or_else(|| Error::Invalid("GitHub did not return a list".into()))?;
+            items.extend(arr.iter().cloned());
+            let Some(next) = link.as_deref().and_then(next_link) else { break };
+            let page = api.join(&next).map_err(|_| Error::Invalid("Invalid page URL".into()))?;
+            if page.origin() != api.origin() {
+                return Err(Error::Invalid("GitHub page changed origin".into()));
+            }
+            url = page.into();
         }
         Ok(items)
     }
@@ -707,7 +689,7 @@ impl GitHub {
         ));
         let values = self.get_paged(&url, &token).await?;
         let mut issues = Vec::new();
-        let mut current = HashMap::new();
+        let mut current = HashSet::new();
         for value in values {
             if value.get("pull_request").is_some() {
                 continue;
@@ -739,7 +721,8 @@ impl GitHub {
                 None => self.latest_label(number, &token).await?,
             };
             if !updated.is_empty() && labeled.id != 0 {
-                current.insert(number, (updated.to_owned(), labeled.clone()));
+                current.insert(number);
+                self.label_events.lock().unwrap().insert(number, (updated.to_owned(), labeled.clone()));
             }
             issues.push(Issue {
                 number,
@@ -766,7 +749,7 @@ impl GitHub {
                 has_comments: value.get("comments").and_then(as_u64) != Some(0),
             });
         }
-        *self.label_events.lock().unwrap() = current;
+        self.label_events.lock().unwrap().retain(|id, _| current.contains(id));
         Ok(issues)
     }
 
@@ -1811,6 +1794,7 @@ fn parse_pr(value: &Value) -> Pr {
         PrState::Closed
     };
     Pr {
+        merged_by: value.pointer("/merged_by/login").and_then(as_str).unwrap_or_default().into(),
         number: value.get("number").and_then(as_u64).unwrap_or(0),
         url: value
             .get("html_url")
@@ -1943,33 +1927,6 @@ fn next_link(header: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn resolve_link(api: &str, link: &str) -> String {
-    if link.starts_with("http://") || link.starts_with("https://") {
-        return link.to_string();
-    }
-    if link.starts_with('/') {
-        if let Some(scheme_end) = api.find("://") {
-            let scheme = &api[..scheme_end];
-            let host = api[scheme_end + 3..].split('/').next().unwrap_or("");
-            return format!("{}://{}{}", scheme, host, link);
-        }
-    }
-    format!("{}/{}", api.trim_end_matches('/'), link.trim_start_matches('/'))
-}
-
-fn with_page(url: &str, page: u64) -> String {
-    if let Some(pos) = url.find("page=") {
-        let start = pos + 5;
-        let end = url[start..]
-            .find('&')
-            .map(|i| start + i)
-            .unwrap_or(url.len());
-        return format!("{}{}{}", &url[..start], page, &url[end..]);
-    }
-    let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{}{}page={}", url, sep, page)
 }
 
 #[cfg(test)]
