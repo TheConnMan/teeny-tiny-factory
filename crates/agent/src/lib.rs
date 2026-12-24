@@ -258,7 +258,6 @@ struct Runner {
     repo: PathBuf,
     out: Outcome,
     written: bool,
-    proxy_url: String,
     gate_url: String,
     env_proxy: Vec<(String, String)>,
 }
@@ -453,7 +452,6 @@ fn run_sync(work: PathBuf) -> i32 {
         repo: repo.clone(),
         out: Outcome::default(),
         written: false,
-        proxy_url: task.proxy_url.clone(),
         gate_url: task.gate_url.clone(),
         env_proxy,
     };
@@ -3668,7 +3666,6 @@ printf '%s\n' '{"type":"step_finish","part":{"reason":"stop"}}'
             repo: repo.clone(),
             out: Outcome::default(),
             written: false,
-            proxy_url: String::new(),
             gate_url: String::new(),
             env_proxy: Vec::new(),
         };
@@ -4038,7 +4035,6 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_
             out: Outcome::default(),
             written: false,
             gate_url: String::new(),
-            proxy_url: String::new(),
             env_proxy: Vec::new(),
         };
         let checkpoint = Checkpoint {

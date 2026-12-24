@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;

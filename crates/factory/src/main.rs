@@ -468,16 +468,7 @@ async fn main() {
         agent_image: cfg.agent_image.clone(),
         pvc_name: env_or(&["TF_PVC_NAME"], "factory-data"),
         limits: tf_kube::Limits { cpu: env_or(&["TF_AGENT_CPU"], "2"), memory: env_or(&["TF_AGENT_MEMORY"], "2Gi") },
-    })
-    .ok()
-    .or_else(|| {
-        env(&["KUBECONFIG"]).and_then(|path| {
-            // Local development against a kubeconfig file.
-            let cfg_text = std::fs::read_to_string(&path).ok()?;
-            let _ = cfg_text;
-            None::<tf_kube::Kube>
-        })
-    });
+    }).ok();
     if kube.is_none() {
         eprintln!("factory: not running in a cluster; jobs disabled");
     }

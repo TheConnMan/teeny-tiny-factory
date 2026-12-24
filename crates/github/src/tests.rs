@@ -84,10 +84,6 @@ async fn access_token() -> Json<Value> {
     Json(json!({"token": "tok-secret", "expires_at": "2099-01-01T00:00:00Z"}))
 }
 
-async fn user() -> Json<Value> {
-    Json(json!({"login": "tf-bot[bot]", "id": 999, "type": "Bot"}))
-}
-
 async fn repo() -> Json<Value> {
     Json(json!({"default_branch": "main", "allow_squash_merge": true, "allow_merge_commit": true, "allow_rebase_merge": true}))
 }
@@ -977,7 +973,6 @@ async fn real_git_guards_refuse_main_tree_and_lost_conflict_lines() {
     git_cmd(&["add", "."], &seed);
     git_cmd(&["commit", "-m", "pr work"], &seed);
     git_cmd(&["push", "origin", "feature/clean"], &seed);
-    let clean_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
 
     git_cmd(&["checkout", "-b", "feature/conflict", &base], &seed);
     std::fs::write(seed.join("README.md"), "branch\nline\n").unwrap();
@@ -1010,7 +1005,6 @@ async fn real_git_guards_refuse_main_tree_and_lost_conflict_lines() {
     git_cmd(&["add", "."], &seed);
     git_cmd(&["commit", "-m", "main work"], &seed);
     git_cmd(&["push", "origin", "main"], &seed);
-    let main_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
 
     let (api, _state) = spawn_standin().await;
     let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key())

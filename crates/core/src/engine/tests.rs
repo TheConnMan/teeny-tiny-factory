@@ -191,10 +191,6 @@ async fn main_flow_survives_restart_and_merge() {
     assert!(t.ended_at > 0);
 }
 
-fn assert_eq_vec(actual: &[String], expected: &[String]) {
-    assert_eq!(actual, expected);
-}
-
 #[tokio::test]
 async fn question_then_answer_and_stranger_ignored() {
     let f = setup();
@@ -1526,17 +1522,6 @@ async fn open_pr_ticket(f: &Fx, n: u64) -> (u64, String) {
     (run, t.head_sha)
 }
 
-fn clean_prep(default_sha: &str) -> ConflictPrep {
-    ConflictPrep {
-        clean: true,
-        new_sha: String::new(),
-        conflict_files: vec![],
-        default_changes: vec!["Main change".into()],
-        default_sha: default_sha.into(),
-        up_to_date: false,
-    }
-}
-
 async fn observe_default(f: &Fx, head: &str) {
     *f.forge.default_head.lock().unwrap() = head.into();
     f.engine.tick().await.unwrap();
@@ -1718,7 +1703,7 @@ async fn base_branch_name_is_used_in_texts_and_settings() {
 #[tokio::test]
 async fn conflict_no_pr_already_present_retries_once_and_resolves() {
     let f = setup();
-    let (run, sha) = open_pr_ticket(&f, 41).await;
+    let sha = open_pr_ticket(&f, 41).await.1;
     *f.forge.mergeable.lock().unwrap() = Some(false);
     *f.forge.merge_state.lock().unwrap() = "dirty".into();
     f.engine.tick().await.unwrap();
