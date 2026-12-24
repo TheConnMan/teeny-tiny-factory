@@ -27,6 +27,7 @@ class Repo(Fake):
     merged = 0
     branch = None
     entries = []
+    pr_num = 9
 
     def labels(self):
         return ["teeny-tiny", "bug"]
@@ -42,24 +43,25 @@ class Repo(Fake):
     def pr(self, number):
         return dict(self.pull(), ci="passed", mergeable=True)
 
-    def pull(self):
-        return dict(number=9, state="closed" if self.merged else "open", merged=bool(self.merged),
+    def _make_pull(self):
+        return dict(number=self.pr_num, state="closed" if self.merged else "open", merged=bool(self.merged),
                     head=dict(ref=self.branch, sha=self.git("rev-parse", self.branch)),
-                    html_url="https://example.test/9", base=dict(ref="main"))
+                    html_url=f"https://example.test/{self.pr_num}", base=dict(ref="main"))
+
+    def pull(self, number=None, timeout=None):
+        return self._make_pull()
 
     def pulls(self):
-        return [self.pull()] if self.created else []
+        return [self._make_pull()] if self.created else []
 
-    def _pages(self, path, **params):
-        return self.pulls()
+    def find_pull(self, branch):
+        return self._make_pull() if self.created else None
 
-    def _request(self, method, path, **kwargs):
-        if method == "GET":
-            return super()._request(method, path, **kwargs)
-        assert path.endswith("/pulls") and not self.created
-        self.branch = kwargs["json"]["head"]
+    def create_pull(self, branch, base, title, body):
+        assert not self.created
+        self.branch = branch
         self.created = True
-        return SimpleNamespace(json=self.pull)
+        return self._make_pull()
 
     def comments(self, number):
         return self.entries.copy() if number == 7 else []
@@ -94,7 +96,6 @@ def system(tmp_path):
     gh.git("init", "-b", "main")
     gh.main(**{"README.md": "original\n"})
     publisher = Publisher(gh)
-    publisher._url = str(tmp_path)
     jobs = Jobs()
     cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true")
     with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
@@ -140,18 +141,18 @@ def existing_pr(node, repo, jobs, pool):
 def test_stale_post_push_read_confirms_without_duplicate_work(system):
     (a, _), repo, jobs, pool = system
     old = existing_pr(a, repo, jobs, pool)
-    original = repo._pull
+    original = repo.pull
     reads = []
 
-    def stale_then_current(number, timeout=None):
+    def stale_then_current(number=None, timeout=None):
         reads.append(timeout)
         pull = original(number, timeout)
         if len(reads) == 1:
             return dict(pull, head=dict(pull["head"], sha=old))
         return pull
 
-    repo._pull = stale_then_current
-    repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
+    repo.pull = stale_then_current
+    repo.pr = lambda n: dict(original(), ci="running", mergeable=True)
     finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
     ticket = a.state()["tickets"][0]
     assert ticket["status"] == "pr_open" and not ticket["failure"]
@@ -168,13 +169,13 @@ def test_stale_post_push_read_confirms_without_duplicate_work(system):
 def test_persistent_stale_confirmation_recovers_only_exact_sync(system, monkeypatch):
     (a, b), repo, jobs, pool = system
     old = existing_pr(a, repo, jobs, pool)
-    original = repo._pull
+    original = repo.pull
 
-    def stale(number, timeout=None):
+    def stale(number=None, timeout=None):
         pull = original(number, timeout)
         return dict(pull, head=dict(pull["head"], sha=old))
 
-    repo._pull = stale
+    repo.pull = stale
     monkeypatch.setattr("factory.publish.time.sleep", lambda _: None)
     finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
     pushed = repo.git("rev-parse", repo.branch)
@@ -183,7 +184,7 @@ def test_persistent_stale_confirmation_recovers_only_exact_sync(system, monkeypa
     assert "unconfirmed" in ticket["failure"].lower()
     assert pushed != old and ticket["published_sha"] == pushed and ticket["head_sha"] == pushed
     assert all(step["state"] != "live" for step in ticket["steps"])
-    repo._pull = original
+    repo.pull = original
     repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
     b.sync()
     ticket = a.state()["tickets"][0]
@@ -204,9 +205,9 @@ def test_persistent_stale_confirmation_recovers_only_exact_sync(system, monkeypa
 def test_post_push_confirmation_rejects_unexpected_state(system, mode):
     (a, _), repo, jobs, pool = system
     existing_pr(a, repo, jobs, pool)
-    original = repo._pull
+    original = repo.pull
 
-    def bad(number, timeout=None):
+    def bad(number=None, timeout=None):
         pull = original(number, timeout)
         if mode == "owner":
             repo.bot = False
@@ -214,7 +215,7 @@ def test_post_push_confirmation_rejects_unexpected_state(system, mode):
             pull = dict(pull, head=dict(pull["head"], sha="f" * 40))
         return pull
 
-    repo._pull = bad
+    repo.pull = bad
     finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
     ticket = a.state()["tickets"][0]
     assert ticket["status"] == "failed"
@@ -228,9 +229,10 @@ def test_stopped_linear_ticket_projects_new_pr(system):
 
     class LinearFake:
         login = "factory[bot]"
+        source = "linear"
 
         def issues(self, label):
-            return [dict(number=77, linear_id="linear-77", identifier="SHOP-77", title="Linear task",
+            return [dict(number=77, external_id="linear-77", external_source="linear", identifier="SHOP-77", title="Linear task",
                          html_url="https://linear.test/77", body="Do it", label_id=1, label_actor="alex",
                          user={"login": "alex"},
                          created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")]
@@ -238,7 +240,7 @@ def test_stopped_linear_ticket_projects_new_pr(system):
         def comments(self, issue_id):
             return []
 
-    a.linear, a.ticket_source, a.import_existing = LinearFake(), "linear", True
+    a.external, a.ticket_source, a.import_existing = LinearFake(), "linear", True
     a.sync()
     with a.store.lock(77) as c:
         ticket = a.store.ticket(c, 77)
@@ -504,15 +506,16 @@ def test_linear_reply_tracks_history_and_rejects_disconnected(system):
 
     class LinearFake:
         login = "factory[bot]"
+        source = "linear"
 
         def comment(self, issue_id, body, marker):
             calls.append((issue_id, body, marker))
             return {"id": 55}
 
-    a.linear = LinearFake()
+    a.external = LinearFake()
     with a.store.lock(7) as c:
         ticket = a.store.ticket(c, 7)
-        ticket.update(linear_id="linear-7", status="question", question="Need input")
+        ticket.update(external_id="linear-7", external_source="linear", status="question", question="Need input")
         a.save(c, ticket)
     fields = dict(id="linear-1", text="Answer @alex")
     assert a.action("answer", 7, fields, "alex", "user-token")["ticket"]["status"] == "queued"
@@ -527,8 +530,8 @@ def test_linear_reply_tracks_history_and_rejects_disconnected(system):
         ticket = a.store.ticket(c, 7)
         ticket["status"] = "question"
         a.save(c, ticket)
-    a.linear = None
-    with pytest.raises(ValueError, match="Linear is disconnected"):
+    a.external = None
+    with pytest.raises(ValueError, match="disconnected"):
         a.action("answer", 7, dict(id="linear-2", text="Another reply"), "alex", None)
     assert len(calls) == 1
 
@@ -540,15 +543,16 @@ def test_slack_reply_routes_linear_and_keeps_disconnected_guard(system):
 
     class LinearFake:
         login = "factory[bot]"
+        source = "linear"
 
         def comment(self, issue_id, body, marker):
             calls.append((issue_id, body, marker))
             return {"id": 321}
 
-    a.linear = LinearFake()
+    a.external = LinearFake()
     with a.store.lock(7) as c:
         ticket = a.store.ticket(c, 7)
-        ticket.update(linear_id="linear-7", status="running")
+        ticket.update(external_id="linear-7", external_source="linear", status="running")
         a.save(c, ticket)
         a.store.bind_slack_thread(c, "C1", "100.1", 7)
     msg = dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="Hello from Slack")
@@ -560,7 +564,7 @@ def test_slack_reply_routes_linear_and_keeps_disconnected_guard(system):
     assert ticket["sent"] == [identity]
     assert ticket["last_comment"] == 321
     assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Hello from Slack"
-    a.linear = None
+    a.external = None
     assert a.handle_slack(dict(msg, ts="100.3", text="Again")) is None
     assert len(calls) == 1
 

@@ -37,6 +37,12 @@ class Store:
         with pool.connection() as c:
             c.execute("SELECT pg_advisory_xact_lock(-3)")
             c.execute(SCHEMA)
+            c.execute("""UPDATE inbox SET data = (data - 'linear_id') || jsonb_build_object(
+                'external_id', data->'linear_id', 'external_source', to_jsonb('linear'::text))
+                WHERE data ? 'linear_id' AND NOT (data ? 'external_id')""")
+            for old, new in (("linear_synced", "external_synced:linear"), ("linear_delayed", "external_delayed:linear")):
+                c.execute("INSERT INTO meta SELECT %s, value FROM meta WHERE key=%s ON CONFLICT(key) DO NOTHING", (new, old))
+                c.execute("DELETE FROM meta WHERE key=%s", (old,))
 
     @contextmanager
     def lock(self, key):
@@ -63,7 +69,7 @@ class Store:
     def revision(self):
         with self.pool.connection() as c:
             return tuple((r["key"], r["value"]) for r in c.execute(
-                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision','linear_delayed') ORDER BY key"))
+                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
 
     def save(self, c, t):
         changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)

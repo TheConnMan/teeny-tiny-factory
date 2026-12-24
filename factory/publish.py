@@ -164,23 +164,14 @@ def _snapshot(git, meta):
             if path in trusted:
                 merged[path] = trusted[path]
             continue
-        if path not in merged or any(
-            path not in side or side[path][0] != merged[path][0] for side in (original, trusted)
-        ):
+        if path not in merged or any(path not in side or side[path][0] != merged[path][0] for side in (original, trusted)):
             raise ValueError("Unsupported conflict in " + path)
         for side in (original, trusted):
             lines = _lines(git("cat-file", "blob", side[path][1]))
-            if any(
-                s.startswith(("<<<<<<<", "=======", ">>>>>>>", "|||||||")) or not s.endswith("\n")
-                for s in lines
-            ):
+            if any(s.startswith(("<<<<<<<", "=======", ">>>>>>>", "|||||||")) or not s.endswith("\n") for s in lines):
                 raise ValueError("Ambiguous conflict boundaries in " + path)
         conflicts.append(path)
-    if (
-        not names
-        and merged == trusted
-        and original != _tree(git, git("merge-base", head, default).decode().strip())
-    ):
+    if not names and merged == trusted and original != _tree(git, git("merge-base", head, default).decode().strip()):
         raise ValueError("Merge would discard the pull request.")
     return original, merged, trusted, conflicts
 
@@ -212,14 +203,8 @@ def _apply(git, directory, meta, files):
                 dest = Path(directory, path)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(git("cat-file", "blob", sha))
-        ignored = git(
-            "check-ignore",
-            "--no-index",
-            "-z",
-            "--stdin",
-            data="".join(p + "\0" for p in added).encode(),
-            allow=1,
-        )
+        ignored = git("check-ignore", "--no-index", "-z", "--stdin",
+                      data="".join(p + "\0" for p in added).encode(), allow=1)
         for path in ignored.decode().split("\0")[:-1]:
             result.pop(path)
     baseline = trusted if meta["conflict"] else original
@@ -250,9 +235,8 @@ def _apply(git, directory, meta, files):
 
 
 class Publisher:
-    def __init__(self, github):
-        self.github = github
-        self._url = f"https://github.com/{github.repo}.git"
+    def __init__(self, host):
+        self.host = host
 
     @contextmanager
     def _repo(self, number, branch):
@@ -262,12 +246,10 @@ class Publisher:
             or not re.fullmatch(rf"teeny-tiny/{number}-[0-9]+", branch, re.ASCII)
         ):
             raise ValueError("Invalid factory branch.")
-        gh = self.github
-        default = gh._request("GET", gh._root).json()["default_branch"]
+        host = self.host
+        remote_url, auth_header, default = host.git_remote()
         if default == branch:
             raise ValueError("Cannot publish to the default branch.")
-        credentials = ":".join(("x-access-token", gh._installation_token()))
-        auth = base64.b64encode(credentials.encode()).decode()
         with TemporaryDirectory() as directory:
 
             def git(*args, data=b"", allow=0, date=None):
@@ -276,14 +258,17 @@ class Publisher:
                     "HOME": directory,
                     "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_TERMINAL_PROMPT": "0",
-                    "GIT_CONFIG_COUNT": "1",
-                    "GIT_CONFIG_KEY_0": "http.extraHeader",
-                    "GIT_CONFIG_VALUE_0": "Authorization: Basic " + auth,
                 }
+                if auth_header:
+                    env.update(
+                        GIT_CONFIG_COUNT="1",
+                        GIT_CONFIG_KEY_0="http.extraHeader",
+                        GIT_CONFIG_VALUE_0="Authorization: " + auth_header,
+                    )
                 if date:
                     for role in ("AUTHOR", "COMMITTER"):
-                        env[f"GIT_{role}_NAME"] = gh.login
-                        env[f"GIT_{role}_EMAIL"] = gh.login + "@users.noreply.github.com"
+                        env[f"GIT_{role}_NAME"] = host.login
+                        env[f"GIT_{role}_EMAIL"] = host.author_email
                         env[f"GIT_{role}_DATE"] = f"@{date} +0000"
                 proc = subprocess.run(
                     ["git", *args],
@@ -302,17 +287,17 @@ class Publisher:
             ref = "refs/heads/" + branch
             main = "refs/heads/" + default
             git("check-ref-format", main)
-            git("fetch", "--no-tags", self._url, main)
+            git("fetch", "--no-tags", remote_url, main)
             sha = git("rev-parse", "FETCH_HEAD").decode().strip()
-            remote = git("ls-remote", "--refs", self._url, ref).decode().partition("\t")[0]
+            remote = git("ls-remote", "--refs", remote_url, ref).decode().partition("\t")[0]
             if remote:
-                git("fetch", "--no-tags", self._url, ref)
+                git("fetch", "--no-tags", remote_url, ref)
                 if git("rev-parse", "FETCH_HEAD").decode().strip() != remote:
                     raise ValueError("Branch moved during fetch.")
-            yield git, directory, default, sha, remote
+            yield git, directory, default, sha, remote, remote_url
 
     def prepare(self, number, branch, head, conflict=False):
-        with self._repo(number, branch) as (git, _, default, sha, remote):
+        with self._repo(number, branch) as (git, _, default, sha, remote, _):
             if remote != head or (conflict and not head):
                 raise ValueError("Unexpected branch head.")
             meta = {
@@ -328,17 +313,13 @@ class Publisher:
             return _archive(git, merged), meta
 
     def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):
-        gh = self.github
+        host = self.host
         deadline = deadline if deadline is not None else meta.get("deadline") or time.time() + 2
-        with self._repo(number, branch) as (git, directory, default, sha, remote):
+        with self._repo(number, branch) as (git, directory, default, sha, remote, remote_url):
             head, base = meta["head"], meta["base"]
-            if (
-                branch != meta["branch"]
-                or default != meta["default"]
-                or base != (head or meta["default_sha"])
-                or not all(re.fullmatch("[a-f0-9]{40}", x) for x in (base, meta["default_sha"]))
-                or (meta["conflict"] and (not head or sha != meta["default_sha"]))
-            ):
+            if (branch != meta["branch"] or default != meta["default"] or base != (head or meta["default_sha"])
+                    or not all(re.fullmatch("[a-f0-9]{40}", x) for x in (base, meta["default_sha"]))
+                    or (meta["conflict"] and (not head or sha != meta["default_sha"]))):
                 raise ValueError("Invalid or stale publication base.")
             tree, changed = _apply(git, directory, meta, files)
             if meta.get("repair_ci") and any(_ci(p) or re.search(
@@ -353,17 +334,13 @@ class Publisher:
                 commit = head
             else:
                 message = title.strip() or "Update"
-                # Keep CI held on subsequent revisions of a PR that still edits .github.
-                github_diff = git(
-                    "diff",
-                    "--name-only",
-                    "--no-renames",
+                # Keep CI held on subsequent revisions of a PR that still edits CI config.
+                pr_files = git(
+                    "diff", "--name-only", "--no-renames",
                     git("merge-base", base, sha).decode().strip() if not meta["conflict"] else sha,
                     tree,
-                    "--",
-                    ".github",
-                )
-                if not auto_ci or github_diff or any(map(_ci, changed)):
+                ).decode().splitlines()
+                if not auto_ci or any(_ci(p) for p in pr_files) or any(map(_ci, changed)):
                     message += "\n\n[skip ci]"
                 # A resumed run rebuilds exactly the same object after a lost push response.
                 commit = (
@@ -373,11 +350,9 @@ class Publisher:
                 )
             if remote not in (head, commit):
                 raise ValueError("Branch moved before publication.")
-            owner = gh.repo.split("/")[0]
-            pulls = gh._pages("/pulls", state="all", head=f"{owner}:{branch}")
-            pull = next((p for p in pulls if p["head"]["ref"] == branch), None)
+            pull = host.find_pull(branch)
             if pull and (
-                not gh._owned(pull)
+                not host.owned_pull(pull)
                 or pull["state"] != "open"
                 or pull["base"]["ref"] != default
                 or pull["head"]["sha"] != remote
@@ -387,15 +362,15 @@ class Publisher:
                 raise ValueError("Missing bot pull request.")
             if remote != commit:
                 ref = "refs/heads/" + branch
-                git("push", f"--force-with-lease={ref}:{head}", self._url, f"{commit}:{ref}")
+                git("push", f"--force-with-lease={ref}:{head}", remote_url, f"{commit}:{ref}")
             if pull:
                 pr = None
                 for attempt in range(5):
                     remaining = deadline - time.time()
                     if remaining <= 0:
                         break
-                    current = gh._pull(pull["number"], timeout=min(10, remaining))
-                    if (not gh._owned(current) or current["number"] != pull["number"]
+                    current = host.pull(pull["number"], timeout=min(10, remaining))
+                    if (not host.owned_pull(current) or current["number"] != pull["number"]
                             or current["state"] != "open" or current["head"]["ref"] != branch
                             or current["base"]["ref"] != default):
                         raise ValueError("Unexpected published pull request.")
@@ -409,11 +384,7 @@ class Publisher:
                 if pr is None:
                     raise PublicationUnconfirmed(commit, pull["number"])
             else:
-                pr = gh._request(
-                    "POST",
-                    gh._root + "/pulls",
-                    json={"head": branch, "base": default, "title": title, "body": body},
-                ).json()
-            if not gh._owned(pr) or pr["head"]["ref"] != branch or pr["head"]["sha"] != commit:
+                pr = host.create_pull(branch, default, title, body)
+            if not host.owned_pull(pr) or pr["head"]["ref"] != branch or pr["head"]["sha"] != commit:
                 raise ValueError("Unexpected published pull request.")
             return pr

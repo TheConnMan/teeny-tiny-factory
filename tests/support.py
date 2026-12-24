@@ -84,7 +84,7 @@ class SyntheticGitHub(Fake):
         self.comment_rows.append(row)
         return dict(id=row["id"])
 
-    def pull(self):
+    def pull(self, number=None, timeout=None):
         state = "closed" if self.merged or self.closed else "open"
         return dict(
             number=9,
@@ -108,16 +108,14 @@ class SyntheticGitHub(Fake):
     def pulls(self):
         return [self.pull()] if self.created else []
 
-    def _pages(self, path, **params):
-        return self.pulls()
+    def find_pull(self, branch):
+        return self.pull() if self.created else None
 
-    def _request(self, method, path, **kwargs):
-        if method == "GET":
-            return SimpleNamespace(json=lambda: {"default_branch": "main"})
-        assert method == "POST" and path == self._root + "/pulls" and not self.created
-        self.branch = kwargs["json"]["head"]
+    def create_pull(self, branch, base, title, body):
+        assert not self.created
+        self.branch = branch
         self.created = True
-        return SimpleNamespace(json=self.pull)
+        return self.pull()
 
     def merge(self, number, sha):
         current = self.pull()
