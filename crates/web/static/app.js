@@ -2568,14 +2568,14 @@ function updateChrome() {
   const cts = counts(d.tickets);
   const live = cts.running + cts.waiting + cts.merging;
   const disconnected = !!(S.stream && S.stream.disconnected);
-  const pillText = d.paused ? 'Paused' : disconnected ? 'reconnecting' : live ? 'Live' : 'Idle';
+  const pillText = d.paused ? 'Paused' : disconnected ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
   if (pill.textContent !== pillText) pill.textContent = pillText;
   const others = (d.online || []).filter(name => name !== d.me);
   const pillTitle = (d.paused ? 'New work waits until you resume' : pillText)
     + (others.length ? ' · Online: ' + others.join(', ') : '');
   if (pill.title !== pillTitle) pill.title = pillTitle;
   if (pill.getAttribute('aria-label') !== pillTitle) pill.setAttribute('aria-label', pillTitle);
-  const pillCls = 'pill' + (d.paused ? ' hold' : disconnected ? ' bad' : live ? ' live' : '');
+  const pillCls = 'pill' + (d.paused ? ' hold' : disconnected || d.sync_delayed ? ' bad' : live ? ' live' : '');
   if (pill.className !== pillCls) pill.className = pillCls;
   document.querySelectorAll('[data-go="admin"], [data-action="pause"]').forEach(el => { el.hidden = d.role !== 'admin'; });
   const pause = document.querySelector('[data-action="pause"]');

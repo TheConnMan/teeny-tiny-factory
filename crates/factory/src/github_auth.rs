@@ -164,6 +164,7 @@ impl OAuthRuntime {
         }))
     }
 
+    #[cfg(test)]
     pub fn tokens(&self) -> &Arc<UserTokenStore> {
         &self.tokens
     }

@@ -532,7 +532,7 @@ h1{font:500 26px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
 .pill.live,.kpi.live .kpi-v{color:var(--accent)}
 .pill.live::before{animation:pulse 2s ease-in-out infinite}
 .pill.hold{color:var(--ok)}
-.connection{position:fixed;bottom:0;z-index:50;padding:6px 14px;background:var(--raised);color:var(--bad)}
+.connection{position:fixed;bottom:10px;left:10px;max-width:calc(100% - 20px);border:1px solid var(--bad);border-radius:var(--radius-md);z-index:50;padding:6px 14px;background:var(--raised);color:var(--bad)}
 .logout-form{margin:0 24px 32px}
 .main.is-admin{display:block}
 .split,.list-pane,.detail-pane,.list-head{background:var(--bg);border-radius:0}

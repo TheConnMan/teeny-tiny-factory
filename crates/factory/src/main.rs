@@ -425,6 +425,16 @@ async fn main() {
     // Background tasks can outlive main during runtime shutdown. Release only at process exit.
     static WRITER: std::sync::OnceLock<tf_core::store::WriterClaim> = std::sync::OnceLock::new();
     WRITER.set(claim).expect("writer already initialized");
+    // A partial startup must release the writer before any work is dispatched.
+    let bind = |port| async move {
+        tokio::net::TcpListener::bind((listen_address(), port)).await.unwrap_or_else(|e| {
+            eprintln!("factory: cannot bind port {port}: {e}");
+            std::process::exit(1);
+        })
+    };
+    let gate_listener = bind(cfg.gate_port).await;
+    let proxy_listener = bind(cfg.proxy_port).await;
+    let listener = bind(cfg.web_port).await;
     let store = match tf_core::Store::open(&db_path) {
         Ok(s) => s,
         Err(e) => {
@@ -546,14 +556,7 @@ async fn main() {
         router = router.merge(hooks);
     }
     let stop_web = stop.clone();
-    let web_task = tokio::spawn(async move {
-        let listener = match tokio::net::TcpListener::bind((listen_address(), cfg.web_port)).await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("factory: web bind failed: {e}");
-                return;
-            }
-        };
+    let mut web_task = tokio::spawn(async move {
         let shutdown = async move {
             stop_web.notified().await;
         };
@@ -615,40 +618,21 @@ async fn main() {
             backoff_ms: 500,
         },
     ));
-    let gate_port = cfg.gate_port;
-    let gate_task = tokio::spawn(async move {
-        match tokio::net::TcpListener::bind((listen_address(), gate_port)).await {
-            Ok(listener) => {
-                if gate_ready {
-                    if let Err(e) = tf_gate::serve_model_gate(listener, gate_state).await {
-                        eprintln!("factory: model gate stopped: {e}");
-                    }
-                } else {
-                    let refusal = axum::Router::new().fallback(|| async {
-                        (
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                            "Model gate is not configured.",
-                        )
-                    });
-                    if let Err(e) = axum::serve(listener, refusal).await {
-                        eprintln!("factory: model gate refusal server stopped: {e}");
-                    }
-                }
+    let mut gate_task = tokio::spawn(async move {
+        if gate_ready {
+            if let Err(e) = tf_gate::serve_model_gate(gate_listener, gate_state).await {
+                eprintln!("factory: model gate stopped: {e}");
             }
-            Err(e) => eprintln!("factory: model gate bind failed: {e}"),
+        } else {
+            let refusal = axum::Router::new().fallback(|| async {
+                (axum::http::StatusCode::SERVICE_UNAVAILABLE, "Model gate is not configured.")
+            });
+            let _ = axum::serve(gate_listener, refusal).await;
         }
     });
-
-    // Registry proxy.
-    let proxy_port = cfg.proxy_port;
-    let proxy_task = tokio::spawn(async move {
-        match tokio::net::TcpListener::bind((listen_address(), proxy_port)).await {
-            Ok(listener) => {
-                if let Err(e) = tf_gate::serve_proxy(listener, tf_gate::ProxyConfig::default()).await {
-                    eprintln!("factory: proxy stopped: {e}");
-                }
-            }
-            Err(e) => eprintln!("factory: proxy bind failed: {e}"),
+    let mut proxy_task = tokio::spawn(async move {
+        if let Err(e) = tf_gate::serve_proxy(proxy_listener, tf_gate::ProxyConfig::default()).await {
+            eprintln!("factory: proxy stopped: {e}");
         }
     });
 
@@ -658,7 +642,12 @@ async fn main() {
         cfg.repo, cfg.label, cfg.scripted, cfg.gate_url(), cfg.namespace
     );
 
-    shutdown_signal().await;
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = &mut web_task => std::process::exit(1),
+        _ = &mut gate_task => std::process::exit(1),
+        _ = &mut proxy_task => std::process::exit(1),
+    }
     eprintln!("factory: shutting down");
     stop.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(10), web_task).await;

@@ -552,8 +552,8 @@ impl Engine {
             }
             let latest = comments.iter().filter_map(|c| factory_reply(c, &login)).max_by_key(|r| r.id);
             if let Some(mut reply) = latest.filter(|r| outcome.as_ref().is_none_or(|pr| pr.id < r.id)) {
-                if let Some(pr) = outcome.as_ref().filter(|_| reply.state == "failed") {
-                    // A failed followup does not close or replace the existing PR.
+                if let Some(pr) = outcome.as_ref().filter(|_| matches!(reply.state.as_str(), "failed" | "no_pr")) {
+                    // A failed or declined followup does not close or replace the existing PR.
                     reply = RunRow { id: reply.id, followup: true, ..pr.clone() };
                 } else if let Some(pr) = outcome.as_ref().filter(|_| reply.state == "question") {
                     // Followup pushes reuse the original branch. Its run ID never

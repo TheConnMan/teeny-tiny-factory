@@ -60,6 +60,7 @@ impl Backend for BackendAdapter {
         json!({
             "tickets": self.engine.tickets(),
             "paused": self.engine.paused(),
+            "sync_delayed": self.engine.store().get_meta("poll_error_count").parse::<u32>().unwrap_or(0) >= 3,
             "repo": settings.repo,
             "base_branch": settings.base_branch,
             "now": tf_core::engine::now_unix(),

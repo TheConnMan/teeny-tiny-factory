@@ -272,6 +272,9 @@ impl Runner {
         self.emit(json!({"type":"stage","stage":s}));
     }
     fn step_event(&mut self, key: &str, name: &str, state: &str, summary: &str) {
+        if state == "failed" && signal_received().is_some() {
+            return;
+        }
         let now = unix_now();
         if let Some(pos) = self.out.steps.iter().position(|s| s.key == key) {
             if matches!(state, "live" | "done" | "failed") {
@@ -4049,9 +4052,13 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_
         };
         atomic_write(&work, "checkpoint.json", &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
         SIGNAL.store(15, Ordering::SeqCst);
+        runner.out.steps.push(OutcomeStep { key: "build".into(), outcome: "live".into(), ..Default::default() });
+        runner.step_event("build", "Build", "failed", "interrupted");
+        let state = runner.out.steps[0].outcome.clone();
         runner.fail("terminated by signal 15", true);
         drop(runner);
         SIGNAL.store(0, Ordering::SeqCst);
+        assert_eq!(state, "live");
         assert!(!work.join("result.json").exists());
         assert!(work.join("checkpoint.json").exists());
         let _ = fs::remove_dir_all(work);

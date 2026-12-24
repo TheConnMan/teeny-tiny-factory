@@ -90,6 +90,7 @@ pub struct Kube {
     client: reqwest::Client,
     config: Config,
     token_path: Option<PathBuf>,
+    release: Option<String>,
 }
 
 impl Kube {
@@ -109,10 +110,15 @@ impl Kube {
         } else {
             format!("https://{host}:{port}")
         };
+        let release = std::env::var("TF_RELEASE").ok();
+        if release.as_ref().is_some_and(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(Error::new("TF_RELEASE must be a SHA-256 digest"));
+        }
         Ok(Kube {
             base_url,
             client,
             config,
+            release,
             token_path: Some(sa.join("token")),
         })
     }
@@ -125,6 +131,7 @@ impl Kube {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             client,
             config,
+            release: None,
             token_path: None,
         })
     }
@@ -211,6 +218,15 @@ impl Kube {
                 env.push(json!({"name": name, "value": timeout_secs.saturating_mul(1000).to_string()}));
             }
         }
+        let mut mounts = vec![
+            json!({"name": "tmp", "mountPath": "/tmp"}),
+            json!({"name": "home", "mountPath": "/home/agent"}),
+            json!({"name": "work", "mountPath": "/work", "subPath": format!("runs/{run_id}")}),
+        ];
+        if let Some(release) = &self.release {
+            mounts.push(json!({"name": "work", "mountPath": "/usr/local/bin/factory",
+                "subPath": format!("releases/{release}"), "readOnly": true}));
+        }
         json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -259,11 +275,7 @@ impl Kube {
                                 "capabilities": {"drop": ["ALL"]},
                                 "seccompProfile": {"type": "RuntimeDefault"},
                             },
-                            "volumeMounts": [
-                                {"name": "tmp", "mountPath": "/tmp"},
-                                {"name": "home", "mountPath": "/home/agent"},
-                                {"name": "work", "mountPath": "/work", "subPath": format!("runs/{run_id}")},
-                            ],
+                            "volumeMounts": mounts,
                         }],
                         "volumes": [
                             {"name": "tmp", "emptyDir": {}},
@@ -768,6 +780,17 @@ mod tests {
         assert_eq!(work["subPath"], "runs/run42");
         let vols = ps["volumes"].as_array().unwrap();
         assert!(vols.iter().any(|v| v["name"] == "work" && v["persistentVolumeClaim"]["claimName"] == "data-pvc"));
+    }
+
+    #[test]
+    fn agent_mounts_only_the_selected_release_read_only() {
+        let mut kube = Kube::with_base_url("http://127.0.0.1:1", cfg()).unwrap();
+        kube.release = Some("a".repeat(64));
+        let job = kube.job_spec("42", "test", false, 60);
+        let mounts = job.pointer("/spec/template/spec/containers/0/volumeMounts").unwrap().as_array().unwrap();
+        let binary = mounts.iter().find(|v| v["mountPath"] == "/usr/local/bin/factory").unwrap();
+        assert_eq!(binary["readOnly"], true);
+        assert_eq!(binary["subPath"], format!("releases/{}", "a".repeat(64)));
     }
 
     #[test]
