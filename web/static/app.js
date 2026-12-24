@@ -261,7 +261,9 @@ function icon(name, size = 14) {
 
 const BRANDS = {
   github: 'M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.77-.01 3.15 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z',
+  bitbucket: 'M2.65 3C2.1 3 1.67 3.49 1.76 4.03l2.7 16.37c.08.48.5.84.99.84h13.15c.37 0 .69-.27.75-.64L22.24 4.03c.09-.54-.33-1.03-.88-1.03H2.65zm11.9 11.77H9.48l-.84-4.36h6.72l-.81 4.36z',
   linear: 'M2.886 14.9a10.06 10.06 0 0 0 6.214 6.214L2.886 14.9Zm-.663-1.773 10.65 10.65c.6.018 1.205.018 1.802 0L2.235 11.325c-.02.597-.02 1.202-.013 1.802ZM2.9 9.3l11.8 11.8c.65-.235 1.274-.545 1.85-.912L3.812 7.45A9.9 9.9 0 0 0 2.9 9.3Zm1.75-3.45 13.5 13.5c.5-.4.96-.84 1.37-1.33L5.98 4.48c-.49.41-.93.87-1.33 1.37Zm2.5-2.7 13.7 13.7c.43-.55.8-1.13 1.1-1.74L8.9 2.06c-.62.31-1.2.68-1.75 1.1Z',
+  jira: 'M11.53 2c0 2.4 1.97 4.35 4.35 4.35h1.78v1.7c0 2.4 1.94 4.34 4.34 4.35V2.84a.84.84 0 0 0-.84-.84h-9.63zM6.77 6.8a4.362 4.362 0 0 0 4.34 4.34h1.8v1.72a4.362 4.362 0 0 0 4.34 4.34V7.63a.84.84 0 0 0-.83-.83H6.77zM2 11.6c0 2.4 1.95 4.34 4.35 4.35h1.78v1.72c.01 2.39 1.95 4.34 4.35 4.34v-9.57a.84.84 0 0 0-.84-.84H2z',
   slack: 'M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z',
   model: 'M12 2 3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.8 8 12 11.8 5.2 8 12 4.3zM5 10.1l6 3.4v6.4l-6-3.3v-6.5zm14 0v6.5l-6 3.3v-6.4l6-3.4z'
 };
@@ -352,7 +354,8 @@ function safeUrl(u) {
 function placeName(url) {
   try {
     const host = new URL(url).hostname.replace(/^www\./i, '');
-    return /(^|\.)github\.com$/i.test(host) ? 'GitHub' : /(^|\.)slack\.com$/i.test(host) ? '' : host;
+    return /(^|\.)github\.com$/i.test(host) ? 'GitHub' : /(^|\.)bitbucket\.org$/i.test(host) ? 'Bitbucket'
+      : /(^|\.)atlassian\.net$/i.test(host) ? 'Jira' : /(^|\.)slack\.com$/i.test(host) ? '' : host;
   } catch { return ''; }
 }
 
@@ -706,7 +709,7 @@ function quickCommandsList() {
 }
 
 const ticketRef = t => t.identifier || '#' + t.number;
-const trackerName = t => t.identifier ? 'Linear' : 'GitHub';
+const trackerName = (t) => (!t.identifier ? 'GitHub' : /atlassian\.net|\/browse\//i.test(t.ticket_url || '') ? 'Jira' : 'Linear');
 
 function quickMatchTicket(q, t) {
   const cands = [
@@ -2877,6 +2880,9 @@ function providerSetup() {
       h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
       h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
+    bitbucket: ['Code · Bitbucket', [
+      h('p', 'Use a Bitbucket service account email and API token with account read, repository write and pull request write scopes for ' + repo + '.')
+    ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
     linear: ['Tickets · Linear', [
       h('p', '1. Create a personal API key with read and comment access.'),
       h('div.provider-actions', link('Create API key', 'https://linear.app/settings/api'),
@@ -2885,6 +2891,10 @@ function providerSetup() {
       h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
     ], [['team', 'Team key', 'ENG'], ['users', 'Team members'],
       ['key', 'API key', 'lin_api_…', true]]],
+    jira: ['Tickets · Jira', [
+      h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
+    ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
+      ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
     slack: ['Chat · Slack', [
       h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
       h('div.provider-actions', copy('Copy manifest', manifest),
@@ -2896,14 +2906,14 @@ function providerSetup() {
     ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
       ['app_token', 'App token', 'xapp-…', true]]],
     model: ['Model', [
-      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Saved settings apply to new runs.'),
+      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
       h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
     ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true],
       ['model', 'Default model', 'provider/model']]]
   });
   const rowDefs = [
-    ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear'], 'Ticket source'],
-    ['code', 'Code', ['github'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
+    ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
+    ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
   ];
   function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
@@ -2913,6 +2923,7 @@ function providerSetup() {
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
       const selection = $('select[aria-label="Ticket source"]', rows)?.value;
+      const codeSel = $('select[aria-label="Code provider"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
       status.textContent = action === 'disconnect' ? 'Disconnecting…'
         : action === 'disable' ? 'Disabling…'
@@ -2925,14 +2936,14 @@ function providerSetup() {
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
         if (provider === 'signin') {
-          render(next, { tickets: selection });
+          render(next, { tickets: selection, code: codeSel });
           notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
           showToast(notice.textContent);
           return;
         }
-        render(next, { tickets: selection });
+        render(next, { tickets: selection, code: codeSel });
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
-          : provider === 'linear' && next.tickets === 'github' ? 'Connected. Choose Linear above and apply to start importing tickets.'
+          : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
           const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
@@ -2951,7 +2962,8 @@ function providerSetup() {
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
       const specs = providerSpecs();
-      const active = kind === 'tickets' ? (data.tickets === 'linear' ? 'linear' : 'github') : options[0];
+      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
+        : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
       const picker = h('select.in', { 'aria-label': aria },
         ...options.map((name) => h('option', { value: name, selected: name === initial },
@@ -2964,20 +2976,21 @@ function providerSetup() {
       const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
       const row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
       for (const name of options) {
-        const state = data[name], status = h('p.hint', { role: 'status' });
+        const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
         const form = h('form.provider-form.field', ...(!shared ? specs[name][1] : [
           h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
           h('p', '2. Select the labels that start work under Repository and save changes.'),
-          h('p', '3. To switch, choose Linear in Tickets, connect your team, then select Use Linear for tickets.')
+          h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
         ]));
         form.onsubmit = (e) => e.preventDefault();
         const inputs = {}, members = h('div.provider-members');
         const addMember = (id = '', login = '') => {
-          const memberLabel = name === 'slack' ? 'Slack member ID' : 'Linear member ID';
+          const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
+          const loginLabel = name === 'jira' ? 'Factory login' : 'GitHub login';
           const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': 'GitHub login' },
-            h('option', { value: '' }, 'GitHub login'),
+          const select = h('select.in', { 'aria-label': loginLabel },
+            h('option', { value: '' }, loginLabel),
             ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
           const memberRow = h('div.provider-actions',
             h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
@@ -3027,12 +3040,13 @@ function providerSetup() {
         form.hidden = true;
         forms[name] = form;
       }
-      if (kind === 'tickets') {
-        apply = button('Apply', () => submit('tickets', 'select', { choice: picker.value }, notice));
+      if (kind === 'tickets' || kind === 'code') {
+        apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice));
         row.append(apply);
       }
       const sync = () => {
-        const choice = options.includes(picker.value) ? picker.value : active, state = data[choice];
+        const choice = options.includes(picker.value) ? picker.value : active;
+        const state = data[choice] || { configured: false, mounted: false, fields: {} };
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
         rowStatus.title = state.mounted ? 'Configured when the factory was installed.' : '';
         rowStatus.textContent = state.configured ? 'Configured' : 'Not set up';
@@ -3040,8 +3054,9 @@ function providerSetup() {
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
         if (apply) {
-          apply.hidden = choice === data.tickets || !state.configured;
-          apply.textContent = 'Use ' + (choice === 'github' ? 'GitHub Issues' : 'Linear') + ' for tickets';
+          const cur = kind === 'code' ? (data.code || 'github') : data.tickets;
+          apply.hidden = choice === cur || !state.configured;
+          apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : specs[choice][0].split(' · ').pop()) + ' for ' + kind;
         }
       };
       picker.addEventListener('change', () => { open = null; sync(); });
@@ -3088,8 +3103,11 @@ function providerSetup() {
       return h('div.provider-card', { 'data-provider-row': 'signin' }, row, form);
     })();
     rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
-    if (!data.github.configured) notice.textContent = 'Set up GitHub for code before starting work.';
-    else if (data.tickets === 'linear' && !data.linear.configured) notice.textContent = 'Set up Linear or switch tickets to GitHub Issues.';
+    const code = data.code || 'github';
+    if (!(data[code] && data[code].configured)) notice.textContent = 'Set up a code host before starting work.';
+    else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured)) {
+      notice.textContent = 'Set up the selected ticket source or switch tickets to GitHub Issues.';
+    }
   }
   fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => {
     rows.textContent = 'Connections unavailable. Reload to retry.';

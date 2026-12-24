@@ -6,18 +6,21 @@ import time
 from flask import Flask, request
 
 
-def hooks(store, repo, github, linear=b""):
+def hooks(store, repo, github=b"", linear=b"", jira=b"", bitbucket=b""):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
+    specs = {
+        "github": (github, "X-Hub-Signature-256", "sha256="),
+        "linear": (linear, "Linear-Signature", ""),
+        "jira": (jira, "X-Hub-Signature", "sha256="),
+        "bitbucket": (bitbucket, "X-Hub-Signature", "sha256="),
+    }
 
     @app.post("/hooks/<provider>")
     def receive(provider):
-        if provider == "github":
-            key, header, prefix = github, "X-Hub-Signature-256", "sha256="
-        elif provider == "linear":
-            key, header, prefix = linear, "Linear-Signature", ""
-        else:
+        if provider not in specs:
             return "", 404
+        key, header, prefix = specs[provider]
         if not key:
             return "", 404
         expected = prefix + hmac.digest(key, request.get_data(), hashlib.sha256).hex()
@@ -26,11 +29,11 @@ def hooks(store, repo, github, linear=b""):
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return "", 400
-        if provider == "github":
+        if provider in ("github", "bitbucket"):
             source = body.get("repository") or {}
             if not isinstance(source, dict) or str(source.get("full_name")).lower() != repo.lower():
                 return "", 403
-        else:
+        elif provider == "linear":
             ts = body.get("webhookTimestamp")
             if type(ts) is not int or abs(time.time() * 1000 - ts) > 60000:
                 return "", 403

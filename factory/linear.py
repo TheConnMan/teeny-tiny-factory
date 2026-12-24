@@ -11,6 +11,7 @@ MARKER = re.compile(r"<!--[^>]{1,200}-->")
 
 class Linear:
     login = "factory[bot]"
+    source = "linear"
 
     def __init__(self, key, team, users, client=None):
         if not team or not isinstance(users, dict) or not all(isinstance(u, str) and u for u in users.values()):
@@ -73,6 +74,17 @@ class Linear:
             return False
         return any(cid == str(uuid5(NAMESPACE_URL, issue_id + m)) for m in MARKER.findall(row.get("body") or ""))
 
+    def verify(self):
+        try:
+            result = self.query("""query($key:String!){viewer{id} teams(filter:{key:{eq:$key}}){
+                nodes{key members(first:250){nodes{id}}}}}""", key=self.team)
+            team = result["teams"]["nodes"][0]
+            if not result["viewer"]["id"] or team["key"] != self.team or not set(self.users) <= {
+                    u["id"] for u in team["members"]["nodes"]}:
+                raise ValueError("Check the team key and member IDs.")
+        finally:
+            self.client.close()
+
     def labels(self):
         cursor, names = None, set()
         while True:
@@ -98,8 +110,8 @@ class Linear:
             actor = self.users.get(latest["actorId"], "") if latest and labels.intersection(latest["addedLabelIds"] or []) else ""
             # Reserve the high half of JavaScript's safe integer range for Linear.
             number = (1 << 52) | int(hashlib.sha256(uid.encode()).hexdigest()[:13], 16)
-            yield dict(number=number, linear_id=uid, identifier=row["identifier"], title=row["title"],
-                       html_url=row["url"], body=row["description"], user=self.user(row["creator"]),
+            yield dict(number=number, external_id=uid, external_source=self.source, identifier=row["identifier"],
+                       title=row["title"], html_url=row["url"], body=row["description"], user=self.user(row["creator"]),
                        created_at=row["createdAt"], updated_at=row["updatedAt"], comments=True,
                        label_actor=actor, label_id=latest["createdAt"] if actor else None)
 

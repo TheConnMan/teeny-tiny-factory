@@ -71,14 +71,16 @@ def model_addresses(host, port):
 
 class Providers:
     invalid = InvalidSetup
-    public = dict(github=("app_id",), linear=("team", "users"), slack=("channel", "users"),
+    public = dict(github=("app_id",), bitbucket=("username",), linear=("team", "users"),
+                  jira=("base_url", "project", "email", "users"), slack=("channel", "users"),
                   model=("base_url", "model"))
-    private = dict(github=("pem",), linear=("key",), slack=("bot_token", "app_token"), model=("key",))
+    private = dict(github=("pem",), bitbucket=("token",), linear=("key",),
+                   jira=("token",), slack=("bot_token", "app_token"), model=("key",))
 
-    def __init__(self, pool, key, defaults, github, linear, local_admin=None):
+    def __init__(self, pool, key, defaults, github, linear, local_admin=None, jira=None, bitbucket=None):
         self.pool, self.defaults = pool, defaults
-        self.github, self.linear = github, linear
-        self.local_admin = local_admin
+        self.github, self.linear, self.local_admin = github, linear, local_admin
+        self.jira, self.bitbucket = jira, bitbucket
         self.box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
             b"factory/providers/v1\0" + key.encode()).digest())) if len(key) >= 32 else None
         with pool.connection() as c:
@@ -141,7 +143,7 @@ class Providers:
     def status(self):
         version, changes = self.read()
         data = self.defaults | changes
-        result = dict(version=version, tickets=data["tickets"], writable=bool(self.box))
+        result = dict(version=version, tickets=data["tickets"], code=data.get("code", "github"), writable=bool(self.box))
         result["signin"] = self.signin_public()
         result["signin_version"] = result["signin"]["version"]
         for name, fields in self.public.items():
@@ -182,17 +184,27 @@ class Providers:
             raise InvalidSetup("Settings changed. Reload Admin before saving.")
         if name == "tickets" and action == "select":
             choice = form.get("choice")
-            if choice not in ("github", "linear") or not data.get(choice):
+            if choice not in ("github", "linear", "jira") or not data.get(choice):
                 raise InvalidSetup("Configure the selected ticket provider first.")
             self.check(choice, data[choice])
             changes["tickets"] = choice
+        elif name == "code" and action == "select":
+            choice = form.get("choice")
+            if choice not in ("github", "bitbucket") or not data.get(choice):
+                raise InvalidSetup("Configure the selected code provider first.")
+            self.check(choice, data[choice])
+            changes["code"] = choice
         elif name in self.public and action == "disconnect":
             changes[name] = None
-            if name == "linear" and data["tickets"] == "both":
+            if name in ("linear", "jira") and data["tickets"] in ("both", name):
                 changes["tickets"] = "github"
+            if name == "bitbucket" and data.get("code") == "bitbucket":
+                changes["code"] = "github"
         elif name in self.public and action in ("test", "connect"):
             old = data.get(name) or {}
             values = {k: form.get(k, old.get(k, "")).strip() for k in self.public[name]}
+            if name == "jira" and values["base_url"].rstrip("/") != (old.get("base_url") or "").rstrip("/") and not form.get("token", "").strip():
+                raise InvalidSetup("Enter a new API token when changing the Jira site URL.")
             for k in self.private[name]:
                 values[k] = form.get(k, "").strip() or old.get(k, "")
             self.check(name, values)
@@ -295,22 +307,9 @@ class Providers:
         if not all(v.values()):
             raise InvalidSetup("Fill in all required fields.")
         try:
-            if name == "github":
-                if not re.fullmatch("[0-9]+", v["app_id"]):
-                    raise InvalidSetup("Enter the numeric GitHub App ID.")
-                gh = self.github(v)
-                try:
-                    install = gh._request("GET", gh._root + "/installation", token=gh._jwt()).json()
-                    permissions = install["permissions"]
-                    if any(permissions.get(k) != "write" for k in ("contents", "issues", "pull_requests", "actions")):
-                        raise InvalidSetup("Grant write access to contents, issues, pull requests and Actions.")
-                    if permissions.get("checks") not in ("read", "write"):
-                        raise InvalidSetup("Grant read access to checks.")
-                    if gh._request("GET", gh._root).json()["full_name"].lower() != gh.repo.lower():
-                        raise InvalidSetup("Install the app on the configured repository.")
-                finally:
-                    gh._client.close()
-            else:
+            if name == "github" and not re.fullmatch("[0-9]+", v["app_id"]):
+                raise InvalidSetup("Enter the numeric GitHub App ID.")
+            if name not in ("github", "bitbucket"):
                 try:
                     users = json.loads(v["users"])
                     if not isinstance(users, dict) or not users or not all(
@@ -319,17 +318,21 @@ class Providers:
                         raise ValueError
                 except ValueError:
                     raise InvalidSetup("Pair each member ID with a GitHub login.")
-            if name == "linear":
-                client = self.linear(v)
+            if name == "jira":
+                base, host, port = model_url(v["base_url"])
+                if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net", base.lower()):
+                    raise InvalidSetup("Use a Jira Cloud site URL (https://your-site.atlassian.net).")
+                model_addresses(host, port)
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]*", v["project"]):
+                    raise InvalidSetup("Enter an uppercase Jira project key (for example ENG).")
+            if name in ("github", "bitbucket", "linear", "jira"):
+                factory = getattr(self, name)
+                if not factory:
+                    raise InvalidSetup(f"{name.title()} setup unavailable.")
                 try:
-                    result = client.query("""query($key:String!){viewer{id} teams(filter:{key:{eq:$key}}){
-                        nodes{key members(first:250){nodes{id}}}}}""", key=v["team"])
-                    team = result["teams"]["nodes"][0]
-                    if not result["viewer"]["id"] or team["key"] != v["team"] or not set(users) <= {
-                            u["id"] for u in team["members"]["nodes"]}:
-                        raise InvalidSetup("Check the team key and member IDs.")
-                finally:
-                    client.client.close()
+                    factory(v).verify()
+                except ValueError as exc:
+                    raise InvalidSetup(str(exc)) from None
             elif name == "slack":
                 if not all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users):
                     raise InvalidSetup("Copy each Slack member ID from their profile.")
@@ -357,5 +360,7 @@ class Providers:
             raise
         except Exception:
             raise InvalidSetup(dict(github="Check the App ID, private key and repository installation.",
+                                    bitbucket="Check the Bitbucket token, username and repository access.",
                                     linear="Check the API key, team key and team access.",
+                                    jira="Check the Jira URL, email, API token and project key.",
                                     slack="Check Slack credentials and try again.")[name]) from None

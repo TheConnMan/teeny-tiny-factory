@@ -24,8 +24,8 @@ def unpack(source):
 
 class Fake:
     repo = "org/project"
-    _root = "/repos/org/project"
     login = "demo[bot]"
+    author_email = "demo[bot]@users.noreply.test"
     created = False
     fail = False
     bot = True
@@ -60,10 +60,11 @@ class Fake:
         self.git("commit", "-m", "Main change")
         return self.git("rev-parse", "HEAD")
 
-    def _installation_token(self):
-        return "synthetic"
+    def git_remote(self):
+        return str(self.path), "", "main"
 
-    def pull(self):
+    def pull(self, number=None, timeout=None):
+        assert number is None or number == 9
         return {
             "number": 9,
             "state": "open",
@@ -71,33 +72,19 @@ class Fake:
             "base": {"ref": "main"},
         }
 
-    def _owned(self, pull):
+    def owned_pull(self, pull):
         return self.bot
 
-    def _pull(self, number, timeout=None):
-        pull = self.pull()
-        assert number == 9
-        return pull
+    def find_pull(self, branch):
+        assert branch == BRANCH
+        return self.pull() if self.created else None
 
-    def _current(self, number, sha):
-        pull = self._pull(number)
-        assert sha == pull["head"]["sha"]
-        return pull
-
-    def _pages(self, path, **params):
-        assert path == "/pulls" and params == {"state": "all", "head": "org:" + BRANCH}
-        return [self.pull()] if self.created else []
-
-    def _request(self, method, path, **kwargs):
-        if method == "GET":
-            assert path == self._root
-            return SimpleNamespace(json=lambda: {"default_branch": "main"})
-        assert path == self._root + "/pulls" and method == "POST" and not self.created
-        assert kwargs["json"] == {"head": BRANCH, "base": "main", "title": "Change", "body": "Closes #7"}
+    def create_pull(self, branch, base, title, body):
+        assert branch == BRANCH and base == "main" and title == "Change" and body == "Closes #7" and not self.created
         if self.fail:
             raise RuntimeError("Interrupted")
         self.created = True
-        return SimpleNamespace(json=self.pull)
+        return self.pull()
 
     def publish(self, meta, files, ci=True):
         return self.publisher.publish(
@@ -113,7 +100,6 @@ def repo(tmp_path):
     gh = Fake(tmp_path)
     gh.git("init", "-b", "main")
     gh.publisher = Publisher(gh)
-    gh.publisher._url = str(tmp_path)
     (tmp_path / "run").write_text("exit 1\n")
     (tmp_path / "run").chmod(0o755)
     gh.main(
@@ -239,13 +225,13 @@ def test_merge_exceptions():
 
 def test_branch_created_between_check_and_push(repo, monkeypatch):
     _, meta = repo.prepare()
-    pages = repo._pages
+    find = repo.find_pull
 
-    def race(*args, **kwargs):
+    def race(branch):
         repo.git("branch", BRANCH, "main")
-        return pages(*args, **kwargs)
+        return find(branch)
 
-    monkeypatch.setattr(repo, "_pages", race)
+    monkeypatch.setattr(repo, "find_pull", race)
     with pytest.raises(RuntimeError, match="Git push failed"):
         repo.publish(meta, {"new": encode("change")})
     assert repo.git("rev-parse", BRANCH) == meta["base"]

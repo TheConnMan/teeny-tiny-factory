@@ -1,5 +1,6 @@
 """Synchronous GitHub App adapter for one repository."""
 
+import base64
 import re
 import time
 from datetime import datetime
@@ -35,6 +36,8 @@ def _label_name(label):
 
 
 class GitHub:
+    can_reopen = True
+
     def __init__(self, repo, app_id, pem, api="https://api.github.com"):
         if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (
             ".",
@@ -68,6 +71,28 @@ class GitHub:
                 app = _json(self._request("GET", "/app", token=self._jwt()))
                 self._login = _field(app, "slug") + "[bot]"
             return self._login
+
+    @property
+    def author_email(self):
+        return self.login + "@users.noreply.github.com"
+
+    def git_remote(self):
+        default = _field(_json(self._request("GET", self._root)), "default_branch")
+        auth = "Basic " + base64.b64encode(f"x-access-token:{self._installation_token()}".encode()).decode()
+        return f"https://github.com/{self.repo}.git", auth, default
+
+    def verify(self):
+        try:
+            install = _json(self._request("GET", self._root + "/installation", token=self._jwt()))
+            permissions = install["permissions"]
+            if any(permissions.get(k) != "write" for k in ("contents", "issues", "pull_requests", "actions")):
+                raise ValueError("Grant write access to contents, issues, pull requests and Actions.")
+            if permissions.get("checks") not in ("read", "write"):
+                raise ValueError("Grant read access to checks.")
+            if _json(self._request("GET", self._root))["full_name"].lower() != self.repo.lower():
+                raise ValueError("Install the app on the configured repository.")
+        finally:
+            self._client.close()
 
     def _installation_token(self):
         with self._auth_lock:
@@ -116,22 +141,12 @@ class GitHub:
                     token = self._installation_token()
                     continue
                 raise RuntimeError("GitHub rejected the installation token.")
-            limited = code == 429 or (
-                code == 403
-                and (
-                    response.headers.get("x-ratelimit-remaining") == "0"
-                    or "retry-after" in response.headers
-                    or "rate limit" in response.text.lower()
-                )
-            )
+            limited = code == 429 or (code == 403 and (response.headers.get("x-ratelimit-remaining") == "0"
+                or "retry-after" in response.headers or "rate limit" in response.text.lower()))
             if limited:
                 raise RuntimeError("GitHub rate limit reached.")
             if code >= 500 or code == 408:
-                if (
-                    method == "GET"
-                    and attempt < 2
-                    and "retry-after" not in response.headers
-                ):
+                if method == "GET" and attempt < 2 and "retry-after" not in response.headers:
                     time.sleep(0.25 * 2**attempt)
                     continue
                 raise RuntimeError(f"GitHub unavailable (HTTP {code}).")
@@ -202,19 +217,23 @@ class GitHub:
         self._labels = current
         return issues
 
-    def _owned(self, pull):
-        user = pull.get("user") or {}
-        head = pull.get("head") or {}
+    def owned_pull(self, pull):
+        user, head = pull.get("user") or {}, pull.get("head") or {}
         source = head.get("repo") or {}
-        return (
-            user.get("type") == "Bot"
-            and user.get("login", "").casefold() == self.login.casefold()
-            and source.get("full_name", "").casefold() == self.repo.casefold()
-            and head.get("ref", "").startswith("teeny-tiny/")
-        )
+        return (user.get("type") == "Bot" and user.get("login", "").casefold() == self.login.casefold()
+                and source.get("full_name", "").casefold() == self.repo.casefold()
+                and head.get("ref", "").startswith("teeny-tiny/"))
 
     def pulls(self):
-        return [p for p in self._pages("/pulls", state="all") if self._owned(p)]
+        return [p for p in self._pages("/pulls", state="all") if self.owned_pull(p)]
+
+    def find_pull(self, branch):
+        pulls = self._pages("/pulls", state="all", head=f"{self.repo.split('/')[0]}:{branch}")
+        return next((p for p in pulls if p["head"]["ref"] == branch), None)
+
+    def create_pull(self, branch, base, title, body):
+        return _json(self._request("POST", self._root + "/pulls",
+                                   json={"head": branch, "base": base, "title": title, "body": body}))
 
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")
@@ -258,83 +277,60 @@ class GitHub:
             payload = {"title": title.strip()[:256], "body": full_body, "labels": clean_labels}
             return _json(self._request("POST", f"{self._root}/issues", json=payload))
 
-    def _pull(self, number, timeout=None):
+    def pull(self, number, timeout=None):
         extra = {} if timeout is None else {"timeout": timeout}
         pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}", **extra))
-        if not self._owned(pull):
+        if not self.owned_pull(pull):
             raise ValueError("This pull request does not belong to the factory.")
         _field(pull["head"], "sha")
         return pull
 
     def _current(self, number, sha):
-        pull = self._pull(number)
+        pull = self.pull(number)
         if not sha or pull["head"]["sha"] != sha:
             raise ValueError("The pull request changed. Refresh before continuing.")
         return pull
 
     def _runs(self, head):
-        runs = self._pages(
-            "/actions/runs", "workflow_runs", head_sha=head["sha"], branch=head["ref"]
-        )
-        return [
-            run
-            for run in runs
-            if run.get("head_sha") == head["sha"]
-            and run.get("head_branch") == head["ref"]
-            and (run.get("head_repository") or {}).get("full_name", "").casefold()
-            == self.repo.casefold()
-        ]
+        runs = self._pages("/actions/runs", "workflow_runs", head_sha=head["sha"], branch=head["ref"])
+        return [r for r in runs if r.get("head_sha") == head["sha"] and r.get("head_branch") == head["ref"]
+                and (r.get("head_repository") or {}).get("full_name", "").casefold() == self.repo.casefold()]
 
     def pr(self, number):
-        pull = self._pull(number)
+        pull = self.pull(number)
         head = pull["head"]
-        checks = self._pages(f"/commits/{head['sha']}/check-runs", "check_runs")
-        checks.extend(self._runs(head))
-        if not checks:
-            ci = "none"
-        elif any(c.get("status") != "completed" for c in checks):
-            ci = "running"
-        elif all(
-            c.get("conclusion") in ("success", "neutral", "skipped") for c in checks
-        ):
-            ci = "passed"
-        else:
-            ci = "failed"
+        checks = self._pages(f"/commits/{head['sha']}/check-runs", "check_runs") + self._runs(head)
+        ci = ("none" if not checks else "running" if any(c.get("status") != "completed" for c in checks)
+              else "passed" if all(c.get("conclusion") in ("success", "neutral", "skipped") for c in checks) else "failed")
         failed = [c["name"] for c in checks if c.get("name") and c.get("conclusion") in ("failure", "timed_out")]
         if failed:
             pull["failed_checks"] = list(dict.fromkeys(failed))[:8]
-        pull["ci"] = ci
-        pull["ci_url"] = pull["html_url"].rstrip("/") + "/checks"
+        pull.update(ci=ci, ci_url=pull["html_url"].rstrip("/") + "/checks")
         return pull
 
     def merge(self, number, sha):
         self._current(number, sha)
-        path = f"{self._root}/pulls/{number}/merge"
-        result = _json(self._request("PUT", path, json={"sha": sha}))
+        result = _json(self._request("PUT", f"{self._root}/pulls/{number}/merge", json={"sha": sha}))
         if result.get("merged") is not True:
             raise ValueError("GitHub did not merge the pull request.")
         return result
 
     def close(self, number, sha):
         self._current(number, sha)
-        path = f"{self._root}/pulls/{number}"
-        return _json(self._request("PATCH", path, json={"state": "closed"}))
+        return _json(self._request("PATCH", f"{self._root}/pulls/{number}", json={"state": "closed"}))
 
     def reopen(self, number):
-        self._pull(number)
-        path = f"{self._root}/pulls/{number}"
-        return _json(self._request("PATCH", path, json={"state": "open"}))
+        self.pull(number)
+        return _json(self._request("PATCH", f"{self._root}/pulls/{number}", json={"state": "open"}))
 
     def rerun(self, number, sha):
-        pull = self._current(number, sha)
-        runs = self._runs(pull["head"])
+        runs = self._runs(self._current(number, sha)["head"])
         if not runs:
             raise ValueError("No workflow run found for this revision.")
         latest = max(runs, key=lambda run: run["id"])
         if latest.get("status") != "completed":
             raise ValueError("The workflow is still running.")
-        path = f"{self._root}/actions/runs/{_id(latest['id'])}/rerun"
-        self._request("POST", path)
+        self._request("POST", f"{self._root}/actions/runs/{_id(latest['id'])}/rerun")
 
     def workflow(self):
         path = self._root + "/contents/tiny-factory.yaml"
