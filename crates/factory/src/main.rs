@@ -503,6 +503,28 @@ impl Forge for ForgeAdapter {
         })
     }
 
+    async fn probe_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<tf_core::ConflictPrep> {
+        let gh = self.gh(&self.configured_label())?;
+        let prep = gh
+            .probe_update(branch, sha, repo_dir, git_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::ConflictPrep {
+            clean: prep.clean,
+            new_sha: prep.new_sha,
+            conflict_files: prep.conflict_files,
+            default_changes: prep.default_changes,
+            default_sha: prep.default_sha,
+            up_to_date: prep.up_to_date,
+        })
+    }
+
     async fn merge_default_into_branch(
         &self,
         branch: &str,
@@ -536,6 +558,135 @@ impl Forge for ForgeAdapter {
         gh.checkout_branch(branch, expected_sha, repo_dir, git_dir)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn branch_diff(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> PortResult<String> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.branch_diff(repo_dir, git_dir, base_sha, head_sha)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn pr_has_diff(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<bool> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.pr_has_diff(branch, head_sha, repo_dir, git_dir)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn repair_lost_changes(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> PortResult<tf_core::RepairOutcome> {
+        let gh = self.gh(&self.configured_label())?;
+        Ok(match gh
+            .repair_lost_changes(branch, head_sha, repo_dir, git_dir, auto_ci)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            tf_github::RepairOutcome::Fine => tf_core::RepairOutcome::Fine,
+            tf_github::RepairOutcome::Restored {
+                new_sha,
+                conflict,
+                conflict_files,
+                default_sha,
+                restored_base,
+                merge_base,
+            } => tf_core::RepairOutcome::Restored {
+                new_sha,
+                conflict,
+                conflict_files,
+                default_sha,
+                restored_base,
+                merge_base,
+            },
+        })
+    }
+
+    async fn prepare_repair_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        restored_sha: &str,
+        default_sha: &str,
+        merge_base: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<tf_core::ConflictPrep> {
+        let gh = self.gh(&self.configured_label())?;
+        let prep = gh
+            .prepare_repair_conflict(
+                branch,
+                sha,
+                restored_sha,
+                default_sha,
+                merge_base,
+                repo_dir,
+                git_dir,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::ConflictPrep {
+            clean: prep.clean,
+            new_sha: prep.new_sha,
+            conflict_files: prep.conflict_files,
+            default_changes: prep.default_changes,
+            default_sha: prep.default_sha,
+            up_to_date: prep.up_to_date,
+        })
+    }
+
+    async fn finish_repair_conflict_ci(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        restored_sha: &str,
+        default_sha: &str,
+        merge_base: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> PortResult<(tf_core::ConflictFinish, bool)> {
+        let gh = self.gh(&self.configured_label())?;
+        let (out, skipped) = gh
+            .finish_repair_conflict_ci(
+                branch,
+                head_sha,
+                restored_sha,
+                default_sha,
+                merge_base,
+                message,
+                repo_dir,
+                git_dir,
+                auto_ci,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            tf_core::ConflictFinish {
+                new_sha: out.new_sha,
+                default_sha: out.default_sha,
+                up_to_date: out.up_to_date,
+            },
+            skipped,
+        ))
     }
 
     async fn publish_branch_update(

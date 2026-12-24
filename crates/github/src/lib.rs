@@ -60,6 +60,26 @@ fn trim_sentence(s: &str) -> &str {
     s.trim().trim_end_matches('.')
 }
 
+fn word_tokens(s: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.insert(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.insert(cur);
+    }
+    out
+}
+
+fn strip_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 fn sanitize(s: &str, secrets: &[&str]) -> String {
     let mut out = s.replace(['\r', '\n'], " ");
     for secret in secrets {
@@ -135,6 +155,30 @@ pub struct Pr {
 pub enum MergeOutcome {
     Merged,
     AlreadyMerged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairOutcome {
+    Fine,
+    Restored {
+        new_sha: String,
+        conflict: bool,
+        conflict_files: Vec<String>,
+        default_sha: String,
+        restored_base: String,
+        merge_base: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairDetection {
+    pub bad_commit: String,
+    pub restored_sha: String,
+    pub clean: bool,
+    pub merge_tree: String,
+    pub conflict_files: Vec<String>,
+    pub default_sha: String,
+    pub merge_base: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1785,11 +1829,851 @@ impl GitHub {
             .to_string())
     }
 
+    async fn git_tree_of(&self, git_dir: &Path, commitish: &str) -> Result<String, Error> {
+        self.git(
+            &git_base_args_with(
+                Some(git_dir),
+                None,
+                &["rev-parse", &format!("{}^{{tree}}", commitish)],
+            ),
+            None,
+            None,
+            &[],
+            30,
+        )
+        .await
+        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+    }
+
+    async fn git_merge_base(&self, git_dir: &Path, a: &str, b: &str) -> Result<String, Error> {
+        self.git(
+            &git_base_args_with(Some(git_dir), None, &["merge-base", a, b]),
+            None,
+            None,
+            &[],
+            30,
+        )
+        .await
+        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+    }
+
+    async fn merge_tree_probe(
+        &self,
+        git_dir: &Path,
+        base: &str,
+        other: &str,
+    ) -> Result<(bool, String, Vec<String>), Error> {
+        self.merge_tree_probe_with_base(git_dir, base, other, None).await
+    }
+
+    async fn merge_tree_probe_with_base(
+        &self,
+        git_dir: &Path,
+        base: &str,
+        other: &str,
+        merge_base: Option<&str>,
+    ) -> Result<(bool, String, Vec<String>), Error> {
+        let mut args: Vec<OsString> = vec!["merge-tree".into(), "--write-tree".into(), "--name-only".into(), "-z".into()];
+        if let Some(mb) = merge_base {
+            args.push(format!("--merge-base={}", mb).into());
+        }
+        args.push(base.into());
+        args.push(other.into());
+        let out = self
+            .git_run(
+                &{
+                    let mut a = git_base_args_with(Some(git_dir), None, &[]);
+                    a.extend(args);
+                    a
+                },
+                None,
+                None,
+                &[],
+                60,
+            )
+            .await?;
+        if !out.status.success() && out.status.code() != Some(1) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("merge failed");
+            return Err(Error::Refused(format!("Could not merge the default branch: {}", line)));
+        }
+        let clean = out.status.success();
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let mut parts = raw.split('\0');
+        let tree = parts.next().unwrap_or("").trim().to_string();
+        let mut conflicts = Vec::new();
+        if !clean {
+            for part in parts {
+                if part.is_empty() {
+                    break;
+                }
+                conflicts.push(part.to_string());
+            }
+        }
+        if tree.is_empty() {
+            return Err(Error::Git("git merge-tree returned no tree".into()));
+        }
+        Ok((clean, tree, conflicts))
+    }
+
+    async fn diff_name_list(&self, git_dir: &Path, from: &str, to: &str) -> Result<Vec<String>, Error> {
+        let out = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["diff", "--name-only", "--no-ext-diff", from, to],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    async fn added_lines_in_diff(
+        &self,
+        git_dir: &Path,
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Result<Vec<String>, Error> {
+        let out = self
+            .git_run(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["diff", "--unified=0", "--no-color", "--no-ext-diff", from, to, "--", path],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let mut lines = Vec::new();
+        for line in raw.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.starts_with("+++") || !line.starts_with('+') {
+                continue;
+            }
+            let content = &line[1..];
+            if content.trim().is_empty() {
+                continue;
+            }
+            lines.push(content.to_string());
+        }
+        Ok(lines)
+    }
+
+    async fn tree_file_lines(
+        &self,
+        git_dir: &Path,
+        treeish: &str,
+        path: &str,
+    ) -> Result<Vec<String>, Error> {
+        let out = self
+            .git_run(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["show", &format!("{}:{}", treeish, path)],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        Ok(raw
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+            .collect())
+    }
+
+    async fn ls_tree_entries(
+        &self,
+        git_dir: &Path,
+        treeish: &str,
+    ) -> Result<HashMap<String, (String, String)>, Error> {
+        let out = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["ls-tree", "-r", "-z", "--full-tree", treeish],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        parse_ls_tree(&out)
+    }
+
+    async fn conflict_lost_items(
+        &self,
+        git_dir: &Path,
+        base_sha: &str,
+        default_sha: &str,
+        new_tree: &str,
+        merge_tree: &str,
+        conflict_files: &[String],
+        merge_base_override: Option<&str>,
+        main_only: bool,
+    ) -> Result<Vec<String>, Error> {
+        let merge_base = match merge_base_override {
+            Some(mb) => mb.to_string(),
+            None => self.git_merge_base(git_dir, base_sha, default_sha).await?,
+        };
+        let mut lost: Vec<String> = Vec::new();
+        let pr_changed = self.diff_name_list(git_dir, &merge_base, base_sha).await?;
+        let new_entries = self.ls_tree_entries(git_dir, new_tree).await?;
+        let merged_entries = self.ls_tree_entries(git_dir, merge_tree).await?;
+        if !main_only {
+            for path in &pr_changed {
+                if conflict_files.iter().any(|c| c == path) {
+                    continue;
+                }
+                if new_entries.get(path) != merged_entries.get(path) {
+                    lost.push(format!("{}: merged content was lost", path));
+                }
+            }
+        }
+        for path in conflict_files {
+            let resolved = self.tree_file_lines(git_dir, new_tree, path).await?;
+            let pr_file = self.tree_file_lines(git_dir, base_sha, path).await?;
+            let main_file = self.tree_file_lines(git_dir, default_sha, path).await?;
+            let mut side_lines: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for l in &pr_file { side_lines.insert(l.as_str()); }
+            for l in &main_file { side_lines.insert(l.as_str()); }
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for line in &resolved {
+                *counts.entry(line.as_str()).or_insert(0) += 1;
+            }
+            let merged_candidates: Vec<&str> = resolved
+                .iter()
+                .map(String::as_str)
+                .filter(|l| !side_lines.contains(l))
+                .collect();
+            let pr_lines = if main_only {
+                Vec::new()
+            } else {
+                self.added_lines_in_diff(git_dir, &merge_base, base_sha, path).await?
+            };
+            let main_lines = self.added_lines_in_diff(git_dir, &merge_base, default_sha, path).await?;
+            for side in [pr_lines, main_lines] {
+                let mut need: HashMap<&str, usize> = HashMap::new();
+                for line in &side {
+                    *need.entry(line.as_str()).or_insert(0) += 1;
+                }
+                for (line, count) in need {
+                    let have = counts.get(line).copied().unwrap_or(0);
+                    if have >= count {
+                        continue;
+                    }
+                    let stripped = strip_ws(line);
+                    if resolved.iter().any(|l| strip_ws(l) == stripped) {
+                        continue;
+                    }
+                    let tokens = word_tokens(line);
+                    if !tokens.is_empty()
+                        && merged_candidates.iter().any(|cand| {
+                            let ct = word_tokens(cand);
+                            tokens.iter().all(|t| ct.contains(t))
+                        })
+                    {
+                        continue;
+                    }
+                    let item = format!("{}: {}", path, line.trim());
+                    if !lost.iter().any(|x| x == &item) {
+                        lost.push(item);
+                    }
+                }
+            }
+        }
+        Ok(lost)
+    }
+
+    async fn guard_merge_result(
+        &self,
+        git_dir: &Path,
+        base_sha: &str,
+        default_sha: &str,
+        new_tree: &str,
+        merge_base_override: Option<&str>,
+    ) -> Result<(), Error> {
+        let base_override = merge_base_override.map(String::from);
+        let (clean, merge_tree, conflicts) = self
+            .merge_tree_probe_with_base(git_dir, base_sha, default_sha, base_override.as_deref())
+            .await?;
+        if clean {
+            if new_tree != merge_tree {
+                return Err(Error::Refused(
+                    "The merge result does not match git's own merge; refusing to push".into(),
+                ));
+            }
+            let merge_base = match base_override.as_deref() {
+                Some(mb) => mb.to_string(),
+                None => self.git_merge_base(git_dir, base_sha, default_sha).await?,
+            };
+            let before = self.diff_name_list(git_dir, &merge_base, base_sha).await?;
+            let after = self.diff_name_list(git_dir, default_sha, new_tree).await?;
+            if !before.is_empty() && after.is_empty() {
+                return Err(Error::Refused(
+                    "The merge would drop all of the pull request's changes; refusing to push".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let lost = self
+            .conflict_lost_items(
+                git_dir,
+                base_sha,
+                default_sha,
+                new_tree,
+                &merge_tree,
+                &conflicts,
+                base_override.as_deref(),
+                false,
+            )
+            .await?;
+        if !lost.is_empty() {
+            let payload = serde_json::to_string(&lost).unwrap_or_else(|_| "[]".into());
+            return Err(Error::Refused(format!("LOST_LINES:{}", payload)));
+        }
+        Ok(())
+    }
+
+    async fn commit_tree_bot(
+        &self,
+        git_dir: &Path,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        bot: &BotIdentity,
+        auto_ci: bool,
+    ) -> Result<String, Error> {
+        let mut args = git_base_args_with(Some(git_dir), None, &["commit-tree", tree]);
+        for parent in parents {
+            args.push(OsString::from("-p"));
+            args.push(OsString::from(parent));
+        }
+        args.push(OsString::from("-F"));
+        args.push(OsString::from("-"));
+        let full_message = apply_skip_ci(message, !auto_ci);
+        let env = [
+            ("GIT_AUTHOR_NAME", bot.login.as_str()),
+            ("GIT_AUTHOR_EMAIL", bot.email.as_str()),
+            ("GIT_COMMITTER_NAME", bot.login.as_str()),
+            ("GIT_COMMITTER_EMAIL", bot.email.as_str()),
+        ];
+        let out = self
+            .git(&args, Some(full_message.as_bytes()), None, &env, 60)
+            .await?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    async fn commit_is_bot(
+        &self,
+        git_dir: &Path,
+        commit: &str,
+        bot: &BotIdentity,
+    ) -> Result<bool, Error> {
+        let out = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", commit],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        let text = String::from_utf8_lossy(&out);
+        let login = bot.login.to_ascii_lowercase();
+        let email = bot.email.to_ascii_lowercase();
+        let ours = text.split('\0').any(|f| {
+            let low = f.trim().to_ascii_lowercase();
+            !low.is_empty()
+                && (low == login
+                    || low == email
+                    || low.ends_with(&format!("+{login}@users.noreply.github.com"))
+                    || low == "tiny-factory[bot]")
+        });
+        Ok(ours)
+    }
+
+    pub async fn pr_has_diff(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        _repo_dir: &Path,
+        git_dir: &Path,
+    ) -> Result<bool, Error> {
+        validate_branch(self, branch).await?;
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await?;
+        if branch == default {
+            return Err(Error::Refused("Refusing to merge the default branch".into()));
+        }
+        self.setup_git_remote(git_dir).await?;
+        let branch_ref = format!("refs/heads/{}", branch);
+        let default_ref = format!("refs/heads/{}", default);
+        let spec_branch = format!("+{}:refs/tf/check-branch", branch_ref);
+        let spec_default = format!("+{}:refs/tf/check-default", default_ref);
+        self.git(
+            &git_base_args_with(
+                Some(git_dir),
+                None,
+                &["fetch", "--no-tags", "origin", &spec_branch, &spec_default],
+            ),
+            None,
+            Some(&token),
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        let fetched = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", "refs/tf/check-branch"]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        let _ = head_sha;
+        let default_sha = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", "refs/tf/check-default"]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        let merge_base = self.git_merge_base(git_dir, &default_sha, &fetched).await?;
+        let diff = self.diff_name_list(git_dir, &merge_base, &fetched).await?;
+        Ok(!diff.is_empty())
+    }
+
+    async fn find_bad_merge(
+        &self,
+        git_dir: &Path,
+        branch_sha: &str,
+        bot: &BotIdentity,
+    ) -> Result<Option<(String, String)>, Error> {
+        let out = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["rev-list", "--first-parent", "--parents", "--max-count=200", branch_sha],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        let mut commits: Vec<Vec<String>> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let parts: Vec<String> = l.split_whitespace().map(String::from).collect();
+                if parts.len() >= 3 {
+                    Some(parts)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        commits.reverse();
+        for parts in commits {
+            let commit = &parts[0];
+            let p1 = &parts[1];
+            let p2 = &parts[2];
+            if !self.commit_is_bot(git_dir, commit, bot).await? {
+                continue;
+            }
+            let (clean, merge_tree, conflicts) =
+                self.merge_tree_probe(git_dir, p1, p2).await?;
+            let commit_tree = self.git_tree_of(git_dir, commit).await?;
+            let bad_found = if clean {
+                commit_tree != merge_tree
+            } else {
+                let lost = self
+                    .conflict_lost_items(git_dir, p1, p2, &commit_tree, &merge_tree, &conflicts, None, true)
+                    .await?;
+                !lost.is_empty()
+            };
+            if bad_found {
+                return Ok(Some((commit.clone(), p1.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn detect_repair(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        git_dir: &Path,
+    ) -> Result<Option<RepairDetection>, Error> {
+        validate_branch(self, branch).await?;
+        let token = self.installation_token().await?;
+        let bot = self.bot_identity(&token).await?;
+        let default = self.default_branch(&token).await?;
+        if branch == default {
+            return Ok(None);
+        }
+        self.setup_git_remote(git_dir).await?;
+        let branch_ref = format!("refs/heads/{}", branch);
+        let default_ref = format!("refs/heads/{}", default);
+        let spec_branch = format!("+{}:refs/tf/detect-branch", branch_ref);
+        let spec_default = format!("+{}:refs/tf/detect-default", default_ref);
+        self.git(
+            &git_base_args_with(
+                Some(git_dir),
+                None,
+                &["fetch", "--no-tags", "origin", &spec_branch, &spec_default],
+            ),
+            None,
+            Some(&token),
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        let branch_sha = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", "refs/tf/detect-branch"]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        if !head_sha.is_empty() && branch_sha != head_sha {
+            return Err(Error::Refused(
+                "The branch changed since you looked. Review it again".into(),
+            ));
+        }
+        let default_sha = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", "refs/tf/detect-default"]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        let Some((bad_commit, restored_sha)) =
+            self.find_bad_merge(git_dir, &branch_sha, &bot).await?
+        else {
+            return Ok(None);
+        };
+        let merge_base = self.git_merge_base(git_dir, &restored_sha, &default_sha).await?;
+        let (clean, merge_tree, conflict_files) = self
+            .merge_tree_probe_with_base(git_dir, &restored_sha, &default_sha, Some(&merge_base))
+            .await?;
+        Ok(Some(RepairDetection {
+            bad_commit,
+            restored_sha,
+            clean,
+            merge_tree,
+            conflict_files,
+            default_sha,
+            merge_base,
+        }))
+    }
+
+    pub async fn repair_lost_changes(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        _repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<RepairOutcome, Error> {
+        validate_branch(self, branch).await?;
+        let token = self.installation_token().await?;
+        let bot = self.bot_identity(&token).await?;
+        let default = self.default_branch(&token).await?;
+        if branch == default {
+            return Ok(RepairOutcome::Fine);
+        }
+        self.setup_git_remote(git_dir).await?;
+        let branch_ref = format!("refs/heads/{}", branch);
+        let default_ref = format!("refs/heads/{}", default);
+        let spec_branch = format!("+{}:refs/tf/repair-branch", branch_ref);
+        let spec_default = format!("+{}:refs/tf/repair-default", default_ref);
+        self.git(
+            &git_base_args_with(
+                Some(git_dir),
+                None,
+                &["fetch", "--no-tags", "origin", &spec_branch, &spec_default],
+            ),
+            None,
+            Some(&token),
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        let branch_sha = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", "refs/tf/repair-branch"]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        if !head_sha.is_empty() && branch_sha != head_sha {
+            return Err(Error::Refused(
+                "The branch changed since you looked. Review it again".into(),
+            ));
+        }
+        let default_sha = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", "refs/tf/repair-default"]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        let Some((_bad_commit, restored_sha)) =
+            self.find_bad_merge(git_dir, &branch_sha, &bot).await?
+        else {
+            return Ok(RepairOutcome::Fine);
+        };
+        let merge_base = self.git_merge_base(git_dir, &restored_sha, &default_sha).await?;
+        let (clean, merge_tree, conflicts) = self
+            .merge_tree_probe_with_base(git_dir, &restored_sha, &default_sha, Some(&merge_base))
+            .await?;
+        let current_tree = self.git_tree_of(git_dir, &branch_sha).await?;
+        if clean {
+            if current_tree == merge_tree {
+                return Ok(RepairOutcome::Fine);
+            }
+            let new_sha = self
+                .commit_tree_bot(
+                    git_dir,
+                    &merge_tree,
+                    &[&branch_sha, &default_sha],
+                    "Restore changes lost in an automatic update.",
+                    &bot,
+                    auto_ci,
+                )
+                .await?;
+            self.push_conflict_branch(git_dir, &token, branch, &branch_sha, &new_sha)
+                .await?;
+            let _ = self
+                .git(
+                    &git_base_args_with(
+                        Some(git_dir),
+                        None,
+                        &["update-ref", &branch_ref, &new_sha],
+                    ),
+                    None,
+                    None,
+                    &[],
+                    30,
+                )
+                .await;
+            return Ok(RepairOutcome::Restored {
+                new_sha,
+                conflict: false,
+                conflict_files: Vec::new(),
+                default_sha,
+                restored_base: restored_sha.clone(),
+                merge_base,
+            });
+        }
+        // Never push an old tree for a conflict: leave the branch untouched and
+        // let the agent resolve restored_sha against current main in its work folder.
+        Ok(RepairOutcome::Restored {
+            new_sha: branch_sha,
+            conflict: true,
+            conflict_files: conflicts,
+            default_sha,
+            restored_base: restored_sha.clone(),
+            merge_base,
+        })
+    }
+
+    pub async fn prepare_repair_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        restored_sha: &str,
+        default_sha: &str,
+        merge_base: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> Result<ConflictPrep, Error> {
+        validate_branch(self, branch).await?;
+        let token = self.installation_token().await?;
+        let _bot = self.bot_identity(&token).await?;
+        self.setup_git_remote(git_dir).await?;
+        let branch_ref = format!("refs/heads/{}", branch);
+        let spec_branch = format!("+{}:refs/tf/repair-prep-branch", branch_ref);
+        // Fetch the branch and main so the restored base and main commits are present.
+        self.git(
+            &git_base_args_with(
+                Some(git_dir),
+                None,
+                &["fetch", "--no-tags", "origin", &spec_branch, default_sha],
+            ),
+            None,
+            Some(&token),
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        let fetched = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["rev-parse", "refs/tf/repair-prep-branch"],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        if !sha.is_empty() && fetched != sha {
+            return Err(Error::Refused(
+                "The branch changed since you looked. Review it again".into(),
+            ));
+        }
+        let merge_base = merge_base.to_string();
+        let (clean, tree, conflict_files) = self
+            .merge_tree_probe_with_base(git_dir, restored_sha, default_sha, Some(&merge_base))
+            .await?;
+        if clean {
+            return Ok(ConflictPrep {
+                clean: true,
+                new_sha: String::new(),
+                conflict_files: Vec::new(),
+                default_changes: Vec::new(),
+                default_sha: default_sha.to_string(),
+                up_to_date: false,
+            });
+        }
+        fs::create_dir_all(repo_dir)
+            .map_err(|_| Error::Refused("Could not create the work tree directory".into()))?;
+        clear_dir(repo_dir)?;
+        remove_any(&repo_dir.join(".git"));
+        self.git(
+            &git_base_args_with(Some(git_dir), Some(repo_dir), &["read-tree", &tree]),
+            None,
+            None,
+            &[],
+            30,
+        )
+        .await?;
+        self.git(
+            &git_base_args_with(Some(git_dir), Some(repo_dir), &["checkout-index", "-a", "-f"]),
+            None,
+            None,
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        remove_any(&repo_dir.join(".git"));
+        let log = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["log", "--format=%h %s", &format!("{}..{}", merge_base, default_sha)],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        let default_changes: Vec<String> = String::from_utf8_lossy(&log)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        Ok(ConflictPrep {
+            clean: false,
+            new_sha: String::new(),
+            conflict_files,
+            default_changes,
+            default_sha: default_sha.to_string(),
+            up_to_date: false,
+        })
+    }
+
     async fn commit_conflict_worktree(
         &self,
         repo_dir: &Path,
         git_dir: &Path,
         base_sha: &str,
+        parents: &[&str],
+        message: &str,
+        bot: &BotIdentity,
+        auto_ci: bool,
+    ) -> Result<(String, bool), Error> {
+        let default = parents.get(1).copied().unwrap_or(base_sha);
+        self.commit_conflict_worktree_guarded(
+            repo_dir,
+            git_dir,
+            base_sha,
+            base_sha,
+            default,
+            None,
+            parents,
+            message,
+            bot,
+            auto_ci,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_conflict_worktree_guarded(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        base_sha: &str,
+        guard_base_sha: &str,
+        guard_default_sha: &str,
+        guard_merge_base: Option<&str>,
         parents: &[&str],
         message: &str,
         bot: &BotIdentity,
@@ -1891,6 +2775,16 @@ impl GitHub {
             )
             .await
             .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        if parents.len() >= 2 {
+            self.guard_merge_result(
+                git_dir,
+                guard_base_sha,
+                guard_default_sha,
+                &new_tree,
+                guard_merge_base,
+            )
+            .await?;
+        }
         let mut args = git_base_args_with(Some(git_dir), None, &["commit-tree", &new_tree]);
         for parent in parents {
             args.push(OsString::from("-p"));
@@ -2122,6 +3016,142 @@ impl GitHub {
             .prepare_conflict_inner(branch, sha, repo_dir, git_dir, false, false)
             .await?
             .0)
+    }
+
+    pub async fn probe_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        _repo_dir: &Path,
+        git_dir: &Path,
+    ) -> Result<ConflictPrep, Error> {
+        validate_branch(self, branch).await?;
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await?;
+        if branch == default {
+            return Err(Error::Refused("Refusing to update the default branch".into()));
+        }
+        self.setup_git_remote(git_dir).await?;
+        let branch_ref = format!("refs/heads/{}", branch);
+        let default_ref = format!("refs/heads/{}", default);
+        let local_branch = "refs/tf/probe-branch";
+        let local_default = "refs/tf/probe-default";
+        let spec_branch = format!("+{}:{}", branch_ref, local_branch);
+        let spec_default = format!("+{}:{}", default_ref, local_default);
+        self.git(
+            &git_base_args_with(
+                Some(git_dir),
+                None,
+                &["fetch", "--no-tags", "origin", &spec_branch, &spec_default],
+            ),
+            None,
+            Some(&token),
+            &[],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        let fetched = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", local_branch]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        if fetched != sha {
+            return Err(Error::Refused(
+                "The branch changed since you looked. Review it again".into(),
+            ));
+        }
+        let default_sha = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["rev-parse", local_default]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
+        let ancestor = self
+            .git_run(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["merge-base", "--is-ancestor", &default_sha, sha],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        if ancestor.status.success() {
+            return Ok(ConflictPrep {
+                clean: true,
+                new_sha: sha.to_string(),
+                conflict_files: Vec::new(),
+                default_changes: Vec::new(),
+                default_sha,
+                up_to_date: true,
+            });
+        }
+        let out = self
+            .git_run(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &[
+                        "merge-tree",
+                        "--write-tree",
+                        "--name-only",
+                        "-z",
+                        sha,
+                        &default_sha,
+                    ],
+                ),
+                None,
+                None,
+                &[],
+                60,
+            )
+            .await?;
+        if out.status.success() {
+            return Ok(ConflictPrep {
+                clean: true,
+                new_sha: String::new(),
+                conflict_files: Vec::new(),
+                default_changes: Vec::new(),
+                default_sha,
+                up_to_date: false,
+            });
+        }
+        if out.status.code() != Some(1) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("merge failed");
+            return Err(Error::Refused(format!("Could not merge the default branch: {}", line)));
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let mut conflict_files = Vec::new();
+        for (i, part) in raw.split('\0').enumerate() {
+            if i == 0 {
+                continue;
+            }
+            if part.is_empty() {
+                break;
+            }
+            conflict_files.push(part.to_string());
+        }
+        Ok(ConflictPrep {
+            clean: false,
+            new_sha: String::new(),
+            conflict_files,
+            default_changes: Vec::new(),
+            default_sha,
+            up_to_date: false,
+        })
     }
 
     async fn prepare_conflict_inner(
@@ -2423,6 +3453,65 @@ impl GitHub {
             .finish_conflict_with_ci(branch, sha, message, repo_dir, git_dir, false)
             .await?
             .0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_repair_conflict_ci(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        restored_sha: &str,
+        default_sha: &str,
+        merge_base: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(ConflictFinish, bool), Error> {
+        validate_branch(self, branch).await?;
+        let token = self.installation_token().await?;
+        let bot = self.bot_identity(&token).await?;
+        let markers = find_conflict_markers(repo_dir)?;
+        if !markers.is_empty() {
+            return Err(Error::Refused(format!(
+                "Conflict markers are still left in {}",
+                markers.join(", ")
+            )));
+        }
+        let (new_sha, skipped) = self
+            .commit_conflict_worktree_guarded(
+                repo_dir,
+                git_dir,
+                head_sha,
+                restored_sha,
+                default_sha,
+                Some(merge_base),
+                &[head_sha, default_sha],
+                message,
+                &bot,
+                auto_ci,
+            )
+            .await?;
+        self.push_conflict_branch(git_dir, &token, branch, head_sha, &new_sha)
+            .await?;
+        let refspec = format!("refs/heads/{}", branch);
+        let _ = self
+            .git(
+                &git_base_args_with(Some(git_dir), None, &["update-ref", &refspec, &new_sha]),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await;
+        Ok((
+            ConflictFinish {
+                new_sha,
+                default_sha: default_sha.to_string(),
+                up_to_date: false,
+            },
+            skipped,
+        ))
     }
 
     pub async fn finish_conflict_with_ci(
@@ -2802,6 +3891,29 @@ impl GitHub {
         Ok(branch_sha)
     }
 
+    pub async fn branch_diff(
+        &self,
+        _repo_dir: &Path,
+        git_dir: &Path,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<String, Error> {
+        let out = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["diff", "--no-color", "--no-ext-diff", "--unified=3", base_sha, head_sha],
+                ),
+                None,
+                None,
+                &[],
+                GIT_TIMEOUT,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&out).to_string())
+    }
+
     pub async fn publish_branch_update(
         &self,
         repo_dir: &Path,
@@ -2909,6 +4021,32 @@ impl GitHub {
             .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
         if new_tree == base_tree {
             return Ok((PublishOutcome::NoChanges, false));
+        }
+        let default = self.default_branch(&token).await?;
+        if default != branch {
+            let default_ref = format!("refs/heads/{}", default);
+            let default_sha = self.fetch_ref_head(git_dir, &token, &default_ref).await?;
+            let merge_base = self.git_merge_base(git_dir, &default_sha, &old_sha).await?;
+            let before_pr = self.diff_name_list(git_dir, &merge_base, &old_sha).await?;
+            let before_main = self.diff_name_list(git_dir, &default_sha, &old_sha).await?;
+            let after_main = self.diff_name_list(git_dir, &default_sha, &new_tree).await?;
+            if !before_main.is_empty() && after_main.is_empty() {
+                return Err(Error::Refused(
+                    "The update would drop all of the pull request's changes; refusing to push".into(),
+                ));
+            }
+            if !before_pr.is_empty() {
+                let new_entries = self.ls_tree_entries(git_dir, &new_tree).await?;
+                let default_entries = self.ls_tree_entries(git_dir, &default_sha).await?;
+                let kept = before_pr
+                    .iter()
+                    .any(|p| new_entries.get(p) != default_entries.get(p));
+                if !kept {
+                    return Err(Error::Refused(
+                        "The update would drop all of the pull request's changes; refusing to push".into(),
+                    ));
+                }
+            }
         }
         let skip_ci = !auto_ci || entries_touch_ci(&base_entries, &new_entries);
         let full_message = apply_skip_ci(message, skip_ci);
@@ -3958,11 +5096,20 @@ mod tests {
     }
 
     async fn spawn_standin() -> (String, Arc<Standin>) {
+        spawn_standin_with_user("tf-bot[bot]").await
+    }
+
+    async fn spawn_standin_with_user(login: &str) -> (String, Arc<Standin>) {
         let state = Arc::new(Standin::default());
+        let login = login.to_string();
+        let user_handler = move || {
+            let login = login.clone();
+            async move { Json(json!({"login": login, "id": 999, "type": "Bot"})) }
+        };
         let app = Router::new()
             .route("/repos/{owner}/{repo}/installation", get(installation))
             .route("/app/installations/{id}/access_tokens", post(access_token))
-            .route("/user", get(user))
+            .route("/user", get(user_handler))
             .route("/repos/{owner}/{repo}", get(repo))
             .route("/repos/{owner}/{repo}/issues", get(issues))
             .route("/repos/{owner}/{repo}/issues/{number}/events", get(events))
@@ -4523,6 +5670,8 @@ mod tests {
         git_cmd(&["init", "--bare", bare.to_str().unwrap()], &root);
         git_cmd(&["init", "-b", "main"], &seed);
         std::fs::write(seed.join("README.md"), "base\nline\n").unwrap();
+        std::fs::write(seed.join("mod.py"), "from cart import total, item_count\n").unwrap();
+        std::fs::write(seed.join("ws.py"), "x = 0\n").unwrap();
         git_cmd(&["add", "."], &seed);
         git_cmd(&["commit", "-m", "initial"], &seed);
         git_cmd(&["remote", "add", "origin", bare.to_str().unwrap()], &seed);
@@ -5016,5 +6165,575 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    fn git_bot(args: &[&str], cwd: &Path) -> String {
+        let out = StdCommand::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("HOME", "/nonexistent")
+            .env("GIT_AUTHOR_NAME", "tf-bot[bot]")
+            .env("GIT_AUTHOR_EMAIL", "999+tf-bot[bot]@users.noreply.github.com")
+            .env("GIT_COMMITTER_NAME", "tf-bot[bot]")
+            .env("GIT_COMMITTER_EMAIL", "999+tf-bot[bot]@users.noreply.github.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn real_git_guards_refuse_main_tree_and_lost_conflict_lines() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-guard-real-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        let bare = root.join("remotes/o/r.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git_cmd(&["init", "--bare", bare.to_str().unwrap()], &root);
+        git_cmd(&["init", "-b", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "base\nline\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "initial"], &seed);
+        let base = git_cmd(&["rev-parse", "HEAD"], &seed);
+        git_cmd(&["remote", "add", "origin", bare.to_str().unwrap()], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+
+        git_cmd(&["checkout", "-b", "feature/clean", &base], &seed);
+        std::fs::write(seed.join("p.txt"), "pr work\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "pr work"], &seed);
+        git_cmd(&["push", "origin", "feature/clean"], &seed);
+        let clean_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "-b", "feature/conflict", &base], &seed);
+        std::fs::write(seed.join("README.md"), "branch\nline\n").unwrap();
+        std::fs::write(seed.join("p_only.txt"), "pr only\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "branch change"], &seed);
+        git_cmd(&["push", "origin", "feature/conflict"], &seed);
+        let conflict_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        // Both sides change the same line; the combined line keeps all tokens.
+        git_cmd(&["checkout", "-b", "feature/combined", &base], &seed);
+        std::fs::write(seed.join("mod.py"), "from cart import total, item_count, average_price\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "pr import"], &seed);
+        git_cmd(&["push", "origin", "feature/combined"], &seed);
+        let combined_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "-b", "feature/space", &base], &seed);
+        std::fs::write(seed.join("ws.py"), "y = 1\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "pr spacing"], &seed);
+        git_cmd(&["push", "origin", "feature/space"], &seed);
+        let space_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "main\nline\n").unwrap();
+        std::fs::write(seed.join("main.txt"), "main work\n").unwrap();
+        std::fs::write(seed.join("mod.py"), "from cart import total, item_count, amount_saved\n").unwrap();
+        std::fs::write(seed.join("ws.py"), "y =  1\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "main work"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+        let main_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        let (api, _state) = spawn_standin().await;
+        let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key())
+            .unwrap()
+            .with_git_base(format!("file://{}", root.join("remotes").display()));
+
+        // A real clean merge keeps both sides' file content.
+        let repo_dir = root.join("runs/clean/repo");
+        let git_dir = root.join("git/clean");
+        let prep = gh
+            .prepare_update("feature/clean", &clean_sha, &repo_dir, &git_dir)
+            .await
+            .unwrap();
+        assert!(prep.clean);
+        assert_eq!(std::fs::read_to_string(repo_dir.join("p.txt")).unwrap(), "pr work\n");
+        assert_eq!(std::fs::read_to_string(repo_dir.join("main.txt")).unwrap(), "main work\n");
+        // Simulate the old bug: the work folder was replaced with main's tree.
+        for entry in std::fs::read_dir(&repo_dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() { std::fs::remove_dir_all(&p).unwrap(); } else { std::fs::remove_file(&p).unwrap(); }
+        }
+        git_cmd(
+            &[
+                "--git-dir",
+                git_dir.to_str().unwrap(),
+                "--work-tree",
+                repo_dir.to_str().unwrap(),
+                "read-tree",
+                &main_sha,
+            ],
+            &root,
+        );
+        git_cmd(
+            &[
+                "--git-dir",
+                git_dir.to_str().unwrap(),
+                "--work-tree",
+                repo_dir.to_str().unwrap(),
+                "checkout-index",
+                "-a",
+                "-f",
+            ],
+            &root,
+        );
+        let err = gh
+            .finish_conflict("feature/clean", &clean_sha, "Update with main", &repo_dir, &git_dir)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not match git"), "{err}");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/clean"], &root),
+            clean_sha,
+            "refused push leaves branch as it was"
+        );
+
+        // A proper clean merge is accepted and keeps content on both sides.
+        let repo_dir = root.join("runs/clean2/repo");
+        let git_dir = root.join("git/clean2");
+        let prep = gh
+            .prepare_update("feature/clean", &clean_sha, &repo_dir, &git_dir)
+            .await
+            .unwrap();
+        assert!(prep.clean);
+        let fin = gh
+            .finish_conflict("feature/clean", &clean_sha, "Update with main", &repo_dir, &git_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:p.txt", fin.new_sha)], &root),
+            "pr work"
+        );
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:main.txt", fin.new_sha)], &root),
+            "main work"
+        );
+
+        // Conflict resolution that loses a non-conflict PR file is refused.
+        let c_repo = root.join("runs/conflict/repo");
+        let c_git = root.join("git/conflict");
+        let prep = gh
+            .prepare_conflict("feature/conflict", &conflict_sha, &c_repo, &c_git)
+            .await
+            .unwrap();
+        assert!(!prep.clean);
+        assert_eq!(prep.conflict_files, vec!["README.md"]);
+        std::fs::write(c_repo.join("README.md"), "branch\nmain\nline\n").unwrap();
+        std::fs::remove_file(c_repo.join("p_only.txt")).unwrap();
+        let err = gh
+            .finish_conflict("feature/conflict", &conflict_sha, "Resolve conflict", &c_repo, &c_git)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("LOST_LINES:"), "{err}");
+        assert!(err.to_string().contains("p_only.txt"), "{err}");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/conflict"], &root),
+            conflict_sha
+        );
+
+        // Conflict resolution that loses a line added by main is refused.
+        std::fs::write(c_repo.join("p_only.txt"), "pr only\n").unwrap();
+        std::fs::write(c_repo.join("README.md"), "branch\nline\n").unwrap();
+        let err = gh
+            .finish_conflict("feature/conflict", &conflict_sha, "Resolve conflict", &c_repo, &c_git)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("LOST_LINES:"), "{err}");
+        assert!(err.to_string().contains("main"), "{err}");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/conflict"], &root),
+            conflict_sha
+        );
+
+        // Keeping both sides is accepted.
+        std::fs::write(c_repo.join("README.md"), "branch\nmain\nline\n").unwrap();
+        let fin = gh
+            .finish_conflict("feature/conflict", &conflict_sha, "Resolve conflict", &c_repo, &c_git)
+            .await
+            .unwrap();
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:README.md", fin.new_sha)], &root),
+            "branch\nmain\nline"
+        );
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:p_only.txt", fin.new_sha)], &root),
+            "pr only"
+        );
+
+        // Both sides edited the same line: a combined line with all tokens is not a loss.
+        let m_repo = root.join("runs/combined/repo");
+        let m_git = root.join("git/combined");
+        let prep = gh
+            .prepare_conflict("feature/combined", &combined_sha, &m_repo, &m_git)
+            .await
+            .unwrap();
+        assert!(!prep.clean);
+        assert_eq!(prep.conflict_files, vec!["mod.py"]);
+        std::fs::write(
+            m_repo.join("mod.py"),
+            "from cart import total, item_count, amount_saved, average_price\n",
+        )
+        .unwrap();
+        let fin = gh
+            .finish_conflict("feature/combined", &combined_sha, "Resolve import", &m_repo, &m_git)
+            .await
+            .unwrap();
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:mod.py", fin.new_sha)], &root),
+            "from cart import total, item_count, amount_saved, average_price"
+        );
+        // Whitespace-only difference is not a loss.
+        let s_repo = root.join("runs/space/repo");
+        let s_git = root.join("git/space");
+        let prep = gh
+            .prepare_conflict("feature/space", &space_sha, &s_repo, &s_git)
+            .await
+            .unwrap();
+        assert!(!prep.clean);
+        std::fs::write(s_repo.join("ws.py"), "y = 1\n").unwrap();
+        let fin = gh
+            .finish_conflict("feature/space", &space_sha, "Resolve spacing", &s_repo, &s_git)
+            .await
+            .unwrap();
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:ws.py", fin.new_sha)], &root),
+            "y = 1"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn real_git_repair_restores_clean_conflict_and_dropped_tests() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-repair-real-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        let bare = root.join("remotes/o/r.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git_cmd(&["init", "--bare", bare.to_str().unwrap()], &root);
+        git_cmd(&["init", "-b", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "base\n").unwrap();
+        std::fs::write(seed.join("docs_placeholder.txt"), "base\n").unwrap();
+        std::fs::create_dir_all(seed.join("docs")).unwrap();
+        std::fs::write(seed.join("docs/PRICING.md"), "base\n").unwrap();
+        std::fs::write(seed.join("test_cart.py"), "def test_base():\n    pass\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "initial"], &seed);
+        let base = git_cmd(&["rev-parse", "HEAD"], &seed);
+        git_cmd(&["remote", "add", "origin", bare.to_str().unwrap()], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+
+        // Clean PR branch that later got a bad bot merge with main's tree.
+        git_cmd(&["checkout", "-b", "feature/clean", &base], &seed);
+        std::fs::write(seed.join("clean.txt"), "clean work\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "clean work"], &seed);
+        git_cmd(&["push", "origin", "feature/clean"], &seed);
+        let clean_p1 = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        // Conflict PR branch.
+        git_cmd(&["checkout", "-b", "feature/conflict", &base], &seed);
+        std::fs::write(seed.join("docs/PRICING.md"), "pr pricing\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "pr pricing"], &seed);
+        git_cmd(&["push", "origin", "feature/conflict"], &seed);
+        let conflict_p1 = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        // PR branch whose bot merge dropped main's new tests while keeping its own change.
+        git_cmd(&["checkout", "-b", "feature/tests", &base], &seed);
+        std::fs::write(seed.join("cart.py"), "def apply_discount(total, percent):\n    return total * (100 - percent) / 100\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "pr cart change"], &seed);
+        git_cmd(&["push", "origin", "feature/tests"], &seed);
+        let tests_p1 = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        // Main moves with clean work, pricing change and new tests.
+        git_cmd(&["checkout", "main"], &seed);
+        std::fs::write(seed.join("main.txt"), "main work\n").unwrap();
+        std::fs::write(seed.join("docs/PRICING.md"), "main pricing\n").unwrap();
+        std::fs::write(
+            seed.join("test_cart.py"),
+            "def test_base():\n    pass\n\ndef test_discount_percent():\n    pass\n\ndef test_negative_discount_surcharge():\n    pass\n\ndef test_discount_percent_sum():\n    pass\n",
+        )
+        .unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "main moves"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+        let main_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+        let main_tree = git_cmd(&["rev-parse", "HEAD^{tree}"], &seed);
+        let tests_p1_tree = git_cmd(&["rev-parse", &format!("{}^{{tree}}", tests_p1)], &seed);
+        let conflict_p1_tree = git_cmd(&["rev-parse", &format!("{}^{{tree}}", conflict_p1)], &seed);
+
+        // Bad bot merges: clean/conflict got main's tree; tests got a conflict resolution missing main's tests.
+        let bad_clean = git_bot(
+            &["commit-tree", &main_tree, "-p", &clean_p1, "-p", &main_sha, "-m", "Merge main into feature/clean"],
+            &seed,
+        );
+        git_cmd(&["push", "origin", &format!("{}:refs/heads/feature/clean", bad_clean)], &seed);
+        let bad_conflict = git_bot(
+            &["commit-tree", &conflict_p1_tree, "-p", &conflict_p1, "-p", &main_sha, "-m", "Merge main into feature/conflict"],
+            &seed,
+        );
+        git_cmd(&["push", "origin", &format!("{}:refs/heads/feature/conflict", bad_conflict)], &seed);
+        let bad_tests = git_bot(
+            &["commit-tree", &tests_p1_tree, "-p", &tests_p1, "-p", &main_sha, "-m", "Resolve conflicts with main"],
+            &seed,
+        );
+        git_cmd(&["push", "origin", &format!("{}:refs/heads/feature/tests", bad_tests)], &seed);
+
+        let (api, _state) = spawn_standin().await;
+        let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key())
+            .unwrap()
+            .with_git_base(format!("file://{}", root.join("remotes").display()));
+
+        // Clean repair builds on current head with parents current head and main.
+        let res = gh
+            .repair_lost_changes(
+                "feature/clean",
+                &bad_clean,
+                &root.join("runs/repair1/repo"),
+                &root.join("git/repair1"),
+                false,
+            )
+            .await
+            .unwrap();
+        let RepairOutcome::Restored { new_sha: clean_new, conflict: false, .. } = res else {
+            panic!("expected clean restore, got {res:?}");
+        };
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/clean"], &root),
+            clean_new
+        );
+        let parents = git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-list", "--parents", "-n", "1", &clean_new], &root);
+        let parts: Vec<&str> = parents.split_whitespace().collect();
+        assert_eq!(parts[1], bad_clean);
+        assert_eq!(parts[2], main_sha);
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:clean.txt", clean_new)], &root),
+            "clean work"
+        );
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:main.txt", clean_new)], &root),
+            "main work"
+        );
+
+        // Conflict repair restores the PR side and reports the conflict file.
+        let res = gh
+            .repair_lost_changes(
+                "feature/conflict",
+                &bad_conflict,
+                &root.join("runs/repair2/repo"),
+                &root.join("git/repair2"),
+                false,
+            )
+            .await
+            .unwrap();
+        let RepairOutcome::Restored {
+            new_sha: conflict_new,
+            conflict: true,
+            conflict_files,
+            restored_base,
+            merge_base,
+            ..
+        } = res else {
+            panic!("expected conflict restore, got {res:?}");
+        };
+        assert_eq!(conflict_new, bad_conflict, "conflict repair must not push");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/conflict"], &root),
+            bad_conflict,
+            "branch stays untouched until the agent resolves"
+        );
+        assert!(conflict_files.iter().any(|f| f == "docs/PRICING.md"), "{conflict_files:?}");
+        let prep = gh
+            .prepare_repair_conflict(
+                "feature/conflict",
+                &bad_conflict,
+                &restored_base,
+                &main_sha,
+                &merge_base,
+                &root.join("runs/repair2/repo2"),
+                &root.join("git/repair2b"),
+            )
+            .await
+            .unwrap();
+        assert!(!prep.clean);
+        assert_eq!(prep.conflict_files, vec!["docs/PRICING.md"]);
+        let conflicted = std::fs::read_to_string(root.join("runs/repair2/repo2/docs/PRICING.md")).unwrap();
+        assert!(conflicted.contains("pr pricing"), "{conflicted}");
+        assert!(conflicted.contains("main pricing"), "{conflicted}");
+        assert!(conflicted.contains("<<<<<<<"), "{conflicted}");
+        // Losing main's side is refused against the restored side.
+        std::fs::write(root.join("runs/repair2/repo2/docs/PRICING.md"), "pr pricing\n").unwrap();
+        let err = gh
+            .finish_repair_conflict_ci(
+                "feature/conflict",
+                &bad_conflict,
+                &restored_base,
+                &main_sha,
+                &merge_base,
+                "Resolve conflict",
+                &root.join("runs/repair2/repo2"),
+                &root.join("git/repair2b"),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("LOST_LINES:"), "{err}");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/conflict"], &root),
+            bad_conflict
+        );
+        std::fs::write(
+            root.join("runs/repair2/repo2/docs/PRICING.md"),
+            "pr pricing\nmain pricing\n",
+        )
+        .unwrap();
+        let fin = gh
+            .finish_repair_conflict_ci(
+                "feature/conflict",
+                &bad_conflict,
+                &restored_base,
+                &main_sha,
+                &merge_base,
+                "Resolve conflict",
+                &root.join("runs/repair2/repo2"),
+                &root.join("git/repair2b"),
+                false,
+            )
+            .await
+            .unwrap();
+        let resolved_sha = fin.0.new_sha;
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/conflict"], &root),
+            resolved_sha
+        );
+        let parents = git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-list", "--parents", "-n", "1", &resolved_sha], &root);
+        let parts: Vec<&str> = parents.split_whitespace().collect();
+        assert_eq!(parts[1], bad_conflict);
+        assert_eq!(parts[2], main_sha);
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:docs/PRICING.md", resolved_sha)], &root),
+            "pr pricing\nmain pricing"
+        );
+
+        // Dropped main tests are detected and restored on top of the PR's change.
+        let res = gh
+            .repair_lost_changes(
+                "feature/tests",
+                &bad_tests,
+                &root.join("runs/repair3/repo"),
+                &root.join("git/repair3"),
+                false,
+            )
+            .await
+            .unwrap();
+        match res {
+            RepairOutcome::Restored { new_sha, conflict: false, .. } => {
+                let cart = git_cmd(
+                    &["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:cart.py", new_sha)],
+                    &root,
+                );
+                assert!(cart.contains("apply_discount"), "{cart}");
+                let file = git_cmd(
+                    &["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:test_cart.py", new_sha)],
+                    &root,
+                );
+                assert!(file.contains("test_discount_percent"), "{file}");
+                assert!(file.contains("test_negative_discount_surcharge"), "{file}");
+                assert!(file.contains("test_discount_percent_sum"), "{file}");
+            }
+            other => panic!("expected dropped tests to be repaired cleanly, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn dry_run_repair_detection_on_local_bare() {
+        let Ok(bare) = std::env::var("TF_DRY_BARE") else {
+            return;
+        };
+        let (api, _state) = spawn_standin_with_user("tiny-factory-tcm[bot]").await;
+        let base_root = std::path::Path::new(&bare).parent().unwrap().parent().unwrap();
+        let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key())
+            .unwrap()
+            .with_git_base(format!("file://{}", base_root.display()));
+        let prs = [108u64, 109, 111, 126, 127, 128, 129, 131, 132, 134, 135, 138];
+        let cwd = std::env::temp_dir();
+        let mut flagged = Vec::new();
+        let mut table = Vec::new();
+        for n in prs {
+            let branch = format!("dry-pr-{}", n);
+            let head = git_cmd(
+                &["--git-dir", &bare, "rev-parse", &format!("refs/heads/{}", branch)],
+                &cwd,
+            );
+            let git_dir = std::env::temp_dir().join(format!(
+                "tf-dry-detect-{}-{}",
+                std::process::id(),
+                n
+            ));
+            let det = gh.detect_repair(&branch, &head, &git_dir).await.unwrap();
+            match det {
+                Some(d) => {
+                    flagged.push(n);
+                    let stat = if d.clean {
+                        let out = git_cmd(
+                            &[
+                                "--git-dir",
+                                git_dir.to_str().unwrap(),
+                                "diff",
+                                "--numstat",
+                                "refs/tf/detect-default",
+                                &d.merge_tree,
+                            ],
+                            &cwd,
+                        );
+                        let mut add = 0i64;
+                        let mut del = 0i64;
+                        for line in out.lines() {
+                            let mut parts = line.split_whitespace();
+                            if let (Some(a), Some(del_n)) = (parts.next(), parts.next()) {
+                                if let (Ok(a), Ok(d)) = (a.parse::<i64>(), del_n.parse::<i64>()) {
+                                    add += a;
+                                    del += d;
+                                }
+                            }
+                        }
+                        format!("+{add} -{del}")
+                    } else {
+                        format!("conflict:{}", d.conflict_files.join(","))
+                    };
+                    table.push(format!("PR {n}: flagged {} {stat}", &d.bad_commit[..7]));
+                }
+                None => table.push(format!("PR {n}: fine")),
+            }
+            let _ = std::fs::remove_dir_all(&git_dir);
+        }
+        for line in &table {
+            eprintln!("{line}");
+        }
+        assert_eq!(flagged, vec![108, 109, 126, 127, 132, 134, 135]);
+    }
 
 }

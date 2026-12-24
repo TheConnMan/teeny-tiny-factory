@@ -98,6 +98,7 @@ pub struct Next {
 pub struct Ticket {
     pub number: u64,
     pub title: String,
+    pub started_by: String,
     pub group: String,
     pub status: String,
     pub run: u64,

@@ -132,6 +132,25 @@ pub struct AgentCheck {
     pub passed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairOutcome {
+    Fine,
+    Restored {
+        new_sha: String,
+        conflict: bool,
+        conflict_files: Vec<String>,
+        default_sha: String,
+        restored_base: String,
+        merge_base: String,
+    },
+}
+
+impl Default for RepairOutcome {
+    fn default() -> Self {
+        RepairOutcome::Fine
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PublishOutcome {
@@ -193,6 +212,10 @@ pub struct Task {
     pub request: String,
     #[serde(default)]
     pub ci_failures: String,
+    #[serde(default)]
+    pub pr_diff: String,
+    #[serde(default)]
+    pub lost_lines: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -302,6 +325,17 @@ pub trait Forge: Send + Sync {
     ) -> PortResult<ConflictPrep> {
         self.prepare_conflict(branch, sha, repo_dir, git_dir).await
     }
+    /// Quick conflict probe in the trusted checkout using git merge-tree after
+    /// one fetch. It never checks out files and never pushes.
+    async fn probe_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<ConflictPrep> {
+        self.prepare_update(branch, sha, repo_dir, git_dir).await
+    }
     /// Deterministic merge of the default branch into an open PR branch in the
     /// trusted checkout. Clean merges are committed and pushed without force;
     /// a moved branch is refetched and redone. Conflicts are left for the queue.
@@ -323,6 +357,65 @@ pub trait Forge: Send + Sync {
         _git_dir: &Path,
     ) -> PortResult<String> {
         Err("Checking out a branch is not available.".into())
+    }
+    /// The pull request's diff against its base commit in the trusted checkout.
+    async fn branch_diff(
+        &self,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+        _base_sha: &str,
+        _head_sha: &str,
+    ) -> PortResult<String> {
+        Ok(String::new())
+    }
+    /// Whether the pull request branch has any own changes against the default branch.
+    async fn pr_has_diff(
+        &self,
+        _branch: &str,
+        _head_sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+    /// One-time repair for a branch whose bot merge dropped changes.
+    async fn repair_lost_changes(
+        &self,
+        _branch: &str,
+        _head_sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+        _auto_ci: bool,
+    ) -> PortResult<RepairOutcome> {
+        Ok(RepairOutcome::Fine)
+    }
+    async fn prepare_repair_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        _restored_sha: &str,
+        _default_sha: &str,
+        _merge_base: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<ConflictPrep> {
+        self.prepare_conflict(branch, sha, repo_dir, git_dir).await
+    }
+    async fn finish_repair_conflict_ci(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        _restored_sha: &str,
+        default_sha: &str,
+        _merge_base: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> PortResult<(ConflictFinish, bool)> {
+        let _ = default_sha;
+        self.finish_conflict_ci(branch, head_sha, message, repo_dir, git_dir, auto_ci)
+            .await
     }
     /// Publish the worktree changes on top of an existing PR branch without force.
     async fn publish_branch_update(

@@ -24,10 +24,19 @@ const PENDING_PR_LOOKUPS: &str = "pending_pr_lookups";
 const JOB_DELETE_TIMEOUT: Duration = Duration::from_millis(500);
 const WORKSPACE_REMOVE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_UPDATE_ATTEMPTS: i64 = 3;
+const PROBE_JOB_BASE: u64 = 3_000_000_000;
+const REPAIR_JOB_BASE: u64 = 4_000_000_000;
 const HARD_JOB_LIMIT: u64 = 3;
 
 fn is_update_trigger(trigger: &str) -> bool {
     trigger.starts_with("update:")
+}
+
+fn is_message_followup(run: &RunRow) -> bool {
+    run.followup
+        && !is_update_trigger(&run.trigger)
+        && !run.trigger.starts_with("conflict:")
+        && !is_ci_fix_trigger(&run.trigger)
 }
 
 static MESSAGE_ID_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -546,7 +555,7 @@ impl Engine {
     ) -> Self {
         let (tickets_tx, _) = broadcast::channel(256);
         let (output_tx, _) = broadcast::channel(1024);
-        Self {
+        let engine = Self {
             store,
             forge,
             cluster,
@@ -568,7 +577,9 @@ impl Engine {
             gate_url: String::new(),
             proxy_url: String::new(),
             scripted: false,
-        }
+        };
+        engine.repair_failed_message_followups();
+        engine
     }
 
     pub fn with_time_limit(mut self, secs: i64) -> Self {
@@ -994,6 +1005,8 @@ impl Engine {
             "no_ci".to_string()
         } else if matches!(latest.ci_state.as_str(), "running" | "passed" | "failed") {
             latest.ci_state.clone()
+        } else if latest.ci_waiting || latest.ci_state == "requested" {
+            "requested".to_string()
         } else if t.ci_requested || t.ci_allowed {
             "running".to_string()
         } else {
@@ -1163,8 +1176,27 @@ impl Engine {
             next.action = "none".into();
             next.url = String::new();
         }
+        let restoring = self.store.get_meta(&format!("restoring:{}", t.number)) == "1";
+        if restoring {
+            next.text = "Restoring changes lost in an automatic update.".into();
+            next.action = "none".into();
+            next.url = String::new();
+        }
+        let repair_pending = latest.state == "pr_open"
+            && !self
+                .store
+                .get_meta(&format!("repair_conflict:{}", latest.id))
+                .is_empty();
+        if repair_pending {
+            next.text = "Retry restoring changes lost in an automatic update.".into();
+            next.action = "retry".into();
+            next.url = String::new();
+        }
         let can_stop = active || waiting_ci;
-        let can_retry = !active && !t.dismissed && matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr");
+        let can_retry = !active
+            && !t.dismissed
+            && (matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr")
+                || repair_pending);
         let can_dismiss = group == "needs" && !t.dismissed;
         let can_answer = matches!(latest.state.as_str(), "question" | "no_pr" | "failed" | "stopped");
         let can_message = !matches!(latest.state.as_str(), "merged" | "stopped" | "closed") && !can_answer;
@@ -1209,6 +1241,7 @@ impl Engine {
         Ok(Some(Ticket {
             number: t.number,
             title: t.title,
+            started_by: t.started_by,
             group: group.to_string(),
             status,
             run: runs.len() as u64,
@@ -1290,6 +1323,7 @@ impl Engine {
             }
             self.wait_background().await;
             let _ = self.refresh_base_branch().await;
+            self.repair_lost_pr_changes_once(now).await;
             self.poll_prs(now);
             self.wait_background().await;
             let _ = self.poll_default_branch(now).await;
@@ -1517,6 +1551,7 @@ impl Engine {
         };
         let prev = self.store.get_meta("default_head");
         let mut changed_at: i64 = self.store.get_meta("default_head_at").parse().unwrap_or(0);
+        let mut moved = false;
         if prev.is_empty() {
             let _ = self.store.set_meta("default_head", &head);
             let _ = self.store.set_meta("default_head_at", &(now - 5).to_string());
@@ -1525,9 +1560,13 @@ impl Engine {
             let _ = self.store.set_meta("default_head", &head);
             let _ = self.store.set_meta("default_head_at", &now.to_string());
             changed_at = now;
+            moved = true;
         } else if changed_at == 0 {
             let _ = self.store.set_meta("default_head_at", &(now - 5).to_string());
             changed_at = now - 5;
+        }
+        if moved {
+            self.probe_conflicts_for_default(now).await;
         }
         if now - changed_at < 5 {
             return false;
@@ -1633,6 +1672,283 @@ impl Engine {
             return true;
         }
         false
+    }
+
+    async fn repair_lost_pr_changes_once(&self, now: i64) {
+        if self.store.get_meta("repair_lost_changes_v1") == "1" {
+            return;
+        }
+        let Ok(tickets) = self.store.all_tickets() else {
+            return;
+        };
+        let settings = self.store.get_settings();
+        let auto_ci = settings.auto_ci;
+        let mut all_ok = true;
+        for t in tickets {
+            let Ok(Some(latest)) = self.store.latest_run(t.number) else {
+                continue;
+            };
+            if latest.state != "pr_open"
+                || latest.pr_number == 0
+                || latest.branch.is_empty()
+                || latest.head_sha.is_empty()
+                || !self.factory_branch_ok(t.number, &latest.branch)
+            {
+                continue;
+            }
+            let repair_id = REPAIR_JOB_BASE + t.number;
+            let repo_dir = self.data_dir.join("runs").join(repair_id.to_string()).join("repo");
+            let git_dir = self.data_dir.join("git").join(repair_id.to_string());
+            match self
+                .forge
+                .repair_lost_changes(
+                    &latest.branch,
+                    &latest.head_sha,
+                    &repo_dir,
+                    &git_dir,
+                    auto_ci,
+                )
+                .await
+            {
+                Ok(crate::ports::RepairOutcome::Fine) => {}
+                Ok(crate::ports::RepairOutcome::Restored {
+                    new_sha,
+                    conflict,
+                    conflict_files,
+                    default_sha,
+                    restored_base,
+                    merge_base,
+                }) => {
+                    let mut run = latest.clone();
+                    if !new_sha.is_empty() && run.head_sha != new_sha {
+                        run.prev_head_sha = run.head_sha.clone();
+                        run.head_sha = new_sha.clone();
+                        self.remember_factory_head(&run, &new_sha);
+                    }
+                    run.head_by = "factory".into();
+                    run.updated_at = now;
+                    let base_branch = self.cached_base_branch();
+                    let base = if default_sha.is_empty() {
+                        self.store.get_meta("default_head")
+                    } else {
+                        default_sha.clone()
+                    };
+                    if conflict {
+                        let note = if !conflict_files.is_empty() {
+                            format!(
+                                "Conflicts with {base_branch} in {}.",
+                                conflict_files.join(", ")
+                            )
+                        } else {
+                            format!("Conflicts with {base_branch}.")
+                        };
+                        run.mergeable = Some(false);
+                        run.merge_state = "dirty".into();
+                        run.merge_note = note;
+                        run.failure.clear();
+                        run.merged_default_sha.clear();
+                        let _ = self.store.save_run(&run);
+                        let _ = self.store.add_timeline(
+                            t.number,
+                            run.id,
+                            now,
+                            "Restored changes lost in an automatic update.",
+                        );
+                        let _ = self.store.touch_ticket(t.number, now);
+                        if !self.store.paused() && !base.is_empty() {
+                            let _ = self
+                                .store
+                                .set_meta(&format!("restoring:{}", t.number), "1");
+                            let pair = format!("{}:{}:{}", t.number, run.head_sha, base);
+                            let mut attempts: Vec<String> = serde_json::from_str(
+                                &self.store.get_meta("update_attempts"),
+                            )
+                            .unwrap_or_default();
+                            if !attempts.contains(&pair) {
+                                attempts.push(pair);
+                                let _ = self.store.set_meta(
+                                    "update_attempts",
+                                    &serde_json::to_string(&attempts).unwrap_or_default(),
+                                );
+                            }
+                            if self
+                                .queue_update_agent(&run, &run.head_sha, &base, now, false, "")
+                            {
+                                if let Ok(Some(upd)) = self.store.latest_run(t.number) {
+                                    let info = serde_json::json!({
+                                        "restored_sha": restored_base,
+                                        "default_sha": base,
+                                        "merge_base": merge_base,
+                                    });
+                                    let _ = self.store.set_meta(
+                                        &format!("repair_conflict:{}", upd.id),
+                                        &info.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        run.merged_default_sha = base;
+                        run.mergeable = Some(true);
+                        run.merge_state.clear();
+                        run.merge_note.clear();
+                        run.failure.clear();
+                        let _ = self.store.save_run(&run);
+                        let _ = self.store.add_timeline(
+                            t.number,
+                            run.id,
+                            now,
+                            "Restored changes lost in an automatic update.",
+                        );
+                        let _ = self.store.touch_ticket(t.number, now);
+                        let _ = self.finish_pr_change(&mut run, false, false, true, now).await;
+                    }
+                }
+                Err(_) => {
+                    all_ok = false;
+                }
+            }
+        }
+        if all_ok {
+            let _ = self.store.set_meta("repair_lost_changes_v1", "1");
+        }
+    }
+
+    async fn probe_conflicts_for_default(&self, now: i64) {
+        let default_head = self.store.get_meta("default_head");
+        if default_head.is_empty() {
+            return;
+        }
+        let paused = self.store.paused();
+        if !paused {
+            if let Ok(active) = self.store.active_runs() {
+                for run in active {
+                    if run.state != "queued" || !is_update_trigger(&run.trigger) {
+                        continue;
+                    }
+                    let base = update_target_from_trigger(&run.trigger);
+                    if !base.is_empty() && base != default_head {
+                        let _ = self.store.delete_run(run.id);
+                        let _ = tokio::time::timeout(
+                            WORKSPACE_REMOVE_TIMEOUT,
+                            self.workspace.remove(run.id),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        let records = self.store.auto_checks().unwrap_or_default();
+        let has_record: HashSet<u64> = records.iter().map(|r| r.ticket).collect();
+        let active_tickets: HashSet<u64> = self
+            .store
+            .active_runs()
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.ticket)
+            .collect();
+        let usage_until: i64 = self.store.get_meta("usage_limit_until").parse().unwrap_or(0);
+        let mut attempts: Vec<String> =
+            serde_json::from_str(&self.store.get_meta("update_attempts")).unwrap_or_default();
+        let mut open_runs = self.store.runs_in_state("pr_open").unwrap_or_default();
+        open_runs.sort_by_key(|r| r.ticket);
+        for run in open_runs {
+            let Ok(Some(latest)) = self.store.latest_run(run.ticket) else {
+                continue;
+            };
+            if latest.id != run.id || latest.state != "pr_open" {
+                continue;
+            }
+            if self.store.merge_queue_for(run.ticket).ok().flatten().is_some() {
+                continue;
+            }
+            if latest.pr_number == 0 || latest.head_sha.is_empty() || latest.branch.is_empty() {
+                continue;
+            }
+            if !self.factory_branch_ok(run.ticket, &latest.branch) {
+                continue;
+            }
+            if has_record.contains(&run.ticket) || active_tickets.contains(&run.ticket) {
+                continue;
+            }
+            if latest.merged_default_sha == default_head || latest.base_sha == default_head {
+                continue;
+            }
+            let probe_id = PROBE_JOB_BASE + run.ticket;
+            let repo_dir = self.data_dir.join("runs").join(probe_id.to_string()).join("repo");
+            let git_dir = self.data_dir.join("git").join(probe_id.to_string());
+            let prep = match self
+                .forge
+                .probe_update(&latest.branch, &latest.head_sha, &repo_dir, &git_dir)
+                .await
+            {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if prep.up_to_date {
+                let mut r = latest.clone();
+                r.mergeable = Some(true);
+                r.merge_state.clear();
+                r.merge_note.clear();
+                r.failure.clear();
+                r.merged_default_sha = if !prep.default_sha.is_empty() {
+                    prep.default_sha.clone()
+                } else {
+                    default_head.clone()
+                };
+                r.updated_at = now;
+                let _ = self.store.save_run(&r);
+                let _ = self.store.touch_ticket(r.ticket, now);
+                continue;
+            }
+            if prep.clean {
+                continue;
+            }
+            let base_branch = self.cached_base_branch();
+            let conflict_note = if !prep.conflict_files.is_empty() {
+                format!(
+                    "Conflicts with {base_branch} in {}.",
+                    prep.conflict_files.join(", ")
+                )
+            } else {
+                format!("Conflicts with {base_branch}.")
+            };
+            let mut r = latest.clone();
+            let note = if !r.failure.trim().is_empty() {
+                r.failure.clone()
+            } else {
+                conflict_note
+            };
+            if r.mergeable != Some(false) || r.merge_state != "dirty" || r.merge_note != note {
+                r.mergeable = Some(false);
+                r.merge_state = "dirty".into();
+                r.merge_note = note;
+                r.updated_at = now;
+                let _ = self.store.save_run(&r);
+                let _ = self.store.touch_ticket(r.ticket, now);
+            }
+            let other_commit = r.head_by == "other"
+                || self.store.get_meta(&format!("head_by_other:{}", r.ticket)) == "1";
+            let base = if prep.default_sha.is_empty() {
+                default_head.clone()
+            } else {
+                prep.default_sha.clone()
+            };
+            let pair = format!("{}:{}:{}", r.ticket, r.head_sha, base);
+            let usage_blocked = usage_until > 0 && now < usage_until;
+            if paused || other_commit || usage_blocked || attempts.contains(&pair) {
+                continue;
+            }
+            if self
+                .queue_update_agent(&r, &r.head_sha, &base, now, false, "")
+            {
+                attempts.push(pair);
+                let _ = self.store.set_meta(
+                    "update_attempts",
+                    &serde_json::to_string(&attempts).unwrap_or_default(),
+                );
+            }
+        }
     }
 
     async fn auto_update_sweep(&self, now: i64) -> bool {
@@ -2123,6 +2439,8 @@ impl Engine {
                 earlier_plan: String::new(),
                 request: String::new(),
                 ci_failures: String::new(),
+                pr_diff: String::new(),
+                lost_lines: String::new(),
             };
             if let Err(e) = self.workspace.write_task(job_id, &task).await {
                 self.note_check_error(rec, &e, now).await;
@@ -2315,6 +2633,7 @@ impl Engine {
         }
         let trigger = format!("label:{}", ev.id);
         let _ = self.store.upsert_issue(&issue, now);
+        let _ = self.store.set_started_by(issue.number, &ev.actor);
         match self.store.create_run(
             issue.number,
             &trigger,
@@ -2533,13 +2852,30 @@ impl Engine {
                 Some(Ok(actual)) => {
                     if !actual.is_empty() && run.head_sha != actual {
                         run.prev_head_sha = run.head_sha.clone();
-                        run.head_sha = actual;
+                        run.head_sha = actual.clone();
                         run.updated_at = now;
                         let _ = self.store.save_run(&run);
                     }
+                    let head = if actual.is_empty() { run.head_sha.clone() } else { actual };
+                    if !run.base_sha.is_empty() && !head.is_empty() {
+                        if let Ok(diff) = self
+                            .forge
+                            .branch_diff(&repo_dir, &git_dir, &run.base_sha, &head)
+                            .await
+                        {
+                            let _ = self.store.set_meta(
+                                &format!("pr_diff:{}", run.id),
+                                &cap_chars(&diff, 60_000),
+                            );
+                        }
+                    }
                 }
                 Some(Err(e)) => {
-                    self.fail_conflict_run(run, &e, now).await;
+                    if is_update || is_conflict {
+                        self.fail_conflict_run(run, &e, now).await;
+                    } else {
+                        self.fail_pr_followup(run, &e, now).await;
+                    }
                     return;
                 }
             }
@@ -2549,17 +2885,44 @@ impl Engine {
             let prep_key = format!("update_prep:{}", run.id);
             let agent_phase = self.store.get_meta(&agent_key) == "1";
             let stored_prep = self.store.get_meta(&prep_key);
+            let repair_meta = self
+                .store
+                .get_meta(&format!("repair_conflict:{}", run.id));
             let prep = if !stored_prep.is_empty() {
                 serde_json::from_str::<crate::ports::ConflictPrep>(&stored_prep).unwrap_or_default()
             } else {
                 let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
                 let git_dir = self.data_dir.join("git").join(run.id.to_string());
                 let sha = run.head_sha.clone();
-                match self
-                    .forge
-                    .prepare_update(&run.branch, &sha, &repo_dir, &git_dir)
-                    .await
+                let prep_res = if let Ok(info) =
+                    serde_json::from_str::<serde_json::Value>(&repair_meta)
                 {
+                    let restored = info["restored_sha"].as_str().unwrap_or("");
+                    let default = info["default_sha"].as_str().unwrap_or("");
+                    let merge_base = info["merge_base"].as_str().unwrap_or("");
+                    if restored.is_empty() || default.is_empty() || merge_base.is_empty() {
+                        self.forge
+                            .prepare_update(&run.branch, &sha, &repo_dir, &git_dir)
+                            .await
+                    } else {
+                        self.forge
+                            .prepare_repair_conflict(
+                                &run.branch,
+                                &sha,
+                                restored,
+                                default,
+                                merge_base,
+                                &repo_dir,
+                                &git_dir,
+                            )
+                            .await
+                    }
+                } else {
+                    self.forge
+                        .prepare_update(&run.branch, &sha, &repo_dir, &git_dir)
+                        .await
+                };
+                match prep_res {
                     Ok(prep) => {
                         let _ = self.store.set_meta(
                             &prep_key,
@@ -2864,6 +3227,8 @@ impl Engine {
             .unwrap_or_default()
             .join("\n\n");
         let ci_failures = self.store.get_meta(&format!("ci_failures:{}", run.id));
+        let pr_diff = self.store.get_meta(&format!("pr_diff:{}", run.id));
+        let lost_lines = self.store.get_meta(&format!("conflict_lost_lines:{}", run.id));
         if is_update || is_conflict || run.followup {
             let run_dir = self.data_dir.join("runs").join(run_id.to_string());
             let _ = std::fs::create_dir_all(&run_dir);
@@ -2891,6 +3256,8 @@ impl Engine {
             earlier_plan,
             request,
             ci_failures,
+            pr_diff,
+            lost_lines,
         };
         let Some(write_res) = self.cancellable(run_id, self.workspace.write_task(run_id, &task)).await else {
             let _ = self.gate.revoke(run_id).await;
@@ -3457,6 +3824,48 @@ impl Engine {
         err.to_ascii_lowercase().contains("conflict markers are still left")
     }
 
+    fn conflict_lost_lines(err: &str) -> Option<Vec<String>> {
+        let marker = "LOST_LINES:[";
+        let start = err.find(marker)?;
+        let rest = &err[start + "LOST_LINES:".len()..];
+        let end = rest.rfind(']')?;
+        serde_json::from_str::<Vec<String>>(&rest[..=end]).ok()
+    }
+
+    async fn retry_conflict_loss(&self, run: RunRow, lost: &[String], now: i64) -> bool {
+        let key = format!("conflict_loss_retry:{}", run.id);
+        if self.store.get_meta(&key) == "1" {
+            return false;
+        }
+        let _ = self.store.set_meta(&key, "1");
+        let _ = self.store.set_meta(
+            &format!("conflict_lost_lines:{}", run.id),
+            &lost.join("\n"),
+        );
+        let update_mode = is_update_trigger(&run.trigger);
+        self.redo_conflict_run(run, now, update_mode).await;
+        true
+    }
+
+    async fn handle_conflict_finish_lost(
+        &self,
+        run: RunRow,
+        err: &str,
+        now: i64,
+    ) -> bool {
+        let Some(lost) = Self::conflict_lost_lines(err) else {
+            return false;
+        };
+        if !self.retry_conflict_loss(run.clone(), &lost, now).await {
+            let plain = format!(
+                "Resolving the conflict would lose lines: {}. Keep both sides unless one truly replaces the other.",
+                lost.join("; ")
+            );
+            self.fail_conflict_run(run, &plain, now).await;
+        }
+        true
+    }
+
     fn conflict_state_gone_error(err: &str) -> bool {
         let low = err.to_ascii_lowercase();
         low.contains("merge state is no longer available")
@@ -3553,11 +3962,32 @@ impl Engine {
             format!("Merge the default branch into {}.", run.branch)
         };
         let auto_ci = self.store.get_settings().auto_ci;
-        match self
-            .forge
-            .finish_conflict_ci(&run.branch, &old_sha, &message, &repo_dir, &git_dir, auto_ci)
-            .await
-        {
+        let repair_meta = self.store.get_meta(&format!("repair_conflict:{}", run.id));
+        let repair_info = serde_json::from_str::<serde_json::Value>(&repair_meta).ok().filter(|v| {
+            !v["restored_sha"].as_str().unwrap_or("").is_empty()
+                && !v["default_sha"].as_str().unwrap_or("").is_empty()
+                && !v["merge_base"].as_str().unwrap_or("").is_empty()
+        });
+        let finish_res = if let Some(info) = &repair_info {
+            self.forge
+                .finish_repair_conflict_ci(
+                    &run.branch,
+                    &old_sha,
+                    info["restored_sha"].as_str().unwrap_or(""),
+                    info["default_sha"].as_str().unwrap_or(""),
+                    info["merge_base"].as_str().unwrap_or(""),
+                    &message,
+                    &repo_dir,
+                    &git_dir,
+                    auto_ci,
+                )
+                .await
+        } else {
+            self.forge
+                .finish_conflict_ci(&run.branch, &old_sha, &message, &repo_dir, &git_dir, auto_ci)
+                .await
+        };
+        match finish_res {
             Ok((fin, ci_skipped)) => {
                 if fin.up_to_date {
                     run.head_sha = fin.new_sha.clone();
@@ -3617,8 +4047,19 @@ impl Engine {
                 let _ = self
                     .store
                     .set_meta(&format!("update_error:{}", run.ticket), "");
+                if repair_info.is_some() {
+                    let _ = self
+                        .store
+                        .set_meta(&format!("restoring:{}", run.ticket), "");
+                    let _ = self
+                        .store
+                        .set_meta(&format!("repair_conflict:{}", run.id), "");
+                }
             }
             Err(e) => {
+                if self.handle_conflict_finish_lost(run.clone(), &e, now).await {
+                    return;
+                }
                 if Self::conflict_markers_left_error(&e) {
                     let note = "Conflict markers were still left in the working tree. Resolve every conflict marker and return outcome pr.";
                     if !self.retry_conflict_once(run.clone(), note, now).await {
@@ -3633,6 +4074,163 @@ impl Engine {
         }
     }
 
+    fn prior_pr_run(&self, run: &RunRow) -> Option<RunRow> {
+        let runs = self.store.runs_for_ticket(run.ticket).ok()?;
+        let mut fallback = None;
+        for r in runs.into_iter().filter(|r| r.id < run.id) {
+            if r.pr_number == run.pr_number && !r.branch.is_empty() && r.state == "pr_open" {
+                fallback = Some(r);
+            } else if fallback.is_none()
+                && r.pr_number == run.pr_number
+                && !r.branch.is_empty()
+                && r.state != "failed"
+            {
+                fallback = Some(r);
+            }
+        }
+        fallback
+    }
+
+    fn restore_prior_pr_fields(&self, run: &mut RunRow) -> bool {
+        let Some(src) = self.prior_pr_run(run) else {
+            return false;
+        };
+        run.branch = src.branch;
+        run.base_sha = src.base_sha;
+        run.pr_number = src.pr_number;
+        run.pr_url = src.pr_url;
+        run.summary = src.summary;
+        run.recommendation = src.recommendation;
+        run.evidence = src.evidence;
+        run.failure = src.failure;
+        run.plan = src.plan;
+        run.tested = src.tested;
+        run.untested = src.untested;
+        run.decisions = src.decisions;
+        run.result_title = src.result_title;
+        run.result_reason = src.result_reason;
+        run.unfinished = src.unfinished;
+        run.head_sha = src.head_sha;
+        run.prev_head_sha = src.prev_head_sha;
+        run.mergeable = src.mergeable;
+        run.merge_state = src.merge_state;
+        run.merge_note = src.merge_note;
+        run.merged_by = src.merged_by;
+        run.ci_state = src.ci_state;
+        run.ci_url = src.ci_url;
+        run.ci_note = src.ci_note;
+        run.ci_has_workflows = src.ci_has_workflows;
+        run.check_command = src.check_command;
+        run.check_passed = src.check_passed;
+        run.update_agent = false;
+        run.head_by = src.head_by;
+        run.merged_default_sha = src.merged_default_sha;
+        run.additions = src.additions;
+        run.deletions = src.deletions;
+        run.ci_waiting = false;
+        run.ci_working = false;
+        run.ci_started_at = 0;
+        true
+    }
+
+    fn repair_failed_message_followups(&self) {
+        let Ok(tickets) = self.store.all_tickets() else {
+            return;
+        };
+        let now = now_unix();
+        for t in tickets {
+            let Ok(Some(latest)) = self.store.latest_run(t.number) else {
+                continue;
+            };
+            if !is_message_followup(&latest)
+                || !matches!(latest.state.as_str(), "failed" | "no_pr")
+                || latest.pr_number == 0
+                || latest.branch.is_empty()
+            {
+                continue;
+            }
+            let current_head = latest.head_sha.clone();
+            let mut run = latest.clone();
+            if !self.restore_prior_pr_fields(&mut run) {
+                continue;
+            }
+            if !current_head.is_empty() {
+                run.head_sha = current_head;
+            }
+            run.state = "pr_open".into();
+            run.updated_at = now;
+            let _ = self.store.save_run(&run);
+            let _ = self.store.touch_ticket(run.ticket, now);
+        }
+    }
+
+    async fn answer_followup_no_change(&self, mut run: RunRow, reason: &str, now: i64) {
+        let reply = if reason.trim().is_empty() {
+            "No change was made.".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        let _ = self.restore_prior_pr_fields(&mut run);
+        run.state = "pr_open".into();
+        run.ended_at = now;
+        run.updated_at = now;
+        if let Ok(s) = self.gate.spent(run.id).await {
+            run.cost_usd = Some(s);
+        }
+        let _ = self.store.save_run(&run);
+        let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", &reply);
+        let _ = self
+            .store
+            .add_timeline(run.ticket, run.id, now, &format!("Agent replied: {}", one_line(&reply)));
+        let _ = self.store.touch_ticket(run.ticket, now);
+        self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
+        let _ = self.gate.revoke(run.id).await;
+        let _ = self.store.clear_ticket_error(run.ticket, now);
+        let ended = run.clone();
+        self.start_waiting_message_run(&ended, now).await;
+        self.announce(run.ticket);
+    }
+
+    async fn fail_pr_followup(&self, mut run: RunRow, reason: &str, now: i64) {
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let plain = plain_reason(reason);
+        if is_usage_limit_text(reason) || is_usage_limit_text(&plain) {
+            self.note_usage_limit(&run, reason, now);
+        }
+        let _ = self.restore_prior_pr_fields(&mut run);
+        run.failure = plain.clone();
+        run.merge_note = plain.clone();
+        run.state = "pr_open".into();
+        run.ended_at = now;
+        run.updated_at = now;
+        if let Ok(s) = self.gate.spent(run.id).await {
+            run.cost_usd = Some(s);
+        }
+        let _ = self.store.save_run(&run);
+        let _ = self.store.add_timeline(
+            run.ticket,
+            run.id,
+            now,
+            &format!("Follow-up failed: {plain}"),
+        );
+        let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", &plain);
+        let _ = self.store.touch_ticket(run.ticket, now);
+        self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
+        let _ = self.gate.revoke(run.id).await;
+        let _ = self.store.clear_ticket_error(run.ticket, now);
+        let ended = run.clone();
+        self.start_waiting_message_run(&ended, now).await;
+        if self.is_cancelled(run.id) {
+            return;
+        }
+        let _ = self
+            .cancellable(run.id, self.ensure_comment(run.ticket, run.id, "failed", &plain))
+            .await;
+        self.announce(run.ticket);
+    }
+
     async fn fail_conflict_run(&self, mut run: RunRow, reason: &str, now: i64) {
         if self.is_cancelled(run.id) {
             return;
@@ -3640,6 +4238,10 @@ impl Engine {
         let plain = plain_reason(reason);
         if is_usage_limit_text(reason) || is_usage_limit_text(&plain) {
             self.note_usage_limit(&run, reason, now);
+        }
+        let _ = self.restore_prior_pr_fields(&mut run);
+        if !self.store.get_meta(&format!("repair_conflict:{}", run.id)).is_empty() {
+            let _ = self.store.set_meta(&format!("restoring:{}", run.ticket), "");
         }
         run.failure = plain.clone();
         run.merge_note = plain.clone();
@@ -3681,6 +4283,10 @@ impl Engine {
         }
         if run.trigger.starts_with("conflict:") {
             self.fail_conflict_run(run, reason, now).await;
+            return;
+        }
+        if run.followup || is_ci_fix_trigger(&run.trigger) {
+            self.fail_pr_followup(run, reason, now).await;
             return;
         }
         let plain = plain_reason(reason);
@@ -3742,7 +4348,7 @@ impl Engine {
                 if update_like {
                     self.fail_conflict_run(run, &res.reason, now).await;
                 } else {
-                    self.fail_run(run, &res.reason, now).await;
+                    self.fail_pr_followup(run, &res.reason, now).await;
                 }
                 return;
             }
@@ -3759,7 +4365,7 @@ impl Engine {
                         if update_like {
                             self.fail_conflict_run(run, "The check failed.", now).await;
                         } else {
-                            self.fail_run(run, "The check failed.", now).await;
+                            self.fail_pr_followup(run, "The check failed.", now).await;
                         }
                         return;
                     }
@@ -3788,8 +4394,10 @@ impl Engine {
                     };
                     if update_like {
                         self.fail_conflict_run(run, &reason, now).await;
+                    } else if is_message_followup(&run) {
+                        self.answer_followup_no_change(run, &reason, now).await;
                     } else {
-                        self.fail_run(run, &reason, now).await;
+                        self.fail_pr_followup(run, &reason, now).await;
                     }
                     return;
                 }
@@ -3802,7 +4410,7 @@ impl Engine {
                     if update_like {
                         self.fail_conflict_run(run, &reason, now).await;
                     } else {
-                        self.fail_run(run, &reason, now).await;
+                        self.fail_pr_followup(run, &reason, now).await;
                     }
                     return;
                 }
@@ -3931,6 +4539,9 @@ impl Engine {
                             let _ = self.store.touch_ticket(run.ticket, now);
                         }
                         Err(e) => {
+                            if self.handle_conflict_finish_lost(run.clone(), &e, now).await {
+                                return;
+                            }
                             if Self::conflict_markers_left_error(&e) {
                                 let note = "Conflict markers were still left in the working tree. Resolve every conflict marker and return outcome pr.";
                                 if !self.retry_conflict_once(run.clone(), note, now).await {
@@ -4011,6 +4622,21 @@ impl Engine {
                 run.question = question;
                 run.question_comment_id = comment.id;
                 run.question_at = if comment.created_at > 0 { comment.created_at } else { now };
+                if run.followup
+                    || is_update_trigger(&run.trigger)
+                    || run.trigger.starts_with("conflict:")
+                {
+                    let q = run.question.clone();
+                    let rec = run.recommendation.clone();
+                    let ev = run.evidence.clone();
+                    let sum = run.summary.clone();
+                    if self.restore_prior_pr_fields(&mut run) {
+                        run.question = q;
+                        run.recommendation = rec;
+                        run.evidence = ev;
+                        run.summary = sum;
+                    }
+                }
                 self.save_ending(&mut run, "question", now).await;
                 let _ = self.store.add_timeline(run.ticket, run.id, now, "Question asked on the ticket.");
                 let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", &run.question);
@@ -4101,7 +4727,7 @@ impl Engine {
             if update_like {
                 self.fail_conflict_run(run, reason, now).await;
             } else {
-                self.fail_run(run, reason, now).await;
+                self.fail_pr_followup(run, reason, now).await;
             }
             return;
         }
@@ -4175,7 +4801,7 @@ impl Engine {
                     if update_like {
                         self.fail_conflict_run(run, &e, now).await;
                     } else {
-                        self.fail_run(run, &e, now).await;
+                        self.fail_pr_followup(run, &e, now).await;
                     }
                 } else {
                     let since = if run.updated_at > 0 { run.updated_at } else { run.created_at };
@@ -4186,8 +4812,10 @@ impl Engine {
                 let reason = "The agent made no changes to the repository.".to_string();
                 if update_like {
                     self.fail_conflict_run(run, &reason, now).await;
+                } else if is_message_followup(&run) {
+                    self.answer_followup_no_change(run, &reason, now).await;
                 } else {
-                    self.fail_run(run, &reason, now).await;
+                    self.fail_pr_followup(run, &reason, now).await;
                 }
             }
             Ok((PublishOutcome::Pushed, ci_skipped)) => {
@@ -4482,6 +5110,7 @@ impl Engine {
             run.ci_waiting = true;
             run.ci_working = working;
             run.ci_started_at = now;
+            run.ci_state = "requested".into();
             if reset_attempts {
                 run.ci_attempt = 0;
             }
@@ -4720,6 +5349,8 @@ impl Engine {
                 run.ci_note = String::new();
                 run.ci_state = if matches!(info.state.as_str(), "running" | "passed" | "failed") {
                     info.state.clone()
+                } else if run.ci_waiting {
+                    "requested".into()
                 } else {
                     "not_run".into()
                 };
@@ -4813,6 +5444,8 @@ impl Engine {
                     run.ci_note = String::new();
                     run.ci_state = if matches!(info.state.as_str(), "running" | "passed" | "failed") {
                         info.state.clone()
+                    } else if run.ci_waiting {
+                        "requested".into()
                     } else {
                         "not_run".into()
                     };
@@ -5277,6 +5910,26 @@ impl Engine {
                 return Ok(());
             }
             return Err(EngineError::plain("This ticket is still running."));
+        }
+        if latest.state == "pr_open"
+            && !self
+                .store
+                .get_meta(&format!("repair_conflict:{}", latest.id))
+                .is_empty()
+        {
+            let _ = self
+                .store
+                .set_meta(&format!("restoring:{}", ticket), "1");
+            let _ = self
+                .store
+                .set_meta(&format!("conflict_redo:{}", latest.id), "0");
+            let _ = self
+                .store
+                .add_timeline(ticket, latest.id, now, "Retry requested.");
+            let _ = self.store.touch_ticket(ticket, now);
+            self.redo_conflict_run(latest, now, true).await;
+            self.emit_diff(before);
+            return Ok(());
         }
         if !matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr") {
             return Err(EngineError::plain("This ticket cannot be retried."));
@@ -5816,6 +6469,33 @@ impl Engine {
                 .await;
                 continue;
             }
+            let q_job = q.job_id();
+            let q_repo = self.data_dir.join("runs").join(q_job.to_string()).join("repo");
+            let q_git = self.data_dir.join("git").join(q_job.to_string());
+            match self
+                .forge
+                .pr_has_diff(&run.branch, &q.current_sha, &q_repo, &q_git)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.drop_queue_entry(
+                        &q,
+                        "This pull request has no changes to merge.",
+                        now,
+                    )
+                    .await;
+                    continue;
+                }
+                Err(e) => {
+                    let low = e.to_ascii_lowercase();
+                    if low.contains("branch changed") || low.contains("refused") {
+                        self.drop_queue_entry(&q, &plain_reason(&e), now).await;
+                        continue;
+                    }
+                    return;
+                }
+            }
             let default_head = self.store.get_meta("default_head");
             let behind = !default_head.is_empty()
                 && default_head != run.merged_default_sha
@@ -5909,6 +6589,7 @@ impl Engine {
                             run.untested.clear();
                             run.updated_at = now;
                             let _ = self.store.save_run(&run);
+                            self.announce(q.ticket);
                             self.record_head_ci_config(&run).await;
                             q.current_sha = res.new_sha.clone();
                             let _ = self
@@ -6149,6 +6830,8 @@ impl Engine {
                         earlier_plan: String::new(),
                         request: String::new(),
                         ci_failures: String::new(),
+                        pr_diff: String::new(),
+                        lost_lines: String::new(),
                     };
                     if self.workspace.write_task(job_id, &task).await.is_err()
                         || self.cluster.start_job(job_id, "").await.is_err()
@@ -8334,6 +9017,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn started_by_is_latest_allowed_label_actor_and_backfilled_from_timeline() {
+        let f = setup();
+        f.forge.push_issue(issue(41, "alice", 1));
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().started_by, "alice");
+        let mut s = f.store.get_settings();
+        s.people.push(Person { github: "bob".into(), chat: "bob".into() });
+        f.store.save_settings(&s).unwrap();
+        f.forge.push_issue(issue(41, "bob", 2));
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().started_by, "bob", "latest label wins");
+
+        let path = std::env::temp_dir().join(format!(
+            "tf-started-by-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let store = Store::open(&path).unwrap();
+        store.upsert_issue(&issue(77, "carol", 9), 100).unwrap();
+        store
+            .add_timeline(77, 0, 100, "Label from @carol accepted.")
+            .unwrap();
+        drop(store);
+        let store2 = Store::open(&path).unwrap();
+        assert_eq!(store2.ticket(77).unwrap().unwrap().started_by, "carol");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn auto_update_clean_merge_pushes_then_check_and_a_second_move() {
         let f = setup();
         let (run, _) = open_pr_ticket(&f, 41).await;
@@ -8437,10 +9148,13 @@ mod tests {
         for n in 41..=50 {
             let run = f.store.latest_run(n).unwrap().unwrap();
             branches.push(run.branch.clone());
-            f.forge.set_branch_clean(&run.branch, n <= 48);
+            f.forge.set_branch_clean(&run.branch, true);
         }
         *f.forge.default_head.lock().unwrap() = "main-head-2".into();
         observe_default(&f, "main-head-2").await;
+        for n in 49..=50 {
+            f.forge.set_branch_clean(&branches[(n - 41) as usize], false);
+        }
         make_quiet(&f);
         f.engine.tick().await.unwrap();
         assert_eq!(f.forge.merge_update_pushes.lock().unwrap().len(), 8);
@@ -9186,6 +9900,7 @@ mod tests {
         let t = f.engine.ticket(41).unwrap();
         assert_eq!(t.status, "waiting_ci");
         assert_eq!(t.group, "ci");
+        assert_eq!(t.ci, "requested", "CI reads as requested from the push on");
         assert!(t.can_merge);
         assert!(t.ci_started_at > 0);
         assert_eq!(t.ci_attempt, 0);
@@ -9276,6 +9991,7 @@ mod tests {
         let t = f.engine.ticket(41).unwrap();
         assert_eq!(t.status, "waiting_ci");
         assert_eq!(t.ci_attempt, 1);
+        assert_eq!(t.ci, "requested", "after a fix push CI is requested, not not_run");
         // Second failure starts attempt 2.
         *f.forge.ci_state_override.lock().unwrap() = Some("failed".into());
         f.engine.tick().await.unwrap();
@@ -9531,10 +10247,11 @@ mod tests {
         }
         f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
         f.forge.set_branch_contains(&prs[0].1, "main-head-2");
-        f.forge.set_branch_clean(&prs[1].1, false);
+        f.forge.set_branch_clean(&prs[1].1, true);
         f.forge.set_branch_contains(&prs[2].1, "main-head-2");
         *f.forge.default_head.lock().unwrap() = "main-head-2".into();
         observe_default(&f, "main-head-2").await;
+        f.forge.set_branch_clean(&prs[1].1, false);
         f.engine.merge(41, &prs[0].2, "alice").await.unwrap();
         assert_eq!(f.engine.ticket(41).unwrap().status, "merged");
         let err = f.engine.merge(42, &prs[1].2, "alice").await.unwrap_err();
@@ -9786,5 +10503,547 @@ mod tests {
         let _ = run43;
     }
 
+    #[tokio::test]
+    async fn own_merge_probes_conflict_immediately_and_queues_fix_without_quiet_wait() {
+        let f = setup();
+        save_update_prs(&f, "when_needed").await;
+        let (r41, _) = open_pr_ticket(&f, 41).await;
+        let (r42, _) = open_pr_ticket(&f, 42).await;
+        let branch42 = f.store.run(r42).unwrap().unwrap().branch;
+        f.forge.set_branch_clean(&branch42, false);
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
+        let sha41 = f.engine.ticket(41).unwrap().head_sha;
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        let res = f.engine.merge(41, &sha41, "alice").await.unwrap();
+        assert_eq!(res["merged_by"], "alice");
+        assert_eq!(f.engine.ticket(41).unwrap().status, "merged");
+        assert!(
+            f.forge.probe_update_calls.lock().unwrap().iter().any(|(b, _)| b == &branch42),
+            "conflict was probed with plain git on merge"
+        );
+        let t42 = f.engine.ticket(42).unwrap();
+        assert_eq!(t42.status, "running", "never sits in needs while a fix is coming");
+        assert_eq!(t42.group, "working");
+        assert!(t42.updating);
+        assert!(t42.conflict);
+        let upd = f.store.latest_run(42).unwrap().unwrap();
+        assert!(upd.trigger.starts_with("update:"));
+        assert_eq!(upd.merge_note, "Conflicts with main in README.md.");
+        let _ = r41;
+    }
+
+    #[tokio::test]
+    async fn conflict_probe_leaves_needs_reason_when_paused_attempts_used_or_other_commit() {
+        // Paused: conflict is shown, no automatic run starts.
+        let f = setup();
+        save_update_prs(&f, "when_needed").await;
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        f.forge.set_branch_clean(&branch, false);
+        f.store.set_paused(true).unwrap();
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert!(t.conflict);
+        assert_eq!(t.merge_note, "Conflicts with main in README.md.");
+        assert_eq!(f.store.latest_run(41).unwrap().unwrap().id, run, "paused queues nothing");
+
+        // Attempts used up: conflict stays in needs with the failure reason.
+        let f = setup();
+        save_update_prs(&f, "when_needed").await;
+        let (run, sha) = open_pr_ticket(&f, 41).await;
+        let row = f.store.run(run).unwrap().unwrap();
+        let branch = row.branch.clone();
+        f.forge.set_branch_clean(&branch, false);
+        let mut failed = row.clone();
+        failed.trigger = format!("update:41:{}:{}:main-head-2", row.id, sha);
+        failed.failure = "Could not resolve the conflict safely.".into();
+        failed.merge_note = failed.failure.clone();
+        f.store.save_run(&failed).unwrap();
+        f.store
+            .set_meta("update_attempts", &format!(r#"["41:{sha}:main-head-2"]"#))
+            .unwrap();
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert!(t.conflict);
+        assert_eq!(t.merge_note, "Could not resolve the conflict safely.");
+        assert_eq!(f.store.latest_run(41).unwrap().unwrap().id, run, "no repeat attempt");
+
+        // Someone else's commit: conflict stays in needs with the reason.
+        let f = setup();
+        save_update_prs(&f, "when_needed").await;
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        f.forge.set_branch_clean(&branch, false);
+        *f.forge.head_by.lock().unwrap() = "other".into();
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert_eq!(t.head_by, "other");
+        assert!(t.conflict);
+        assert_eq!(t.merge_note, "Conflicts with main in README.md.");
+        assert_eq!(f.store.latest_run(41).unwrap().unwrap().id, run, "no automatic run for someone else's commit");
+    }
+    #[tokio::test]
+    async fn message_followup_no_change_is_answer_and_restores_pr_open() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        *f.forge.ci_state_override.lock().unwrap() = Some("passed".into());
+        f.engine.tick().await.unwrap();
+        let before = f.engine.ticket(41).unwrap();
+        assert_eq!(before.ci, "passed");
+        f.forge.set_pr_diff("diff --git a/a.py b/a.py\n-print(1)\n+print(2)\n");
+        f.engine.message(41, "Can you simplify this?", "m-nc", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let msg = f.store.latest_run(41).unwrap().unwrap();
+        assert!(msg.trigger.starts_with("message:"));
+        let task = f.workspace.tasks.lock().unwrap().get(&msg.id).cloned().unwrap();
+        assert!(task.pr_diff.contains("diff --git a/a.py b/a.py"), "{:?}", task.pr_diff);
+        f.workspace.set_result(
+            msg.id,
+            AgentResult {
+                outcome: "no_pr".into(),
+                reason: "I considered the diff and it is already in its simplest form.".into(),
+                plan: "# Different plan".into(),
+                tested: vec!["something else".into()],
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(msg.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert_eq!(t.head_sha, before.head_sha);
+        assert_eq!(t.ci, "passed");
+        assert!(t.can_merge);
+        assert_eq!(t.plan, before.plan);
+        assert_eq!(t.tested, before.tested);
+        assert_eq!(t.decisions, before.decisions);
+        assert!(t.messages.iter().any(|m| m.who == "agent" && m.text.contains("considered the diff")));
+        assert!(f.forge.branch_update_pushes.lock().unwrap().is_empty(), "no push when nothing changed");
+
+        // Publish NoChanges (implementer returned pr but tree unchanged) is the same answer.
+        let g = setup();
+        let (run2, _) = open_pr_ticket(&g, 42).await;
+        let before2 = g.engine.ticket(42).unwrap();
+        g.forge.set_publish_outcome(PublishOutcome::NoChanges);
+        g.engine.message(42, "Simplify", "m-nc2", "alice").await.unwrap();
+        g.engine.tick().await.unwrap();
+        let msg2 = g.store.latest_run(42).unwrap().unwrap();
+        g.workspace.set_result(
+            msg2.id,
+            AgentResult {
+                outcome: "pr".into(),
+                plan: "# New".into(),
+                tested: vec!["new test".into()],
+                ..Default::default()
+            },
+        );
+        g.cluster.set_status(msg2.id, JobStatus::Succeeded);
+        g.engine.tick().await.unwrap();
+        let t2 = g.engine.ticket(42).unwrap();
+        assert_eq!(t2.status, "pr_open");
+        assert!(t2.can_merge);
+        assert_eq!(t2.head_sha, before2.head_sha);
+        assert_eq!(t2.plan, before2.plan);
+        assert_eq!(t2.tested, before2.tested);
+        assert_eq!(t2.decisions, before2.decisions);
+        assert!(t2.messages.iter().any(|m| m.who == "agent" && m.text.contains("no changes")));
+        assert!(g.forge.branch_update_pushes.lock().unwrap().is_empty());
+        let _ = run2;
+        let _ = run;
+    }
+
+    #[tokio::test]
+    async fn message_followup_question_keeps_pr_open_and_old_fields() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let before = f.engine.ticket(41).unwrap();
+        f.engine.message(41, "Simplify this", "m-q", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let msg = f.store.latest_run(41).unwrap().unwrap();
+        f.workspace.set_result(
+            msg.id,
+            AgentResult {
+                outcome: "question".into(),
+                question: "Which of the two helpers should I keep?".into(),
+                recommendation: "Keep the smaller one.".into(),
+                plan: "# New plan".into(),
+                tested: vec!["new".into()],
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(msg.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "question");
+        assert_eq!(t.group, "needs");
+        assert_eq!(t.pr_number, before.pr_number);
+        assert_eq!(t.pr_url, before.pr_url);
+        assert!(t.can_answer);
+        assert_eq!(t.question, "Which of the two helpers should I keep?");
+        assert_eq!(t.plan, before.plan);
+        assert_eq!(t.tested, before.tested);
+        assert_eq!(t.decisions, before.decisions);
+        assert_eq!(t.head_sha, before.head_sha);
+        assert!(f.forge.branch_update_pushes.lock().unwrap().is_empty());
+        let _ = run;
+    }
+
+    #[tokio::test]
+    async fn message_followup_real_failure_keeps_pr_open_and_mergeable() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let before = f.engine.ticket(41).unwrap();
+        f.engine.message(41, "Simplify this", "m-fail", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let msg = f.store.latest_run(41).unwrap().unwrap();
+        f.workspace.set_result(
+            msg.id,
+            AgentResult {
+                outcome: "failed".into(),
+                reason: "The spending cap stopped this run.".into(),
+                plan: "# Broken".into(),
+                tested: vec!["broken".into()],
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(msg.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert!(t.can_merge, "never lose the PR because a follow-up failed");
+        assert_eq!(t.head_sha, before.head_sha);
+        assert_eq!(t.plan, before.plan);
+        assert_eq!(t.tested, before.tested);
+        assert_eq!(t.decisions, before.decisions);
+        assert!(t.failure.contains("spending cap"), "{}", t.failure);
+        assert!(t.merge_note.contains("spending cap"), "{}", t.merge_note);
+        assert!(t.messages.iter().any(|m| m.who == "agent" && m.text.contains("spending cap")));
+        assert!(f.forge.branch_update_pushes.lock().unwrap().is_empty());
+        let _ = run;
+    }
+
+    #[tokio::test]
+    async fn conflict_and_ci_fix_failures_keep_pr_open_at_old_head() {
+        // Conflict fix failure keeps the old head, plan and tests.
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let before = f.engine.ticket(41).unwrap();
+        *f.forge.mergeable.lock().unwrap() = Some(false);
+        *f.forge.merge_state.lock().unwrap() = "dirty".into();
+        f.engine.tick().await.unwrap();
+        let sha = f.engine.ticket(41).unwrap().head_sha;
+        f.engine.fix_conflict(41, &sha).await.unwrap();
+        f.engine.tick().await.unwrap();
+        let fix = f.store.latest_run(41).unwrap().unwrap();
+        f.workspace.set_result(
+            fix.id,
+            AgentResult {
+                outcome: "failed".into(),
+                reason: "Could not resolve the conflict safely.".into(),
+                plan: "# Broken".into(),
+                tested: vec!["broken".into()],
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(fix.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.head_sha, before.head_sha);
+        assert_eq!(t.plan, before.plan);
+        assert_eq!(t.tested, before.tested);
+        assert_eq!(t.decisions, before.decisions);
+        assert!(t.merge_note.contains("Could not resolve"), "{}", t.merge_note);
+        let _ = run;
+
+        // CI fix failure keeps the PR open and mergeable at its old head.
+        let g = setup();
+        save_auto_ci(&g, true).await;
+        let (run2, _) = open_agent_pr(&g, 42).await;
+        let before2 = g.engine.ticket(42).unwrap();
+        assert_eq!(before2.status, "waiting_ci");
+        *g.forge.ci_state_override.lock().unwrap() = Some("failed".into());
+        g.forge.set_ci_failure(&["test"], "boom", "");
+        g.engine.tick().await.unwrap();
+        let fix2 = g.store.latest_run(42).unwrap().unwrap();
+        assert!(fix2.trigger.starts_with("ci_fix:"));
+        g.workspace.set_result(
+            fix2.id,
+            AgentResult {
+                outcome: "failed".into(),
+                reason: "The CI fix could not be completed.".into(),
+                plan: "# Broken".into(),
+                tested: vec!["broken".into()],
+                ..Default::default()
+            },
+        );
+        g.cluster.set_status(fix2.id, JobStatus::Succeeded);
+        g.engine.tick().await.unwrap();
+        let t2 = g.engine.ticket(42).unwrap();
+        assert_eq!(t2.status, "pr_open");
+        assert_eq!(t2.group, "needs");
+        assert!(t2.can_merge, "PR stays mergeable after a failed CI fix");
+        assert_eq!(t2.head_sha, before2.head_sha);
+        assert_eq!(t2.plan, before2.plan);
+        assert_eq!(t2.tested, before2.tested);
+        assert_eq!(t2.decisions, before2.decisions);
+        assert!(t2.merge_note.contains("CI fix could not"), "{}", t2.merge_note);
+        let _ = run2;
+    }
+
+    #[tokio::test]
+    async fn repair_legacy_failed_message_followup_restores_pr_open_at_current_head() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let before = f.engine.ticket(41).unwrap();
+        f.engine.message(41, "Can you simplify this?", "m-rep", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let mut msg = f.store.latest_run(41).unwrap().unwrap();
+        assert!(msg.trigger.starts_with("message:"));
+        msg.state = "failed".into();
+        msg.failure = "Already implemented in its simplest form.".into();
+        msg.merge_note = msg.failure.clone();
+        msg.plan.clear();
+        msg.tested.clear();
+        msg.decisions.clear();
+        msg.summary.clear();
+        msg.head_sha = "current-head".into();
+        msg.updated_at = now_unix();
+        f.store.save_run(&msg).unwrap();
+        f.store
+            .add_message(41, msg.id, now_unix(), "agent", "", "Already implemented in its simplest form.")
+            .unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().status, "failed");
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        let t = engine2.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert!(t.can_merge);
+        assert_eq!(t.head_sha, "current-head");
+        assert_eq!(t.plan, before.plan);
+        assert_eq!(t.tested, before.tested);
+        assert_eq!(t.decisions, before.decisions);
+        assert!(t.messages.iter().any(|m| m.who == "agent" && m.text.contains("simplest form")));
+        let _ = run;
+    }
+
+    #[tokio::test]
+    async fn merge_queue_refuses_pr_with_no_diff_and_cancel_after_update_remerges_new_head() {
+        let f = setup();
+        let (run, sha) = open_pr_ticket(&f, 41).await;
+        f.forge.set_branch_has_diff(false);
+        f.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
+        let err = f.engine.merge(41, &sha, "alice").await.unwrap_err();
+        assert!(err.error.to_lowercase().contains("no changes"), "{}", err.error);
+        assert!(f.store.merge_queue_for(41).unwrap().is_none());
+        assert!(f.forge.merge_requests.lock().unwrap().is_empty());
+        assert_eq!(f.engine.ticket(41).unwrap().status, "pr_open");
+        let _ = run;
+
+        let g = setup();
+        let (run2, _) = open_pr_ticket(&g, 42).await;
+        let branch = g.store.run(run2).unwrap().unwrap().branch;
+        g.forge.set_branch_has_diff(true);
+        g.forge.set_branch_clean(&branch, true);
+        g.forge.set_ci_branch_state(&branch, "running");
+        *g.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&g, "main-head-2").await;
+        let old_sha = g.engine.ticket(42).unwrap().head_sha;
+        let mut rx = g.engine.subscribe_tickets();
+        let res = g.engine.merge(42, &old_sha, "alice").await.unwrap();
+        assert_eq!(res["queued"], true);
+        let t = g.engine.ticket(42).unwrap();
+        let new_sha = t.head_sha.clone();
+        assert_ne!(new_sha, old_sha, "queue clean update moved the head");
+        let mut saw_new_head = false;
+        while let Ok(list) = rx.try_recv() {
+            if list.iter().any(|t| t.number == 42 && t.head_sha == new_sha) {
+                saw_new_head = true;
+            }
+        }
+        assert!(saw_new_head, "page gets the new head after a queue update");
+        g.engine.cancel_merge(42).await.unwrap();
+        let t = g.engine.ticket(42).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.head_sha, new_sha);
+        assert!(t.can_merge);
+        g.forge.set_ci_branch_state(&branch, "passed");
+        let res = g.engine.merge(42, &new_sha, "alice").await.unwrap();
+        assert_eq!(res["merged_by"], "alice");
+        assert_eq!(g.engine.ticket(42).unwrap().status, "merged");
+    }
+
+    #[tokio::test]
+    async fn conflict_loss_retries_once_with_lines_then_keeps_conflict_and_plain_list() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        *f.forge.mergeable.lock().unwrap() = Some(false);
+        *f.forge.merge_state.lock().unwrap() = "dirty".into();
+        f.engine.tick().await.unwrap();
+        let sha = f.engine.ticket(41).unwrap().head_sha;
+        f.engine.fix_conflict(41, &sha).await.unwrap();
+        f.engine.tick().await.unwrap();
+        let crun = f.store.latest_run(41).unwrap().unwrap();
+        *f.forge.conflict_finish_error.lock().unwrap() = Some(
+            r#"LOST_LINES:["test_cart.py: def test_discount_percent():","test_cart.py: def test_negative_discount_surcharge():"]"#
+                .into(),
+        );
+        f.workspace.set_result(crun.id, pr_result());
+        f.cluster.set_status(crun.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let retried = f.store.latest_run(41).unwrap().unwrap();
+        assert_eq!(retried.id, crun.id);
+        assert_eq!(retried.state, "running", "sent back to the agent once");
+        let task = f.workspace.tasks.lock().unwrap().get(&crun.id).cloned().unwrap();
+        assert!(task.lost_lines.contains("def test_discount_percent"), "{:?}", task.lost_lines);
+        assert!(task.lost_lines.contains("test_negative_discount_surcharge"), "{:?}", task.lost_lines);
+        assert_eq!(f.engine.ticket(41).unwrap().status, "running");
+        f.workspace.set_result(crun.id, pr_result());
+        f.cluster.set_status(crun.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(t.conflict, "conflict still showing");
+        assert!(t.merge_note.contains("would lose lines"), "{}", t.merge_note);
+        assert!(t.merge_note.contains("def test_discount_percent"), "{}", t.merge_note);
+        assert!(f.store.active_runs().unwrap().iter().all(|r| r.ticket != 41));
+        assert_eq!(f.forge.conflict_finish_calls.lock().unwrap().len(), 2, "one retry only");
+        let _ = run;
+    }
+
+    #[tokio::test]
+    async fn repair_at_start_restores_clean_and_queues_conflict_with_timeline() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        f.forge.branch_heads.lock().unwrap().insert(branch.clone(), "repair-sha".into());
+        f.forge.set_repair_outcome(crate::ports::RepairOutcome::Restored {
+            new_sha: "repair-sha".into(),
+            conflict: false,
+            conflict_files: Vec::new(),
+            default_sha: "main-head-1".into(),
+            restored_base: String::new(),
+            merge_base: String::new(),
+        });
+        f.store.set_meta("repair_lost_changes_v1", "").unwrap();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.head_sha, "repair-sha");
+        assert_eq!(t.head_by, "factory");
+        assert_eq!(t.status, "pr_open");
+        assert!(t.can_merge);
+        assert!(t.timeline.iter().any(|e| e.text == "Restored changes lost in an automatic update."));
+        assert_eq!(f.store.get_meta("repair_lost_changes_v1"), "1");
+
+        let g = setup();
+        let (run2, _) = open_pr_ticket(&g, 42).await;
+        let branch2 = g.store.run(run2).unwrap().unwrap().branch;
+        g.forge.branch_heads.lock().unwrap().insert(branch2.clone(), "restore-sha".into());
+        g.forge.set_repair_outcome(crate::ports::RepairOutcome::Restored {
+            new_sha: "restore-sha".into(),
+            conflict: true,
+            conflict_files: vec!["docs/PRICING.md".into()],
+            default_sha: "main-head-1".into(),
+            restored_base: "restored-sha".into(),
+            merge_base: "main-head-1".into(),
+        });
+        g.store.set_meta("repair_lost_changes_v1", "").unwrap();
+        g.engine.tick().await.unwrap();
+        let t = g.engine.ticket(42).unwrap();
+        assert_eq!(t.head_sha, "restore-sha");
+        assert_eq!(t.head_by, "factory");
+        assert!(t.conflict);
+        let upd = g.store.latest_run(42).unwrap().unwrap();
+        assert!(upd.merge_note.contains("docs/PRICING.md"), "{}", upd.merge_note);
+        assert!(t.timeline.iter().any(|e| e.text == "Restored changes lost in an automatic update."));
+        assert!(upd.trigger.starts_with("update:"), "{}", upd.trigger);
+        assert!(g.store.active_runs().unwrap().iter().any(|r| r.ticket == 42));
+    }
+
+    #[tokio::test]
+    async fn repair_conflict_shows_restoring_refuses_merge_and_retries_after_failure() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        let head = f.engine.ticket(41).unwrap().head_sha;
+        f.forge.branch_heads.lock().unwrap().insert(branch.clone(), head.clone());
+        f.forge.set_repair_outcome(crate::ports::RepairOutcome::Restored {
+            new_sha: head.clone(),
+            conflict: true,
+            conflict_files: vec!["docs/PRICING.md".into()],
+            default_sha: "main-head-1".into(),
+            restored_base: "restored-base".into(),
+            merge_base: "merge-base-sha".into(),
+        });
+        f.store.set_meta("repair_lost_changes_v1", "").unwrap();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.head_sha, head, "branch untouched until resolved");
+        assert_eq!(t.status, "running");
+        assert_eq!(t.group, "working");
+        assert!(!t.can_merge);
+        assert_eq!(t.next.text, "Restoring changes lost in an automatic update.");
+        let upd = f.store.latest_run(41).unwrap().unwrap();
+        assert!(upd.trigger.starts_with("update:"));
+        assert!(f.store.get_meta(&format!("repair_conflict:{}", upd.id)).contains("restored-base"));
+        assert_eq!(f.store.get_meta("restoring:41"), "1");
+        let err = f.engine.merge(41, &head, "alice").await.unwrap_err();
+        assert!(!err.error.is_empty(), "merge refused while restoring");
+        f.engine.tick().await.unwrap();
+
+        // Failure keeps the branch and conflict, and Retry starts the restore again.
+        f.workspace.set_result(
+            upd.id,
+            AgentResult {
+                outcome: "failed".into(),
+                reason: "Could not resolve safely.".into(),
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(upd.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.head_sha, head);
+        assert!(t.conflict);
+        assert!(t.can_retry);
+        assert_eq!(t.next.action, "retry");
+        assert_eq!(f.store.get_meta("restoring:41"), "");
+        assert!(f.store.get_meta(&format!("repair_conflict:{}", upd.id)).contains("merge-base-sha"));
+        f.engine.retry(41).await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "running");
+        assert_eq!(t.next.text, "Restoring changes lost in an automatic update.");
+        assert_eq!(f.store.get_meta("restoring:41"), "1");
+        let again = f.store.latest_run(41).unwrap().unwrap();
+        assert_eq!(again.id, upd.id);
+        f.engine.tick().await.unwrap();
+        f.workspace.set_result(again.id, pr_result());
+        f.cluster.set_status(again.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(t.can_merge);
+        assert_eq!(f.store.get_meta("restoring:41"), "");
+        assert_eq!(f.store.get_meta(&format!("repair_conflict:{}", upd.id)), "");
+        assert!(t.timeline.iter().any(|e| e.text == "Restored changes lost in an automatic update."));
+    }
 
 }

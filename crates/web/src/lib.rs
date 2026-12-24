@@ -656,7 +656,12 @@ async fn api_state(State(st): State<AppState>, headers: HeaderMap) -> Response {
         }
     }
     let body = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
-    let etag = format!("\"{}\"", hash_hex(&body));
+    let mut hashed = v.clone();
+    if let Some(obj) = hashed.as_object_mut() {
+        obj.remove("now");
+    }
+    let stable = serde_json::to_vec(&hashed).unwrap_or_else(|_| b"{}".to_vec());
+    let etag = format!("\"{}\"", hash_hex(&stable));
     if etag_matches(&headers, &etag) {
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::NOT_MODIFIED;
@@ -1147,4 +1152,111 @@ async fn api_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
         }
     });
     Sse::new(stream).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+    struct FakeBackend {
+        now: AtomicI64,
+        changed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Backend for FakeBackend {
+        async fn state(&self) -> Value {
+            let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            let title = if self.changed.load(Ordering::SeqCst) { "New title" } else { "Same title" };
+            json!({
+                "tickets": [{"number": 41, "title": title}],
+                "paused": false,
+                "repo": "owner/repo",
+                "now": n,
+            })
+        }
+        async fn settings(&self) -> Value { json!({}) }
+        async fn save_settings(&self, _fields: HashMap<String, String>) -> Result<(), UserError> {
+            Ok(())
+        }
+        async fn command(&self, _command: &str, _ticket: Option<i64>) -> Result<(), UserError> {
+            Ok(())
+        }
+        async fn output(&self, _ticket: i64, _after: i64) -> Vec<Value> { Vec::new() }
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            let (tx, rx) = broadcast::channel(1);
+            drop(tx);
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn api_state_same_etag_and_304_when_only_now_changes() {
+        let backend = Arc::new(FakeBackend {
+            now: AtomicI64::new(0),
+            changed: AtomicBool::new(false),
+        });
+        let login = Arc::new(PasswordLogin::new([("alice", "pw")]));
+        let router = Web::new(backend.clone(), login).into_router();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let res = client
+            .post(format!("{base}/login"))
+            .form(&[("username", "alice"), ("password", "pw")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let cookie = res
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let first = client
+            .get(format!("{base}/api/state"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let body: Value = first.json().await.unwrap();
+        assert_eq!(body["now"], 1);
+        let second = client
+            .get(format!("{base}/api/state"))
+            .header("cookie", &cookie)
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED, "only now changed");
+        let second_etag = second.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert!(second.bytes().await.unwrap().is_empty());
+        assert_eq!(second_etag, etag);
+        backend.changed.store(true, Ordering::SeqCst);
+        let third = client
+            .get(format!("{base}/api/state"))
+            .header("cookie", &cookie)
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(third.status(), StatusCode::OK);
+        let new_etag = third.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        assert_ne!(new_etag, etag);
+    }
 }

@@ -47,6 +47,7 @@ pub struct FakeForge {
     pub default_branch: Mutex<String>,
     pub head_by: Mutex<String>,
     pub prepare_update_calls: Mutex<Vec<(String, String)>>,
+    pub probe_update_calls: Mutex<Vec<(String, String)>>,
     pub branch_clean: Mutex<HashMap<String, bool>>,
     pub merge_update_error: Mutex<Option<String>>,
     pub merge_update_calls: Mutex<Vec<(String, String)>>,
@@ -70,6 +71,9 @@ pub struct FakeForge {
     pub ci_branch_state: Mutex<HashMap<String, String>>,
     pub fail_close: Mutex<Option<String>>,
     pub fail_reopen: Mutex<Option<String>>,
+    pub pr_diff: Mutex<String>,
+    pub repair_outcome: Mutex<Option<crate::ports::RepairOutcome>>,
+    pub branch_has_diff: Mutex<Option<bool>>,
     merge_counter: AtomicU64,
 }
 
@@ -178,6 +182,18 @@ impl FakeForge {
 
     pub fn set_branch_head(&self, branch: &str, sha: &str) {
         self.branch_heads.lock().unwrap().insert(branch.to_string(), sha.to_string());
+    }
+
+    pub fn set_pr_diff(&self, diff: &str) {
+        *self.pr_diff.lock().unwrap() = diff.to_string();
+    }
+
+    pub fn set_branch_has_diff(&self, has: bool) {
+        *self.branch_has_diff.lock().unwrap() = Some(has);
+    }
+
+    pub fn set_repair_outcome(&self, outcome: crate::ports::RepairOutcome) {
+        *self.repair_outcome.lock().unwrap() = Some(outcome);
     }
 
     pub fn set_branch_contains(&self, branch: &str, base_sha: &str) {
@@ -421,7 +437,14 @@ impl Forge for FakeForge {
         if b != branch {
             return Err("This pull request was not opened by the factory for this ticket.".into());
         }
-        if sha != format!("head-{number}") {
+        let expected = self
+            .branch_heads
+            .lock()
+            .unwrap()
+            .get(branch)
+            .cloned()
+            .unwrap_or_else(|| format!("head-{number}"));
+        if sha != expected {
             return Err("The branch changed since you looked. Review it again.".into());
         }
         self.merge_requests.lock().unwrap().push((number, sha.to_string()));
@@ -525,6 +548,61 @@ impl Forge for FakeForge {
             default_sha: "main-sha".into(),
             up_to_date: false,
         }))
+    }
+
+    async fn probe_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> Result<ConflictPrep, String> {
+        self.probe_update_calls
+            .lock()
+            .unwrap()
+            .push((branch.to_string(), sha.to_string()));
+        let default_sha = self.default_head.lock().unwrap().clone();
+        if self
+            .branch_contains
+            .lock()
+            .unwrap()
+            .get(branch)
+            .map(|v| v.iter().any(|b| b == &default_sha))
+            .unwrap_or(false)
+        {
+            return Ok(ConflictPrep {
+                clean: true,
+                new_sha: sha.to_string(),
+                conflict_files: Vec::new(),
+                default_changes: Vec::new(),
+                default_sha,
+                up_to_date: true,
+            });
+        }
+        if let Some(&clean) = self.branch_clean.lock().unwrap().get(branch) {
+            return Ok(ConflictPrep {
+                clean,
+                new_sha: String::new(),
+                conflict_files: if clean {
+                    Vec::new()
+                } else {
+                    vec!["README.md".into()]
+                },
+                default_changes: vec!["Main change".into()],
+                default_sha,
+                up_to_date: false,
+            });
+        }
+        let mut prep = self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
+            clean: false,
+            new_sha: String::new(),
+            conflict_files: vec!["README.md".into()],
+            default_changes: vec!["Main change".into()],
+            default_sha: "main-sha".into(),
+            up_to_date: false,
+        });
+        prep.default_sha = default_sha;
+        Ok(prep)
     }
 
     async fn default_head(&self) -> Result<String, String> {
@@ -697,6 +775,71 @@ impl Forge for FakeForge {
             .get(branch)
             .cloned()
             .unwrap_or_else(|| format!("head-{number}")))
+    }
+
+    async fn branch_diff(
+        &self,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+        _base_sha: &str,
+        _head_sha: &str,
+    ) -> Result<String, String> {
+        Ok(self.pr_diff.lock().unwrap().clone())
+    }
+
+    async fn pr_has_diff(
+        &self,
+        _branch: &str,
+        _head_sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> Result<bool, String> {
+        Ok(self.branch_has_diff.lock().unwrap().unwrap_or(true))
+    }
+
+    async fn repair_lost_changes(
+        &self,
+        _branch: &str,
+        _head_sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+        _auto_ci: bool,
+    ) -> Result<crate::ports::RepairOutcome, String> {
+        Ok(self
+            .repair_outcome
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(crate::ports::RepairOutcome::Fine))
+    }
+
+    async fn prepare_repair_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        _restored_sha: &str,
+        _default_sha: &str,
+        _merge_base: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> Result<ConflictPrep, String> {
+        self.prepare_conflict(branch, sha, repo_dir, git_dir).await
+    }
+
+    async fn finish_repair_conflict_ci(
+        &self,
+        branch: &str,
+        head_sha: &str,
+        _restored_sha: &str,
+        _default_sha: &str,
+        _merge_base: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(ConflictFinish, bool), String> {
+        self.finish_conflict_ci(branch, head_sha, message, repo_dir, git_dir, auto_ci)
+            .await
     }
 
     async fn publish_branch_update(

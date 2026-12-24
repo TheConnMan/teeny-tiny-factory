@@ -12,6 +12,7 @@ pub struct TicketRow {
     pub body: String,
     pub url: String,
     pub author: String,
+    pub started_by: String,
     pub created_at: i64,
     pub dismissed: bool,
     pub ci_requested: bool,
@@ -343,7 +344,7 @@ impl Store {
                dismissed INTEGER NOT NULL DEFAULT 0, ci_requested INTEGER NOT NULL DEFAULT 0,
                ci_allowed INTEGER NOT NULL DEFAULT 0, error_count INTEGER NOT NULL DEFAULT 0,
                next_retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
-               updated_at INTEGER NOT NULL DEFAULT 0);
+               updated_at INTEGER NOT NULL DEFAULT 0, started_by TEXT NOT NULL DEFAULT '');
              CREATE TABLE IF NOT EXISTS runs (
                id INTEGER PRIMARY KEY AUTOINCREMENT, ticket INTEGER NOT NULL, trigger TEXT NOT NULL UNIQUE,
                state TEXT NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, ended_at INTEGER NOT NULL DEFAULT 0,
@@ -434,6 +435,26 @@ impl Store {
         ] {
             let _ = conn.execute(&format!("ALTER TABLE runs ADD COLUMN {col}"), []);
         }
+        let _ = conn.execute(
+            "ALTER TABLE tickets ADD COLUMN started_by TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE tickets SET started_by = COALESCE((
+               SELECT substr(text, 13, length(text) - 22)
+               FROM timeline
+               WHERE timeline.ticket = tickets.number
+                 AND text LIKE 'Label from @% accepted.'
+               ORDER BY id DESC LIMIT 1
+             ), '')
+             WHERE started_by = ''
+               AND EXISTS (
+                 SELECT 1 FROM timeline
+                 WHERE timeline.ticket = tickets.number
+                   AND text LIKE 'Label from @% accepted.'
+               )",
+            [],
+        );
         for col in [
             "status TEXT NOT NULL DEFAULT 'sent'",
             "client_id TEXT NOT NULL DEFAULT ''",
@@ -563,7 +584,7 @@ impl Store {
         self.with(|c| {
             c.query_row(
                 "SELECT number,title,body,url,author,created_at,dismissed,ci_requested,ci_allowed,
-                        error_count,next_retry_at,last_error,updated_at
+                        error_count,next_retry_at,last_error,updated_at,started_by
                  FROM tickets WHERE number=?1",
                 params![number],
                 |r| {
@@ -581,6 +602,7 @@ impl Store {
                         next_retry_at: r.get(10)?,
                         last_error: r.get(11)?,
                         updated_at: r.get(12)?,
+                        started_by: r.get(13)?,
                     })
                 },
             )
@@ -608,6 +630,16 @@ impl Store {
             c.execute(
                 "UPDATE tickets SET updated_at=?2 WHERE number=?1",
                 params![number, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_started_by(&self, number: u64, login: &str) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE tickets SET started_by=?2 WHERE number=?1",
+                params![number, login],
             )?;
             Ok(())
         })
