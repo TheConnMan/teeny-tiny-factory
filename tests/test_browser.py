@@ -2,6 +2,7 @@
 import hashlib
 import json
 import time
+from urllib.parse import parse_qs
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -170,7 +171,97 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
             browser.close()
 
 
-def test_confirmations_dismiss_on_outside_click_and_escape(system, tmp_path):
+def test_dismiss_and_clear_act_immediately(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Close failed", "status": "failed", "updated_at": now + 1},
+        {"number": 71, "title": "Dismiss shortcut", "status": "failed", "updated_at": now + 2},
+        {"number": 72, "title": "Clear one", "status": "failed", "updated_at": now + 3},
+        {"number": 73, "title": "Clear two", "status": "failed", "updated_at": now + 4},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            expect(page.locator("#undo-bar")).to_have_count(0)
+
+            page.goto(origin + "/t/70")
+            close = page.locator('[data-focus="close-70"]')
+            expect(close).to_have_attribute("data-action", "close-ticket")
+            with page.expect_response("**/api/dismiss") as response:
+                close.click()
+            assert response.value.json()["ok"]
+            assert parse_qs(response.value.request.post_data)["t"] == ["70"]
+            expect(page.locator(".detail-pane")).to_contain_text("Cleared by you.")
+            expect(page.locator('[data-focus="close-70"]')).to_have_count(0)
+
+            page.goto(origin + "/t/71")
+            expect(page.locator(".detail-pane")).to_contain_text("Dismiss shortcut")
+            page.evaluate("document.activeElement?.blur()")
+            with page.expect_response("**/api/dismiss") as response:
+                page.keyboard.press("e")
+            assert response.value.json()["ok"]
+            assert parse_qs(response.value.request.post_data)["t"] == ["71"]
+            expect(page.locator(".detail-pane")).to_contain_text("Cleared by you.")
+
+            page.goto(origin + "/")
+            page.keyboard.press("Control+k")
+            page.get_by_role("combobox").fill("Clear finished")
+            with page.expect_response("**/api/dismiss") as response:
+                page.keyboard.press("Enter")
+            assert response.value.json()["ok"]
+            ids = set(parse_qs(response.value.request.post_data)["t"][0].split(","))
+            assert ids == {"72", "73"}
+            expect(page.locator("#undo-bar")).to_have_count(0)
+
+            state = page.request.get(origin + "/api/state").json()
+            for n in (70, 71, 72, 73):
+                ticket = next(t for t in state["tickets"] if t["number"] == n)
+                assert ticket["dismissed"] is True
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_dismiss_failure_keeps_row_actionable(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 74, "title": "Retry dismiss", "status": "failed", "updated_at": now},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/74")
+            page.route("**/api/dismiss", lambda route: route.fulfill(
+                status=409, content_type="application/json",
+                body=json.dumps({"ok": False, "error": "Someone is already acting on this."})))
+            close = page.locator('[data-focus="close-74"]')
+            with page.expect_response("**/api/dismiss"):
+                close.click()
+            expect(page.locator(".thread-head-sub .merge-error")).to_contain_text(
+                "Not cleared: Someone is already acting on this.")
+            close = page.locator('[data-focus="close-74"]')
+            expect(close).to_be_enabled()
+            page.unroute("**/api/dismiss")
+            with page.expect_response("**/api/dismiss") as response:
+                close.click()
+            assert response.value.json()["ok"]
+            state = page.request.get(origin + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 74)
+            assert ticket["dismissed"] is True
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_pr_close_acts_on_first_click(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
     repo.branch = "teeny-tiny/7-1"
@@ -183,35 +274,13 @@ def test_confirmations_dismiss_on_outside_click_and_escape(system, tmp_path):
         try:
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/t/7")
-            merge = page.locator('[data-focus="merge-7"]')
-            expect(merge).to_have_attribute("data-action", "arm-merge")
-
-            merge.click()
-            expect(merge).to_have_attribute("data-action", "confirm-merge")
-            page.locator(".thread-title").click()
-            expect(merge).to_have_attribute("data-action", "arm-merge")
-
-            merge.click()
-            expect(merge).to_have_attribute("data-action", "confirm-merge")
-            page.evaluate("document.activeElement?.blur()")
-            page.keyboard.press("Escape")
-            expect(merge).to_have_attribute("data-action", "arm-merge")
-            expect(merge).to_be_focused()
-
             save_ticket(node, 7, ci="failed")
             close = page.locator('[data-focus="close-7"]')
-            expect(close).to_have_attribute("data-action", "arm-close", timeout=10000)
-            close.click()
-            expect(close).to_have_attribute("data-action", "confirm-close")
-            page.locator(".thread-title").click()
-            expect(close).to_have_attribute("data-action", "arm-close")
-
-            close.click()
-            expect(close).to_have_attribute("data-action", "confirm-close")
-            page.evaluate("document.activeElement?.blur()")
-            page.keyboard.press("Escape")
-            expect(close).to_have_attribute("data-action", "arm-close")
-            expect(close).to_be_focused()
+            expect(close).to_have_attribute("data-action", "close", timeout=10000)
+            with page.expect_response("**/api/close?t=7") as response:
+                close.click()
+            assert response.value.json()["ok"] and repo.closed == 1
+            expect(page.locator('[data-focus="close-7"]')).to_have_count(0, timeout=10000)
             assert not errors
         finally:
             browser.close()
@@ -230,20 +299,22 @@ def test_mobile_merge_rejects_new_head(system, tmp_path):
         try:
             page = login(browser, origin, "alex", 390, errors)
             page.goto(origin + "/t/7")
-            page.locator('[data-action="arm-merge"]').click()
-            page.wait_for_timeout(450)  # Confirm ignores double clicks for 400 ms.
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
             repo.git("commit", "--allow-empty", "-m", "Unreviewed change")
-            page.locator('[data-action="confirm-merge"]').click()
+            with page.expect_response("**/api/merge?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"] is False
+            assert "The branch changed" in response.value.json()["error"]
             expect(page.locator(".merge-error")).to_contain_text("The branch changed")
             fits(page)
             assert repo.merged == 0
             node.sync()
             page.reload()
-            page.locator('[data-action="arm-merge"]').click()
-            page.wait_for_timeout(450)  # Confirm ignores double clicks for 400 ms.
+            merge = page.locator('[data-focus="merge-7"]')
             with page.expect_response("**/api/merge?t=7") as response:
-                page.locator('[data-action="confirm-merge"]').click()
-            assert response.value.ok and repo.merged == 1
+                merge.click()
+            assert response.value.json()["ok"] is True and repo.merged == 1
             expect(page.locator(".merge-btn")).to_have_count(0)
             assert not errors
         finally:
@@ -591,7 +662,9 @@ def test_waiting_for_contact_shows_queued_shelf_detail_and_stop(system, tmp_path
             expect(queued.locator(".row")).to_have_attribute("data-ticket", "7")
             expect(queued.locator(".shelf-count")).to_have_text("1")
             expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_count(0)
-            page.goto(origin + "/t/7")
+            with page.expect_response(lambda response: "/api/stream?ticket=7" in response.url) as stream:
+                page.goto(origin + "/t/7")
+            assert stream.value.ok
             expect(page.locator(".composer-status-text")).to_have_text("Queued")
             tracker = page.locator("[data-tracker]")
             expect(tracker.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "pending")
@@ -694,75 +767,6 @@ def test_admin_analytics_readout(system, tmp_path):
             browser.close()
 
 
-def test_admin_evals_catalog_and_draft_state(system, tmp_path):
-    (node, _), _, _, pool = system
-    (tmp_path / "admin-login").write_text("alex:sample")
-    payload = {
-        "cases": [
-            {"name": "authorized_label_queues", "category": "intake",
-             "criteria": ["status: queued", "jobs_started: 0"]},
-            {"name": "unauthorized_label_ignored", "category": "safety",
-             "criteria": ["status: no_pr", "summary: Waiting for an authorized label."]},
-            {"name": "merge_rejects_stale_sha", "category": "safety",
-             "criteria": ["merged: 0", "error: The branch changed."]},
-        ],
-        "revision": "abc1234",
-    }
-    requests = []
-    errors = []
-    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = login(browser, origin, "alex", 1280, errors)
-
-            def evals(route):
-                requests.append(route.request.url)
-                route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
-
-            page.route("**/static/evals.json", evals)
-            page.goto(origin + "/admin")
-            page.locator("#f-spend_limit_usd").fill("7.5")
-            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
-            expect(page.locator(".admin-save")).to_be_visible()
-
-            page.get_by_role("tab", name="Analytics").click()
-            expect(page.locator("[data-analytics-panel]")).to_be_visible()
-            expect(page.locator("#settings-form")).to_be_hidden()
-
-            page.get_by_role("tab", name="Evals").click()
-            expect(page.get_by_role("tab", name="Evals")).to_have_attribute("aria-selected", "true")
-            expect(page.locator("[data-evals-group=intake]")).to_contain_text("authorized_label_queues")
-            safety = page.locator("[data-evals-group=safety]")
-            expect(safety.locator("[data-evals-case]")).to_have_count(2)
-            expect(safety).to_contain_text("unauthorized_label_ignored")
-            expect(safety).to_contain_text("merge_rejects_stale_sha")
-            expect(safety).to_contain_text("status: no_pr")
-            expect(safety).to_contain_text("merged: 0")
-            expect(page.locator("[data-evals-panel]")).to_contain_text("abc1234")
-            expect(page.locator("[data-evals-panel] code").first).to_have_text(
-                "python3 -m pytest -q tests/test_evals.py")
-            link = page.get_by_role("link", name="GitHub Actions · Check")
-            expect(link).to_have_attribute("href", "https://github.com/curie-eng/tiny-factory/actions/workflows/check.yml")
-            assert len(requests) == 1 and requests[0].endswith("/static/evals.json")
-            expect(page.locator("[data-evals-panel]")).to_contain_text("not a pass or fail result")
-
-            page.get_by_role("tab", name="Settings").click()
-            expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
-            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
-            expect(page.locator(".admin-save")).to_be_visible()
-
-            page.set_viewport_size({"width": 360, "height": 700})
-            fits(page)
-            page.get_by_role("tab", name="Analytics").click()
-            fits(page)
-            page.get_by_role("tab", name="Evals").click()
-            fits(page)
-            expect(page.locator("[data-evals-panel]")).to_be_visible()
-            assert not errors
-        finally:
-            browser.close()
-
-
 def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -774,30 +778,34 @@ def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path):
             page.goto(origin + "/admin")
             settings = page.get_by_role("tab", name="Settings")
             analytics = page.get_by_role("tab", name="Analytics")
-            evals = page.get_by_role("tab", name="Evals")
             expect(settings).to_have_attribute("aria-selected", "true")
             expect(page.locator("#admin-panel-settings")).to_be_visible()
             expect(page.locator("#admin-panel-analytics")).to_be_hidden()
-            expect(page.locator("#admin-panel-evals")).to_be_hidden()
+            expect(page.get_by_role("tab", name="Evals")).to_have_count(0)
+            expect(page.locator("[data-evals-panel]")).to_have_count(0)
+            assert page.request.get(origin + "/static/evals.json").status == 404
 
             page.locator("#f-spend_limit_usd").fill("7.5")
             expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            expect(page.locator(".admin-save")).to_be_visible()
             settings.focus()
             page.keyboard.press("ArrowLeft")
-            expect(evals).to_be_focused()
-            expect(evals).to_have_attribute("aria-selected", "true")
-            expect(page.locator("#admin-panel-evals")).to_be_visible()
+            expect(analytics).to_be_focused()
+            expect(analytics).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#admin-panel-analytics")).to_be_visible()
             expect(page.locator("#admin-panel-settings")).to_be_hidden()
+            expect(page.locator("#settings-form")).to_be_hidden()
 
             page.keyboard.press("Home")
             expect(settings).to_be_focused()
             expect(page.locator("#admin-panel-settings")).to_be_visible()
             expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
             expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            expect(page.locator(".admin-save")).to_be_visible()
 
             page.keyboard.press("End")
-            expect(evals).to_be_focused()
-            expect(page.locator("#admin-panel-evals")).to_be_visible()
+            expect(analytics).to_be_focused()
+            expect(page.locator("#admin-panel-analytics")).to_be_visible()
             page.keyboard.press("ArrowRight")
             expect(settings).to_be_focused()
             expect(page.locator("#admin-panel-settings")).to_be_visible()
@@ -805,11 +813,19 @@ def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path):
             expect(analytics).to_be_focused()
             expect(analytics).to_have_attribute("aria-selected", "true")
             expect(page.locator("#admin-panel-analytics")).to_be_visible()
-            expect(page.locator("#admin-panel-settings")).to_be_hidden()
             page.keyboard.press("ArrowUp")
             expect(settings).to_be_focused()
             expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
             expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+
+            page.set_viewport_size({"width": 360, "height": 700})
+            fits(page)
+            page.get_by_role("tab", name="Analytics").click()
+            fits(page)
+            expect(page.locator("[data-analytics-panel]")).to_be_visible()
+            page.get_by_role("tab", name="Settings").click()
+            expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
+            fits(page)
             assert not errors
         finally:
             browser.close()
