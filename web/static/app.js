@@ -3261,18 +3261,29 @@ function providerSetup() {
   ];
   function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
+      if (provider === 'signin' && action === 'disable' &&
+          !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
       if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
       const selection = $('select[aria-label="Ticket source"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
-      status.textContent = action === 'disconnect' ? 'Disconnecting…' : provider === 'model' ? 'Saving…' : 'Checking access…';
+      status.textContent = action === 'disconnect' ? 'Disconnecting…'
+        : action === 'disable' ? 'Disabling…'
+        : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
       try {
-        const body = new URLSearchParams({ ...fields, provider, action, version: data.version, csrf: S.data.csrf });
+        const version = provider === 'signin' ? data.signin.version : data.version;
+        const body = new URLSearchParams({ ...fields, provider, action, version, csrf: S.data.csrf });
         const res = await fetch('/api/providers', { method: 'POST', body });
         const next = await res.json();
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
+        if (provider === 'signin') {
+          render(next, { tickets: selection });
+          notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
+          showToast(notice.textContent);
+          return;
+        }
         render(next, { tickets: selection });
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : provider === 'linear' && next.tickets === 'github' ? 'Connected. Choose Linear above and apply to start importing tickets.'
@@ -3391,7 +3402,46 @@ function providerSetup() {
       sync();
       return h('div.provider-card', { 'data-provider-row': kind }, row, ...Object.values(forms));
     });
-    rows.replaceChildren(...cards);
+    const signin = data.signin;
+    const signinCard = signin && (() => {
+      const configured = signin.configured;
+      const stateLabel = signin.state || (signin.disabled ? 'Disabled'
+        : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
+      const rowStatus = h('span', { 'data-provider-status': '' }, stateLabel);
+      const form = h('form.provider-form.field');
+      form.onsubmit = (e) => e.preventDefault();
+      const callback = h('input.in', { value: signin.callback || '', readOnly: true,
+        'aria-label': 'Callback URL', spellcheck: 'false' });
+      const clientId = h('input.in', { value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID',
+        autocomplete: 'off', spellcheck: 'false' });
+      const secret = h('input.in', { type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
+        autocomplete: 'new-password', spellcheck: 'false' });
+      const status = h('p.hint', { role: 'status' });
+      const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
+      const save = button('Save', () => submit('signin', 'save',
+        { client_id: clientId.value, client_secret: secret.value }, status), true);
+      form.append(
+        h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
+        h('div.provider-actions', link('GitHub OAuth settings', 'https://github.com/settings/developers'),
+          copy('Copy callback', signin.callback || '')),
+        h('label', 'Callback URL', callback),
+        h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
+        h('label', 'Client ID', clientId),
+        h('label', 'Client secret', secret),
+        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
+        h('div.provider-actions', save, disable),
+        status);
+      form.hidden = true;
+      const toggle = button(configured || signin.disabled ? 'Configure' : 'Set up', () => {
+        form.hidden = !form.hidden;
+        toggle.setAttribute('aria-expanded', String(!form.hidden));
+      });
+      toggle.setAttribute('aria-expanded', 'false');
+      const headIcon = h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' }));
+      const row = h('div.provider-row', headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
+      return h('div.provider-card', { 'data-provider-row': 'signin' }, row, form);
+    })();
+    rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
     if (!data.github.configured) notice.textContent = 'Set up GitHub for code before starting work.';
     else if (data.tickets === 'linear' && !data.linear.configured) notice.textContent = 'Set up Linear or switch tickets to GitHub Issues.';
   }

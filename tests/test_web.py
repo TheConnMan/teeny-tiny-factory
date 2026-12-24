@@ -296,3 +296,157 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     assert second.read()[0] == 3
     with pool.connection() as conn:
         conn.execute("DELETE FROM inbox WHERE number=9")
+
+
+def test_github_signin_admin_saves_rotation_across_replicas(web):
+    from factory.main import provider_store
+
+    _, _, engine, pool, config = web
+    config.update(TF_WORKER_SECRET="g" * 32, TF_PUBLIC_URL=ORIGIN["Origin"],
+                  TF_GITHUB_CLIENT_ID="mounted-id")
+    def secret(name):
+        return "mounted-secret" if name == "github-client-secret" else ""
+
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit")
+    first = provider_store(pool, config, secret)
+    second = provider_store(pool, config, secret)
+    app_a, app_b = create_app(engine, pool, config, first), create_app(engine, pool, config, second)
+    admin = app_a.test_client()
+    csrf = login(admin)
+    initial = admin.get("/api/providers")
+    signin = initial.json["signin"]
+    assert signin["version"] == 0 and signin["mounted"] and signin["configured"]
+    assert signin["state"] == "Mounted" and signin["fields"] == {"client_id": "mounted-id"}
+    assert signin["callback"] == ORIGIN["Origin"] + "/auth/github/callback"
+    assert b"mounted-secret" not in initial.data
+    before = initial.json["github"]
+    for name in ("read", "write"):
+        denied = app_a.test_client()
+        denied_csrf = login(denied, name)
+        assert denied.get("/api/providers").status_code == 403
+        assert denied.post("/api/providers", headers=ORIGIN, data=dict(
+            csrf=denied_csrf, provider="signin", action="save", version="0",
+            client_id="other", client_secret="other-secret")).status_code == 403
+    admin_b = app_b.test_client()
+    login(admin_b)
+    incomplete = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, provider="signin", action="save", version="0", client_id="client-one"))
+    assert incomplete.status_code == 400
+    assert admin_b.get("/api/providers").json["signin"]["version"] == 0
+    saved = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, provider="signin", action="save", version="0",
+        client_id="client-one", client_secret="secret-one"))
+    assert saved.status_code == 200 and b"secret-one" not in saved.data, saved.json
+    assert saved.json["signin"]["version"] == 1 and saved.json["signin"]["state"] == "Saved"
+    assert saved.json["signin"]["configured"] and not saved.json["signin"]["mounted"]
+    assert saved.json["signin"]["fields"] == {"client_id": "client-one"}
+    assert saved.json["github"] == before
+    seen = admin_b.get("/api/providers").json["signin"]
+    assert seen["version"] == 1 and seen["fields"]["client_id"] == "client-one"
+    assert second.signin()["secret"] == "secret-one"
+    stale = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, provider="signin", action="save", version="0",
+        client_id="stale", client_secret="stale-secret"))
+    assert stale.status_code == 400 and "Reload" in stale.json["error"]
+    assert second.signin()["version"] == 1 and second.signin()["secret"] == "secret-one"
+    blank = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, provider="signin", action="save", version="1",
+        client_id="client-two", client_secret=""))
+    assert blank.status_code == 400 and second.signin()["secret"] == "secret-one"
+    rotated = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, provider="signin", action="save", version="1",
+        client_id="client-two", client_secret="secret-two"))
+    assert rotated.status_code == 200 and rotated.json["signin"]["version"] == 2
+    assert admin_b.get("/api/providers").json["signin"]["fields"]["client_id"] == "client-two"
+    assert second.signin()["secret"] == "secret-two"
+    with pool.connection() as conn:
+        row = conn.execute("SELECT payload,signin_payload FROM provider_settings").fetchone()
+        stored = bytes(row["payload"] or b"") + bytes(row["signin_payload"] or b"")
+        assert b"secret-one" not in stored and b"secret-two" not in stored
+
+
+def test_github_signin_stale_callback_and_disable(web, monkeypatch):
+    from factory.main import provider_store
+
+    _, _, engine, pool, config = web
+    config.update(TF_WORKER_SECRET="g" * 32, TF_PUBLIC_URL=ORIGIN["Origin"],
+                  TF_ALLOWED_LOGINS="alice", TF_GITHUB_ADMIN="ALICE")
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit")
+    providers = provider_store(pool, config, lambda _: "")
+    app = create_app(engine, pool, config, providers)
+    admin = app.test_client()
+    csrf = login(admin)
+    saved = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, provider="signin", action="save", version="0",
+        client_id="client-one", client_secret="secret-one"))
+    assert saved.status_code == 200
+    browser = app.test_client()
+    start = browser.get("/auth/github")
+    query = parse_qs(urlsplit(start.location).query)
+    assert query["client_id"] == ["client-one"]
+    assert query["redirect_uri"] == [ORIGIN["Origin"] + "/auth/github/callback"]
+    callback = "/auth/github/callback?code=c&state=" + query["state"][0]
+    token = secrets.token_hex(16)
+    rotated = []
+
+    def exchange(url, data, headers):
+        challenge = hashlib.sha256(data["code_verifier"].encode()).digest()
+        assert base64.urlsafe_b64encode(challenge).decode().rstrip("=") == query["code_challenge"][0]
+        if not rotated:
+            assert data["client_id"] == "client-one" and data["client_secret"] == "secret-one"
+            changed = admin.post("/api/providers", headers=ORIGIN, data=dict(
+                csrf=csrf, provider="signin", action="save", version="1",
+                client_id="client-two", client_secret="secret-two"))
+            assert changed.status_code == 200
+            rotated.append(changed.json["signin"]["version"])
+        else:
+            assert data["client_id"] == "client-two" and data["client_secret"] == "secret-two"
+        return httpx.Response(200, json={"access_token": token}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", exchange)
+    monkeypatch.setattr(httpx, "get", lambda url, headers: httpx.Response(
+        200, json={"login": "Alice"}, request=httpx.Request("GET", url)))
+    refused = browser.get(callback)
+    assert refused.status_code == 400 and rotated == [2]
+    assert browser.get("/api/state").status_code == 401
+    start = browser.get("/auth/github")
+    query = parse_qs(urlsplit(start.location).query)
+    assert query["client_id"] == ["client-two"]
+    signed = browser.get("/auth/github/callback?code=c&state=" + query["state"][0])
+    assert signed.status_code == 303
+    state = browser.get("/api/state")
+    assert state.json["role"] == "admin" and state.json["comment_author"] == "Alice"
+    before = admin.get("/api/providers").json
+    disabled = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, provider="signin", action="disable", version=str(before["signin"]["version"])))
+    assert disabled.status_code == 200
+    assert disabled.json["signin"]["state"] == "Disabled" and not disabled.json["signin"]["configured"]
+    assert browser.get("/api/state").status_code == 401
+    assert admin.get("/api/state").status_code == 200
+    assert browser.get("/auth/github").status_code == 404
+    with pool.connection() as conn:
+        rows = conn.execute("SELECT login,github FROM web_sessions").fetchall()
+    assert len(rows) == 1 and rows[0]["login"] == "root" and rows[0]["github"] is None
+
+
+def test_github_signin_disable_requires_local_admin(web, tmp_path):
+    from factory.main import provider_store
+    from factory.providers import InvalidSetup
+
+    _, _, _, pool, config = web
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    config.update(TF_WORKER_SECRET="g" * 32, TF_PUBLIC_URL=ORIGIN["Origin"],
+                  TF_SECRETS_DIR=str(empty), TF_ADMIN_USER="", TF_ADMIN_PASSWORD="")
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+    providers = provider_store(pool, config, lambda _: "")
+    providers.update_signin(dict(provider="signin", action="save", version="0",
+                                 client_id="client", client_secret="secret"))
+    with pytest.raises(InvalidSetup, match="local administrator"):
+        providers.update_signin(dict(provider="signin", action="disable", version="1"))
+    assert providers.signin()["version"] == 1 and providers.signin()["configured"]

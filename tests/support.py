@@ -177,7 +177,7 @@ def serve(node, pool, directory, providers=None):
     server = make_server("127.0.0.1", 0, None, threaded=True)
     origin = f"http://127.0.0.1:{server.server_port}"
     server.app = create_app(node, pool, dict(TF_ORIGINS=origin, TF_SECRETS_DIR=str(directory),
-                                              TF_REPO=node.repo), providers)
+                                              TF_REPO=node.repo, TF_PUBLIC_URL=origin), providers)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

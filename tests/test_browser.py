@@ -1103,3 +1103,70 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
             assert not errors
         finally:
             browser.close()
+
+
+def test_github_signin_admin_desktop_and_phone(system, tmp_path):
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32,
+                                          TF_PUBLIC_URL="https://factory.test"), lambda _: "")
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=signin]")
+            expect(card).to_be_visible()
+            expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
+            card.get_by_text("Set up", exact=True).click()
+            expect(card.get_by_label("Callback URL")).to_have_value(
+                "https://factory.test/auth/github/callback")
+            expect(card.get_by_role("link", name="GitHub OAuth settings")).to_have_attribute(
+                "href", "https://github.com/settings/developers")
+            expect(card.get_by_role("button", name="Copy callback", exact=True)).to_be_visible()
+            expect(card).to_contain_text("not the repository App ID")
+            card.get_by_label("Client ID").fill("browser-client")
+            card.get_by_label("Client secret").fill("browser-secret")
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(page.locator(".providers > .hint")).to_contain_text("GitHub sign-in saved")
+            assert providers.status()["signin"]["fields"]["client_id"] == "browser-client"
+            assert "browser-secret" not in page.content()
+            page.reload()
+            card = page.locator("[data-provider-row=signin]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            card.get_by_text("Configure", exact=True).click()
+            expect(card.get_by_label("Client ID")).to_have_value("browser-client")
+            expect(card.get_by_label("Client secret")).to_have_value("")
+            fits(page)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/admin")
+            fits(phone)
+            mobile = phone.locator("[data-provider-row=signin]")
+            expect(mobile.locator("[data-provider-status]")).to_have_text("Saved")
+            mobile.get_by_text("Configure", exact=True).click()
+            fits(phone)
+            expect(mobile.get_by_label("Client secret")).to_have_value("")
+            mobile.get_by_label("Client ID").fill("browser-client-2")
+            mobile.get_by_label("Client secret").fill("browser-secret-2")
+            mobile.get_by_role("button", name="Save", exact=True).click()
+            expect(mobile.locator("[data-provider-status]")).to_have_text("Saved")
+            assert providers.status()["signin"]["fields"]["client_id"] == "browser-client-2"
+            expect(mobile.get_by_label("Client secret")).to_have_value("")
+            fits(phone)
+            phone.on("dialog", lambda dialog: dialog.accept())
+            mobile.get_by_text("Configure", exact=True).click()
+            mobile.get_by_role("button", name="Disable", exact=True).click()
+            expect(mobile.locator("[data-provider-status]")).to_have_text("Disabled")
+            expect(phone.locator(".providers > .hint")).to_contain_text("GitHub sign-in disabled")
+            assert providers.status()["signin"]["state"] == "Disabled"
+            fits(phone)
+            assert not errors
+        finally:
+            browser.close()
