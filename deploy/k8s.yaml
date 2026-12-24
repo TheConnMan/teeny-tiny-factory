@@ -105,6 +105,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: TF_REPO_OWNER
+              value: __REPO_OWNER__
+            - name: TF_REPO_NAME
+              value: __REPO_NAME__
+            - name: TF_ALLOWED_LOGINS
+              value: __ALLOWED_LOGINS__
             - name: TF_ORIGINS
               value: __ORIGINS__
             - name: TF_MODEL_UPSTREAM

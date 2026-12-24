@@ -30,6 +30,7 @@ pub struct FakeForge {
     pub pr_bodies: Mutex<Vec<String>>,
     pub fail_pr_state: AtomicBool,
     pub fail_ci: AtomicBool,
+    pub ci_error: Mutex<Option<String>>,
     pub published: Mutex<Vec<String>>,
 }
 
@@ -111,6 +112,11 @@ impl FakeForge {
     pub fn clear_post_comment_error(&self) {
         *self.comments_error.lock().unwrap() = None;
         self.fail_post_comment.store(false, Ordering::SeqCst);
+    }
+
+    pub fn set_ci_error(&self, error: &str) {
+        *self.ci_error.lock().unwrap() = Some(error.to_string());
+        self.fail_ci.store(true, Ordering::SeqCst);
     }
 }
 
@@ -237,7 +243,12 @@ impl Forge for FakeForge {
 
     async fn run_ci(&self, branch: &str) -> Result<(), String> {
         if self.fail_ci.load(Ordering::SeqCst) {
-            return Err("CI could not be requested.".into());
+            return Err(self
+                .ci_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "CI could not be requested.".into()));
         }
         self.ci_branches.lock().unwrap().push(branch.to_string());
         Ok(())
@@ -402,6 +413,8 @@ pub struct FakeWorkspace {
     pub tasks: Mutex<HashMap<u64, Task>>,
     results: Mutex<HashMap<u64, AgentResult>>,
     pub removed: Mutex<Vec<u64>>,
+    pub fail_remove: AtomicBool,
+    pub remove_delay_ms: AtomicU64,
 }
 
 impl FakeWorkspace {
@@ -426,6 +439,13 @@ impl Workspace for FakeWorkspace {
     }
 
     async fn remove(&self, run: u64) -> Result<(), String> {
+        let delay = self.remove_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        if self.fail_remove.load(Ordering::SeqCst) {
+            return Err("Could not remove the run folder.".into());
+        }
         self.tasks.lock().unwrap().remove(&run);
         self.results.lock().unwrap().remove(&run);
         self.removed.lock().unwrap().push(run);

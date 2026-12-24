@@ -613,13 +613,14 @@ impl GitHub {
         marker: &str,
         body: &str,
     ) -> Result<Comment, Error> {
+        let token = self.installation_token().await?;
+        let login = self.bot_identity(&token).await?.login;
         let existing = self.comments(number).await?;
         for comment in &existing {
-            if comment.is_bot && comment.body.contains(marker) {
+            if comment.author.eq_ignore_ascii_case(&login) && comment.body.contains(marker) {
                 return Ok(comment.clone());
             }
         }
-        let token = self.installation_token().await?;
         let full_body = if body.contains(marker) {
             body.to_string()
         } else {
@@ -1836,6 +1837,10 @@ mod tests {
                 {"id": 5, "body": "existing <!-- m -->", "created_at": "2026-01-02T00:00:00Z", "html_url": "https://github.com/o/r/issues/1#c5", "user": {"login": "tf-bot[bot]", "type": "Bot"}},
                 {"id": 6, "body": "human <!-- m -->", "created_at": "2026-01-02T00:01:00Z", "html_url": "https://github.com/o/r/issues/1#c6", "user": {"login": "alice", "type": "User"}}
             ]))
+        } else if number == 2 {
+            Json(json!([
+                {"id": 8, "body": "other bot <!-- x -->", "created_at": "2026-01-02T00:00:00Z", "html_url": "https://github.com/o/r/issues/2#c8", "user": {"login": "other-bot[bot]", "type": "Bot"}}
+            ]))
         } else {
             Json(json!([]))
         }
@@ -1963,6 +1968,10 @@ mod tests {
         assert_eq!(posted.id, 7);
         assert_eq!(state.posts.load(Ordering::SeqCst), 1);
         assert!(posted.body.contains("<!-- n -->"));
+        let posted2 = gh.post_comment_once(2, "<!-- x -->", "ours").await.unwrap();
+        assert_eq!(posted2.id, 8);
+        assert_eq!(state.posts.load(Ordering::SeqCst), 2);
+        assert!(posted2.body.contains("<!-- x -->"));
 
         let pr = gh.open_pr_once("feature/x", "Title", "Body").await.unwrap();
         assert_eq!(pr.number, 12);

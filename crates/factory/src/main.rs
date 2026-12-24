@@ -59,7 +59,7 @@ fn read_secret(dir: &Path, name: &str) -> Option<String> {
     Some(s.trim().to_string())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Config {
     data_dir: PathBuf,
     secrets_dir: PathBuf,
@@ -83,15 +83,22 @@ struct Config {
 }
 
 impl Config {
-    fn from_env() -> Self {
-        let repo = env_or(&["TF_REPO"], "TheConnMan/tiny-factory-practice");
-        let owner = repo.split('/').next().unwrap_or("").to_string();
-        let mut allowed: Vec<String> = env(&["TF_ALLOWED_LOGINS"])
+    fn from_env() -> Result<Self, String> {
+        let (owner, name) = match (env(&["TF_REPO_OWNER", "TF_GITHUB_OWNER"]), env(&["TF_REPO_NAME", "TF_GITHUB_REPO"])) {
+            (Some(owner), Some(name)) => (owner, name),
+            (None, None) => match env(&["TF_REPO"]).and_then(|v| v.split_once('/').map(|(o, n)| (o.trim().to_string(), n.trim().to_string()))) {
+                Some((owner, name)) if !owner.is_empty() && !name.is_empty() => (owner, name),
+                _ => return Err("Set TF_REPO_OWNER and TF_REPO_NAME (or TF_REPO as owner/name) before starting the factory.".into()),
+            },
+            _ => return Err("Set both TF_REPO_OWNER and TF_REPO_NAME before starting the factory.".into()),
+        };
+        let allowed: Vec<String> = env(&["TF_ALLOWED_LOGINS"])
             .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
-        if allowed.is_empty() && !owner.is_empty() {
-            allowed.push(owner);
+        if allowed.is_empty() {
+            return Err("Set TF_ALLOWED_LOGINS with at least one allowed GitHub login before starting the factory.".into());
         }
+        let repo = format!("{owner}/{name}");
         let namespace = env(&["POD_NAMESPACE", "NAMESPACE"]).unwrap_or_else(|| {
             std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
                 .ok()
@@ -99,7 +106,7 @@ impl Config {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "default".to_string())
         });
-        Config {
+        Ok(Config {
             data_dir: PathBuf::from(env_or(&["TF_DATA_DIR", "DATA_DIR"], "/data")),
             secrets_dir: PathBuf::from(env_or(&["TF_SECRETS_DIR"], "/secrets")),
             scripted: env_bool(&["SCRIPTED", "TF_SCRIPTED"]),
@@ -128,7 +135,7 @@ impl Config {
             web_port: parse(&["TF_WEB_PORT", "WEB_PORT"], 8080),
             gate_port: parse(&["TF_GATE_PORT", "GATE_PORT"], 8081),
             proxy_port: parse(&["TF_PROXY_PORT", "PROXY_PORT"], 8082),
-        }
+        })
     }
     fn gate_url(&self) -> String {
         format!("http://{}:{}/v1", self.gate_ip, self.gate_port)
@@ -596,10 +603,27 @@ impl Workspace for WorkspaceAdapter {
 
     async fn remove(&self, run: u64) -> PortResult<()> {
         let dir = self.run_dir(run);
-        let _ = std::fs::remove_dir_all(&dir);
         let git_dir = self.data_dir.join("git").join(run.to_string());
-        let _ = std::fs::remove_dir_all(&git_dir);
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let mut first_err = None;
+            for path in [dir, git_dir] {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("Could not remove the run folder: {e}"));
+                        }
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|e| format!("Could not remove the run folder: {e}"))?
     }
 }
 
@@ -796,7 +820,34 @@ async fn main() {
         std::process::exit(code);
     }
 
-    let cfg = Config::from_env();
+    let cfg = match Config::from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("factory: {e}");
+            let port = parse(&["TF_WEB_PORT", "WEB_PORT"], 8080u16);
+            let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(l) => l,
+                Err(bind_err) => {
+                    eprintln!("factory: web bind failed: {bind_err}");
+                    return;
+                }
+            };
+            let body = e.clone();
+            let app = axum::Router::new().fallback(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        body,
+                    )
+                }
+            });
+            eprintln!("factory: configuration error; serving the error page without polling");
+            let _ = axum::serve(listener, app).await;
+            return;
+        }
+    };
     let _ = std::fs::create_dir_all(&cfg.data_dir);
 
     let store = match tf_core::Store::open(&cfg.data_dir.join("factory.db")) {
@@ -1274,6 +1325,7 @@ mod talk_tests {
     async fn joined_question_no_pr_and_answers_through_github() {
         let _g = crate::TEST_LOCK.lock().unwrap();
         let _env = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::set_var("TF_AGENT_NETWORK_CHECK", "0"); }
         let root = temp_dir("joined");
         let data_dir = root.join("data");
         let secrets = root.join("secrets");
@@ -1428,4 +1480,46 @@ mod talk_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn config_requires_repo_owner_name_and_allowed_logins() {
+        let _g = crate::TEST_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap();
+        let keys = ["TF_REPO", "TF_REPO_OWNER", "TF_REPO_NAME", "TF_ALLOWED_LOGINS"];
+        let old: Vec<(&str, Option<String>)> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in keys {
+            unsafe { std::env::remove_var(k); }
+        }
+        let err = Config::from_env().unwrap_err();
+        assert!(err.contains("TF_REPO_OWNER") && err.contains("TF_REPO_NAME"), "{err}");
+        unsafe {
+            std::env::set_var("TF_REPO_OWNER", "o");
+            std::env::set_var("TF_REPO_NAME", "r");
+        }
+        let err = Config::from_env().unwrap_err();
+        assert!(err.contains("TF_ALLOWED_LOGINS"), "{err}");
+        unsafe { std::env::set_var("TF_ALLOWED_LOGINS", "alice, bob"); }
+        let cfg = Config::from_env().unwrap();
+        assert_eq!(cfg.repo, "o/r");
+        assert_eq!(cfg.allowed, vec!["alice".to_string(), "bob".to_string()]);
+        for (k, v) in old {
+            match v {
+                Some(v) => unsafe { std::env::set_var(k, v); },
+                None => unsafe { std::env::remove_var(k); },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_remove_reports_folder_failure() {
+        let _g = crate::TEST_LOCK.lock().unwrap();
+        let root = temp_dir("remove-fail");
+        std::fs::create_dir_all(root.join("runs")).unwrap();
+        std::fs::write(root.join("runs/1"), "not a folder").unwrap();
+        let ws = WorkspaceAdapter { data_dir: root.clone() };
+        assert!(ws.remove(1).await.is_err());
+        assert!(root.join("runs/1").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

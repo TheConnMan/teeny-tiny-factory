@@ -42,6 +42,9 @@ docker build --quiet -t "$IMAGE" "$BUILD_DIR"
 docker save "$IMAGE" | ssh "$IMPORT_HOST" "$IMPORT_CMD"
 MANIFEST_SRC=${K8S_MANIFEST:-$SCRIPT_DIR/k8s.yaml}
 sed -e "s|__NAMESPACE__|$NAMESPACE|g" -e "s|__IMAGE__|$IMAGE|g" \
+  -e "s|__REPO_OWNER__|${TF_REPO_OWNER:-__REPO_OWNER__}|g" \
+  -e "s|__REPO_NAME__|${TF_REPO_NAME:-__REPO_NAME__}|g" \
+  -e "s|__ALLOWED_LOGINS__|${TF_ALLOWED_LOGINS:-__ALLOWED_LOGINS__}|g" \
   -e "s|__ORIGINS__|${TF_ORIGINS:-__ORIGINS__}|g" \
   -e "s|__MODEL_UPSTREAM__|${TF_MODEL_UPSTREAM:-__MODEL_UPSTREAM__}|g" \
   "$MANIFEST_SRC" > "$BUILD_DIR/k8s.yaml"

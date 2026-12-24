@@ -1,6 +1,7 @@
 use crate::ports::AgentResult;
 use crate::view::{OutputLine, Settings, TimelineEntry};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -219,7 +220,7 @@ impl Store {
                 "INSERT INTO tickets(number,title,body,url,author,created_at,updated_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(number) DO UPDATE SET title=excluded.title, body=excluded.body,
-                   url=excluded.url, author=excluded.author, updated_at=excluded.updated_at",
+                   url=excluded.url, author=excluded.author",
                 params![i.number, i.title, i.body, i.url, i.author, i.created_at, now],
             )?;
             Ok(())
@@ -542,23 +543,42 @@ impl Store {
                 "INSERT INTO timeline(ticket,run,at,text) VALUES(?1,?2,?3,?4)",
                 params![ticket, run, at, text],
             )?;
+            c.execute(
+                "UPDATE tickets SET updated_at = CASE WHEN updated_at > ?2 THEN updated_at ELSE ?2 END WHERE number=?1",
+                params![ticket, at],
+            )?;
             Ok(())
         })
     }
 
     pub fn timeline_for_ticket(&self, ticket: u64) -> rusqlite::Result<Vec<TimelineEntry>> {
-        self.with(|c| {
+        let rows: Vec<(u64, i64, String)> = self.with(|c| {
             let mut st = c.prepare(
-                "SELECT at,text FROM timeline WHERE ticket=?1 ORDER BY id",
+                "SELECT run,at,text FROM timeline WHERE ticket=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![ticket], |r| {
-                Ok(TimelineEntry {
-                    at: r.get(0)?,
-                    text: r.get(1)?,
-                })
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
             rows.collect()
-        })
+        })?;
+        let ordinals: HashMap<u64, u64> = self
+            .runs_for_ticket(ticket)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| (r.id, (i + 1) as u64))
+            .collect();
+        Ok(rows
+            .into_iter()
+            .map(|(run, at, text)| {
+                let text = match ordinals.get(&run) {
+                    Some(ordinal) if text == format!("Run {} started.", run) => {
+                        format!("Run {} started.", ordinal)
+                    }
+                    _ => text,
+                };
+                TimelineEntry { at, text }
+            })
+            .collect())
     }
 
     pub fn add_output(
@@ -646,10 +666,18 @@ impl Store {
                 return Ok(None);
             }
             if let Some(stage) = stage {
-                tx.execute(
-                    "INSERT OR IGNORE INTO stages(run,stage,started_at) VALUES(?1,?2,?3)",
+                let changed = tx.execute(
+                    "INSERT INTO stages(run,stage,started_at) VALUES(?1,?2,?3)
+                     ON CONFLICT(run,stage) DO UPDATE SET started_at=excluded.started_at
+                     WHERE stages.started_at != excluded.started_at",
                     params![run, stage, at],
                 )?;
+                if changed > 0 {
+                    tx.execute(
+                        "UPDATE tickets SET updated_at = CASE WHEN updated_at > ?2 THEN updated_at ELSE ?2 END WHERE number=?1",
+                        params![ticket, at],
+                    )?;
+                }
             }
             let out = if let Some((kind, text)) = output {
                 let seq: i64 = tx.query_row(

@@ -19,6 +19,9 @@ const PR_TITLE_MAX: usize = 200;
 const PR_BODY_MAX: usize = 60_000;
 const PENDING_FAILURE_COMMENTS: &str = "pending_failure_comments";
 const PENDING_JOB_DELETES: &str = "pending_job_deletes";
+const PENDING_PR_LOOKUPS: &str = "pending_pr_lookups";
+const JOB_DELETE_TIMEOUT: Duration = Duration::from_millis(500);
+const WORKSPACE_REMOVE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -29,13 +32,36 @@ pub fn now_unix() -> i64 {
 
 fn one_line(s: &str) -> String {
     let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    if line.chars().count() > 180 {
-        let mut out: String = line.chars().take(177).collect();
-        out.push_str("...");
-        out
-    } else {
-        line.to_string()
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= 300 {
+        return line.to_string();
     }
+    let prefix: Vec<char> = chars.into_iter().take(299).collect();
+    let mut cut = None;
+    for i in (0..prefix.len()).rev() {
+        if matches!(prefix[i], '.' | '!' | '?') {
+            let next = prefix.get(i + 1).copied();
+            if next.is_none() || next.is_some_and(|c| c.is_whitespace()) {
+                cut = Some(i + 1);
+                break;
+            }
+        }
+    }
+    if cut.is_none() {
+        for i in (0..prefix.len()).rev() {
+            if prefix[i].is_whitespace() {
+                cut = Some(i);
+                break;
+            }
+        }
+    }
+    let end = cut.unwrap_or(prefix.len());
+    let mut out: String = prefix[..end].iter().collect::<String>().trim_end().to_string();
+    if out.is_empty() {
+        out = prefix.iter().collect();
+    }
+    out.push('…');
+    out
 }
 
 fn is_allowed(settings: &Settings, login: &str) -> bool {
@@ -198,6 +224,7 @@ pub struct Engine {
     gate: Arc<dyn Gate>,
     workspace: Arc<dyn Workspace>,
     tickets_tx: broadcast::Sender<Vec<Ticket>>,
+    last_announced: Arc<StdMutex<HashMap<u64, Ticket>>>,
     output_tx: broadcast::Sender<OutputEvent>,
     lock: Arc<Mutex<()>>,
     cancels: Arc<StdMutex<HashMap<u64, watch::Sender<bool>>>>,
@@ -230,6 +257,7 @@ impl Engine {
             gate,
             workspace,
             tickets_tx,
+            last_announced: Arc::new(StdMutex::new(HashMap::new())),
             output_tx,
             lock: Arc::new(Mutex::new(())),
             inflight: Arc::new(StdMutex::new(HashSet::new())),
@@ -299,6 +327,11 @@ impl Engine {
 
     fn announce(&self, ticket: u64) {
         if let Some(t) = self.ticket(ticket) {
+            let mut last = self.last_announced.lock().unwrap();
+            if last.get(&ticket) == Some(&t) {
+                return;
+            }
+            last.insert(ticket, t.clone());
             let _ = self.tickets_tx.send(vec![t]);
         }
     }
@@ -384,12 +417,10 @@ impl Engine {
     }
 
     async fn delete_job(&self, run: u64, timeout: Option<Duration>) {
-        let res = match timeout {
-            Some(d) => match tokio::time::timeout(d, self.cluster.delete_job(run)).await {
-                Ok(r) => r,
-                Err(_) => Err("The job delete timed out.".to_string()),
-            },
-            None => self.cluster.delete_job(run).await,
+        let d = timeout.unwrap_or(JOB_DELETE_TIMEOUT);
+        let res = match tokio::time::timeout(d, self.cluster.delete_job(run)).await {
+            Ok(r) => r,
+            Err(_) => Err("The job delete timed out.".to_string()),
         };
         match res {
             Ok(()) => self.remove_pending_job_delete(run),
@@ -399,7 +430,84 @@ impl Engine {
 
     async fn retry_pending_job_deletes(&self) {
         for run in self.pending_job_deletes() {
-            self.delete_job(run, None).await;
+            self.delete_job(run, Some(JOB_DELETE_TIMEOUT)).await;
+        }
+    }
+
+    fn pending_pr_lookups(&self) -> Vec<(u64, i64)> {
+        serde_json::from_str(&self.store.get_meta(PENDING_PR_LOOKUPS)).unwrap_or_default()
+    }
+
+    fn add_pending_pr_lookup(&self, run: u64, now: i64) {
+        let mut ids = self.pending_pr_lookups();
+        if !ids.iter().any(|(id, _)| *id == run) {
+            ids.push((run, now + 900));
+            let _ = self.store.set_meta(PENDING_PR_LOOKUPS, &serde_json::to_string(&ids).unwrap_or_default());
+        }
+    }
+
+    fn remove_pending_pr_lookup(&self, run: u64) {
+        let mut ids = self.pending_pr_lookups();
+        if ids.iter().any(|(id, _)| *id == run) {
+            ids.retain(|(id, _)| *id != run);
+            let _ = self.store.set_meta(PENDING_PR_LOOKUPS, &serde_json::to_string(&ids).unwrap_or_default());
+        }
+    }
+
+    fn retry_pending_pr_lookups(&self, now: i64) {
+        let all = self.pending_pr_lookups();
+        let mut keep = Vec::new();
+        for (id, expires) in &all {
+            if now > *expires {
+                continue;
+            }
+            let Ok(Some(run)) = self.store.run(*id) else {
+                continue;
+            };
+            if run.state != "stopped" || run.branch.is_empty() {
+                continue;
+            }
+            keep.push((*id, *expires));
+            let branch = run.branch.clone();
+            let ticket = run.ticket;
+            let run_id = *id;
+            self.spawn_keyed(format!("prlookup:{run_id}"), move |e| async move {
+                match e.forge.find_pr(&branch).await {
+                    Ok(Some(pr)) if matches!(pr.state, PrState::Open | PrState::Merged) => {
+                        if let Ok(Some(mut run)) = e.store.run(run_id) {
+                            if run.state == "stopped" {
+                                run.pr_number = pr.number;
+                                run.pr_url = pr.url.clone();
+                                run.state = if pr.state == PrState::Merged { "merged".into() } else { "pr_open".into() };
+                                run.updated_at = now;
+                                if run.ended_at == 0 {
+                                    run.ended_at = now;
+                                }
+                                let _ = e.store.save_run(&run);
+                                let text = if pr.state == PrState::Merged {
+                                    format!("Stop came too late: pull request #{} was merged.", pr.number)
+                                } else {
+                                    format!("Stop came too late: pull request #{} opened.", pr.number)
+                                };
+                                let _ = e.store.add_timeline(ticket, run_id, now, &text);
+                                let _ = e.store.touch_ticket(ticket, now);
+                                e.remove_pending_pr_lookup(run_id);
+                                let _ = e.gate.revoke(run_id).await;
+                                e.announce(ticket);
+                            } else {
+                                e.remove_pending_pr_lookup(run_id);
+                            }
+                        }
+                    }
+                    Ok(Some(pr)) if pr.state == PrState::Closed => {
+                        e.remove_pending_pr_lookup(run_id);
+                    }
+                    _ => {}
+                }
+            });
+        }
+        if keep.len() != all.len() {
+            let _ = self.store.set_meta(PENDING_PR_LOOKUPS, &serde_json::to_string(&keep).unwrap_or_default());
         }
     }
 
@@ -433,10 +541,15 @@ impl Engine {
     fn emit_diff(&self, before: Vec<Ticket>) {
         let after = self.tickets();
         let old: BTreeMap<u64, Ticket> = before.into_iter().map(|t| (t.number, t)).collect();
+        let mut last = self.last_announced.lock().unwrap();
         let changed: Vec<Ticket> = after
             .into_iter()
-            .filter(|t| old.get(&t.number) != Some(t))
+            .filter(|t| old.get(&t.number) != Some(t) && last.get(&t.number) != Some(t))
             .collect();
+        for t in &changed {
+            last.insert(t.number, t.clone());
+        }
+        drop(last);
         if !changed.is_empty() {
             let _ = self.tickets_tx.send(changed);
         }
@@ -563,8 +676,12 @@ impl Engine {
                 },
             }
         };
-        if latest.state == "pr_open" && t.ci_requested && !t.ci_allowed && !t.last_error.is_empty() {
-            next.text = format!("CI push failed: {}. Retrying.", one_line(&t.last_error));
+        if latest.state == "pr_open" && !t.ci_allowed && !t.last_error.is_empty() {
+            if t.ci_requested {
+                next.text = format!("CI push failed: {}. Retrying.", one_line(&t.last_error));
+            } else {
+                next.text = format!("CI push failed: {}", one_line(&t.last_error));
+            }
         }
         if active && t.error_count >= 3 && !t.last_error.is_empty() {
             next.text = format!("Retrying after an error: {}", one_line(&t.last_error));
@@ -593,7 +710,7 @@ impl Engine {
             run: runs.len() as u64,
             updated_at: latest.updated_at.max(t.updated_at),
             started_at: latest.started_at,
-            created_at: t.created_at,
+            created_at: latest.created_at,
             ended_at: latest.ended_at,
             cost_usd,
             ticket_url: t.url,
@@ -623,30 +740,33 @@ impl Engine {
     }
 
     pub async fn tick(&self) -> Result<(), String> {
-        let _guard = self.lock.lock().await;
-        let before = self.tickets();
-        let now = now_unix();
-        let settings = self.store.get_settings();
-        let paused = self.store.paused();
+        let now = {
+            let _guard = self.lock.lock().await;
+            let before = self.tickets();
+            let now = now_unix();
+            let settings = self.store.get_settings();
+            let paused = self.store.paused();
 
-        self.poll_issues(&settings, now, !paused);
-        if !paused {
-            self.poll_answers(&settings, now);
+            self.poll_issues(&settings, now, !paused);
+            if !paused {
+                self.poll_answers(&settings, now);
+                self.wait_background().await;
+                self.start_queued(&settings, now);
+            }
+            self.advance_running(now);
+            self.advance_publishing(now);
+            self.poll_prs(now);
+            if !paused {
+                self.maybe_ci(now);
+            }
+            self.retry_pending_failure_comments();
+            self.retry_pending_pr_lookups(now);
             self.wait_background().await;
-            self.start_queued(&settings, now);
-        }
-        self.advance_running(now);
-        self.advance_publishing(now);
-        self.poll_prs(now);
-        if !paused {
-            self.maybe_ci(now);
-        }
-        self.retry_pending_failure_comments();
+            self.emit_diff(before);
+            now
+        };
         self.retry_pending_job_deletes().await;
-        self.wait_background().await;
         self.cleanup_ended(now).await;
-
-        self.emit_diff(before);
         Ok(())
     }
 
@@ -706,11 +826,29 @@ impl Engine {
         let Ok(Some(t)) = self.store.ticket(ticket) else {
             return;
         };
-        let count = t.error_count + 1;
         let plain = plain_reason(err);
-        let _ = self.store.set_ticket_error(ticket, count, now, &plain, now);
         let run = self.store.latest_run(ticket).ok().flatten().map(|r| r.id).unwrap_or(0);
-        let _ = self.store.add_timeline(ticket, run, now, &format!("CI push failed: {plain}. Retrying."));
+        let key = format!("ci_errors:{ticket}");
+        let mut seen: Vec<String> = serde_json::from_str(&self.store.get_meta(&key)).unwrap_or_default();
+        let fresh = !seen.contains(&plain);
+        if fresh {
+            seen.push(plain.clone());
+            let _ = self.store.set_meta(&key, &serde_json::to_string(&seen).unwrap_or_default());
+        }
+        if is_permanent_port_error(err) {
+            if fresh {
+                let _ = self.store.add_timeline(ticket, run, now, &format!("CI push failed: {plain}"));
+            }
+            let _ = self.store.set_ticket_error(ticket, 0, 0, &plain, now);
+            let _ = self.store.set_ci(ticket, false, false, now);
+            return;
+        }
+        let count = t.error_count + 1;
+        let next = now + backoff_secs(count, self.retry_base_secs);
+        let _ = self.store.set_ticket_error(ticket, count, next, &plain, now);
+        if fresh {
+            let _ = self.store.add_timeline(ticket, run, now, &format!("CI push failed: {plain}. Retrying."));
+        }
     }
 
     fn clear_ticket_error(&self, ticket: u64, now: i64) {
@@ -894,7 +1032,8 @@ impl Engine {
             run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
             let _ = self.store.save_run(&run);
             let _ = self.store.add_stage(run.id, "planning", now);
-            let _ = self.store.add_timeline(run.ticket, run.id, now, &format!("Run {} started.", run.id));
+            let ordinal = self.store.runs_for_ticket(run.ticket).map(|r| r.len() as u64).unwrap_or(run.id);
+            let _ = self.store.add_timeline(run.ticket, run.id, now, &format!("Run {} started.", ordinal));
             let _ = self.store.touch_ticket(run.ticket, now);
             let cap = settings.spend_limit_usd;
             let ticket = run.ticket;
@@ -1009,8 +1148,13 @@ impl Engine {
         let parsed: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
         let at = parsed
             .as_ref()
-            .and_then(|v| v.get("_ts"))
-            .and_then(|v| v.as_i64())
+            .and_then(|v| {
+                v.get("_ts").and_then(|x| {
+                    x.as_i64()
+                        .or_else(|| x.as_f64().map(|f| f as i64))
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
+            })
             .filter(|ts| *ts > 0)
             .unwrap_or(now);
         let mut stage: Option<&str> = None;
@@ -1051,10 +1195,10 @@ impl Engine {
 
     async fn refresh_cost(&self, run: &mut RunRow, now: i64) {
         if let Ok(s) = self.gate.spent(run.id).await {
-            let changed = run
-                .cost_usd
-                .map(|c| (c - s).abs() > 0.00001)
-                .unwrap_or(true);
+            let changed = match run.cost_usd {
+                Some(c) => (c - s).abs() > 0.00001,
+                None => s > 0.0,
+            };
             if changed {
                 run.cost_usd = Some(s);
                 run.updated_at = now;
@@ -1072,7 +1216,7 @@ impl Engine {
             run.cost_usd = Some(s);
         }
         let _ = self.store.save_run(run);
-        self.delete_job(run.id, None).await;
+        self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
         let _ = self.gate.revoke(run.id).await;
         let _ = self.store.clear_ticket_error(run.ticket, now);
     }
@@ -1092,12 +1236,16 @@ impl Engine {
             if cleaned.contains(&id) {
                 continue;
             }
-            let _ = self.workspace.remove(id).await;
-            cleaned.push(id);
-            let _ = self.store.set_meta(
-                "cleaned_runs",
-                &serde_json::to_string(&cleaned).unwrap_or_default(),
-            );
+            match tokio::time::timeout(WORKSPACE_REMOVE_TIMEOUT, self.workspace.remove(id)).await {
+                Ok(Ok(())) => {
+                    cleaned.push(id);
+                    let _ = self.store.set_meta(
+                        "cleaned_runs",
+                        &serde_json::to_string(&cleaned).unwrap_or_default(),
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1577,27 +1725,26 @@ impl Engine {
                 }
                 let body = body.trim_end();
                 let body = cap_chars(&body, PR_BODY_MAX);
-                let Some(open_res) = self.cancellable(run.id, self.forge.open_pr(&run.branch, &title, &body)).await else {
-                    return;
-                };
-                match open_res {
+                match self.forge.open_pr(&run.branch, &title, &body).await {
                     Err(e) => {
+                        if self.is_cancelled(run.id) {
+                            return;
+                        }
                         self.handle_state_error(run, &e, now, since).await;
                         return;
                     }
                     Ok(pr) => {
-                        if self.is_cancelled(run.id) {
-                            return;
-                        }
+                        let late = self.is_cancelled(run.id);
                         run.pr_number = pr.number;
                         run.pr_url = pr.url.clone();
                         self.save_ending(&mut run, "pr_open", now).await;
-                        let _ = self.store.add_timeline(
-                            run.ticket,
-                            run.id,
-                            now,
-                            &format!("Pull request #{} opened.", pr.number),
-                        );
+                        self.remove_pending_pr_lookup(run.id);
+                        let text = if late {
+                            format!("Stop came too late: pull request #{} opened.", pr.number)
+                        } else {
+                            format!("Pull request #{} opened.", pr.number)
+                        };
+                        let _ = self.store.add_timeline(run.ticket, run.id, now, &text);
                         let _ = self.store.touch_ticket(run.ticket, now);
                     }
                 }
@@ -1684,6 +1831,7 @@ impl Engine {
                     Ok(()) => {
                         let _ = e.store.set_ci(ticket, true, true, now);
                         let _ = e.store.add_timeline(ticket, run_id, now, "CI allowed.");
+                        let _ = e.store.set_meta(&format!("ci_errors:{ticket}"), "[]");
                         e.clear_ticket_error(ticket, now);
                     }
                     Err(err) => e.note_ci_error(ticket, &err, now),
@@ -1710,7 +1858,9 @@ impl Engine {
             return Err(EngineError::plain("This ticket is not running."));
         }
         self.cancel_run(run.id);
+        let mut pending_pr_lookup = false;
         if run.state == "publishing" {
+            pending_pr_lookup = true;
             if run.branch.is_empty() {
                 run.branch = format!("teeny-tiny/{}-{}", ticket, run.id);
             }
@@ -1724,19 +1874,27 @@ impl Engine {
                     run.ended_at = now;
                     run.updated_at = now;
                     let _ = self.store.save_run(&run);
+                    self.remove_pending_pr_lookup(run.id);
                     let _ = self.store.add_timeline(
                         ticket,
                         run.id,
                         now,
-                        &format!("Pull request #{} already exists.", pr.number),
+                        &format!("Stop came too late: pull request #{} already exists.", pr.number),
                     );
                     let _ = self.store.touch_ticket(ticket, now);
                     let _ = self.gate.revoke(run.id).await;
-                    let _ = self.workspace.remove(run.id).await;
-                    self.delete_job(run.id, Some(Duration::from_millis(500))).await;
+                    let _ = tokio::time::timeout(WORKSPACE_REMOVE_TIMEOUT, self.workspace.remove(run.id)).await;
+                    self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
                     self.emit_diff(before);
                     return Err(EngineError::plain("A pull request already exists for this ticket."));
                 }
+            }
+        }
+        if let Ok(Some(cur)) = self.store.run(run.id) {
+            if matches!(cur.state.as_str(), "pr_open" | "merged") {
+                self.remove_pending_pr_lookup(run.id);
+                self.emit_diff(before);
+                return Err(EngineError::plain("A pull request already exists for this ticket."));
             }
         }
         if let Ok(s) = self.gate.spent(run.id).await {
@@ -1746,6 +1904,9 @@ impl Engine {
         run.ended_at = now;
         run.updated_at = now;
         let _ = self.store.save_run(&run);
+        if pending_pr_lookup {
+            self.add_pending_pr_lookup(run.id, now);
+        }
         let _ = self.store.clear_ticket_error(ticket, now);
         let text = if reason == "Run stopped by a person." {
             reason.to_string()
@@ -1756,7 +1917,7 @@ impl Engine {
         let _ = self.store.touch_ticket(ticket, now);
         let _ = self.gate.revoke(run.id).await;
         self.emit_diff(before);
-        self.delete_job(run.id, Some(Duration::from_millis(500))).await;
+        self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
         Ok(())
     }
 
@@ -1839,6 +2000,7 @@ impl Engine {
         if t.ci_requested || t.ci_allowed {
             return Err(EngineError::plain("CI has already been requested for this ticket."));
         }
+        let _ = self.store.clear_ticket_error(ticket, now);
         let _ = self.store.set_ci(ticket, true, false, now);
         let _ = self.store.add_timeline(ticket, latest.id, now, "CI requested by a person.");
         self.emit_diff(before);
@@ -2643,6 +2805,175 @@ mod tests {
         assert!(inner.prs().is_empty(), "no PR may be opened after stop");
         assert!(inner.published.lock().unwrap().is_empty());
         assert!(inner.comments_for(41).is_empty(), "nothing may be posted after stop: {:?}", inner.comments_for(41));
+    }
+
+
+    #[test]
+    fn one_line_cuts_at_sentence_or_word_with_single_ellipsis() {
+        let short = "Short text.";
+        assert_eq!(one_line(short), short);
+        let long_word = "word ".repeat(100);
+        let cut = one_line(&long_word);
+        assert!(cut.chars().count() <= 300, "{}", cut.chars().count());
+        assert!(cut.ends_with('…'));
+        assert!(!cut.contains("..."));
+        assert!(!cut.ends_with("wor…"));
+        let sentence = format!("{} {}", "First sentence is here.".repeat(10), "Another sentence that goes on and on.".repeat(10));
+        let cut = one_line(&sentence);
+        assert!(cut.chars().count() <= 300);
+        assert!(cut.ends_with('…'));
+        assert!(cut.trim_end_matches('…').ends_with('.'));
+    }
+
+    #[tokio::test]
+    async fn idle_poll_keeps_updated_at_and_does_not_emit() {
+        let f = setup();
+        f.forge.push_issue(issue(80, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let mut rx = f.engine.subscribe_tickets();
+        while rx.try_recv().is_ok() {}
+        let first = f.engine.ticket(80).unwrap();
+        let run = f.store.latest_run(80).unwrap().unwrap();
+        assert_eq!(first.created_at, run.created_at);
+        assert_ne!(first.created_at, 1080);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        f.engine.tick().await.unwrap();
+        let second = f.engine.ticket(80).unwrap();
+        assert_eq!(first, second);
+        assert!(rx.try_recv().is_err(), "idle poll must not send a tickets event");
+    }
+
+    #[tokio::test]
+    async fn stage_times_and_timeline_use_pod_timestamps_and_ticket_ordinal() {
+        let f = setup();
+        f.forge.push_issue(issue(90, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run90 = f.store.latest_run(90).unwrap().unwrap().id;
+        f.forge.push_issue(issue(91, "alice", 2));
+        f.engine.tick().await.unwrap();
+        let run91 = f.store.latest_run(91).unwrap().unwrap().id;
+        assert_ne!(run90, run91);
+        let t91 = f.engine.ticket(91).unwrap();
+        assert_eq!(t91.run, 1);
+        assert!(t91.timeline.iter().any(|e| e.text == "Run 1 started."));
+        assert!(!t91.timeline.iter().any(|e| e.text == format!("Run {} started.", run91)));
+        f.store.add_timeline(91, run91, now_unix(), &format!("Run {} started.", run91)).unwrap();
+        let t91 = f.engine.ticket(91).unwrap();
+        assert!(t91.timeline.iter().filter(|e| e.text.contains("started.")).all(|e| e.text == "Run 1 started."));
+
+        f.cluster.set_status(run90, JobStatus::Running);
+        f.cluster.push_log(run90, r#"{"type":"stage","stage":"planning","_ts":1700000001}"#);
+        f.cluster.push_log(run90, r#"{"type":"stage","stage":"working","_ts":1700000002}"#);
+        f.cluster.push_log(run90, r#"{"type":"stage","stage":"checking","_ts":1700000003}"#);
+        f.engine.tick().await.unwrap();
+        let stages = f.store.stages_for_run(run90).unwrap();
+        let get = |name: &str| stages.iter().find(|s| s.stage == name).map(|s| s.started_at).unwrap();
+        assert_eq!(get("planning"), 1700000001);
+        assert_eq!(get("working"), 1700000002);
+        assert_eq!(get("checking"), 1700000003);
+    }
+
+    #[tokio::test]
+    async fn ci_errors_back_off_dedupe_and_stop_on_permanent_error() {
+        let f = setup();
+        f.forge.push_issue(issue(92, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.engine.ticket(92).unwrap().run;
+        let global = f.store.latest_run(92).unwrap().unwrap().id;
+        f.cluster.set_status(global, JobStatus::Succeeded);
+        f.workspace.set_result(global, pr_result());
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(92).unwrap().status, "pr_open");
+        f.engine.run_ci(92).await.unwrap();
+        f.forge.set_ci_error("CI could not be requested.");
+        f.engine.tick().await.unwrap();
+        let row = f.store.ticket(92).unwrap().unwrap();
+        assert_eq!(row.error_count, 1);
+        assert!(row.next_retry_at > now_unix());
+        let count_ci = || f.store.timeline_for_ticket(92).unwrap().into_iter().filter(|e| e.text.contains("CI push failed")).count();
+        assert_eq!(count_ci(), 1);
+        f.engine.tick().await.unwrap();
+        assert_eq!(count_ci(), 1);
+        // Force another transient attempt with the same error: still one line.
+        f.store.set_ticket_error(92, 1, 0, &row.last_error, now_unix()).unwrap();
+        f.engine.tick().await.unwrap();
+        assert_eq!(count_ci(), 1);
+        // Distinct permanent error stops retrying and frees the CI button.
+        f.forge.set_ci_error("Refusing to push: workflow files changed.");
+        let cur = f.store.ticket(92).unwrap().unwrap();
+        f.store.set_ticket_error(92, cur.error_count, 0, &cur.last_error, now_unix()).unwrap();
+        f.engine.tick().await.unwrap();
+        assert_eq!(count_ci(), 2);
+        let t = f.engine.ticket(92).unwrap();
+        assert_eq!(t.ci, "not_run");
+        assert!(t.can_run_ci);
+        assert!(!t.timeline.iter().any(|e| e.text.contains("Retrying.") && e.text.contains("workflow")));
+        assert!(t.next.text.contains("CI push failed"));
+        assert!(!t.next.text.contains("Retrying"));
+        let before = f.forge.ci_branches.lock().unwrap().len();
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.forge.ci_branches.lock().unwrap().len(), before);
+        let _ = run;
+    }
+
+    #[tokio::test]
+    async fn cleanup_failure_is_retried_and_does_not_block_buttons() {
+        let f = setup();
+        f.forge.push_issue(issue(93, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(93).unwrap().unwrap().id;
+        f.workspace.fail_remove.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.cluster.set_status(run, JobStatus::Failed("exit code 137".into()));
+        f.engine.tick().await.unwrap();
+        assert!(!f.workspace.removed.lock().unwrap().contains(&run));
+        let cleaned = f.store.get_meta("cleaned_runs");
+        assert!(!cleaned.contains(&format!("{run}")), "failed removal must not be marked cleaned: {cleaned}");
+        f.workspace.fail_remove.store(false, std::sync::atomic::Ordering::SeqCst);
+        f.engine.tick().await.unwrap();
+        assert!(f.workspace.removed.lock().unwrap().contains(&run));
+
+        let f = setup();
+        f.forge.push_issue(issue(94, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(94).unwrap().unwrap().id;
+        f.workspace.remove_delay_ms.store(1000, std::sync::atomic::Ordering::SeqCst);
+        f.cluster.set_status(run, JobStatus::Failed("exit code 137".into()));
+        let e2 = f.engine.clone();
+        let tick = tokio::spawn(async move { e2.tick().await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let paused = tokio::time::timeout(Duration::from_millis(300), f.engine.pause()).await;
+        assert!(paused.is_ok(), "slow folder removal blocked a page button");
+        tick.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopped_run_records_pr_found_later_and_survives_restart() {
+        let (engine, forge, inner, cluster, workspace, store) = hang_engine(false, true);
+        inner.push_issue(issue(41, "alice", 1));
+        let run = run_to_publishing(&engine, &cluster, &workspace, &store).await;
+        wait_for_flag(&forge.entered_publish).await;
+        engine.stop(41).await.unwrap();
+        assert_eq!(store.latest_run(41).unwrap().unwrap().state, "stopped");
+        let branch = store.run(run).unwrap().unwrap().branch;
+        inner.open_pr(&branch, "Late PR", "Body").await.unwrap();
+        engine.tick().await.unwrap();
+        let t = engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.pr_number, 1);
+        assert_eq!(t.pr_url, "https://example.test/pull/1");
+        assert!(t.timeline.iter().any(|e| e.text.contains("Stop came too late")), "{:?}", t.timeline);
+        let engine2 = Engine::new(
+            store.clone(),
+            inner.clone(),
+            cluster.clone(),
+            Arc::new(FakeGate::new()),
+            workspace.clone(),
+        )
+        .with_data_dir("/tmp")
+        .with_agent_urls("http://gate:8081/v1", "http://proxy:8082", false);
+        let t2 = engine2.ticket(41).unwrap();
+        assert_eq!(t2.status, "pr_open");
+        assert_eq!(t2.pr_url, "https://example.test/pull/1");
     }
 
 }

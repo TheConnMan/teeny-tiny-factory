@@ -342,7 +342,14 @@ fn run_sync(work: PathBuf) -> i32 {
         env_proxy,
     };
     let code = if task.scripted {
-        run_scripted(&mut r, &task)
+        match wait_network_isolated() {
+            Ok(()) => run_scripted(&mut r, &task),
+            Err(e) => {
+                r.out_line("say", &e);
+                r.fail(&e, false);
+                1
+            }
+        }
     } else {
         run_real(&mut r, &task)
     };
@@ -458,6 +465,83 @@ fn wait_gate(url: &str) -> Result<(), String> {
         }
         if start.elapsed() >= limit {
             return Err(format!("model gate at {addr} did not answer in {}s", wait_ms / 1000));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn env_first(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| std::env::var(k).ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn network_check_enabled() -> bool {
+    for key in ["TF_AGENT_NETWORK_CHECK", "TF_AGENT_NETWORK_CHECK_ENABLED"] {
+        if let Some(v) = env_first(&[key]) {
+            let v = v.to_ascii_lowercase();
+            if matches!(v.as_str(), "0" | "false" | "off" | "no" | "disabled" | "skip") {
+                return false;
+            }
+            if matches!(v.as_str(), "1" | "true" | "on" | "yes" | "enabled") {
+                return true;
+            }
+        }
+    }
+    for key in ["TF_AGENT_SKIP_NETWORK_CHECK", "TF_SKIP_NETWORK_CHECK"] {
+        if let Some(v) = env_first(&[key]) {
+            if matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn wait_network_isolated() -> Result<(), String> {
+    if !network_check_enabled() {
+        return Ok(());
+    }
+    let raw = env_first(&[
+        "TF_AGENT_NETWORK_CHECK_ADDR",
+        "TF_AGENT_NETWORK_ADDR",
+        "TF_AGENT_BLOCKED_ADDR",
+        "TF_AGENT_PUBLIC_ADDR",
+        "TF_AGENT_EGRESS_ADDR",
+    ])
+    .unwrap_or_else(|| "1.1.1.1:443".to_string());
+    let addr = if let Ok(addr) = raw.parse::<std::net::SocketAddr>() {
+        addr
+    } else {
+        use std::net::ToSocketAddrs;
+        raw.to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| format!("bad network check address {raw}"))?
+    };
+    let wait_ms: u64 = env_first(&[
+        "TF_AGENT_NETWORK_CHECK_WAIT_MS",
+        "TF_AGENT_NETWORK_WAIT_MS",
+        "TF_AGENT_NETWORK_CHECK_MS",
+    ])
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(60_000);
+    let start = Instant::now();
+    let limit = Duration::from_millis(wait_ms);
+    let mut refused = 0u32;
+    let mut attempts = 0u32;
+    loop {
+        if let Some(sig) = signal_received() {
+            return Err(format!("terminated by signal {sig}"));
+        }
+        attempts += 1;
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            Err(_) => refused += 1,
+            Ok(_) => refused = 0,
+        }
+        if refused >= 2 {
+            return Ok(());
+        }
+        if start.elapsed() >= limit && attempts >= 2 {
+            return Err("The pod could not be isolated from the internet within 60 seconds.".into());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -591,6 +675,11 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
         return 1;
     }
     if let Err(e) = wait_gate(&task.gate_url) {
+        r.out_line("say", &e);
+        r.fail(&e, false);
+        return 1;
+    }
+    if let Err(e) = wait_network_isolated() {
         r.out_line("say", &e);
         r.fail(&e, false);
         return 1;
@@ -1857,6 +1946,10 @@ mod tests {
         p
     }
 
+    fn disable_network_check() {
+        setenv("TF_AGENT_NETWORK_CHECK", "0");
+    }
+
     fn base_task() -> Value {
         json!({
             "run": 1, "number": 7, "title": "Fix the thing", "body": "Please fix it.",
@@ -1868,6 +1961,7 @@ mod tests {
     #[test]
     fn scripted_pr_edits_repo_and_writes_result() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         let work = temp_dir("scripted-pr");
         set_home(&work);
         let repo = work.join("repo");
@@ -1893,6 +1987,7 @@ mod tests {
     #[test]
     fn scripted_question_and_no_pr() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         for (body, expected) in [
             ("scripted: question", "question"),
             ("please scripted: no_pr thanks", "no_pr"),
@@ -1914,6 +2009,7 @@ mod tests {
     #[test]
     fn missing_task_still_writes_failed_result() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         let work = temp_dir("missing");
         set_home(&work);
         setenv("TF_WORK_DIR", &work);
@@ -1976,6 +2072,7 @@ mod tests {
     #[test]
     fn real_mode_runs_planner_implementer_and_checks_tests() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         let work = temp_dir("real-ok");
         set_home(&work);
         let repo = work.join("repo");
@@ -2024,6 +2121,7 @@ fi
     #[test]
     fn real_mode_repairs_failing_test_then_fails_plainly() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         let work = temp_dir("real-fail");
         set_home(&work);
         let repo = work.join("repo");
@@ -2064,6 +2162,7 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068453265,"sessionID":"ses_
     #[test]
     fn malformed_json_gets_one_repair_turn() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         let work = temp_dir("repair-json");
         set_home(&work);
         let repo = work.join("repo");
@@ -2093,6 +2192,7 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_
     #[test]
     fn claimed_pr_with_no_changes_is_not_a_pr() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         let work = temp_dir("nochange");
         set_home(&work);
         let repo = work.join("repo");
@@ -2131,6 +2231,7 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068453265,"sessionID":"ses_
     #[test]
     fn model_token_is_redacted_from_emitted_lines_and_result() {
         let _g = LOCK.lock().unwrap();
+        disable_network_check();
         let marker = format!("test-token-{}-{}", "value", "abcdefghijklmnop");
         let piece = &marker[8..20];
         setenv("MODEL_TOKEN", &marker);
@@ -2204,6 +2305,61 @@ printf '%s\n' '{"type":"step_finish","part":{"reason":"stop"}}'
         assert_eq!(fs::read_to_string(work.join("count")).unwrap().trim(), "3");
         setenv("TF_AGENT_GATE_RETRY_MS", "120000");
         setenv("TF_AGENT_GATE_BACKOFF_MS", "1000");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn network_isolation_check_needs_two_refusals_and_can_be_disabled() {
+        let _g = LOCK.lock().unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        setenv("TF_AGENT_NETWORK_CHECK", "1");
+        setenv("TF_AGENT_NETWORK_CHECK_ADDR", closed_addr.to_string());
+        setenv("TF_AGENT_NETWORK_CHECK_WAIT_MS", "2000");
+        assert!(wait_network_isolated().is_ok());
+
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = open.local_addr().unwrap();
+        setenv("TF_AGENT_NETWORK_CHECK_ADDR", open_addr.to_string());
+        setenv("TF_AGENT_NETWORK_CHECK_WAIT_MS", "300");
+        let err = wait_network_isolated().unwrap_err();
+        assert!(err.contains("isolated"), "{err}");
+
+        setenv("TF_AGENT_NETWORK_CHECK", "0");
+        assert!(wait_network_isolated().is_ok());
+        disable_network_check();
+    }
+
+    #[test]
+    fn open_network_fails_run_before_model_starts() {
+        let _g = LOCK.lock().unwrap();
+        let work = temp_dir("network-open");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let marker = work.join("opencode-started");
+        let bin = fake_opencode(
+            &work,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        );
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = open.local_addr().unwrap();
+        let mut t = base_task();
+        t["scripted"] = json!(false);
+        write_task(&work, t);
+        setenv("TF_WORK_DIR", &work);
+        setenv("OPENCODE_BIN", &bin);
+        setenv("TF_AGENT_NETWORK_CHECK", "1");
+        setenv("TF_AGENT_NETWORK_CHECK_ADDR", open_addr.to_string());
+        setenv("TF_AGENT_NETWORK_CHECK_WAIT_MS", "300");
+        let code = block_on(run());
+        assert_eq!(code, 1);
+        let res = read_result(&work);
+        assert_eq!(res["outcome"], "failed");
+        assert!(res["reason"].as_str().unwrap().contains("isolated"), "{:?}", res["reason"]);
+        assert!(!marker.exists(), "model must not start while the network is open");
+        disable_network_check();
         let _ = fs::remove_dir_all(&work);
     }
 }
