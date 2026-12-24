@@ -50,6 +50,119 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             browser.close()
 
 
+def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 60, "title": "Tabbed ticket", "status": "stopped", "updated_at": now},
+    ])
+    save_ticket(node, 60, plan="1. Inspect tabs\n2. Share helpers", evidence="Tabs covered.")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/60")
+            chat = page.get_by_role("tab", name="Chat")
+            plan = page.get_by_role("tab", name="Plan")
+            evidence = page.get_by_role("tab", name="Evidence")
+            expect(chat).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-chat")).to_be_visible()
+            expect(page.locator("#panel-plan")).to_be_hidden()
+            expect(page.locator("#panel-evidence")).to_be_hidden()
+
+            chat.focus()
+            page.keyboard.press("ArrowLeft")
+            expect(evidence).to_be_focused()
+            expect(evidence).to_have_attribute("aria-selected", "true")
+            expect(evidence).to_have_attribute("tabindex", "0")
+            expect(chat).to_have_attribute("tabindex", "-1")
+            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(page.locator("#panel-chat")).to_be_hidden()
+
+            page.keyboard.press("Home")
+            expect(chat).to_be_focused()
+            expect(chat).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-chat")).to_be_visible()
+
+            page.keyboard.press("End")
+            expect(evidence).to_be_focused()
+            expect(evidence).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-evidence")).to_be_visible()
+
+            page.keyboard.press("ArrowRight")
+            expect(chat).to_be_focused()
+            expect(page.locator("#panel-chat")).to_be_visible()
+            page.keyboard.press("ArrowRight")
+            expect(plan).to_be_focused()
+            expect(plan).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-plan")).to_be_visible()
+            expect(page.locator("#panel-chat")).to_be_hidden()
+            page.keyboard.press("ArrowDown")
+            expect(evidence).to_be_focused()
+            expect(page.locator("#panel-evidence")).to_be_visible()
+            page.keyboard.press("ArrowUp")
+            expect(plan).to_be_focused()
+            expect(page.locator("#panel-plan")).to_be_visible()
+
+            save_ticket(node, 60, plan="")
+            expect(plan).to_have_count(0, timeout=10000)
+            expect(chat).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-chat")).to_be_visible()
+            expect(page.locator("#panel-plan")).to_have_count(0)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_confirmations_dismiss_on_outside_click_and_escape(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    node.sync()
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "arm-merge")
+
+            merge.click()
+            expect(merge).to_have_attribute("data-action", "confirm-merge")
+            page.locator(".thread-title").click()
+            expect(merge).to_have_attribute("data-action", "arm-merge")
+
+            merge.click()
+            expect(merge).to_have_attribute("data-action", "confirm-merge")
+            page.evaluate("document.activeElement?.blur()")
+            page.keyboard.press("Escape")
+            expect(merge).to_have_attribute("data-action", "arm-merge")
+            expect(merge).to_be_focused()
+
+            save_ticket(node, 7, ci="failed")
+            close = page.locator('[data-focus="close-7"]')
+            expect(close).to_have_attribute("data-action", "arm-close", timeout=10000)
+            close.click()
+            expect(close).to_have_attribute("data-action", "confirm-close")
+            page.locator(".thread-title").click()
+            expect(close).to_have_attribute("data-action", "arm-close")
+
+            close.click()
+            expect(close).to_have_attribute("data-action", "confirm-close")
+            page.evaluate("document.activeElement?.blur()")
+            page.keyboard.press("Escape")
+            expect(close).to_have_attribute("data-action", "arm-close")
+            expect(close).to_be_focused()
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_mobile_merge_rejects_new_head(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -548,6 +661,58 @@ def test_admin_evals_catalog_and_draft_state(system, tmp_path):
             browser.close()
 
 
+def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            settings = page.get_by_role("tab", name="Settings")
+            analytics = page.get_by_role("tab", name="Analytics")
+            evals = page.get_by_role("tab", name="Evals")
+            expect(settings).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#admin-panel-settings")).to_be_visible()
+            expect(page.locator("#admin-panel-analytics")).to_be_hidden()
+            expect(page.locator("#admin-panel-evals")).to_be_hidden()
+
+            page.locator("#f-spend_limit_usd").fill("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            settings.focus()
+            page.keyboard.press("ArrowLeft")
+            expect(evals).to_be_focused()
+            expect(evals).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#admin-panel-evals")).to_be_visible()
+            expect(page.locator("#admin-panel-settings")).to_be_hidden()
+
+            page.keyboard.press("Home")
+            expect(settings).to_be_focused()
+            expect(page.locator("#admin-panel-settings")).to_be_visible()
+            expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+
+            page.keyboard.press("End")
+            expect(evals).to_be_focused()
+            expect(page.locator("#admin-panel-evals")).to_be_visible()
+            page.keyboard.press("ArrowRight")
+            expect(settings).to_be_focused()
+            expect(page.locator("#admin-panel-settings")).to_be_visible()
+            page.keyboard.press("ArrowDown")
+            expect(analytics).to_be_focused()
+            expect(analytics).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#admin-panel-analytics")).to_be_visible()
+            expect(page.locator("#admin-panel-settings")).to_be_hidden()
+            page.keyboard.press("ArrowUp")
+            expect(settings).to_be_focused()
+            expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_admin_scroll_and_workflow_controls(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -654,6 +819,115 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             assert providers.status()["model"]["fields"]["model"] == "anthropic/claude-3.5-sonnet"
             assert providers.model()["key"] == "browser-model-key"
             fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_provider_form_switch_preserves_draft(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    payload = {
+        "version": 0, "tickets": "github", "writable": True,
+        "github": {"configured": False, "mounted": False, "fields": {"app_id": "", "pem": ""}},
+        "linear": {"configured": False, "mounted": False, "fields": {"team": "", "users": "", "key": ""}},
+        "slack": {"configured": False, "mounted": False,
+                  "fields": {"channel": "", "users": "", "bot_token": "", "app_token": ""}},
+        "model": {"configured": False, "mounted": False, "key_present": False,
+                  "fields": {"base_url": "", "model": ""}},
+    }
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.route("**/api/providers", lambda route: route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(payload)))
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=tickets]")
+            picker = card.get_by_label("Ticket source")
+            card.get_by_text("Set up", exact=True).click()
+            card.get_by_label("App ID", exact=True).fill("12345")
+            picker.select_option("linear")
+            card.get_by_text("Set up", exact=True).click()
+            card.get_by_label("Team key", exact=True).fill("ENG")
+            picker.select_option("github")
+            card.get_by_text("Set up", exact=True).click()
+            expect(card.get_by_label("App ID", exact=True)).to_have_value("12345")
+            expect(card.locator(".provider-form:visible")).to_have_count(1)
+            picker.select_option("linear")
+            card.get_by_text("Set up", exact=True).click()
+            expect(card.get_by_label("Team key", exact=True)).to_have_value("ENG")
+            expect(card.get_by_label("App ID", exact=True)).to_be_hidden()
+            fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_settings_error_correction_by_keyboard(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            field = page.locator("#f-max_concurrent")
+            field.fill("0")
+            page.locator(".admin-save").click()
+            expect(page.locator('[data-err="max_concurrent"]')).to_be_visible()
+            expect(page.locator('[data-err="max_concurrent"]')).to_contain_text("at least one")
+            expect(field).to_have_attribute("aria-invalid", "true")
+            expect(field).to_be_focused()
+            expect(page.locator("#form-summary")).to_be_visible()
+            page.keyboard.press("Control+A")
+            page.keyboard.type("2")
+            expect(page.locator('[data-err="max_concurrent"]')).to_be_hidden()
+            expect(field).not_to_have_attribute("aria-invalid", "true")
+            expect(page.locator("#form-summary")).to_be_hidden()
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            page.locator(".admin-save").press("Enter")
+            expect(page.locator(".save-state")).to_contain_text("Saved")
+            assert node.settings()["max_concurrent"] == 2
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Scroll ticket", "status": "stopped", "updated_at": now},
+    ])
+    messages = [{"at": now - 100, "who": "ticket", "name": "Ticket",
+                 "text": "Please review the long conversation below."}]
+    for i in range(24):
+        messages.append({"at": now - 90 + i, "who": "person" if i % 2 else "agent",
+                         "name": "alex" if i % 2 else "Agent",
+                         "text": f"Message {i}: " + "This line keeps the chat tall enough to scroll. " * 3})
+    save_ticket(node, 70, messages=messages)
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/70")
+            pane = page.locator(".detail-pane")
+            pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
+            expect(page.locator(".chat-latest")).to_be_visible()
+            box = page.locator("textarea.composer-input")
+            box.fill("Keep this reply")
+            expect(box).to_be_focused()
+            save_ticket(node, 70, title="Live refreshed title")
+            expect(page.locator(".thread-title")).to_have_text("Live refreshed title", timeout=10000)
+            expect(box).to_be_focused()
+            expect(box).to_have_value("Keep this reply")
+            assert abs(pane.evaluate("el => el.scrollTop") - 120) <= 2
+            expect(page.locator(".chat-latest")).to_be_visible()
             assert not errors
         finally:
             browser.close()
