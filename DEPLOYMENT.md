@@ -43,7 +43,11 @@ done
 
 Create an [API key](https://openrouter.ai/settings/keys) with a credit limit and enter it at the `model-key` prompt. Set `TF_MODEL_UPSTREAM=https://openrouter.ai/api/v1` in the build example below. Choose a [model with tool support](https://openrouter.ai/models?supported_parameters=tools) and paste its full ID, for example `openai/gpt-4.1-mini`, into **Workflow → Default model**. Each step can use a different ID. Use the same provider endpoint for all steps.
 
-Cost estimates use one rate card for all models. Set `TF_PRICE_INPUT_PER_M`, `TF_PRICE_CACHED_INPUT_PER_M` and `TF_PRICE_OUTPUT_PER_M` on the engine to cover the most expensive model in use. The provider credit limit protects against differences from actual charges.
+For the official OpenRouter endpoint, the gate fetches the public model catalog (without credentials), caches valid prices for at most one hour, refreshes on a missing or expired model, and throttles failed or repeated misses. Before sending a request it reserves conservatively using the encoded input bound, capped output tokens, the highest applicable rates across the base and reachable long-context tiers including cache reads and writes, and any flat request fee. Missing cache rates use normal input, and an unpriceable model or enabled feature is refused before a paid call with an actionable error that omits keys and payloads. OpenRouter requests ask for usage explicitly; final spend uses the reported `usage.cost` in USD (including zero), adds `cost_details.upstream_inference_cost` for BYOK responses, and falls back to validated token usage and the applicable tier when cost is unavailable.
+
+Pending reservations are tracked separately from reported spend. `spent + reserved` enforces each ticket's cap atomically across concurrent requests, but `reserved` never appears in the displayed, checkpointed or engine-reported amount spent: only settled `spent` does. A successful or reconcilable request releases only its own reservation and adds the actual charge (recording overruns in full so later calls are refused). An ambiguous failure retains its reservation until the job ends, keeping it out of displayed spend while still protecting the budget.
+
+Other OpenAI-compatible endpoints keep the static rate card. Set `TF_PRICE_INPUT_PER_M`, `TF_PRICE_CACHED_INPUT_PER_M` and `TF_PRICE_OUTPUT_PER_M` on the engine to cover the most expensive model in use for those providers. The provider credit limit protects against differences from actual charges.
 
 ### Build and install
 
