@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -145,6 +146,11 @@ def base_task(**overrides) -> dict:
     }
     task.update(overrides)
     return task
+
+
+def event_line(payload: dict) -> str:
+    text = json.dumps(payload)
+    return f"printf '%s\\n' {shlex.quote(text)}"
 
 
 def write_fake_opencode(path: Path, body: str) -> Path:
@@ -570,3 +576,225 @@ printf '%s\n' '{"type":"step_finish","part":{"reason":"stop"}}'
     assert set(srv.checkpoints[0]["files"]) == {"tests.txt"}
     assert set(srv.results[-1]["files"]) == {"tests.txt", "implementation.txt"}
     assert srv.results[-1]["status"] == "pr"
+
+
+
+@pytest.mark.parametrize("early", ["no_pr", "question"])
+def test_edited_repair_early_outcome_fails_with_unpublished_paths(tmp_path, early):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    prompt_dump = tmp_path / "repair_prompt.txt"
+    early_ans = {"outcome": early, "summary": "repair declined"}
+    early_ans.update({"question": "which fix?"} if early == "question" else {"reason": "not needed"})
+    check = "grep -q fixed app.txt || { echo CHECK_FAILED; exit 1; }"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app then repair", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'edited\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented edit"})}}),
+        "else",
+        "printf 'repair\\n' > repair.txt",
+        f'printf "%s\\n" "$8" > "{prompt_dump}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps(early_ans)}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(check=check), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 1
+    assert [r["status"] for r in srv.results] == ["failed"]
+    summary = srv.results[0]["summary"]
+    assert "unpublished" in summary.lower()
+    assert "app.txt" in summary and "repair.txt" in summary
+    assert "already" not in summary.lower()
+    prompt = prompt_dump.read_text()
+    assert "edit app then repair" in prompt
+    assert "Prior summary: implemented edit" in prompt
+    assert check in prompt
+    assert "pending changes relative to the base" in prompt
+
+
+def test_persistently_failing_check_reports_command_and_output_without_publishing(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    check = "grep -q verified app.txt || { echo CHECK_OUTPUT_BROKEN; exit 1; }"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "fix app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'broken\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented broken"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "tried again"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(check=check), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 1
+    assert int(state.read_text().strip()) == 4
+    assert [r["status"] for r in srv.results] == ["failed"]
+    summary = srv.results[0]["summary"]
+    assert check in summary
+    assert "CHECK_OUTPUT_BROKEN" in summary
+
+
+def test_unchanged_tree_early_outcomes_are_preserved(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    for early in ("no_pr", "question"):
+        state = tmp_path / f"calls-{early}.txt"
+        ans = {"outcome": early, "summary": f"early {early}"}
+        ans.update({"question": "Which option?"} if early == "question" else {"reason": "already done"})
+        script = "\n".join([
+            "set -e",
+            f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+            'if [ "$n" -eq 1 ]; then',
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "no change", "test_command": ""})}}),
+            "else",
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps(ans)}}),
+            "fi",
+            event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        ])
+        fake = write_fake_opencode(tmp_path / f"fake-{early}", script)
+        srv = FakeServer(base_task(check="test -f must-not-run"), archive)
+        try:
+            proc = run_worker(srv, tmp_path / early, {"OPENCODE_BIN": str(fake)})
+        finally:
+            srv.close()
+        assert proc.returncode == 0, proc.stderr
+        assert srv.results[-1]["status"] == early
+        assert srv.results[-1]["files"] == {}
+        if early == "question":
+            assert srv.results[-1]["question"] == "Which option?"
+        else:
+            assert srv.results[-1]["summary"] == "already done"
+
+
+def test_prose_prefixed_planner_command_fails_visibly(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    marker = tmp_path / "should_not_run"
+    command = f"Run the tests: touch {marker}"
+    script = "\n".join([
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "fix", "test_command": command})}}),
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 1
+    assert [r["status"] for r in srv.results] == ["failed"]
+    summary = srv.results[0]["summary"]
+    assert "test_command" in summary and "shell" in summary
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+def test_checkpoint_check_metadata_explicit_absent_vs_missing(tmp_path, with_metadata):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    cp = {
+        "index": 2,
+        "summary": "implemented",
+        "files": {"app.txt": base64.b64encode(b"changed\n").decode("ascii")},
+    }
+    if with_metadata:
+        cp["plan"] = "saved plan"
+        cp["test_command"] = ""
+    fake = write_fake_opencode(tmp_path / "fake-opencode", "exit 1\n")
+    srv = FakeServer(base_task(check="", checkpoint=cp), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    if with_metadata:
+        assert proc.returncode == 0, proc.stderr
+        assert srv.results[-1]["status"] == "pr"
+        assert srv.results[-1]["summary"] == "No check command configured."
+        assert srv.results[-1]["tested"] == []
+        assert srv.results[-1]["files"]["app.txt"] == cp["files"]["app.txt"]
+    else:
+        assert proc.returncode == 1
+        assert srv.results[-1]["status"] == "failed"
+        summary = srv.results[-1]["summary"]
+        assert "missing" in summary.lower() and "check" in summary.lower()
+
+
+def test_worker_replacement_after_implementation_keeps_both_edits_and_restores_check(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    marker = tmp_path / "check.log"
+    prompt_dump = tmp_path / "repair_prompt.txt"
+    check = f'echo check >> "{marker}" && grep -q fixed app.txt && test -f impl.txt && test -f repair.txt'
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "keep implement edit and repair", "test_command": check})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'broken\\n' > app.txt",
+        "printf 'implemented\\n' > impl.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "Implemented first edit"})}}),
+        'elif [ "$n" -eq 3 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "no_pr", "reason": "premature decline"})}}),
+        "else",
+        "printf 'fixed\\n' > app.txt",
+        "printf 'repaired\\n' > repair.txt",
+        f'printf "%s\\n" "$8" > "{prompt_dump}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "Repaired after replacement"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv1 = FakeServer(base_task(check=""), archive)
+    try:
+        proc1 = run_worker(srv1, tmp_path / "first", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv1.close()
+    assert proc1.returncode == 1
+    assert all(r["status"] != "pr" for r in srv1.results)
+    cp = srv1.checkpoints[-1]
+    assert cp["index"] == 2
+    assert cp["plan"] == "keep implement edit and repair"
+    assert cp["test_command"] == check
+    assert set(cp["files"]) == {"app.txt", "impl.txt"}
+    assert int(state.read_text().strip()) == 3
+
+    srv2 = FakeServer(base_task(check="", checkpoint=cp), archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "second", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv2.close()
+    assert proc2.returncode == 0, proc2.stderr
+    assert int(state.read_text().strip()) == 4
+    assert [r["status"] for r in srv2.results] == ["pr"]
+    result = srv2.results[0]
+    assert set(result["files"]) == {"app.txt", "impl.txt", "repair.txt"}
+    assert base64.b64decode(result["files"]["app.txt"]) == b"fixed\n"
+    assert base64.b64decode(result["files"]["impl.txt"]) == b"implemented\n"
+    assert base64.b64decode(result["files"]["repair.txt"]) == b"repaired\n"
+    assert any(check in item and "passed" in item for item in result["tested"])
+    assert len(marker.read_text().splitlines()) == 3
+    assert any(c["index"] == 3 and c["test_command"] == check for c in srv2.checkpoints)
+    prompt = prompt_dump.read_text()
+    assert "keep implement edit and repair" in prompt
+    assert "Prior summary: Implemented first edit" in prompt
+    assert check in prompt

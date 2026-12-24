@@ -1,8 +1,48 @@
 """Capture the deployment contract without talking to a cluster."""
+import fnmatch
 import os
 import subprocess
+from pathlib import Path
 
 import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def instructions(path: Path) -> list[str]:
+    result, current = [], ""
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        current = f"{current} {line}".strip() if current else line
+        if current.rstrip().endswith("\\"):
+            current = current.rstrip()[:-1].rstrip()
+            continue
+        result.append(current)
+        current = ""
+    if current:
+        result.append(current)
+    return result
+
+
+def dockerignore_patterns():
+    return [
+        line.strip()
+        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def included(path: str) -> bool:
+    allowed = False
+    for pattern in dockerignore_patterns():
+        if pattern.startswith("!"):
+            if fnmatch.fnmatch(path, pattern[1:]):
+                allowed = True
+        elif fnmatch.fnmatch(path, pattern):
+            allowed = False
+    return allowed
 
 
 def test_ship_scopes_and_isolates_replicas(tmp_path):
@@ -64,3 +104,71 @@ esac
     assert agent["ingress"] == []
     assert agent["egress"] == [{"to": [{"podSelector": {"matchLabels": service["selector"]}}],
                                 "ports": [{"port": 8081}]}]
+
+
+def test_optional_self_test_image_builds_from_trusted_worker_with_pins():
+    dockerfile = ROOT / "deploy/agent/Dockerfile.self-test"
+    assert dockerfile.is_file()
+    steps = instructions(dockerfile)
+    froms = [step for step in steps if step.startswith("FROM ")]
+    assert froms == ["FROM python:3.12-slim-bookworm AS python312", "FROM ${WORKER_IMAGE}"]
+    assert "ARG WORKER_IMAGE" in steps
+    copies = [step for step in steps if step.startswith("COPY ")]
+    assert any("--from=python312 /usr/local /usr/local" in step for step in copies)
+    assert any(step.endswith("COPY requirements.txt /tmp/requirements.txt") or "requirements.txt /tmp/requirements.txt" in step for step in copies)
+    assert any("tests/requirements.txt /tmp/tests-requirements.txt" in step for step in copies)
+    assert not any(token in step for step in copies for token in ("factory/", "web/", "tests/test_"))
+    assert not any(step.startswith("CMD") for step in steps)
+    assert steps[-1] == 'ENTRYPOINT ["python3", "/app/factory/worker.py"]'
+    users = [step.split()[1] for step in steps if step.startswith("USER ")]
+    assert users[0] == "root" and users[-1] == "agent"
+    assert any(step.startswith("ENV ") and "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright" in step for step in steps)
+    runs = " ".join(step for step in steps if step.startswith("RUN "))
+    assert "python3 -m pip install" in runs
+    assert "-r /tmp/requirements.txt -r /tmp/tests-requirements.txt" in runs
+    assert "python3 -m playwright install --with-deps chromium --only-shell" in runs
+    assert "chmod -R a+rX /opt/ms-playwright" in runs
+    standard = instructions(ROOT / "deploy/agent/Dockerfile")
+    assert [step for step in standard if step.startswith("FROM ")] == ["FROM debian:bookworm-slim"]
+    assert standard[-1] == 'ENTRYPOINT ["python3", "/app/factory/worker.py"]'
+    assert not any("playwright" in step.lower() for step in standard)
+
+
+def test_self_test_build_context_contains_only_dependency_inputs():
+    patterns = dockerignore_patterns()
+    assert patterns[0] == "*"
+    for required in (
+        "!factory/*.py",
+        "!web/static/*",
+        "!requirements.txt",
+        "!tests/requirements.txt",
+        "!deploy/Dockerfile",
+        "!deploy/agent/Dockerfile",
+        "!deploy/agent/Dockerfile.self-test",
+    ):
+        assert required in patterns
+    for path in (
+        "requirements.txt",
+        "tests/requirements.txt",
+        "deploy/agent/Dockerfile.self-test",
+        "factory/worker.py",
+        "web/static/app.js",
+    ):
+        assert included(path), f"{path} is missing from the build context"
+    for path in (
+        "tests/test_self_host.py",
+        "tests/test_worker.py",
+        ".git/config",
+        "docs/workflow.gif",
+        "deploy/k8s.yaml",
+    ):
+        assert not included(path), f"{path} must stay out of the build context"
+    for requirement_file in ("requirements.txt", "tests/requirements.txt"):
+        lines = [
+            line.strip()
+            for line in (ROOT / requirement_file).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert lines and all("==" in line for line in lines)
+    play = (ROOT / "tests/requirements.txt").read_text(encoding="utf-8")
+    assert "playwright==" in play and "pgserver==" in play and "pytest==" in play
