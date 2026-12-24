@@ -57,7 +57,7 @@ class Cluster:
         container = dict(name="agent", image=image, command=["python3", "/app/factory/worker.py"],
                          env=[dict(name="TF_INTERNAL", value=self.internal),
                               dict(name="TF_GRANT", value=self.token(job, attempt))],
-                         resources=dict(limits=dict(cpu="1", memory="1Gi", **{"ephemeral-storage": "2Gi"})),
+                         resources=dict(requests=dict(cpu="500m", memory="768Mi"), limits=dict(cpu="1", memory="1Gi", **{"ephemeral-storage": "2Gi"})),
                          securityContext=dict(allowPrivilegeEscalation=False, capabilities=dict(drop=["ALL"])))
         pod = dict(automountServiceAccountToken=False, restartPolicy="Never", containers=[container],
                    securityContext=dict(runAsNonRoot=True, runAsUser=1000, seccompProfile=dict(type="RuntimeDefault")))

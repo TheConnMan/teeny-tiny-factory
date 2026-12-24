@@ -225,7 +225,7 @@ def create_gate(db, config, providers=None):
         g.digest = hashlib.sha256(token.encode()).hexdigest()
         fields = "source" if request.endpoint == "source" else "task, checkpoint, deadline"
         with db.connection() as conn:
-            g.job = conn.execute(f"SELECT {fields} FROM jobs WHERE {LIVE}", (g.digest,)).fetchone()
+            g.job = conn.execute(f"UPDATE jobs SET contacted=coalesce(contacted,{NOW}) WHERE {LIVE} RETURNING {fields}", (g.digest,)).fetchone()
         if not g.job:
             abort(401)
         g.provider = model_provider()

@@ -89,6 +89,42 @@ def test_revoked_while_waiting(gate, pool, monkeypatch):
         assert not c.execute("SELECT * FROM logs").fetchall()
 
 
+def test_contact_is_first_only_for_live_grant_and_clears_on_rotation(gate, pool):
+    with pool.connection() as c:
+        assert c.execute("SELECT contacted,heartbeat FROM jobs").fetchone() == dict(contacted=None, heartbeat=None)
+    assert gate.get("/task").status_code == 200
+    with pool.connection() as c:
+        row = c.execute("SELECT contacted,heartbeat FROM jobs").fetchone()
+        assert row["contacted"] and row["heartbeat"] is None
+        c.execute("UPDATE jobs SET contacted=contacted-50")
+        first = c.execute("SELECT contacted FROM jobs").fetchone()["contacted"]
+    assert gate.get("/task").status_code == 200
+    store = Store(pool)
+    with pool.connection() as c:
+        assert c.execute("SELECT contacted FROM jobs").fetchone()["contacted"] == first
+        store.attempt(c, 7, hashlib.sha256(b"rotated-grant").hexdigest(), int(time.time()))
+        job = c.execute("SELECT attempt,contacted,heartbeat FROM jobs").fetchone()
+        assert job == dict(attempt=1, contacted=None, heartbeat=None)
+    assert gate.get("/task").status_code == 401
+    assert gate.post("/heartbeat").status_code == 401
+    with pool.connection() as c:
+        assert c.execute("SELECT contacted,heartbeat FROM jobs").fetchone() == dict(contacted=None, heartbeat=None)
+    rotated = gate.application.test_client()
+    rotated.environ_base["HTTP_AUTHORIZATION"] = "Bearer rotated-grant"
+    assert rotated.get("/task").status_code == 200
+    with pool.connection() as c:
+        assert c.execute("SELECT contacted FROM jobs").fetchone()["contacted"]
+
+
+def test_expired_grant_cannot_record_contact(gate, pool):
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET deadline=0")
+    assert gate.get("/task").status_code == 401
+    assert gate.post("/heartbeat").status_code == 401
+    with pool.connection() as c:
+        assert c.execute("SELECT contacted,heartbeat FROM jobs").fetchone() == dict(contacted=None, heartbeat=None)
+
+
 def test_model(gate, pool, monkeypatch):
     def respond(method, url, **kwargs):
         assert method == "POST" and url == "https://mock.invalid/v1/chat/completions"

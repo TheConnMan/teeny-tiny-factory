@@ -1,4 +1,5 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
+import hashlib
 import json
 import time
 
@@ -279,8 +280,8 @@ def test_collapsed_shelf_pins_current_ticket_and_keyboard(system, tmp_path):
     seed_tickets(node, [
         {"number": 7, "title": "Done current", "status": "stopped", "updated_at": now + 30},
         {"number": 8, "title": "Done sibling", "status": "stopped", "updated_at": now + 20},
-        {"number": 9, "title": "Working current", "status": "queued", "updated_at": now + 10},
-        {"number": 10, "title": "Working sibling", "status": "queued", "updated_at": now + 5},
+        {"number": 9, "title": "Working current", "status": "running", "updated_at": now + 10},
+        {"number": 10, "title": "Working sibling", "status": "running", "updated_at": now + 5},
         {"number": 11, "title": "Other done", "status": "stopped", "started_by": "sam", "updated_at": now + 40},
     ])
     errors = []
@@ -346,7 +347,7 @@ def test_pinned_current_follows_live_status_changes(system, tmp_path):
     (tmp_path / "admin-login").write_text("alex:sample")
     now = int(time.time())
     seed_tickets(node, [
-        {"number": 20, "title": "Live ticket", "status": "queued", "updated_at": now + 20},
+        {"number": 20, "title": "Live ticket", "status": "running", "updated_at": now + 20},
         {"number": 21, "title": "Done sibling", "status": "stopped", "updated_at": now + 10},
         {"number": 22, "title": "Other done", "status": "stopped", "started_by": "sam", "updated_at": now + 30},
     ])
@@ -393,8 +394,8 @@ def test_pinned_current_respects_filter_and_mobile(system, tmp_path):
     seed_tickets(node, [
         {"number": 30, "title": "Mine done", "status": "stopped", "started_by": "alex", "updated_at": now + 10},
         {"number": 31, "title": "Other current", "status": "stopped", "started_by": "sam", "updated_at": now + 20},
-        {"number": 32, "title": "Mine working", "status": "queued", "started_by": "alex", "updated_at": now + 30},
-        {"number": 33, "title": "Other working", "status": "queued", "started_by": "sam", "updated_at": now + 40},
+        {"number": 32, "title": "Mine working", "status": "running", "started_by": "alex", "updated_at": now + 30},
+        {"number": 33, "title": "Other working", "status": "running", "started_by": "sam", "updated_at": now + 40},
     ])
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
@@ -556,6 +557,54 @@ def test_sidebar_shelves_fill_and_pin_current_at_960(system, tmp_path):
             assert visible(state["working"]["rows"], state["working"]["list"], state["height"])
             assert abs(state["done"]["bottom"] - state["footer"]["top"]) <= 2
             assert state["footer"]["bottom"] <= state["height"] + 1
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_waiting_for_contact_shows_queued_shelf_detail_and_stop(system, tmp_path):
+    from factory.gate import create_gate
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 7, "title": "Waiting worker", "status": "running", "updated_at": now},
+    ])
+    save_ticket(node, 7, status="running", run=1, started_at=now, steps=[
+        dict(key="s0", name="Plan", state="live", started_at=now),
+        dict(key="s1", name="Implement", state="pending"),
+    ])
+    grant = "browser-worker-grant"
+    with pool.connection() as c:
+        c.execute("INSERT INTO jobs(ticket,grant_hash,deadline,attempt,touched,task) "
+                  "VALUES(7,%s,%s,1,%s,%s::jsonb)",
+                  (hashlib.sha256(grant.encode()).hexdigest(), now + 300, now,
+                   json.dumps({"default_model": "x", "steps": [], "spend_limit_usd": 1, "timeout": 1800})))
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            queued = page.locator('.shelf[data-shelf="queued"]')
+            expect(queued.locator(".row")).to_have_count(1)
+            expect(queued.locator(".row")).to_have_attribute("data-ticket", "7")
+            expect(queued.locator(".shelf-count")).to_have_text("1")
+            expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_count(0)
+            page.goto(origin + "/t/7")
+            expect(page.locator(".composer-status-text")).to_have_text("Queued")
+            tracker = page.locator("[data-tracker]")
+            expect(tracker.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "pending")
+            expect(page.locator(".work-line.is-running")).to_have_count(0)
+            expect(page.locator('.composer-send[aria-label="Stop"]')).to_be_visible()
+            gate = create_gate(pool, {}).test_client()
+            assert gate.get("/task", headers={"Authorization": "Bearer " + grant}).status_code == 200
+            save_ticket(node, 7, summary="")
+            expect(page.locator('.shelf[data-shelf="queued"] .row')).to_have_count(0, timeout=10000)
+            expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_count(1, timeout=10000)
+            expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_attribute("data-ticket", "7")
+            expect(page.locator(".composer-status-text")).to_have_text("Working", timeout=10000)
+            expect(tracker.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "live", timeout=10000)
             assert not errors
         finally:
             browser.close()
