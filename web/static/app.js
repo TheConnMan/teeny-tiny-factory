@@ -2667,11 +2667,127 @@ const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', '
 const adminSecHead = (title, desc) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
   h('p', { text: desc }));
+const labelPicker = (picker) => ({
+  box: $('.label-options', picker),
+  toggle: $('.label-picker-toggle', picker),
+  panel: $('.label-picker-panel', picker),
+  search: $('.label-picker-search', picker),
+  empty: $('.label-picker-empty', picker)
+});
+const visibleLabelInputs = (picker) =>
+  $$('.label-option:not([hidden]) input[name="labels"]', picker);
+function updateLabelPickerSummary(picker) {
+  const { box, toggle, panel } = labelPicker(picker);
+  const value = $('.label-picker-value', toggle), more = $('.label-picker-more', toggle);
+  const state = picker.dataset.state || 'loading';
+  const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
+  value.textContent = state === 'loading' ? 'Loading labels…'
+    : state === 'empty' ? 'No labels available'
+    : state === 'error' ? 'Labels unavailable'
+    : !selected.length ? 'Select labels'
+    : selected.slice(0, 2).join(', ');
+  more.hidden = state !== 'ready' || selected.length <= 2;
+  more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
+  toggle.setAttribute('aria-expanded', String(!panel.hidden));
+}
+function applyLabelFilter(picker) {
+  const { box, search, empty } = labelPicker(picker);
+  const query = (search?.value || '').trim().toLowerCase();
+  let visible = 0;
+  for (const row of $$('.label-option', box)) {
+    const match = !query || $('input', row).value.toLowerCase().includes(query);
+    row.hidden = !match;
+    if (match) visible++;
+  }
+  const state = picker.dataset.state || 'loading';
+  const noMatch = state === 'ready' && $$('.label-option', box).length > 0 && !visible;
+  empty.hidden = !(noMatch || state === 'empty' || state === 'error');
+  empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.'
+    : state === 'empty' ? 'No labels available.'
+    : noMatch ? 'No labels match your search.' : '';
+}
+function closeLabelPicker(picker, restoreFocus = true) {
+  const { toggle, panel, search } = labelPicker(picker);
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  if (search) search.value = '';
+  applyLabelFilter(picker);
+  updateLabelPickerSummary(picker);
+  if (restoreFocus) toggle?.focus();
+}
+function openLabelPicker(picker) {
+  const { toggle, panel, search } = labelPicker(picker);
+  if (!panel) return;
+  panel.hidden = false;
+  toggle.setAttribute('aria-expanded', 'true');
+  if (search) {
+    search.value = '';
+    applyLabelFilter(picker);
+    search.focus();
+  }
+}
+function buildLabelPicker() {
+  const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
+  const search = h('input.in.label-picker-search', {
+    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels',
+    autocomplete: 'off', spellcheck: 'false'
+  });
+  const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
+  const toggle = h('button.label-picker-toggle', {
+    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false',
+    'aria-controls': 'label-picker-panel'
+  },
+    h('span.sr-only', { text: 'Labels that start work' }),
+    h('span.label-picker-value', { text: 'Loading labels…' }),
+    h('span.label-picker-more', { hidden: true }),
+    icon('chevronRight', 12));
+  const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true },
+    h('div.label-picker-search-field', icon('search', 13), search), box, empty);
+  const picker = h('div.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
+  toggle.onclick = () => {
+    if (toggle.getAttribute('aria-expanded') === 'true') closeLabelPicker(picker, false);
+    else openLabelPicker(picker);
+  };
+  search.addEventListener('input', () => applyLabelFilter(picker));
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); return; }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const options = visibleLabelInputs(picker);
+    if (!options.length) return;
+    e.preventDefault();
+    options[e.key === 'ArrowUp' || e.key === 'End' ? options.length - 1 : 0].focus();
+  });
+  picker.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeLabelPicker(picker, true);
+      return;
+    }
+    if (!e.target?.matches?.('input[name="labels"]')) return;
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const options = visibleLabelInputs(picker), index = options.indexOf(e.target);
+    if (index < 0) return;
+    e.preventDefault();
+    options[cycleIndex(options.length, index, e.key)]?.focus();
+  });
+  box.addEventListener('change', (e) => {
+    if (e.target.matches('input[name="labels"]')) updateLabelPickerSummary(picker);
+  });
+  return picker;
+}
 async function refreshStartLabels() {
   const box = $('.label-options');
   if (!box) return;
+  const picker = box.closest('.label-picker');
+  const { search, empty } = labelPicker(picker);
   delete box.dataset.source;
-  box.textContent = 'Loading labels…';
+  picker.dataset.state = 'loading';
+  box.replaceChildren();
+  if (search) search.value = '';
+  if (empty) { empty.hidden = true; empty.textContent = ''; }
+  closeLabelPicker(picker, false);
+  updateLabelPickerSummary(picker);
   try {
     const { data } = await fetchJson('/api/labels');
     if (!data?.labels) throw Error();
@@ -2679,8 +2795,10 @@ async function refreshStartLabels() {
     box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
       h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved':String(data.selected.includes(name)) }),
       h('span', { text: name }))));
-    if (!data.labels.length) box.textContent = 'No labels available.';
-  } catch { box.textContent = 'Labels unavailable. Reload to retry.'; }
+    picker.dataset.state = data.labels.length ? 'ready' : 'empty';
+  } catch { picker.dataset.state = 'error'; }
+  updateLabelPickerSummary(picker);
+  applyLabelFilter(picker);
 }
 
 function adminField(f, value) {
@@ -3202,7 +3320,7 @@ function buildAdminView() {
         h('span.col-label', { text: 'Repo' }), h('div.fixed-value', { 'data-admin-repo': '', text: set.repo }),
         h('p.hint', { text: 'Set at install.' })),
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
-        h('div.label-options', {role:'group', 'aria-label':'Labels that start work'}),
+        buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
     sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
@@ -3446,7 +3564,12 @@ function bindEvents() {
     S.foldState[d.dataset.fold] = !!d.open;
     storeSetJson(KEYS.folds, S.foldState);
   }, true);
+  document.addEventListener('click', (e) => {
+    const picker = $('.label-picker');
+    if (picker && !picker.contains(e.target)) closeLabelPicker(picker, false);
+  });
   document.addEventListener('input', (e) => {
+    if (e.target.matches?.('.label-picker-search')) return;
     const form = e.target.closest?.('#settings-form');
     if (!form) return;
     setAdminDirty(true);

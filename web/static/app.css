@@ -897,8 +897,23 @@ dialog.quick-overlay{
 [data-provider-row] .provider-row select.in{width:100%; min-width:0}
 [data-provider-row] .provider-row .btn[disabled]{opacity:.45; cursor:default}
 .provider-card {border-top:1px solid var(--line)}
-.label-options{display:flex; flex-wrap:wrap; gap:2px 16px}
-.label-options .wf-check{display:inline-flex; min-height:40px; overflow-wrap:anywhere}
+.label-picker{min-width:0; max-width:100%}
+.label-picker-toggle{display:flex; align-items:center; gap:8px; width:100%; max-width:100%; min-height:42px; padding:8px 10px; background:var(--bg); color:var(--fg); border:1px solid var(--line-strong); border-radius:var(--radius-md); font:13px/1.4 var(--font-data); text-align:left; transition:border-color .14s ease, box-shadow .14s ease}
+.label-picker-toggle:hover{border-color:var(--muted)}
+.label-picker-toggle[aria-expanded="true"]{border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent)}
+.label-picker-value{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.label-picker-more{flex:none; color:var(--muted); font-size:12px; white-space:nowrap}
+.label-picker-toggle .ico{flex:none; color:var(--muted); transition:transform .14s ease}
+.label-picker-toggle[aria-expanded="true"] .ico{transform:rotate(90deg)}
+.label-picker-panel{min-width:0; max-width:100%; margin-top:6px; padding:8px; background:var(--surface); border:1px solid var(--line-strong); border-radius:var(--radius-md)}
+.label-picker-search-field{position:relative; display:flex; align-items:center; margin-bottom:6px}
+.label-picker-search-field > .ico{position:absolute; left:10px; color:var(--muted); pointer-events:none}
+.label-picker-search{padding-left:30px}
+.label-options{display:flex; flex-direction:column; max-height:240px; overflow-y:auto; overscroll-behavior:contain}
+.admin-wrap .field .label-options .label-option{display:flex; align-items:center; gap:8px; width:100%; min-height:38px; margin:0; padding:4px 6px; border-radius:var(--radius-sm); font:13px/1.4 var(--font-data); color:var(--fg); overflow-wrap:anywhere; cursor:pointer}
+.admin-wrap .field .label-options .label-option:hover{background:color-mix(in srgb,var(--fg) 6%,transparent)}
+.admin-wrap .field .label-options .label-option span{min-width:0; overflow-wrap:anywhere}
+.label-picker-empty{margin:6px; color:var(--muted); font:12.5px/1.45 var(--font-data)}
 .provider-form label {width:100%}
 .provider-form .in {margin-top:5px}
 .providers .hint:empty {display:none}
@@ -978,6 +993,7 @@ dialog.quick-overlay{
   .admin-wrap .form-sec{padding:18px 0 22px}
   .admin-wrap .form-grid{gap:18px; grid-template-columns:1fr}
   .admin-wrap .in{min-height:44px}
+  .label-picker-toggle{min-height:44px}
   .admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .people-foot .hint,.wf-help{font-size:13px}
   .admin-wrap .person-head,.admin-wrap .person{grid-template-columns:minmax(0,1fr) 44px}
   .admin-wrap .switch-row{min-height:44px}
