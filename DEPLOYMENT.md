@@ -28,16 +28,22 @@ done
 
 ### Connect GitHub and run a ticket
 
-1. Sign in with the local administrator login. Open **Admin → Connections → Code**. If GitHub is already configured, check the repository shown below Connections. Otherwise choose **Set up → Create GitHub App**. Install the app only on the trial repository, generate a private key, enter the numeric App ID, select the PEM file, then choose **Test connection** and **Connect**. Use **GitHub Issues** for Tickets.
-2. Create the label `teeny-tiny` under **Issues → Labels** in GitHub. Reopen Admin and check **Labels that start work**. Select only `teeny-tiny`. Confirm your GitHub login is under **People**. In **Workflow**, set **Default model** to a model your endpoint serves. Leave each step override blank. Set **Tickets at once** to 1, choose a spending limit and leave automatic repairs and CI off. Save changes.
-3. Create a GitHub issue titled **Add a project description**. In the body write “Add the sentence ‘This is a factory trial.’ below the first heading in README.md. Change no other files. Verify the sentence occurs exactly once.” Apply `teeny-tiny` using the allowed GitHub account after the first sync.
+1. Sign in with the local administrator login. Click the sliders at the bottom of the sidebar, then open **Connections → Code**. If GitHub is already configured, check the repository shown below Connections. Otherwise choose **Set up → Create GitHub App**. Install the app only on the trial repository, generate a private key, enter the numeric App ID, select the PEM file, then choose **Test connection** and **Connect**. Use **GitHub Issues** for Tickets.
+2. Create the label `teeny-tiny` under **Issues → Labels** in GitHub. Reopen Admin and check **Labels that start work**. Select only `teeny-tiny`. Confirm your GitHub login is under **People**. In **Workflow**, set **Default model** to a model your endpoint serves. Leave each step override blank. Under **Limits**, set **Tickets at once** to 1 and choose a spending limit. Under **Pull requests**, turn off **Request CI on publication**, **Repair failed checks** and **Resolve merge conflicts**. Save changes.
+3. Create a GitHub issue titled **Add a project description**. In the body write “Add the sentence ‘This is a factory trial.’ below the first heading in README.md. Change no other files. Verify the sentence occurs exactly once.” Apply `teeny-tiny` using the allowed GitHub account once `/ready` returns `ok` after connecting GitHub.
 4. Watch **Working**, then open the ticket. Without webhooks the next sync normally starts within 90 seconds. Success means one PR with one sentence added and no unrelated changes. Close the PR without merging. If the issue never appears, verify the selected repository, label and login. If work fails, open the failed step and check the model name, spending limit and worker output.
 
 ### Optional Slack demo
 
 1. In Slack, invite the app to the trial channel. Copy the channel ID from the channel details and your member ID from the profile menu. Follow [Slack permissions](#events-and-integrations) and reinstall the app after changing scopes.
-2. In Admin → Connections → Chat choose Slack. Enter the bot token, Socket Mode app token and channel ID. Pair your member ID with the GitHub login under People. Test the connection and connect. The connection test checks access without posting.
+2. In Admin → Connections → Chat choose Slack. Enter the bot token, Socket Mode app token and channel ID. In Chat → Members, pair your member ID with a GitHub login listed under People. Test the connection and connect. The connection test checks access without posting.
 3. Start the trial ticket above. Look for one Slack message whose steps update in place. Open the linked PR in GitHub. To test inbound work separately, mention the bot with a new small request and verify exactly one new issue. Replies belong in that message’s thread.
+
+### Using OpenRouter
+
+Create an [API key](https://openrouter.ai/settings/keys) with a credit limit and enter it at the `model-key` prompt. Set `TF_MODEL_UPSTREAM=https://openrouter.ai/api/v1` in the build example below. Choose a [model with tool support](https://openrouter.ai/models?supported_parameters=tools) and paste its full ID, for example `openai/gpt-4.1-mini`, into **Workflow → Default model**. Each step can use a different ID. Use the same provider endpoint for all steps.
+
+Cost estimates use one rate card for all models. Set `TF_PRICE_INPUT_PER_M`, `TF_PRICE_CACHED_INPUT_PER_M` and `TF_PRICE_OUTPUT_PER_M` on the engine to cover the most expensive model in use. The provider credit limit protects against differences from actual charges.
 
 ### Build and install
 

@@ -107,6 +107,28 @@ def test_model(gate, pool, monkeypatch):
         assert c.execute("SELECT spent FROM jobs").fetchone()["spent"] == pytest.approx(0.000024)
 
 
+def test_model_preserves_openrouter_ids_and_strips_reserved_gateway_prefix(gate, pool, monkeypatch):
+    task = {
+        "default_model": "openai/gpt-4.1",
+        "steps": [{"model": "anthropic/claude-3.5-sonnet"}, {"model": "cpa/legacy-plan"}],
+        "spend_limit_usd": 10,
+    }
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET task=%s, spent=0 WHERE ticket=7", (Jsonb(task),))
+    seen = []
+
+    def respond(method, url, **kwargs):
+        seen.append(json.loads(kwargs["content"])["model"])
+        return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(respond(*a, **kw)))
+    for rejected in ("gpt-4.1", "claude-3.5-sonnet", "cpa/legacy-plan", "cpa/openai/gpt-4.1"):
+        assert gate.post(CHAT, json=dict(PROMPT, model=rejected)).status_code == 403
+    for accepted in ("openai/gpt-4.1", "anthropic/claude-3.5-sonnet", "legacy-plan"):
+        assert gate.post(CHAT, json=dict(PROMPT, model=accepted)).status_code == 200
+    assert seen == ["openai/gpt-4.1", "anthropic/claude-3.5-sonnet", "legacy-plan"]
+
+
 def test_upstream_failure(gate, monkeypatch):
     monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(503, text=KEY)))
     reply = gate.post(CHAT, json=PROMPT)

@@ -1065,6 +1065,14 @@ dialog.quick-overlay{
 .wf-raw{margin-top:14px; border-top:1px solid var(--line); padding-top:10px}
 .wf-raw > summary{cursor:pointer; color:var(--fg-2); font-size:12.5px; line-height:1.4; font-weight:500}
 .wf-raw .code-box{margin-top:8px}
+.analytics > summary{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;cursor:pointer;list-style:none}
+.analytics > summary::-webkit-details-marker{display:none}
+.analytics > summary::before{content:"";display:inline-block;width:6px;height:6px;margin-right:2px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:rotate(-45deg);transition:transform .14s ease}
+.analytics[open] > summary::before{transform:rotate(45deg)}
+.analytics > summary:focus-visible{outline:2px solid var(--accent);outline-offset:4px;border-radius:2px}
+.analytics .analytics-scope{font:12px/1.45 var(--font-data);color:var(--muted)}
+.analytics .analytics-grid{grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:12px;margin-top:14px}
+.analytics .fixed-value{min-height:36px;font-variant-numeric:tabular-nums}
 @media (max-width:859px){
   .admin-wrap{padding:16px 14px 44px}
   .admin-wrap .form-sec{padding:18px 0 22px}

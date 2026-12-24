@@ -22,6 +22,14 @@ The [workflow](.github/workflows/check.yml) runs on pushes and pull requests. Mi
 3. [Recovery](tests/test_recovery.py) kills a separate Python process after it writes a claim but before commit. The other engine must wait, then start one attempt within five seconds. A second test dumps an active database, changes the source and restores into another PostgreSQL server. It checks the restored source and checkpoint through the worker gate, plus job identity and the next job ID. These tests use ephemeral databases and simulated Kubernetes Jobs.
 4. [Deployment](tests/test_deploy.py) captures the manifest sent by the actual ship script and checks its service, images, probes and policy. No live resources are changed.
 
+## Factory eval suite
+
+[Factory evals](tests/test_evals.py) are a repeatable offline suite of independent factory decision cases. Each case supplies controlled tracker and pull request inputs to the real Engine, Store, Publisher, Git, gate and scripted worker paths, then scores pass or fail against explicit criteria. Cases cover intake authorization, questions and answers, declined and failed runs, stop, merge approval and invalidation, bounded repair, conflict resolution, publication safety, spend limits and an end-to-end scripted run.
+
+Run it with `python3 -m pytest -q tests/test_evals.py`, or select cases with `-k`, for example `python3 -m pytest -q tests/test_evals.py -k merge`. The suite passes only when every case meets all of its criteria, and a failure reports each expected and observed criterion. It needs no network, provider credentials or paid model calls.
+
+The scripted worker stands in for model decisions. Measuring model quality, latency or cost requires a separate trial with a real provider and a budget.
+
 ## Infrastructure acceptance drill
 
 Use only a disposable deployment with a dedicated repository and database. Record both image digests, node placement, database topology and UTC start. Use a second client to request authenticated state every second with a bounded timeout. Record status, latency, longest gap and whether reauthentication was required. Keep a second viewer open. Use a ticket with an observable checkpoint and a unique expected edit.

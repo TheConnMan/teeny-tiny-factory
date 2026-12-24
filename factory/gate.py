@@ -51,6 +51,11 @@ def strings(value):
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
+def model_id(raw):
+    value = raw.strip()
+    return value[4:] if value.startswith("cpa/") else value
+
+
 def create_gate(db, config):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
@@ -166,9 +171,9 @@ def create_gate(db, config):
     def chat():
         data, task = body(), g.job["task"]
         model = data.get("model")
-        allowed = {(step.get("model") or task["default_model"]).rsplit("/", 1)[-1]
+        allowed = {model_id(step.get("model") or task["default_model"])
                    for step in [*task["steps"], {}]}
-        if not model or model not in allowed:
+        if not isinstance(model, str) or model not in allowed:
             abort(403)
         if not key or not base:
             abort(503)

@@ -494,6 +494,44 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         browser.close()
 
 
+def test_admin_analytics_readout(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 40, "title": "Merged run", "status": "merged", "run": 2, "updated_at": now + 1},
+        {"number": 41, "title": "Failed run", "status": "failed", "run": 1, "updated_at": now + 2},
+        {"number": 42, "title": "Imported", "status": "stopped", "run": 0, "updated_at": now + 3},
+        {"number": 43, "title": "Open PR", "status": "pr_open", "run": 1, "updated_at": now + 4},
+    ])
+    save_ticket(node, 40, run=2, pr_number=90, pr_url="https://example.test/pr/90", cost_usd=1.25)
+    save_ticket(node, 41, run=1, cost_usd=0.5)
+    save_ticket(node, 43, run=1, pr_number=91, pr_url="https://example.test/pr/91", cost_usd=2)
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            panel = page.locator("[data-analytics-panel]")
+            expect(panel).to_have_count(1)
+            assert not panel.evaluate("el => el.open")
+            expect(panel.locator(".analytics-grid")).to_be_hidden()
+            panel.locator("summary").click()
+            expect(panel).to_have_js_property("open", True)
+            expect(panel.locator('[data-metric="ran"]')).to_have_text("3")
+            expect(panel.locator('[data-metric="prs"]')).to_have_text("2")
+            expect(panel.locator('[data-metric="merged"]')).to_have_text("1")
+            expect(panel.locator('[data-metric="failed"]')).to_have_text("1")
+            expect(panel.locator('[data-metric="spend"]')).to_have_text("$3.75")
+            expect(panel.locator(".analytics-scope")).to_contain_text("latest recorded run per ticket")
+            page.set_viewport_size({"width": 360, "height": 700})
+            fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_admin_scroll_and_workflow_controls(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")

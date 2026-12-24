@@ -226,21 +226,26 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
     return proc.returncode, "".join(out_buf), "".join(err_buf)
 
 
+def model_id(raw: str) -> str:
+    value = raw.strip()
+    return value[4:] if value.startswith("cpa/") else value
+
+
 def write_opencode_config(home: Path, internal_url: str, grant: str, models: list[str]) -> Path:
     cfg_dir = home / ".config" / "opencode"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     entries = {
         mid: {
-            "name": "DeepSeek V4.1 Flash Ultrafast" if mid == "fw-deepseek-v4.1-flash-ultrafast" else mid,
+            "name": mid,
             "tool_call": True, "reasoning": False, "attachment": False,
             "limit": {"context": 1000000, "output": 16384}, "options": {"thinking": {"type": "disabled"}},
         }
-        for raw in models if (mid := raw.strip().rsplit("/", 1)[-1].strip())
+        for raw in models if (mid := model_id(raw))
     }
     cfg = {
         "$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False, "snapshot": False, "lsp": False, "formatter": False,
         "permission": {"*": "allow", "webfetch": "deny", "websearch": "deny", "external_directory": "deny", "doom_loop": "deny"},
-        "provider": {"cpa": {"npm": "@ai-sdk/openai-compatible", "name": "CPA gateway", "options": {"baseURL": f"{internal_url.rstrip('/')}/v1", "apiKey": grant}, "models": entries}},
+        "provider": {"factory": {"npm": "@ai-sdk/openai-compatible", "name": "Factory", "options": {"baseURL": f"{internal_url.rstrip('/')}/v1", "apiKey": grant}, "models": entries}},
     }
     path = cfg_dir / "opencode.json"
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
@@ -291,7 +296,7 @@ def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | Non
 def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: str, role: str) -> dict:
     opencode_bin = os.environ.get("OPENCODE_BIN", "opencode")
     timeout_s = float(os.environ.get("TF_AGENT_OPENCODE_TIMEOUT_MS") or 900_000.0) / 1000.0
-    mid = model.strip().rsplit("/", 1)[-1].strip()
+    mid = model_id(model)
     env = clean_env({"HOME": str(home), "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_RIPGREP_PATH": "/usr/bin/rg", "TMPDIR": "/tmp"})
     cur_prompt = (
         "You are working on an isolated source snapshot. The factory handles Git, credentials, "
@@ -302,7 +307,7 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
         "alternative in the question field. Ask for one decision in under 80 words.\n\n" + prompt
     )
     for attempt in range(2):
-        cmd = [opencode_bin, "run", "--standalone", "--format", "json", "--auto"] + (["-m", f"cpa/{mid}"] if mid else []) + [cur_prompt]
+        cmd = [opencode_bin, "run", "--standalone", "--format", "json", "--auto"] + (["-m", f"factory/{mid}"] if mid else []) + [cur_prompt]
         texts, state = [], {"saw_stop": False}
 
         def on_line(line: str) -> None:

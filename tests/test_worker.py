@@ -300,10 +300,14 @@ fi
     assert "OC_GRANT=\n" in dumped_env
     assert "OC_MODEL_TOKEN=\n" in dumped_env
 
-    assert (tmp_path / "models").read_text().splitlines() == ["cpa/custom-plan", task["default_model"]]
+    assert (tmp_path / "models").read_text().splitlines() == [
+        "factory/custom-plan", "factory/fw-deepseek-v4.1-flash-ultrafast"
+    ]
     cfg = json.loads(cfg_dump.read_text())
-    assert cfg["provider"]["cpa"]["options"]["baseURL"] == f"{srv.url}/v1"
-    assert cfg["provider"]["cpa"]["options"]["apiKey"] == GRANT
+    assert set(cfg["provider"]) == {"factory"}
+    assert cfg["provider"]["factory"]["options"]["baseURL"] == f"{srv.url}/v1"
+    assert cfg["provider"]["factory"]["options"]["apiKey"] == GRANT
+    assert set(cfg["provider"]["factory"]["models"]) == {"custom-plan", "fw-deepseek-v4.1-flash-ultrafast"}
     assert not (tmp_path / "home" / ".config" / "opencode" / "opencode.json").exists()
 
     assert [c["index"] for c in srv.checkpoints] == [1, 2, 3]
@@ -315,6 +319,23 @@ fi
     assert any("ran `" in t for t in res["tested"])
     assert any(l["kind"] == "read" for l in srv.logs)
     assert any(l["kind"] == "edit" for l in srv.logs)
+
+
+def test_openrouter_model_ids_are_preserved_with_factory_provider(tmp_path):
+    from factory.worker import write_opencode_config
+
+    cfg_path = write_opencode_config(
+        tmp_path / "home", "http://internal/", GRANT,
+        ["openai/gpt-4.1", "cpa/legacy-plan", "anthropic/claude-3.5-sonnet", "cpa/openai/gpt-4.1"],
+    )
+    cfg = json.loads(cfg_path.read_text())
+    assert set(cfg["provider"]) == {"factory"}
+    provider = cfg["provider"]["factory"]
+    assert provider["name"] == "Factory"
+    assert provider["options"]["baseURL"] == "http://internal/v1"
+    assert set(provider["models"]) == {
+        "openai/gpt-4.1", "legacy-plan", "anthropic/claude-3.5-sonnet"
+    }
 
 
 def test_read_only_step_reverts_mutations_and_symlinks(tmp_path):

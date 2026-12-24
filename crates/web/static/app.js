@@ -658,7 +658,7 @@ function statusIcon(t, withHidden) {
     : STATUS_WORD[t.status] || t.status || 'unknown';
   const svg = icon(st.conflict ? 'prOpen' : statusIconName(t.status), 16);
   svg.classList.add('status-svg');
-  if (t.status === 'running') svg.classList.add('is-spinning');
+  if (t.status === 'running' && !st.conflict) svg.classList.add('is-spinning');
   const cls = [st.conflict && 'is-conflict', st.updating && 'is-updating', showCi && st.ci.state === 'failed' && 'is-ci-failed'];
   return h('span.status-ico', {
     class: cls, 'data-state': st.conflict ? 'conflict' : t.status,
@@ -2602,7 +2602,7 @@ function renderInbox(opts = {}) {
   const selectedRow = $('.shelf-list .row.is-selected');
   if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding')))
     selectedRow.scrollIntoView({ block: 'nearest' });
-  if (S.route === 'admin') return updateNav();
+  if (S.route === 'admin') { updateAnalytics(); return updateNav(); }
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
   ensureOutputState(sel);
   const view = h('div.view', { id: 'view', class: S.detailOpen ? 'view-detail' : null });
@@ -3476,29 +3476,33 @@ function providerSetup() {
     try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
     catch { window.prompt('Copy this value', value); }
   });
-  const specs = {
+  const providerSpecs = () => ({
     github: ['Code · GitHub', [
-      h('p', '1. Create a private GitHub App with the suggested permissions. Turn off webhooks for polling.'),
-      h('div.provider-actions', link('Create GitHub App', github), copy('Copy repo', repo)),
-      h('p', '2. Install on ' + repo + ' only. In General, generate a private key and upload it below.'),
-      link('Manage apps', 'https://github.com/settings/apps')
+      h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
+      h('div.provider-actions', link('Create GitHub App', github),
+        link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
+      h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
+      h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
     linear: ['Tickets · Linear', [
-      h('p', '1. Create a personal API key with read and comment access. The team key is the prefix in ENG-123.'),
-      link('Create API key', 'https://linear.app/settings/api'),
-      h('p', '2. Copy each member ID from Linear and pair it with an approved GitHub login from People.')
+      h('p', '1. Create a personal API key with read and comment access.'),
+      h('div.provider-actions', link('Create API key', 'https://linear.app/settings/api'),
+        link('Workspace members', 'https://linear.app/settings/members')),
+      h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
+      h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
     ], [['team', 'Team key', 'ENG'], ['users', 'Team members'],
       ['key', 'API key', 'lin_api_…', true]]],
     slack: ['Chat · Slack', [
-      h('p', '1. Create an app from this manifest, install it and invite the bot to your channel.'),
+      h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
       h('div.provider-actions', copy('Copy manifest', manifest),
-        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest))),
-      h('p', '2. Under Basic Information, generate an app token with connections:write. Find the bot token under OAuth & Permissions. Copy the ID from channel details.'),
+        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
+        link('Manage Slack apps', 'https://api.slack.com/apps')),
+      h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
       copy('Copy scope', 'connections:write'),
-      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair it with your GitHub login.')
+      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
     ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
       ['app_token', 'App token', 'xapp-…', true]]]
-  };
+  });
   const rowDefs = [
     ['chat', 'Chat', ['slack'], 'Chat provider'],
     ['tickets', 'Tickets', ['github', 'linear'], 'Ticket source'],
@@ -3506,7 +3510,7 @@ function providerSetup() {
   ];
   function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
-      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
+      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows);
       const previous = data.tickets;
@@ -3529,6 +3533,7 @@ function providerSetup() {
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
+      const specs = providerSpecs();
       const active = kind === 'tickets' ? (data.tickets === 'linear' ? 'linear' : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
       const picker = h('select.in', { 'aria-label': aria },
@@ -3548,7 +3553,12 @@ function providerSetup() {
       for (const name of options) {
         const state = data[name];
         const status = h('p.hint', { role: 'status' });
-        const form = h('form.provider-form.field', ...specs[name][1]);
+        const shared = name === 'github' && kind === 'tickets' && state.configured;
+        const form = h('form.provider-form.field', ...(!shared ? specs[name][1] : [
+          h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
+          h('p', '2. Select the labels that start work under Repository and save changes.'),
+          h('p', '3. To switch, choose Linear in Tickets, connect your team, then select Use Linear for tickets.')
+        ]));
         form.onsubmit = (e) => e.preventDefault();
         const inputs = {};
         const members = h('div.provider-members');
@@ -3565,6 +3575,7 @@ function providerSetup() {
         }
         let pem = '';
         for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
+          if (shared) break;
           const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
             placeholder: secret && state.configured ? 'Leave blank to keep saved value' : placeholder,
             value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
@@ -3596,9 +3607,10 @@ function providerSetup() {
           }
           submit(name, action, fields, status);
         };
-        form.append(h('div.provider-actions', button('Test connection', () => send('test')),
-          button(state.configured ? 'Save changes' : 'Connect', () => send('connect'), true),
-          state.configured && button('Disconnect', () => submit(name, 'disconnect', {}, status))), status);
+        const actions = [button('Test connection', () => send('test'))];
+        if (!shared) actions.push(button(state.configured ? 'Save changes' : 'Connect', () => send('connect'), true));
+        if (state.configured && !shared) actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
+        form.append(h('div.provider-actions', ...actions), status);
         form.hidden = true;
         forms[name] = form;
       }
@@ -3632,6 +3644,39 @@ function providerSetup() {
     rows.textContent = 'Connections unavailable. Reload to retry.';
   });
   return root;
+}
+
+function analyticsMetrics() {
+  const tickets = S.data?.tickets || [];
+  const costs = tickets.map((t) => t.cost_usd).filter((v) => typeof v === 'number' && Number.isFinite(v));
+  return {
+    ran: tickets.filter((t) => Number(t.run) > 0).length,
+    prs: tickets.filter((t) => t.pr_number || t.pr_url).length,
+    merged: tickets.filter((t) => t.status === 'merged').length,
+    failed: tickets.filter((t) => t.status === 'failed').length,
+    spend: costs.length ? fmtCost(costs.reduce((a, b) => a + b, 0)) : 'None recorded'
+  };
+}
+function buildAnalyticsSection() {
+  const m = analyticsMetrics();
+  const cell = (key, label, title) => h('div.field',
+    h('span.col-label', { text: label }),
+    h('div.fixed-value', { 'data-metric': key, title, text: m[key] }));
+  return h('details.form-sec.analytics', { 'data-analytics-panel': '' },
+    h('summary.analytics-summary', h('span.sec-label', icon('cost', 15), h('span', { text: 'Analytics' })),
+      h('span.analytics-scope', { text: 'Current tickets · spend covers the latest recorded run per ticket' })),
+    h('div.form-grid.analytics-grid',
+      cell('ran', 'Tickets run', 'Tickets with at least one run'),
+      cell('prs', 'PRs', 'Tickets with a pull request'),
+      cell('merged', 'Merged', 'Tickets with merged status'),
+      cell('failed', 'Failures', 'Tickets currently failed'),
+      cell('spend', 'Est. spend', 'Estimated cost of the latest run on each ticket')));
+}
+function updateAnalytics() {
+  const panel = $('[data-analytics-panel]');
+  if (!panel) return;
+  const m = analyticsMetrics();
+  for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
 }
 
 const rules = [
@@ -3676,6 +3721,7 @@ function buildAdminView() {
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
     buildWorkflowSection(set),
+    buildAnalyticsSection(),
     h('div.form-foot',
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
