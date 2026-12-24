@@ -127,7 +127,17 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
     jobs.started[key] = "ended"
     b.tick()
     b.tick()
+    waiting = b.state()["tickets"][0]
+    assert waiting["status"] == "queued" and waiting["group"] == "queued"
+    assert [step["state"] for step in waiting["steps"]] == ["done", "pending", "pending"]
+    with pool.connection() as c:
+        job = b.store.job(c, 7)
+        assert job["attempt"] == 2 and job["contacted"] is None and job["heartbeat"] is None
+    assert old.post("/task").status_code == 401
+    assert old.post("/heartbeat", json={}).status_code == 401
     assert old.post("/result", json=dict(status="no_pr", summary="Late")).status_code == 401
+    with pool.connection() as c:
+        assert b.store.job(c, 7)["contacted"] is None
     assert jobs.images == ["worker:v1", "worker:v1"]
     assert len(jobs.started) == 2
     server = make_server("127.0.0.1", 0, gate, threaded=True)
@@ -176,14 +186,120 @@ def test_lease_and_stop(system):
     for _ in range(4):
         a.tick()
     key = next(iter(jobs.started))
+    gate = create_gate(pool, {})
+    worker = gate.test_client()
+    worker.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    assert worker.post("/heartbeat", json={}).status_code == 200
+    a.tick()
+    assert a.state()["tickets"][0]["status"] == "running"
     with pool.connection() as c:
         c.execute("UPDATE jobs SET heartbeat=heartbeat-181")
     b.tick()
     a.tick()
     assert key not in jobs.started and (key[0], 2) in jobs.started
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["group"] == "queued"
+    assert all(step["state"] != "live" for step in ticket["steps"])
+    assert worker.post("/heartbeat", json={}).status_code == 401
     b.action("stop", 7, {}, "alex")
     assert not jobs.started
     assert a.state()["tickets"][0]["status"] == "stopped"
+
+
+def test_never_started_job_ignores_idle_and_expires_at_deadline(system):
+    (a, b), gh, jobs, pool = system
+    a.sync()
+    for _ in range(4):
+        a.tick()
+    key = next(iter(jobs.started))
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET touched=touched-1000")
+        before = c.execute(
+            "SELECT id,attempt,grant_hash,deadline,touched,contacted,heartbeat FROM jobs WHERE ticket=7"
+        ).fetchone()
+    b.tick()
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["group"] == "queued" and ticket["can_stop"]
+    assert all(step["state"] != "live" for step in ticket["steps"])
+    assert list(jobs.started) == [key]
+    with pool.connection() as c:
+        after = c.execute(
+            "SELECT id,attempt,grant_hash,deadline,touched,contacted,heartbeat FROM jobs WHERE ticket=7"
+        ).fetchone()
+    assert after == before
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET deadline=0")
+    b.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "failed" and "time or idle limit" in ticket["failure"]
+    assert not jobs.started
+    with pool.connection() as c:
+        assert not a.store.job(c, 7)
+
+
+def test_never_started_job_can_be_stopped(system):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    for _ in range(4):
+        a.tick()
+    assert jobs.started
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["can_stop"]
+    a.action("stop", 7, {}, "alex")
+    assert not jobs.started
+    assert a.state()["tickets"][0]["status"] == "stopped"
+    with pool.connection() as c:
+        assert not a.store.job(c, 7)
+
+
+def test_admitted_jobs_stay_queued_without_contact(system):
+    (a, b), gh, jobs, pool = system
+    issue = gh.issues("teeny-tiny")[0]
+    gh.issues = lambda label: [
+        dict(issue, number=n, title=f"Change {n}", html_url=f"https://test/{n}") for n in (7, 8, 9)
+    ]
+    a.sync()
+    for _ in range(4):
+        a.tick()
+    assert len(jobs.started) == 3
+    tickets = {t["number"]: t for t in a.state()["tickets"]}
+    assert all(t["status"] == "queued" and t["group"] == "queued" and t["can_stop"] for t in tickets.values())
+    assert all(step["state"] != "live" for t in tickets.values() for step in t["steps"])
+    with pool.connection() as c:
+        claims = c.execute("SELECT ticket,id,attempt,grant_hash,touched FROM jobs ORDER BY ticket").fetchall()
+    by_ticket = {row["ticket"]: row for row in claims}
+    contact_key = (by_ticket[7]["id"], by_ticket[7]["attempt"])
+    gate = create_gate(pool, {})
+    worker = gate.test_client()
+    worker.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*contact_key)
+    assert worker.post("/heartbeat", json={}).status_code == 200
+    a.tick()
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET touched=touched-181 WHERE ticket<>7")
+        waiting_before = {
+            row["ticket"]: row for row in c.execute(
+                "SELECT ticket,id,attempt,grant_hash,touched,contacted,heartbeat FROM jobs WHERE ticket<>7"
+            ).fetchall()
+        }
+    b.tick()
+    a.tick()
+    tickets = {t["number"]: t for t in a.state()["tickets"]}
+    assert tickets[7]["status"] == "running" and tickets[7]["group"] == "working"
+    assert any(step["state"] == "live" for step in tickets[7]["steps"])
+    for n in (8, 9):
+        assert tickets[n]["status"] == "queued" and tickets[n]["group"] == "queued"
+        assert tickets[n]["can_stop"]
+        assert all(step["state"] != "live" for step in tickets[n]["steps"])
+    assert len(jobs.started) == 3 and {k[1] for k in jobs.started} == {1}
+    with pool.connection() as c:
+        waiting_after = {
+            row["ticket"]: row for row in c.execute(
+                "SELECT ticket,id,attempt,grant_hash,touched,contacted,heartbeat FROM jobs WHERE ticket<>7"
+            ).fetchall()
+        }
+    assert waiting_after == waiting_before
+    assert all(row["contacted"] is None and row["heartbeat"] is None for row in waiting_after.values())
 
 
 def test_merge_waits_for_matching_checks_and_can_cancel(system):
@@ -286,6 +402,11 @@ def test_run_limits_are_terminal_across_replicas(system, limit):
             a.tick()
         assert len(jobs.started) == 4
     else:
+        if limit == "idle":
+            key = next(iter(jobs.started))
+            gate = create_gate(pool, {}).test_client()
+            gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+            assert gate.post("/heartbeat", json={}).status_code == 200
         with pool.connection() as c:
             if limit == "idle":
                 c.execute("UPDATE jobs SET touched=touched-1801")

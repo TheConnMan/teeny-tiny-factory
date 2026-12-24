@@ -50,29 +50,31 @@ class Engine:
     def _sync_slack(self, c, t, old=None):
         n = t["number"]
         channel, thread_ts = self.store.slack_thread(c, n)
-        if not thread_ts and old and old["status"] == t["status"] and t["status"] not in ACTIVE and old.get("ci") == t.get("ci"):
+        status = "queued" if t["status"] == "running" and t.get("waiting") else t["status"]
+        old_status = old and ("queued" if old["status"] == "running" and old.get("waiting") else old["status"])
+        if not thread_ts and old and old_status == status and t["status"] not in ACTIVE and old.get("ci") == t.get("ci"):
             return
         if t.get("run", 0) == 0 and t.get("status") != "queued" and not thread_ts:
             return
         run = t.get("run", 0) + 1 if t.get("status") == "queued" else max(t.get("run", 0), 1)
         steps = [dict(name=s["name"], state=s["state"]) for s in t.get("steps", [])]
         activity = ""
-        if t["status"] == "queued":
-            activity = "Paused" if self.store.get("paused") else "Waiting for worker slot"
-        elif t["status"] in ("running", "publishing"):
+        if status == "queued":
+            activity = "Paused" if self.store.get("paused") else "Waiting for worker contact."
+        elif status in ("running", "publishing"):
             activity = self.store.activity(c, n)
             if not activity:
                 live = next((s["name"] for s in steps if s["state"] == "live"), "")
                 activity = f"Working on {live}" if live else "Starting worker"
         payload = dict(
             ticket=n, reference=t.get("identifier", f"#{n}"), title=t.get("title", ""),
-            status=t["status"], run=run, steps=steps, activity=activity,
+            status=status, run=run, steps=steps, activity=activity,
             summary=t.get("summary", ""), question=t.get("question", ""), failure=t.get("failure", ""),
             ticket_url=t.get("ticket_url", ""), pr_number=t.get("pr_number"), pr_url=t.get("pr_url", ""),
             ci=t.get("ci", "none"), ci_url=t.get("ci_url", ""), cost_usd=round(float(t.get("cost_usd") or 0), 4),
         )
         digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
-        urgent = (not old or old.get("status") != t["status"]
+        urgent = (not old or old_status != status
                   or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
         self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, self.slack_coalesce)
 
@@ -484,8 +486,8 @@ class Engine:
             job_id = self.store.claim(c, n, s["max_concurrent"], now())
             if not job_id:
                 return
-            t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
-                     steps=plan["steps"], models=list(dict.fromkeys(models)))
+            t.update(status="running", waiting=True, cost_usd=None, started_at=now(), run=t.get("run", 0)+1,
+                     updated_at=now(), steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
                          **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
@@ -508,16 +510,21 @@ class Engine:
             self.store.prepare(c, n, source, meta, task, t["started_at"] + task["timeout"])
             return
         t["cost_usd"] = job["spent"]
-        if now() >= job["deadline"] or now() - job["touched"] > 1800:
+        contacted = job["contacted"]
+        if now() >= job["deadline"] or (contacted and now() - job["touched"] > 1800):
             self.cluster.delete(job["id"], job["attempt"])
             return self.fail(c, t, "The agent reached its time or idle limit.")
+        if contacted and t.get("waiting"):
+            t.update(waiting=False, updated_at=now())
+        elif not contacted and not t.get("waiting"):
+            t["waiting"] = True
         index = job["progress"] or 0
         for i, step in enumerate(t["steps"]):
-            step["state"] = "done" if i < index else "live" if i == index else "pending"
+            step["state"] = "done" if i < index else "live" if i == index and contacted else "pending"
         attempt = job["attempt"]
         status = self.cluster.status(job["id"], attempt) if attempt else "missing"
         if status == "running":
-            if now() - (job["heartbeat"] or job["touched"]) <= 180:
+            if not contacted or now() - (job["heartbeat"] or job["touched"]) <= 180:
                 return
             self.cluster.delete(job["id"], attempt)
         if status == "missing" and attempt:
@@ -526,7 +533,10 @@ class Engine:
         if attempt >= 4:
             return self.fail(c, t, "Agent stopped after three replacements.")
         digest = self.cluster.digest(job["id"], attempt + 1)
-        self.store.attempt(c, n, digest, now())
+        self.store.attempt(c, n, digest)
+        t["waiting"] = True
+        for step in t["steps"][index:]:
+            step["state"] = "pending"
 
     def finish(self, c, t, job):
         result = job["result"]

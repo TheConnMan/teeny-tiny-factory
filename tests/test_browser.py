@@ -172,8 +172,8 @@ def test_collapsed_shelf_pins_current_ticket_and_keyboard(system, tmp_path):
     seed_tickets(node, [
         {"number": 7, "title": "Done current", "status": "stopped", "updated_at": now + 30},
         {"number": 8, "title": "Done sibling", "status": "stopped", "updated_at": now + 20},
-        {"number": 9, "title": "Working current", "status": "queued", "updated_at": now + 10},
-        {"number": 10, "title": "Working sibling", "status": "queued", "updated_at": now + 5},
+        {"number": 9, "title": "Working current", "status": "running", "updated_at": now + 10},
+        {"number": 10, "title": "Working sibling", "status": "running", "updated_at": now + 5},
         {"number": 11, "title": "Other done", "status": "stopped", "started_by": "sam", "updated_at": now + 40},
     ])
     errors = []
@@ -239,7 +239,7 @@ def test_pinned_current_follows_live_status_changes(system, tmp_path):
     (tmp_path / "admin-login").write_text("alex:sample")
     now = int(time.time())
     seed_tickets(node, [
-        {"number": 20, "title": "Live ticket", "status": "queued", "updated_at": now + 20},
+        {"number": 20, "title": "Live ticket", "status": "running", "updated_at": now + 20},
         {"number": 21, "title": "Done sibling", "status": "stopped", "updated_at": now + 10},
         {"number": 22, "title": "Other done", "status": "stopped", "started_by": "sam", "updated_at": now + 30},
     ])
@@ -286,8 +286,8 @@ def test_pinned_current_respects_filter_and_mobile(system, tmp_path):
     seed_tickets(node, [
         {"number": 30, "title": "Mine done", "status": "stopped", "started_by": "alex", "updated_at": now + 10},
         {"number": 31, "title": "Other current", "status": "stopped", "started_by": "sam", "updated_at": now + 20},
-        {"number": 32, "title": "Mine working", "status": "queued", "started_by": "alex", "updated_at": now + 30},
-        {"number": 33, "title": "Other working", "status": "queued", "started_by": "sam", "updated_at": now + 40},
+        {"number": 32, "title": "Mine working", "status": "running", "started_by": "alex", "updated_at": now + 30},
+        {"number": 33, "title": "Other working", "status": "running", "started_by": "sam", "updated_at": now + 40},
     ])
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
@@ -651,6 +651,55 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
                 page.mouse.wheel(0, 3000)
                 expect(page.locator(".form-foot")).to_be_in_viewport()
                 fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+def test_queued_shelf_detail_and_stop_preserves_claim_until_stop(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 50, "title": "Waiting one", "status": "queued", "updated_at": now + 3,
+         "steps": [{"name": "Plan", "state": "pending"}, {"name": "Implement", "state": "pending"}]},
+        {"number": 51, "title": "Waiting two", "status": "queued", "updated_at": now + 2},
+        {"number": 52, "title": "Working one", "status": "running", "updated_at": now + 1},
+    ])
+    with node.store.lock(50) as conn:
+        node.store.claim(conn, 50, 3, now)
+        node.store.attempt(conn, 50, "a" * 64)
+    with pool.connection() as conn:
+        claim = conn.execute("SELECT id,attempt,grant_hash,contacted,heartbeat FROM jobs WHERE ticket=50").fetchone()
+    assert claim["attempt"] == 1 and claim["grant_hash"] == "a" * 64
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            queued = page.locator('.shelf[data-shelf="queued"]')
+            working = page.locator('.shelf[data-shelf="working"]')
+            expect(queued.locator(".shelf-label")).to_have_text("Queued")
+            expect(queued.locator(".shelf-count")).to_have_text("2")
+            expect(working.locator(".shelf-count")).to_have_text("1")
+            expect(page.locator('.sidebar .row[data-ticket="50"]')).to_have_count(1)
+            expect(page.locator('.sidebar .row[data-ticket="51"]')).to_have_count(1)
+            expect(page.locator('.sidebar .row[data-ticket="52"]')).to_have_count(1)
+            page.goto(origin + "/t/50")
+            expect(page.locator("#view")).to_contain_text("Waiting one")
+            expect(page.locator(".composer-status-text")).to_have_text("Queued")
+            expect(page.locator('.tracker-step[data-step="queued"]')).to_have_attribute("data-state", "live")
+            expect(page.locator('.tracker-step[data-step="wf_0"]')).to_have_attribute("data-state", "pending")
+            expect(page.locator('.tracker-step[data-step="wf_1"]')).to_have_attribute("data-state", "pending")
+            with pool.connection() as conn:
+                current = conn.execute("SELECT id,attempt,grant_hash FROM jobs WHERE ticket=50").fetchone()
+            assert current == {k: claim[k] for k in ("id", "attempt", "grant_hash")}
+            stop = page.locator('button.composer-send[title="Stop"]')
+            expect(stop).to_be_visible()
+            stop.click()
+            expect(page.locator(".composer-status-text")).to_have_text("Stopped", timeout=10000)
+            expect(queued.locator(".shelf-count")).to_have_text("1", timeout=10000)
+            with pool.connection() as conn:
+                assert not conn.execute("SELECT 1 FROM jobs WHERE ticket=50").fetchone()
             assert not errors
         finally:
             browser.close()

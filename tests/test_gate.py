@@ -152,3 +152,33 @@ def test_limits(gate, monkeypatch):
     assert gate.post(CHAT, json=dict(PROMPT, model="other/plan")).status_code == 403
     assert gate.post("/log", json={"text": "x" * 65537}).status_code == 400
     assert gate.post("/log", json={"text": "x" * (4 * 1024 * 1024)}).status_code == 413
+
+def test_contact_recorded_once_and_stale_grant_rejected(gate, pool):
+    def row():
+        with pool.connection() as c:
+            return c.execute("SELECT * FROM jobs WHERE ticket=7").fetchone()
+
+    assert row()["contacted"] is None and row()["heartbeat"] is None
+    assert gate.post("/heartbeat", json={}).status_code == 200
+    assert row()["contacted"] is not None and row()["heartbeat"] is not None
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET contacted=123")
+    assert gate.get("/task").status_code == 200
+    assert row()["contacted"] == 123
+
+    new_grant = "replacement-worker-grant"
+    with pool.connection() as c:
+        c.execute(
+            "UPDATE jobs SET grant_hash=%s,attempt=2,contacted=NULL,heartbeat=NULL",
+            (hashlib.sha256(new_grant.encode()).hexdigest(),),
+        )
+    stale = gate.test_client()
+    stale.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
+    fresh = gate.test_client()
+    fresh.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + new_grant
+    assert stale.post("/heartbeat", json={}).status_code == 401
+    assert stale.post("/result", json=REPORT).status_code == 401
+    assert row()["contacted"] is None and row()["heartbeat"] is None
+    assert fresh.post("/heartbeat", json={}).status_code == 200
+    assert row()["contacted"] is not None and row()["heartbeat"] is not None
+    assert fresh.post("/result", json=REPORT).status_code == 200

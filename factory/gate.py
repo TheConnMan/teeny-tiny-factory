@@ -88,6 +88,11 @@ def create_gate(db, config):
         fields = "source" if request.endpoint == "source" else "task, checkpoint, deadline"
         with db.connection() as conn:
             g.job = conn.execute(f"SELECT {fields} FROM jobs WHERE {LIVE}", (g.digest,)).fetchone()
+            if g.job:
+                conn.execute(
+                    f"UPDATE jobs SET contacted={NOW}, touched={NOW} WHERE {LIVE} AND contacted IS NULL",
+                    (g.digest,),
+                )
         if not g.job:
             abort(401)
 

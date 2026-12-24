@@ -346,18 +346,25 @@ def test_socket_mode_mention_single_updated_card_restart_and_reply(slack_env):
         run1_ts = api.posts[0]["ts"]
         assert "Queued" in _blocks_text(api.posts[0]["blocks"])
 
-        # Advance job: claim -> prepare -> launch -> checkpoint + live activity log
+        # Claim/prepare/launch stays Queued until the worker contacts the gate.
         for _ in range(4):
             node_a.tick()
         assert store_a.deliver_slack(bot) is True
         assert len(api.posts) == 1  # No extra routine post!
         assert api.updates[-1]["ts"] == run1_ts
-        assert "`[>]` *Plan*" in _blocks_text(api.updates[-1]["blocks"])
+        waiting = _blocks_text(api.updates[-1]["blocks"])
+        assert "Queued" in waiting and "Waiting for worker contact." in waiting
+        assert "`[>]` *Plan*" not in waiting
 
         key = next(iter(jobs.started))
         gate = create_gate(pool, {})
         worker = gate.test_client()
         worker.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+        assert worker.post("/heartbeat", json={}).status_code == 200
+        node_a.tick()
+        assert store_a.deliver_slack(bot) is True
+        assert api.updates[-1]["ts"] == run1_ts
+        assert "`[>]` *Plan*" in _blocks_text(api.updates[-1]["blocks"])
         assert worker.post("/checkpoint", json=dict(index=1, summary="Plan complete", files={})).status_code == 200
         assert worker.post("/log", json=dict(kind="agent", text="Editing auth.py timeout")).status_code == 200
         node_a.tick()
@@ -461,19 +468,22 @@ def test_coalescing_rate_limit_retries_and_github_parent_post(slack_env):
     parent_ts = api.posts[0]["ts"]
     assert store_b.slack_ticket("C0123456789", parent_ts) == 7
 
-    # Claim and launch job
+    # Claim and launch job stays Queued until authenticated worker contact.
     for _ in range(4):
         node_a.tick()
-    # Status transition queued -> running is urgent, delivers immediately on same parent_ts
+    assert store_a.deliver_slack(bot) is False
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {})
+    worker = gate.test_client()
+    worker.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    assert worker.post("/heartbeat", json={}).status_code == 200
+    node_a.tick()
+    # Contact transitions queued -> running urgently, delivering immediately on same parent_ts
     assert store_a.deliver_slack(bot) is True
     assert api.updates[-1]["ts"] == parent_ts
     updates_before = len(api.updates)
 
     # Multiple rapid activity logs within 60s coalesce window must NOT emit immediate updates
-    key = next(iter(jobs.started))
-    gate = create_gate(pool, {})
-    worker = gate.test_client()
-    worker.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
     for step_msg in ("Reading file 1", "Reading file 2", "Reading file 3"):
         assert worker.post("/log", json=dict(kind="agent", text=step_msg)).status_code == 200
         node_a.tick()

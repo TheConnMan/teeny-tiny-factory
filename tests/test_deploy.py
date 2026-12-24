@@ -1,6 +1,7 @@
 """Capture the deployment contract without talking to a cluster."""
 import os
 import subprocess
+import time
 
 import yaml
 
@@ -64,3 +65,30 @@ esac
     assert agent["ingress"] == []
     assert agent["egress"] == [{"to": [{"podSelector": {"matchLabels": service["selector"]}}],
                                 "ports": [{"port": 8081}]}]
+
+def test_worker_job_resources_fit_two_cpu_node():
+    from factory.cluster import Cluster
+
+    cluster = object.__new__(Cluster)
+    cluster.key = b"k" * 32
+    cluster.image = "agent:v1"
+    cluster.internal = "http://factory:8081"
+    calls = []
+    cluster.call = lambda method, path="", data=None: calls.append((method, path, data))
+    cluster.start(7, 1, int(time.time()) + 60, "agent:v1")
+    method, path, payload = calls[0]
+    assert method == "POST" and path == ""
+    assert payload["metadata"]["name"] == "tf-7-1"
+    pod = payload["spec"]["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False
+    container = pod["containers"][0]
+    assert container["resources"] == {
+        "requests": {"cpu": "500m", "memory": "768Mi"},
+        "limits": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "2Gi"},
+    }
+
+    def millicpu(value):
+        return int(value[:-1]) if value.endswith("m") else int(value) * 1000
+
+    available = 2 * 1000 - 200
+    assert 3 * millicpu(container["resources"]["requests"]["cpu"]) <= available
