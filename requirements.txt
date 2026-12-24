@@ -4,3 +4,4 @@ psycopg[binary,pool]==3.3.4
 PyJWT[crypto]==2.15.1
 PyYAML==6.0.5
 waitress==3.0.2
+websocket-client==1.9.2
