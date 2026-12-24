@@ -172,6 +172,8 @@ pub struct Ticket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputLine {
     pub seq: u64,
+    /// The ticket's own run number, counting from 1.
+    pub run: u64,
     pub at: i64,
     pub kind: String,
     pub text: String,

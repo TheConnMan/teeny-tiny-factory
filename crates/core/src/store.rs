@@ -319,6 +319,15 @@ pub fn normalize_checks(
     (check_cmd, check_passed, out_tested, out_untested)
 }
 
+fn run_number(c: &Connection, ticket: u64, run: u64) -> rusqlite::Result<u64> {
+    c.query_row(
+        "SELECT COUNT(*) FROM runs WHERE ticket=?1 AND id<=?2",
+        params![ticket, run],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n as u64)
+}
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -1964,6 +1973,7 @@ impl Store {
                 params![ticket, run, seq, at, kind, text],
             )?;
             Ok(OutputLine {
+                run: run_number(c, ticket, run)?,
                 seq: seq as u64,
                 at,
                 kind: kind.to_string(),
@@ -1975,7 +1985,8 @@ impl Store {
     pub fn outputs_for_ticket(&self, ticket: u64, after: u64) -> rusqlite::Result<Vec<OutputLine>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT seq,at,kind,text FROM outputs WHERE ticket=?1 AND seq>?2 ORDER BY seq",
+                "SELECT o.seq,o.at,o.kind,o.text,(SELECT COUNT(*) FROM runs r WHERE r.ticket=o.ticket AND r.id<=o.run)
+                 FROM outputs o WHERE o.ticket=?1 AND o.seq>?2 ORDER BY o.seq",
             )?;
             let rows = st.query_map(params![ticket, after], |r| {
                 Ok(OutputLine {
@@ -1983,6 +1994,7 @@ impl Store {
                     at: r.get(1)?,
                     kind: r.get(2)?,
                     text: r.get(3)?,
+                    run: r.get::<_, i64>(4)? as u64,
                 })
             })?;
             rows.collect()
@@ -2054,6 +2066,7 @@ impl Store {
                     params![ticket, run, seq, at, kind, text],
                 )?;
                 Some(OutputLine {
+                    run: run_number(&tx, ticket, run)?,
                     seq: seq as u64,
                     at,
                     kind: kind.to_string(),
