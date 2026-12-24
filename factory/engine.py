@@ -2,11 +2,14 @@
 import hashlib
 import re
 import time
-from .domain import ACTIVE, epoch, project_pr, restore, thread, valid_model, view, workflow
+from .domain import ACTIVE, end_steps, epoch, project_pr, restore, thread, valid_model, view, workflow
 
 
 def now():
     return int(time.time())
+
+
+UNCONFIRMED = "GitHub did not confirm the pushed pull request revision."
 
 
 def safe(text):
@@ -275,6 +278,7 @@ class Engine:
                 self.cluster.delete(job["id"], job["attempt"])
             self.store.cancel(c, n)
             t.update(status="stopped", ended_at=now())
+            end_steps(t, now())
         elif cmd == "retry" and view(t)["can_retry"]:
             self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
@@ -409,8 +413,15 @@ class Engine:
                 imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
                 own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
                 owned = not t.get("dismissed") and (imported or (own_head and t["started_by"].lower() in allowed))
-                if not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
-                        and t.get("head_sha") == pr["head"]["sha"]):
+                confirmed = (t.get("status") == "failed" and t.get("failure") == UNCONFIRMED
+                             and owned and pr["state"] == "open" and t.get("head_sha") == pr["head"]["sha"]
+                             and t.get("branch") == pr["head"]["ref"])
+                if confirmed:
+                    t.pop("failure", None)
+                    t.pop("errors", None)
+                    end_steps(t, now())
+                if confirmed or not (t.get("status") in ("question", "failed", "stopped")
+                                     and pr["state"] == "open"):
                     project_pr(t, pr)
                 replies = self.host.comments(pull["number"])
                 if linear_id:
@@ -482,6 +493,7 @@ class Engine:
     def fail(self, c, t, reason):
         self.store.cancel(c, t["number"])
         t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
+        end_steps(t, now(), "failed")
 
     def advance(self, c, t):
         n = t["number"]
@@ -553,13 +565,26 @@ class Engine:
                  ended_at=now(), updated_at=now())
         if status == "pr":
             closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("linear_id") else f"Closes #{n}"
-            pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
-                                        safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
-                                        job["task"]["auto_ci"])
+            try:
+                pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
+                                            safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
+                                            job["task"]["auto_ci"], deadline=job.get("deadline"))
+            except ValueError as exc:
+                confirmation = getattr(exc, "confirmation", None)
+                if not confirmation:
+                    raise
+                pull, branch, commit = confirmation
+                t.update(pr_number=pull["number"], pr_url=pull.get("html_url", t.get("pr_url", "")),
+                         branch=branch, head_sha=commit, published_sha=commit,
+                         status="failed", failure=str(exc), ended_at=now(), updated_at=now())
+                end_steps(t, now(), "failed")
+                self.store.cancel(c, n)
+                return
             project_pr(t, pr)
             t["published_sha"] = t["head_sha"]
             for step in t["steps"]:
                 step["state"] = "done"
+            end_steps(t, now())
         else:
             text = safe(result.get("question") or summary)[:30000]
             if status == "failed" and job["task"].get("budget_blocked"):
@@ -573,4 +598,5 @@ class Engine:
                 self.tracker.comment(n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
+            end_steps(t, now(), "failed" if status == "failed" else "done")
         self.store.cancel(c, n)

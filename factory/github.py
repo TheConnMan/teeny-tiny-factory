@@ -258,8 +258,9 @@ class GitHub:
             payload = {"title": title.strip()[:256], "body": full_body, "labels": clean_labels}
             return _json(self._request("POST", f"{self._root}/issues", json=payload))
 
-    def _pull(self, number):
-        pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}"))
+    def _pull(self, number, timeout=None):
+        kwargs = {"timeout": timeout} if timeout is not None else {}
+        pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}", **kwargs))
         if not self._owned(pull):
             raise ValueError("This pull request does not belong to the factory.")
         _field(pull["head"], "sha")

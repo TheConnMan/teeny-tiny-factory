@@ -1719,9 +1719,11 @@ function computeTracker(t) {
   const fixingCi = isFixingCi(t);
   const noCi = t.ci === 'no_ci' || t.ci_expected === false;
   const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
+  const workerActive = running || queued;
   if (wfSteps.length) {
     wfSteps.forEach((wf, i) => {
-      const rs = String(wf.state || 'pending');
+      let rs = String(wf.state || 'pending');
+      if (rs === 'live' && !workerActive) rs = status === 'failed' ? 'failed' : 'done';
       const st = Number(wf.started_at || 0);
       const en = Number(wf.ended_at || 0);
       steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''),

@@ -73,6 +73,14 @@ def restore(comments, bot):
     return {}
 
 
+def end_steps(t, at, state="done"):
+    for step in t.get("steps") or []:
+        if step.get("state") == "live":
+            step["state"] = state
+        if step.get("state") in ("done", "failed") and not step.get("ended_at"):
+            step["ended_at"] = at
+
+
 def project_pr(t, pr):
     state = "merged" if pr.get("merged_at") or pr.get("merged") else pr["state"]
     ci = pr.get("ci", "none")

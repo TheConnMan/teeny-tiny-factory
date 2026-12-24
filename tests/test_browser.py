@@ -7,6 +7,7 @@ import time
 from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
 
+from factory.engine import UNCONFIRMED
 from factory.web import create_app
 from test_engine import system
 
@@ -713,6 +714,85 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             assert providers.status()["model"]["fields"]["model"] == "anthropic/claude-3.5-sonnet"
             assert providers.model()["key"] == "browser-model-key"
             fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_failed_ticket_never_shows_working_or_live_local_step(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [{"number": 50, "title": "Failed publication", "status": "failed", "run": 1,
+                         "updated_at": now, "body": "A change."}])
+    save_ticket(node, 50, failure="The pull request changed. Refresh before continuing.",
+                pr_number=9, pr_url="https://example.test/9", branch="teeny-tiny/50-1",
+                head_sha="a" * 40, published_sha="a" * 40, ci="running", ended_at=now + 3,
+                steps=[{"name": "Plan", "key": "s0", "state": "done", "started_at": now},
+                       {"name": "Implement", "key": "s1", "state": "live", "started_at": now + 1},
+                       {"name": "Check", "key": "check", "state": "pending"}])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/50")
+            for _ in range(2):
+                row = page.locator('#side-main .row[data-ticket="50"]')
+                expect(row).to_have_count(1)
+                expect(row).to_have_attribute("data-group", "needs")
+                expect(page.locator('.shelf[data-shelf="working"] .row[data-ticket="50"]')).to_have_count(0)
+                expect(page.locator('.tracker-step[data-step^="wf_"][data-state="live"]')).to_have_count(0)
+                expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "failed")
+                expect(page.locator('.work-line.is-running')).to_have_count(0)
+                expect(page.locator(".composer-status-text")).to_contain_text("Failed")
+                fits(page)
+                if _ == 0:
+                    page.reload()
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_confirmed_publication_shows_only_github_checks_pending(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("branch", repo.branch)
+    repo.created = True
+    sha = repo.git("rev-parse", repo.branch)
+    repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
+    now = int(time.time())
+    seed_tickets(node, [{"number": 7, "title": "Change", "status": "failed", "run": 1, "updated_at": now}])
+    save_ticket(node, 7, failure=UNCONFIRMED, summary="Updated", pr_number=9,
+                pr_url="https://example.test/9", branch=repo.branch, head_sha=sha, published_sha=sha,
+                ci="none", ended_at=now + 3, messages=[{"at": now, "who": "ticket", "text": "A change."}],
+                steps=[{"name": "Plan", "key": "s0", "state": "done", "started_at": now},
+                       {"name": "Implement", "key": "s1", "state": "live", "started_at": now + 1},
+                       {"name": "Check", "key": "check", "state": "live", "started_at": now + 2}])
+    node.sync()
+    ticket = node.state()["tickets"][0]
+    assert ticket["status"] == "waiting_ci" and not ticket.get("failure")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            for _ in range(2):
+                expect(page.locator('.shelf[data-shelf="ci"] .row[data-ticket="7"]')).to_have_count(1)
+                expect(page.locator('#side-main .row[data-ticket="7"]')).to_have_count(0)
+                expect(page.locator(".outcome.failure")).to_have_count(0)
+                expect(page.locator('.tracker-step[data-step^="wf_"][data-state="live"]')).to_have_count(0)
+                for key in ("s0", "s1", "check"):
+                    expect(page.locator(f'.tracker-step[data-step="wf_{key}"]')).to_have_attribute("data-state", "done")
+                expect(page.locator('.tracker-step[data-step="ci"]')).to_have_attribute("data-state", "live")
+                expect(page.locator('.tracker-step[data-step="ci"]')).to_contain_text("Waiting on CI")
+                expect(page.locator('.work-line.is-running')).to_have_count(0)
+                expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
+                fits(page)
+                if _ == 0:
+                    page.reload()
             assert not errors
         finally:
             browser.close()

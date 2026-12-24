@@ -319,7 +319,41 @@ class Publisher:
             _, merged, _, meta["conflict_files"] = _snapshot(git, meta)
             return _archive(git, merged), meta
 
-    def publish(self, number, branch, meta, files, title, body, auto_ci):
+    def _confirm(self, pull, branch, commit, old, deadline):
+        gh = self.github
+        limit = time.time() + 2 if deadline is None else deadline
+        for attempt in range(5):
+            remaining = limit - time.time()
+            if remaining <= 0:
+                break
+            try:
+                read = gh._pull(pull["number"], timeout=min(remaining, 5))
+            except TypeError as exc:
+                if "timeout" not in str(exc):
+                    raise
+                read = gh._pull(pull["number"])
+            head = read.get("head") or {}
+            if (
+                read.get("number") != pull["number"]
+                or not gh._owned(read)
+                or read.get("state") != "open"
+                or head.get("ref") != branch
+            ):
+                raise ValueError("The pull request changed. Refresh before continuing.")
+            if head.get("sha") == commit:
+                return read
+            if head.get("sha") != old:
+                raise ValueError("The pull request changed. Refresh before continuing.")
+            if attempt < 4:
+                wait = min(0.2 * (attempt + 1), max(0, limit - time.time()))
+                if wait <= 0:
+                    break
+                time.sleep(wait)
+        error = ValueError("GitHub did not confirm the pushed pull request revision.")
+        error.confirmation = (pull, branch, commit)
+        raise error
+
+    def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):
         gh = self.github
         with self._repo(number, branch) as (git, directory, default, sha, remote):
             head, base = meta["head"], meta["base"]
@@ -376,11 +410,12 @@ class Publisher:
                 raise ValueError("Unexpected pull request.")
             if head and not pull:
                 raise ValueError("Missing bot pull request.")
-            if remote != commit:
+            pushed = remote != commit
+            if pushed:
                 ref = "refs/heads/" + branch
                 git("push", f"--force-with-lease={ref}:{head}", self._url, f"{commit}:{ref}")
             if pull:
-                pr = gh._current(pull["number"], commit)
+                pr = self._confirm(pull, branch, commit, remote, deadline) if pushed else gh._current(pull["number"], commit)
             else:
                 pr = gh._request(
                     "POST",

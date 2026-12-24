@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import hashlib
 import json
@@ -15,7 +16,7 @@ from psycopg_pool import ConnectionPool
 from werkzeug.serving import make_server
 
 from factory.cluster import Cluster
-from factory.engine import Engine
+from factory.engine import UNCONFIRMED, Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
@@ -510,3 +511,105 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     b.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     assert a.state()["tickets"][0]["kind"] == "conflict"
+
+
+def test_publication_stale_read_confirms_once_and_reaches_waiting_ci(system, monkeypatch):
+    (a, b), gh, jobs, pool = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    old = gh.git("rev-parse", gh.branch)
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    gh.comment = lambda *args, **kwargs: {"id": 44}
+    a.sync()
+    a.action("message", 7, {"id": "follow-1", "text": "Update it"}, "alex")
+    for _ in range(4):
+        a.tick()
+    key = max(jobs.started)
+    assert len(jobs.started) == 1
+    gate = create_gate(pool, {})
+    client = gate.test_client()
+    client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    payload = dict(status="pr", summary="Updated", tested=[], question="",
+                   files={"README.md": base64.b64encode(b"updated\n").decode()})
+    assert client.post("/result", json=payload).status_code == 200
+    original, reads = gh._pull, []
+
+    def stale(number, timeout=None):
+        reads.append(number)
+        pull = original(number, timeout)
+        return dict(pull, head=dict(pull["head"], sha=old)) if len(reads) == 1 else pull
+
+    monkeypatch.setattr(gh, "_pull", stale)
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    new = gh.git("rev-parse", gh.branch)
+    assert new != old and reads == [9, 9]
+    assert ticket["status"] == "pr_open" and not ticket.get("failure")
+    assert ticket["head_sha"] == ticket["published_sha"] == new
+    assert all(step["state"] == "done" for step in ticket["steps"])
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "waiting_ci" and ticket["ci"] == "running"
+    assert not ticket.get("failure") and ticket["run"] == 1
+    assert len(jobs.started) == 1 and gh.git("rev-list", "--count", gh.branch) == "2"
+
+
+def test_unconfirmed_publication_identity_and_sync_resolution(system):
+    (a, b), gh, jobs, pool = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    gh.comment = lambda *args, **kwargs: {"id": 44}
+    a.sync()
+    a.action("message", 7, {"id": "follow-1", "text": "Update it"}, "alex")
+    for _ in range(4):
+        a.tick()
+    key = max(jobs.started)
+    assert len(jobs.started) == 1
+    gate = create_gate(pool, {})
+    client = gate.test_client()
+    client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    payload = dict(status="pr", summary="Updated", tested=[], question="",
+                   files={"README.md": base64.b64encode(b"updated\n").decode()})
+    assert client.post("/result", json=payload).status_code == 200
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET deadline=0")
+    a.tick()
+    new = gh.git("rev-parse", gh.branch)
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "failed" and ticket["failure"] == UNCONFIRMED
+    assert ticket["pr_number"] == 9 and ticket["branch"] == gh.branch
+    assert ticket["head_sha"] == ticket["published_sha"] == new
+    assert all(step["state"] != "live" for step in ticket["steps"])
+    assert len(jobs.started) == 1
+
+    with a.store.lock(7) as c:
+        row = a.store.ticket(c, 7)
+        row["published_sha"] = "0" * 40
+        a.store.save(c, row)
+    b.sync()
+    ticket = b.state()["tickets"][0]
+    assert ticket["status"] == "failed" and ticket["failure"] == UNCONFIRMED
+
+    with a.store.lock(7) as c:
+        row = a.store.ticket(c, 7)
+        row["published_sha"] = new
+        row["failure"] = "Automatic repair cannot edit tests or CI configuration."
+        a.store.save(c, row)
+    b.sync()
+    ticket = b.state()["tickets"][0]
+    assert ticket["status"] == "failed"
+    assert ticket["failure"] == "Automatic repair cannot edit tests or CI configuration."
+
+    with a.store.lock(7) as c:
+        row = a.store.ticket(c, 7)
+        row["failure"] = UNCONFIRMED
+        a.store.save(c, row)
+    b.sync()
+    ticket = b.state()["tickets"][0]
+    assert ticket["status"] == "waiting_ci" and ticket["ci"] == "running"
+    assert not ticket.get("failure") and ticket["summary"] == "Updated"
+    assert all(step["state"] == "done" for step in ticket["steps"])
+    assert ticket["run"] == 1 and len(jobs.started) == 1

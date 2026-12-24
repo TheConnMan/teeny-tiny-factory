@@ -4,6 +4,7 @@ import json
 import subprocess
 import tarfile
 from types import SimpleNamespace
+import time
 
 import pytest
 
@@ -78,6 +79,10 @@ class Fake:
         pull = self.pull()
         assert number == 9 and sha == pull["head"]["sha"]
         return pull
+
+    def _pull(self, number, timeout=None):
+        assert number == 9
+        return self.pull()
 
     def _pages(self, path, **params):
         assert path == "/pulls" and params == {"state": "all", "head": "org:" + BRANCH}
@@ -253,3 +258,102 @@ def test_automatic_repair_cannot_rewrite_verification(repo, path):
     with pytest.raises(ValueError, match="Automatic repair"):
         repo.publish(dict(meta, repair_ci=True), {path: encode("skip checks")})
     assert not repo.created
+
+
+def test_publish_reconciles_stale_read(repo, monkeypatch):
+    _, meta = repo.prepare()
+    old = repo.publish(meta, {"other": encode("one\n")})["head"]["sha"]
+    before = int(repo.git("rev-list", "--count", BRANCH))
+    _, meta = repo.prepare(old)
+    original, reads = repo._pull, []
+    sleeps = []
+    now = time.time()
+    monkeypatch.setattr("factory.publish.time", SimpleNamespace(time=lambda: now, sleep=sleeps.append))
+
+    def stale(number, timeout=None):
+        reads.append(timeout)
+        pull = original(number, timeout)
+        return dict(pull, head=dict(pull["head"], sha=old)) if len(reads) == 1 else pull
+
+    monkeypatch.setattr(repo, "_pull", stale)
+    pull = repo.publish(meta, {"other": encode("two\n")})
+    assert len(reads) == 2 and sleeps == [0.2]
+    assert pull["head"]["sha"] == repo.git("rev-parse", BRANCH) != old
+    assert int(repo.git("rev-list", "--count", BRANCH)) == before + 1
+    assert repo.created and repo.publish(meta, {"other": encode("two\n")}) == pull
+
+
+def test_publish_persistent_stale_read_is_bounded(repo, monkeypatch):
+    _, meta = repo.prepare()
+    old = repo.publish(meta, {"other": encode("one\n")})["head"]["sha"]
+    _, meta = repo.prepare(old)
+    original, reads = repo._pull, []
+    now = time.time()
+    sleeps = []
+    monkeypatch.setattr("factory.publish.time", SimpleNamespace(time=lambda: now, sleep=sleeps.append))
+
+    def stale(number, timeout=None):
+        reads.append(timeout)
+        pull = original(number, timeout)
+        return dict(pull, head=dict(pull["head"], sha=old))
+
+    monkeypatch.setattr(repo, "_pull", stale)
+    with pytest.raises(ValueError, match="did not confirm") as error:
+        repo.publish(meta, {"other": encode("two\n")})
+    assert len(reads) == 5 and sleeps == pytest.approx([0.2, 0.4, 0.6, 0.8])
+    assert all(0 < value <= 5 for value in reads)
+    pull, branch, commit = error.value.confirmation
+    assert pull["number"] == 9 and pull["head"]["sha"] == old
+    assert branch == BRANCH and commit == repo.git("rev-parse", BRANCH) != old
+
+
+def test_publish_deadline_expiry_reports_unconfirmed(repo):
+    import time
+
+    _, meta = repo.prepare()
+    old = repo.publish(meta, {"other": encode("one\n")})["head"]["sha"]
+    _, meta = repo.prepare(old)
+    calls = []
+    repo._pull = lambda *args, **kwargs: calls.append(args) or pytest.fail("read after deadline")
+    with pytest.raises(ValueError, match="did not confirm") as error:
+        repo.publisher.publish(7, BRANCH, meta, {"other": encode("two\n")}, "Change", "Closes #7", True,
+                               deadline=time.time() - 1)
+    sha = repo.git("rev-parse", BRANCH)
+    assert sha != old and not calls
+    pull, branch, commit = error.value.confirmation
+    assert pull["number"] == 9 and pull["head"]["sha"] == old
+    assert branch == BRANCH and commit == sha
+
+
+@pytest.mark.parametrize("change", ["sha", "state", "branch"])
+def test_publish_rejects_unexpected_revision_and_identity(repo, change):
+    _, meta = repo.prepare()
+    old = repo.publish(meta, {"other": encode("one\n")})["head"]["sha"]
+    _, meta = repo.prepare(old)
+    original = repo._pull
+
+    def modified(number, timeout=None):
+        pull = original(number, timeout)
+        if change == "sha":
+            return dict(pull, head=dict(pull["head"], sha="f" * 40))
+        if change == "state":
+            return dict(pull, state="closed")
+        return dict(pull, head=dict(pull["head"], ref="teeny-tiny/7-other"))
+
+    repo._pull = modified
+    with pytest.raises(ValueError, match="changed") as error:
+        repo.publish(meta, {"other": encode("two\n")})
+    assert not hasattr(error.value, "confirmation")
+    assert repo.git("rev-parse", BRANCH) != old
+
+
+def test_publish_rejects_ownership_change(repo):
+    _, meta = repo.prepare()
+    old = repo.publish(meta, {"other": encode("one\n")})["head"]["sha"]
+    _, meta = repo.prepare(old)
+    owned = repo._owned
+    calls = []
+    repo._owned = lambda pull: calls.append(pull) or len(calls) == 1 and owned(pull)
+    with pytest.raises(ValueError, match="changed") as error:
+        repo.publish(meta, {"other": encode("two\n")})
+    assert len(calls) == 2 and not hasattr(error.value, "confirmation")
