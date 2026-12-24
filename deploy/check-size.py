@@ -19,6 +19,8 @@ def count(root=ROOT):
             continue
         if path in {"deploy/check-size.py", "deploy/check-boundaries.py", "requirements.txt"}:
             continue
+        if path in {"docs/architecture.svg", "docs/workflow.gif"}:
+            continue
         if file.suffix in {".woff2", ".txt", ".md"} or file.name == ".gitignore":
             continue
         group = "frontend" if "/static/" in path else "deploy" if path.startswith("deploy/") else "backend"

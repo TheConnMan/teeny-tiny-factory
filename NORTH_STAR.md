@@ -6,7 +6,7 @@ The number to watch is decisions a person makes per merged pull request. If it i
 
 ## What ships today
 
-An authorized label can start a run. A person must approve the exact commit to merge. GitHub hosts the code. Linear tickets and outbound Slack alerts are optional. The permanent size limit applies now. The autonomy ladder and lossless recovery below are goals.
+An authorized label can start a run. A person must approve the exact commit to merge. GitHub hosts the code. Teams can also use Linear for tickets and Slack to start runs, follow progress and answer questions. The permanent size limit applies now. The autonomy ladder and lossless recovery below are goals.
 
 Count a decision when someone answers a blocking question, chooses a retry or decides a review. For a consistent comparison, follow each week's merged PRs back to their tickets, count those decisions once across both interfaces and divide by merged PRs. Report stopped and declined tickets alongside that ratio so dropping difficult work cannot look like progress. This is a manual measure today.
 

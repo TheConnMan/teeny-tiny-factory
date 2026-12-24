@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="360" viewBox="0 0 1080 360" role="img" aria-labelledby="title desc">
+<title id="title">From ticket to pull request</title>
+<desc id="desc">GitHub Issues, Linear or Slack send work to Teeny Tiny Factory. An isolated worker plans, edits and tests. You review and merge in the inbox or on GitHub or answer a question in Slack or the inbox.</desc>
+<defs>
+ <pattern id="dot" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#493941"/></pattern>
+ <linearGradient id="core" x2="0" y2="1"><stop stop-color="#36202b"/><stop offset="1" stop-color="#211a20"/></linearGradient>
+ <style>text{font-family:Arial,Helvetica,sans-serif;fill:#faf5f7;font-size:21px;font-weight:600} .cap{fill:#dfb1c1;font:600 16px monospace;letter-spacing:2px} .small{font:18px Arial,Helvetica,sans-serif;fill:#d2bec7} .step{font:600 18px Arial,Helvetica,sans-serif}</style>
+</defs>
+<rect width="1080" height="360" rx="20" fill="#171316"/>
+<rect width="1080" height="360" rx="20" fill="url(#dot)" opacity=".48"/>
+<g fill="none" stroke="#946a7b" stroke-width="2">
+<path d="M265 104H285Q300 104 300 119V231Q300 246 285 246H265M265 175H337M735 175H761Q774 175 774 162V120Q774 104 790 104H797M761 175Q774 175 774 189V229Q774 246 790 246H797"/>
+
+<path stroke="#ed8daa" stroke-linecap="round" stroke-linejoin="round" d="M326 168l8 7-8 7M788 97l8 7-8 7M788 239l8 7-8 7"/>
+</g>
+<circle cx="300" cy="175" r="4" fill="#ed8daa"/>
+<text class="cap" x="38" y="48">01  INTAKE</text>
+<text class="cap" x="342" y="48">02  FACTORY</text>
+<text class="cap" x="806" y="48">03  YOUR DECISION</text>
+<rect x="36" y="75" width="229" height="58" rx="12" fill="#241e23" stroke="#51424a"/><path fill="#f7e9ee" transform="translate(55 92)" d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.77-.01 3.15 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/><text x="94" y="111">GitHub Issues</text>
+<rect x="36" y="146" width="229" height="58" rx="12" fill="#241e23" stroke="#51424a"/><path fill="#b7b6ff" transform="translate(55 163)" d="M2.886 14.9a10.06 10.06 0 0 0 6.214 6.214L2.886 14.9Zm-.663-1.773 10.65 10.65c.6.018 1.205.018 1.802 0L2.235 11.325c-.02.597-.02 1.202-.013 1.802ZM2.9 9.3l11.8 11.8c.65-.235 1.274-.545 1.85-.912L3.812 7.45A9.9 9.9 0 0 0 2.9 9.3Zm1.75-3.45 13.5 13.5c.5-.4.96-.84 1.37-1.33L5.98 4.48c-.49.41-.93.87-1.33 1.37Zm2.5-2.7 13.7 13.7c.43-.55.8-1.13 1.1-1.74L8.9 2.06c-.62.31-1.2.68-1.75 1.1Z"/><text x="94" y="182">Linear</text>
+<rect x="36" y="217" width="229" height="58" rx="12" fill="#241e23" stroke="#51424a"/><path fill="#f2a7bd" transform="translate(55 234)" d="M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z"/><text x="94" y="253">Slack</text>
+<rect x="340" y="75" width="395" height="200" rx="16" fill="url(#core)" stroke="#c67991" stroke-width="1.5"/>
+<path d="M368 130v-27h7v15l11-7v7l11-7v19zM376 125h1m6 0h1m6 0h1" fill="none" stroke="#ffaac3" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="410" y="125" style="font-size:25px">Teeny Tiny Factory</text>
+<text class="small" x="368" y="158">Your workflow, models and budget</text>
+<rect x="362" y="182" width="351" height="72" rx="10" fill="#19151a" stroke="#654052"/>
+<text class="step" x="385" y="211">Plan</text><text class="step" x="496" y="211">Code</text><text class="step" x="622" y="211">Test</text>
+<path d="M442 205h29m-6-5 6 5-6 5m98-5h29m-6-5 6 5-6 5" fill="none" stroke="#e392ac" stroke-width="2"/>
+<text class="small" x="385" y="239">One isolated worker per run</text>
+<rect x="804" y="68" width="240" height="89" rx="12" fill="#1d2a27" stroke="#487667"/>
+<text x="824" y="103" style="fill:#99e3c2">Review the PR</text>
+<text class="small" x="824" y="132">Merge when ready</text>
+<rect x="804" y="202" width="240" height="86" rx="12" fill="#2e251f" stroke="#806043"/>
+<text x="824" y="237" style="fill:#ffcb8a">Answer a question</text>
+<text class="small" x="824" y="266">In Slack or the inbox</text>
+<path d="M924 288v17q0 15-15 15H553q-15 0-15-15v-23m-6 7 6-7 6 7" stroke="#a77e61" stroke-width="2" fill="none"/>
+<rect x="639" y="303" width="181" height="32" rx="10" fill="#171316"/>
+<text x="730" y="326" class="small" text-anchor="middle">Resume with reply</text>
+</svg>

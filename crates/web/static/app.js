@@ -3647,7 +3647,7 @@ function providerSetup() {
   return root;
 }
 
-const preciseCost = (v) => '$' + v.toFixed(v < 0.01 ? 4 : 3);
+const preciseCost = (v) => v === 0 ? '$0' : '$' + v.toFixed(v < 0.01 ? 4 : 3);
 const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued','publishing'].includes(t.status);
 function analyticsCharts() {
   const tickets = S.data?.tickets || [];
