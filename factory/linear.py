@@ -1,9 +1,12 @@
 """One Linear team. Trust immutable member IDs, never display names."""
 import hashlib
+import re
 from datetime import datetime
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
+
+MARKER = re.compile(r"<!--[^>]{1,200}-->")
 
 
 class Linear:
@@ -46,17 +49,32 @@ class Linear:
                 raise RuntimeError("Invalid Linear pagination.")
             cursor = info["endCursor"]
 
-    def user(self, user):
-        uid = (user or {}).get("id")
-        if uid and uid == self.viewer:
-            return dict(login=self.login, type="Bot")
-        if uid in self.users:
-            return dict(login=self.users[uid], type="User")
-        return dict(login=(user or {}).get("displayName") or "Linear", type="Unmapped")
-
-    def issues(self, label):
+    def _viewer(self):
         if not self.viewer:
             self.viewer = self.query("{viewer{id}}")["viewer"]["id"]
+        return self.viewer
+
+    def user(self, user):
+        uid = (user or {}).get("id")
+        if uid in self.users:
+            return dict(login=self.users[uid], type="User")
+        if uid and uid == self.viewer:
+            return dict(login=self.login, type="Bot")
+        return dict(login=(user or {}).get("displayName") or "Linear", type="Unmapped")
+
+    def _factory_comment(self, row, issue_id):
+        uid = (row.get("user") or {}).get("id")
+        if not uid or uid != self.viewer:
+            return False
+        if self.viewer not in self.users:
+            return True
+        cid = (row.get("id") or "").lower()
+        if not issue_id or not cid:
+            return False
+        return any(cid == str(uuid5(NAMESPACE_URL, issue_id + m)) for m in MARKER.findall(row.get("body") or ""))
+
+    def issues(self, label):
+        self._viewer()
         filters = dict(team={"key": {"eq": self.team}}, labels={"some": {"name": {"eq": label}}},
                        state={"type": {"nin": ["canceled", "completed"]}})
         fields = "id identifier title description url createdAt updatedAt creator{id displayName}"
@@ -75,24 +93,27 @@ class Linear:
                        created_at=row["createdAt"], updated_at=row["updatedAt"], comments=True,
                        label_actor=actor, label_id=latest["createdAt"] if actor else None)
 
-    def normalize(self, row):
+    def normalize(self, row, issue_id=None):
+        author = dict(login=self.login, type="Bot") if self._factory_comment(row, issue_id) else self.user(row.get("user"))
         return dict(id=int(datetime.fromisoformat(row["createdAt"]).timestamp() * 1000000),
-                    created_at=row["createdAt"], user=self.user(row["user"]), body=row["body"])
+                    created_at=row["createdAt"], user=author, body=row["body"])
 
     def comments(self, uid):
-        return [self.normalize(row) for row in self.pages("comments", "body createdAt user{id displayName}", id=uid)]
+        self._viewer()
+        return [self.normalize(row, uid) for row in self.pages("comments", "id body createdAt user{id displayName}", id=uid)]
 
     def comment(self, uid, body, marker):
-        if not self.viewer:
-            self.viewer = self.query("{viewer{id}}")["viewer"]["id"]
+        if not marker or not marker.strip():
+            raise ValueError("Missing comment marker.")
+        self._viewer()
         for comment in self.comments(uid):
             if comment["user"]["type"] == "Bot" and marker in comment["body"]:
                 return comment
         doc = """mutation($input:CommentCreateInput!){
-          commentCreate(input:$input){success comment{body createdAt user{id displayName}}}}"""
+          commentCreate(input:$input){success comment{id body createdAt user{id displayName}}}}"""
         payload = dict(issueId=uid, id=str(uuid5(NAMESPACE_URL, uid + marker)),
                        body=body if marker in body else body + "\n\n" + marker)
         result = self.query(doc, input=payload)["commentCreate"]
         if not result["success"]:
             raise RuntimeError("Linear did not accept the comment.")
-        return self.normalize(result["comment"])
+        return self.normalize(result["comment"], uid)
