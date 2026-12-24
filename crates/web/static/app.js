@@ -87,7 +87,7 @@ const S = {
   hiddenCleared: new Set(), rowErrors: new Map(), foldState: {}, workOpen: {}, workRawOpen: {},
   theme: 'console', mode: 'dark', themeMenuOpen: false, themeToastTimer: null,
   themeTransition: null, themeFadeTimer: null,
-  quick: { open: false, mode: 'tickets', query: '', active: 0, items: [], returnFocus: null },
+  quick: { mode: 'tickets', query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeConfirm: null, closeConfirm: null, mergeErrors: new Map(), mergeCheckSeen: new Map(),
   mergeFadeFor: null, mergePending: new Set(), mergeCancelPending: new Set(),
@@ -649,7 +649,7 @@ function mergeChecking(t) {
   return mergeShaReady(t) && t.can_merge === false && !hasMergeConflict(t) && !note && t.conflict == null;
 }
 
-const mergeCanArm = (t) => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_merge !== false || stillCheckingInfo(t).grace);
+const mergeCanArm = (t) => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_merge !== false || t.can_fix_conflict === true || stillCheckingInfo(t).grace);
 
 function ciEffective(t) {
   const raw = t?.ci ? String(t.ci) : 'none';
@@ -786,7 +786,7 @@ function mergeFailureWords(raw) {
 
 const quickHintText = () => (/Mac|iPhone|iPad|iPod/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || '')) ? '⌘K' : 'Ctrl K');
 const quickInputEl = () => $('#quick-input');
-const quickOverlayEl = () => $('[data-quick-overlay]');
+const quickDialog = $('#quick');
 const allIndices = (str) => Array.from({ length: String(str).length }, (_, i) => i);
 
 function quickFuzzy(query, text) {
@@ -988,7 +988,7 @@ function chooseQuick(idx) {
     input?.focus({ preventScroll: true });
     return;
   }
-  closeQuick();
+  quickDialog.close();
   if (it.kind === 'missing') { try { window.open(it.url, '_blank', 'noopener,noreferrer'); } catch {} }
   else if (it.kind === 'ticket') {
     if (S.route !== 'inbox') { S.route = 'inbox'; $('.main-pane')?.classList.remove('is-admin'); updateNav(); }
@@ -999,44 +999,28 @@ function chooseQuick(idx) {
 
 function handleQuickKey(e) {
   const mod = e.ctrlKey || e.metaKey;
-  if (e.key === 'Escape') { e.preventDefault(); closeQuick(); }
-  else if (e.key === 'Tab') { e.preventDefault(); quickInputEl()?.focus({ preventScroll: true }); }
-  else if (e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'))) { e.preventDefault(); moveQuick(1); }
+  if (e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'))) { e.preventDefault(); moveQuick(1); }
   else if (e.key === 'ArrowUp' || (mod && !e.altKey && (e.key === 'p' || e.key === 'P'))) { e.preventDefault(); moveQuick(-1); }
   else if (e.key === 'Enter') { e.preventDefault(); chooseQuick(S.quick.active); }
 }
 
 function openQuick() {
-  if (S.quick.open) return;
-  const overlay = quickOverlayEl(), input = quickInputEl();
-  if (!overlay || !input) return;
-  Object.assign(S.quick, { open: true, mode: 'tickets', query: '', active: 0, items: [], returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null });
+  if (quickDialog.open) return;
+  Object.assign(S.quick, { mode: 'tickets', query: '', active: 0, items: [] });
+  const input = quickInputEl();
   input.value = '';
   input.placeholder = 'Jump to a ticket or command';
-  overlay.hidden = false;
+  quickDialog.showModal();
   renderQuick();
-  input.focus({ preventScroll: true });
-}
-
-function closeQuick(restore = true) {
-  if (!S.quick.open) return;
-  S.quick.open = false;
-  const overlay = quickOverlayEl();
-  if (overlay) overlay.hidden = true;
-  const rf = S.quick.returnFocus;
-  S.quick.returnFocus = null;
-  if (restore && rf?.isConnected) { try { rf.focus({ preventScroll: true }); } catch {} }
 }
 
 function initQuickUI() {
   const hint = quickHintText();
   $$('[data-quick-hint]').forEach((el) => { el.textContent = hint; });
   $('[data-quick-open]')?.addEventListener('click', (e) => { e.preventDefault(); if (S.route === 'admin') requestLeaveAdmin(); else openQuick(); });
-  const overlay = quickOverlayEl();
-  overlay?.addEventListener('click', (e) => { if (e.target === overlay) closeQuick(); });
+  quickDialog.onclick = (e) => { if (e.target === quickDialog) quickDialog.close(); };
   const input = quickInputEl();
   input?.addEventListener('input', () => { S.quick.query = input.value; S.quick.active = 0; renderQuick(); });
-  document.addEventListener('focusin', (e) => { if (S.quick.open && !e.target.closest?.('.quick-panel')) quickInputEl()?.focus({ preventScroll: true }); });
 }
 
 /* ---------- shell and persistence ---------- */
@@ -2077,7 +2061,7 @@ function mergeButtonState(t, pending) {
     return { cls: 'btn merge-btn checking-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: 'Checking for conflicts…', action: '' };
   }
   const hasSha = mergeShaReady(t);
-  const canMerge = hasSha && (t.can_merge !== false || stillCheckingInfo(t).grace);
+  const canMerge = hasSha && (t.can_merge !== false || t.can_fix_conflict === true || stillCheckingInfo(t).grace);
   const conflict = hasMergeConflict(t);
   return {
     cls: 'btn primary merge-btn',
@@ -3382,9 +3366,9 @@ function bindEvents() {
       if (all[next]) { e.preventDefault(); selectThreadTab(all[next].dataset.tab, true); }
       return;
     }
-    if (mod && !e.altKey && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); return S.route === 'admin' ? requestLeaveAdmin() : S.quick.open ? closeQuick() : openQuick(); }
+    if (mod && !e.altKey && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); return S.route === 'admin' ? requestLeaveAdmin() : quickDialog.open ? quickDialog.close() : openQuick(); }
     if (mod && !e.altKey && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); return toggleSidebar(); }
-    if (S.quick.open) return handleQuickKey(e);
+    if (quickDialog.open) return handleQuickKey(e);
     if (e.key === '/' && !inField && !mod && !e.altKey) { e.preventDefault(); return openQuick(); }
     if (S.themeMenuOpen && e.key === 'Escape') { e.preventDefault(); return closeThemeMenu(true); }
     for (const [kind, prefix] of [['closeConfirm', 'close-'], ['mergeConfirm', 'merge-']]) {

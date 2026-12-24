@@ -2,7 +2,6 @@
   font-family: 'Archivo';
   src: url('/static/font-archivo.woff2');
   font-weight: 100 900;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -10,7 +9,6 @@
   font-family: 'Atkinson Hyperlegible Next';
   src: url('/static/font-atkinson-hyperlegible-next.woff2');
   font-weight: 200 800;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -18,7 +16,6 @@
   font-family: 'B612';
   src: url('/static/font-b612.woff2');
   font-weight: 400;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -26,7 +23,6 @@
   font-family: 'Encode Sans Semi Condensed';
   src: url('/static/font-encode-sans-semi-condensed-400.woff2');
   font-weight: 400;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -34,7 +30,6 @@
   font-family: 'Encode Sans Semi Condensed';
   src: url('/static/font-encode-sans-semi-condensed-600.woff2');
   font-weight: 600;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -42,7 +37,6 @@
   font-family: 'Geist';
   src: url('/static/font-geist.woff2');
   font-weight: 100 900;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -50,7 +44,6 @@
   font-family: 'IBM Plex Sans';
   src: url('/static/font-ibm-plex-sans.woff2');
   font-weight: 100 700;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -58,7 +51,6 @@
   font-family: 'Literata';
   src: url('/static/font-literata.woff2');
   font-weight: 200 900;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -66,7 +58,6 @@
   font-family: 'Overpass';
   src: url('/static/font-overpass.woff2');
   font-weight: 100 900;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -74,7 +65,6 @@
   font-family: 'Public Sans';
   src: url('/static/font-public-sans.woff2');
   font-weight: 100 900;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -82,7 +72,6 @@
   font-family: 'Red Hat Mono';
   src: url('/static/font-red-hat-mono.woff2');
   font-weight: 300 700;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -90,7 +79,6 @@
   font-family: 'Sofia Sans';
   src: url('/static/font-sofia-sans.woff2');
   font-weight: 1 1000;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -98,7 +86,6 @@
   font-family: 'Atkinson Hyperlegible Mono';
   src: url('/static/font-atkinson-hyperlegible-mono.woff2');
   font-weight: 200 800;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -106,7 +93,6 @@
   font-family: 'Overpass Mono';
   src: url('/static/font-overpass-mono.woff2');
   font-weight: 300 700;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -114,7 +100,6 @@
   font-family: 'Barlow Condensed';
   src: url('/static/font-barlow-condensed-400.woff2');
   font-weight: 400;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -122,7 +107,6 @@
   font-family: 'Barlow Condensed';
   src: url('/static/font-barlow-condensed-600.woff2');
   font-weight: 600;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -130,7 +114,6 @@
   font-family: 'Cabin';
   src: url('/static/font-cabin.woff2');
   font-weight: 400 700;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -138,7 +121,6 @@
   font-family: 'Chakra Petch';
   src: url('/static/font-chakra-petch-400.woff2');
   font-weight: 400;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -146,7 +128,6 @@
   font-family: 'Chakra Petch';
   src: url('/static/font-chakra-petch-600.woff2');
   font-weight: 600;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -154,7 +135,6 @@
   font-family: 'Jura';
   src: url('/static/font-jura.woff2');
   font-weight: 300 700;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -162,7 +142,6 @@
   font-family: 'Michroma';
   src: url('/static/font-michroma.woff2');
   font-weight: 400;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -170,7 +149,6 @@
   font-family: 'National Park';
   src: url('/static/font-national-park.woff2');
   font-weight: 200 800;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -178,7 +156,6 @@
   font-family: 'Sofia Sans Extra Condensed';
   src: url('/static/font-sofia-sans-extra-condensed.woff2');
   font-weight: 1 1000;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -186,7 +163,6 @@
   font-family: 'Sora';
   src: url('/static/font-sora.woff2');
   font-weight: 100 800;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -194,6 +170,5 @@
   font-family: 'Geist Mono';
   src: url('/static/geist-mono.woff2');
   font-weight: 100 900;
-  font-style: normal;
   font-display: swap;
 }

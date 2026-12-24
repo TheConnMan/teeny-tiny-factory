@@ -52,14 +52,14 @@
   </form>
 </div>
 
-<div id="quick" class="quick-overlay" data-quick-overlay hidden>
-  <div class="quick-panel" role="dialog" aria-modal="true" aria-label="Quick switcher">
+<dialog id="quick" class="quick-overlay" aria-label="Quick switcher">
+  <div class="quick-panel">
     <div class="quick-top">
-      <input id="quick-input" class="quick-input" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="quick-list" aria-label="Search tickets and commands" placeholder="Jump to a ticket or command" autocomplete="off" spellcheck="false">
+      <input id="quick-input" autofocus class="quick-input" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="quick-list" aria-label="Search tickets and commands" placeholder="Jump to a ticket or command" autocomplete="off" spellcheck="false">
     </div>
     <div id="quick-list" class="quick-list" role="listbox" aria-label="Results"></div>
   </div>
-</div>
+</dialog>
 <div id="theme-toast" class="theme-toast" role="status" aria-live="polite" hidden></div>
 <div id="undo-bar" class="undo-bar" role="status" aria-live="polite" hidden>
   <span class="undo-text"></span>
