@@ -50,6 +50,59 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             browser.close()
 
 
+def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 80, "title": "Failed publish", "status": "failed", "updated_at": now},
+    ])
+    save_ticket(node, 80, run=1, started_at=now - 120, ended_at=now - 5,
+                summary="Published change.", failure="Publication is unconfirmed: the push was not confirmed.",
+                pr_number=9, head_sha="a" * 40, published_sha="b" * 40, ci="none",
+                steps=[dict(key="s0", name="Plan", state="done", started_at=now - 120,
+                            ended_at=now - 100, summary="Checked scope", cost_usd=0.01),
+                       dict(key="s1", name="Implement", state="live", started_at=now - 100)])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/80")
+            expect(page.locator('#side-main .row[data-ticket="80"]')).to_have_count(1)
+            detail = page.locator(".detail-pane")
+            expect(detail).to_contain_text("Failed")
+            expect(detail).not_to_contain_text("Working")
+            expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(0)
+            expect(page.locator(".work-line.is-running")).to_have_count(0)
+            expect(page.locator(".composer-status-text")).to_have_text("Failed")
+            page.reload()
+            expect(page.locator(".detail-pane")).to_contain_text("Failed")
+            expect(page.locator(".detail-pane")).not_to_contain_text("Working")
+            expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(0)
+            expect(page.locator(".work-line.is-running")).to_have_count(0)
+            expect(page.locator(".composer-status-text")).to_have_text("Failed")
+
+            save_ticket(node, 80, status="waiting_ci", ci="running", failure="", mergeable=True, conflict=False,
+                        head_sha="c" * 40, summary="Confirmed on GitHub.",
+                        steps=[dict(key="s0", name="Plan", state="done", started_at=now - 120,
+                                    ended_at=now - 100, summary="Checked scope", cost_usd=0.01),
+                               dict(key="s1", name="Implement", state="done", started_at=now - 100,
+                                    ended_at=now - 20)])
+            expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI", timeout=10000)
+            expect(page.locator(".outcome.failure")).to_have_count(0)
+            expect(page.locator(".detail-pane")).not_to_contain_text("Publication is unconfirmed")
+            expect(page.locator(".detail-pane")).to_contain_text("Checked scope")
+            page.reload()
+            expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
+            expect(page.locator(".outcome.failure")).to_have_count(0)
+            expect(page.locator(".detail-pane")).not_to_contain_text("Publication is unconfirmed")
+            expect(page.locator(".detail-pane")).to_contain_text("Checked scope")
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")

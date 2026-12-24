@@ -19,7 +19,7 @@ from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
-from test_publish import Fake
+from test_publish import Fake, encode
 
 
 class Repo(Fake):
@@ -105,6 +105,152 @@ def system(tmp_path):
 def race(nodes, func):
     with concurrent.futures.ThreadPoolExecutor(2) as workers:
         return list(workers.map(func, nodes))
+
+
+def start_worker(node, jobs, count=4):
+    for _ in range(count):
+        node.tick()
+    assert jobs.started
+
+
+def finish_pr(node, jobs, pool, files):
+    key = max(jobs.started)
+    response = create_gate(pool, {}).test_client().post(
+        "/result", json=dict(status="pr", summary="Done", files=files),
+        headers={"Authorization": "Bearer " + jobs.token(*key)})
+    assert response.status_code == 200
+    node.tick()
+
+
+def existing_pr(node, repo, jobs, pool):
+    node.sync()
+    start_worker(node, jobs)
+    finish_pr(node, jobs, pool, {"README.md": encode("first\n")})
+    assert node.state()["tickets"][0]["status"] == "pr_open"
+    old = repo.pull()["head"]["sha"]
+    with node.store.lock(7) as c:
+        ticket = node.store.ticket(c, 7)
+        node.queue(c, ticket, "alex", "Update", "work")
+        node.save(c, ticket)
+    start_worker(node, jobs)
+    return old
+
+
+def test_stale_post_push_read_confirms_without_duplicate_work(system):
+    (a, _), repo, jobs, pool = system
+    old = existing_pr(a, repo, jobs, pool)
+    original = repo._pull
+    reads = []
+
+    def stale_then_current(number, timeout=None):
+        reads.append(timeout)
+        pull = original(number, timeout)
+        if len(reads) == 1:
+            return dict(pull, head=dict(pull["head"], sha=old))
+        return pull
+
+    repo._pull = stale_then_current
+    repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
+    finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and not ticket["failure"]
+    assert ticket["head_sha"] != old and ticket["published_sha"] == ticket["head_sha"]
+    assert len(reads) == 2 and all(t and t > 0 for t in reads)
+    assert all(step["state"] == "done" for step in ticket["steps"])
+    assert repo.git("rev-list", "--count", "main.." + repo.branch) == "2"
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "waiting_ci" and not ticket["failure"]
+    assert len(jobs.started) == 2 and ticket["run"] == 2
+
+
+def test_persistent_stale_confirmation_recovers_only_exact_sync(system, monkeypatch):
+    (a, b), repo, jobs, pool = system
+    old = existing_pr(a, repo, jobs, pool)
+    original = repo._pull
+
+    def stale(number, timeout=None):
+        pull = original(number, timeout)
+        return dict(pull, head=dict(pull["head"], sha=old))
+
+    repo._pull = stale
+    monkeypatch.setattr("factory.publish.time.sleep", lambda _: None)
+    finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
+    pushed = repo.git("rev-parse", repo.branch)
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "failed" and ticket["group"] == "needs"
+    assert "unconfirmed" in ticket["failure"].lower()
+    assert pushed != old and ticket["published_sha"] == pushed and ticket["head_sha"] == pushed
+    assert all(step["state"] != "live" for step in ticket["steps"])
+    repo._pull = original
+    repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "waiting_ci" and not ticket["failure"]
+    assert ticket["head_sha"] == ticket["published_sha"] == pushed
+    assert ticket["ended_at"] > 0
+    assert all(step["state"] == "done" for step in ticket["steps"])
+    with a.store.lock(7) as c:
+        current = a.store.ticket(c, 7)
+        current.update(status="failed", failure="Agent failed.", ended_at=100)
+        a.save(c, current)
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "failed" and ticket["failure"] == "Agent failed."
+
+
+@pytest.mark.parametrize("mode", ["sha", "owner"])
+def test_post_push_confirmation_rejects_unexpected_state(system, mode):
+    (a, _), repo, jobs, pool = system
+    existing_pr(a, repo, jobs, pool)
+    original = repo._pull
+
+    def bad(number, timeout=None):
+        pull = original(number, timeout)
+        if mode == "owner":
+            repo.bot = False
+        else:
+            pull = dict(pull, head=dict(pull["head"], sha="f" * 40))
+        return pull
+
+    repo._pull = bad
+    finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "failed"
+    assert "Unexpected published pull request" in ticket["failure"]
+    assert not ticket.get("unconfirmed")
+    assert ticket["published_sha"] != repo.git("rev-parse", repo.branch)
+
+
+def test_stopped_linear_ticket_projects_new_pr(system):
+    (a, _), repo, _, _ = system
+
+    class LinearFake:
+        login = "factory[bot]"
+
+        def issues(self, label):
+            return [dict(number=77, linear_id="linear-77", identifier="SHOP-77", title="Linear task",
+                         html_url="https://linear.test/77", body="Do it", label_id=1, label_actor="alex",
+                         created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")]
+
+        def comments(self, issue_id):
+            return []
+
+    a.linear, a.ticket_source, a.import_existing = LinearFake(), "linear", True
+    a.sync()
+    with a.store.lock(77) as c:
+        ticket = a.store.ticket(c, 77)
+        assert ticket["status"] == "stopped"
+        ticket["head_sha"] = "a" * 40
+        a.save(c, ticket)
+    repo.branch = "teeny-tiny/77-1"
+    repo.git("branch", repo.branch)
+    repo.created = True
+    repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "waiting_ci"
+    assert ticket["pr_number"] == 9 and ticket["head_sha"] == repo.pull()["head"]["sha"]
 
 
 def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
