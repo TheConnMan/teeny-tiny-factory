@@ -137,8 +137,7 @@ def strings(value):
 
 
 def model_id(raw):
-    value = raw.strip()
-    return value[4:] if value.startswith("cpa/") else value
+    return raw.strip()
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -387,8 +386,6 @@ def create_gate(db, config, providers=None):
             if k in data
         }
         payload.update(max_tokens=tokens)
-        if not provider:
-            payload["thinking"] = {"type": "disabled"}
         if openrouter:
             payload["usage"] = {"include": True}
         stream = data.get("stream") is True
