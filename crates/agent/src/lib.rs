@@ -88,6 +88,16 @@ pub struct Task {
     pub setup_command: String,
 }
 
+#[derive(Serialize, Clone, Default)]
+pub struct OutcomeStep {
+    pub key: String,
+    pub name: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub summary: String,
+    pub outcome: String,
+}
+
 #[derive(Serialize, Clone)]
 pub struct Outcome {
     pub outcome: String,
@@ -102,6 +112,7 @@ pub struct Outcome {
     pub untested: Vec<String>,
     pub decisions: Vec<String>,
     pub unfinished: bool,
+    pub steps: Vec<OutcomeStep>,
 }
 
 impl Default for Outcome {
@@ -119,8 +130,16 @@ impl Default for Outcome {
             untested: Vec::new(),
             decisions: Vec::new(),
             unfinished: false,
+            steps: Vec::new(),
         }
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn model_token() -> String {
@@ -223,6 +242,12 @@ fn redact_outcome(out: &Outcome, token: &str) -> Outcome {
     o.tested = o.tested.iter().map(|s| redact_secret(s, token)).collect();
     o.untested = o.untested.iter().map(|s| redact_secret(s, token)).collect();
     o.decisions = o.decisions.iter().map(|s| redact_secret(s, token)).collect();
+    for step in &mut o.steps {
+        step.key = redact_secret(&step.key, token);
+        step.name = redact_secret(&step.name, token);
+        step.summary = redact_secret(&step.summary, token);
+        step.outcome = redact_secret(&step.outcome, token);
+    }
     o
 }
 
@@ -244,8 +269,76 @@ impl Runner {
     fn stage(&self, s: &str) {
         self.emit(json!({"type":"stage","stage":s}));
     }
-    fn step_event(&self, key: &str, name: &str, state: &str, summary: &str) {
+    fn step_event(&mut self, key: &str, name: &str, state: &str, summary: &str) {
+        let now = unix_now();
+        if let Some(pos) = self.out.steps.iter().position(|s| s.key == key) {
+            if matches!(state, "live" | "done" | "failed") {
+                let current = self.out.steps[pos].outcome.clone();
+                if !matches!(current.as_str(), "done" | "failed") {
+                    match state {
+                        "live" => {
+                            let step = &mut self.out.steps[pos];
+                            step.outcome = "live".into();
+                            if step.started_at == 0 {
+                                step.started_at = now;
+                            }
+                            for earlier in &mut self.out.steps[..pos] {
+                                if matches!(earlier.outcome.as_str(), "pending" | "live" | "not_reported" | "") {
+                                    earlier.outcome = "done".into();
+                                    if earlier.started_at == 0 {
+                                        earlier.started_at = now;
+                                    }
+                                    if earlier.ended_at == 0 {
+                                        earlier.ended_at = now;
+                                    }
+                                }
+                            }
+                        }
+                        "done" | "failed" => {
+                            let step = &mut self.out.steps[pos];
+                            step.outcome = state.into();
+                            if step.started_at == 0 {
+                                step.started_at = now;
+                            }
+                            step.ended_at = now;
+                            if !summary.is_empty() {
+                                step.summary = summary.to_string();
+                            }
+                            for earlier in &mut self.out.steps[..pos] {
+                                if matches!(earlier.outcome.as_str(), "pending" | "live" | "not_reported" | "") {
+                                    earlier.outcome = "done".into();
+                                    if earlier.started_at == 0 {
+                                        earlier.started_at = now;
+                                    }
+                                    if earlier.ended_at == 0 {
+                                        earlier.ended_at = now;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if matches!(state, "done" | "failed") && !summary.is_empty() {
+                    let step = &mut self.out.steps[pos];
+                    if step.summary.is_empty() {
+                        step.summary = summary.to_string();
+                    }
+                }
+            }
+        }
         self.emit(json!({"type":"step","key":key,"name":name,"state":state,"summary":summary}));
+    }
+
+    fn finalize_steps(&mut self) {
+        let now = unix_now();
+        for step in &mut self.out.steps {
+            if matches!(step.outcome.as_str(), "pending" | "live" | "") {
+                if step.outcome == "live" && step.started_at > 0 && step.ended_at == 0 {
+                    step.ended_at = now;
+                }
+                step.outcome = "not_reported".into();
+            }
+        }
     }
     fn out_line(&self, kind: &str, text: &str) {
         self.emit(json!({"type":"out","kind":kind,"text":text}));
@@ -255,6 +348,7 @@ impl Runner {
             return Ok(());
         }
         let _ = fs::create_dir_all(&self.work);
+        self.finalize_steps();
         let tmp = self
             .work
             .join(format!(".result.json.tmp.{}", std::process::id()));
@@ -370,6 +464,17 @@ fn run_sync(work: PathBuf) -> i32 {
         gate_url: task.gate_url.clone(),
         env_proxy,
     };
+    if task.kind.is_empty() {
+        r.out.steps = effective_steps(&task)
+            .into_iter()
+            .map(|s| OutcomeStep {
+                key: s.key,
+                name: s.name,
+                outcome: "not_reported".into(),
+                ..Default::default()
+            })
+            .collect();
+    }
     let code = if task.scripted {
         match wait_network_isolated() {
             Ok(()) => run_scripted(&mut r, &task),
@@ -1293,6 +1398,12 @@ fn run_scripted_workflow(r: &mut Runner, task: &Task) -> i32 {
             }
         };
         r.out_line("edit", &format!("Edited {edited}"));
+        r.step_event(
+            &step.key,
+            &step.name,
+            "done",
+            &format!("Scripted edit applied to {edited}."),
+        );
         edited_name = Some(edited);
     }
     if plan.is_empty() {
@@ -3473,6 +3584,16 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_
         assert_eq!(code, 0, "result: {res:?}");
         assert_eq!(res["outcome"], "pr");
         assert_eq!(res["plan"], "# CORRECTED PLAN\n- do it");
+        let result_steps = res["steps"].as_array().unwrap();
+        assert_eq!(result_steps.len(), 4, "{result_steps:?}");
+        assert!(result_steps.iter().all(|s| s["outcome"] == "done"), "{result_steps:?}");
+        assert_eq!(result_steps[0]["key"], "s0");
+        assert_eq!(result_steps[1]["key"], "s1");
+        assert_eq!(result_steps[2]["key"], "s2");
+        assert_eq!(result_steps[3]["key"], "check");
+        assert!(result_steps.iter().all(|s| s["started_at"].as_i64().unwrap() > 0));
+        assert!(result_steps.iter().all(|s| s["ended_at"].as_i64().unwrap() > 0));
+        assert!(result_steps[0]["summary"].as_str().unwrap().contains("planned"));
         let order = fs::read_to_string(work.join("order")).unwrap();
         assert_eq!(order.lines().collect::<Vec<_>>(), vec!["plan", "review", "implement"]);
         let readme = fs::read_to_string(repo.join("README.md")).unwrap();

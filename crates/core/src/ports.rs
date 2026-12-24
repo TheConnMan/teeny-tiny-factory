@@ -87,18 +87,6 @@ pub struct ConflictPrep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct UpdateMerge {
-    pub clean: bool,
-    /// The branch head that was actually merged (may differ if the branch moved).
-    pub head_sha: String,
-    /// The new branch head after a clean merge, or the existing head when already merged.
-    pub new_sha: String,
-    pub conflict_files: Vec<String>,
-    pub default_changes: Vec<String>,
-    pub default_sha: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ConflictFinish {
     pub new_sha: String,
     #[serde(default)]
@@ -130,25 +118,6 @@ pub struct AgentCheck {
     pub command: String,
     #[serde(default)]
     pub passed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RepairOutcome {
-    Fine,
-    Restored {
-        new_sha: String,
-        conflict: bool,
-        conflict_files: Vec<String>,
-        default_sha: String,
-        restored_base: String,
-        merge_base: String,
-    },
-}
-
-impl Default for RepairOutcome {
-    fn default() -> Self {
-        RepairOutcome::Fine
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +212,22 @@ pub struct Task {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentStep {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub ended_at: i64,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, alias = "state")]
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentResult {
     #[serde(default)]
     pub outcome: String,
@@ -270,6 +255,8 @@ pub struct AgentResult {
     pub unfinished: bool,
     #[serde(default)]
     pub check: Option<AgentCheck>,
+    #[serde(default)]
+    pub steps: Vec<AgentStep>,
 }
 
 #[async_trait]
@@ -332,6 +319,9 @@ pub trait Forge: Send + Sync {
     ) -> PortResult<MergeOutcome> {
         Err("Merging is not available.".into())
     }
+    async fn update_branch(&self, _number: u64, _expected_head_sha: &str) -> PortResult<()> {
+        Err("Updating the pull request branch is not available.".into())
+    }
     async fn ci_info(
         &self,
         _number: u64,
@@ -349,38 +339,6 @@ pub trait Forge: Send + Sync {
         _git_dir: &Path,
     ) -> PortResult<ConflictPrep> {
         Err("Fixing conflicts is not available.".into())
-    }
-    async fn prepare_update(
-        &self,
-        branch: &str,
-        sha: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-    ) -> PortResult<ConflictPrep> {
-        self.prepare_conflict(branch, sha, repo_dir, git_dir).await
-    }
-    /// Quick conflict probe in the trusted checkout using git merge-tree after
-    /// one fetch. It never checks out files and never pushes.
-    async fn probe_update(
-        &self,
-        branch: &str,
-        sha: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-    ) -> PortResult<ConflictPrep> {
-        self.prepare_update(branch, sha, repo_dir, git_dir).await
-    }
-    /// Deterministic merge of the default branch into an open PR branch in the
-    /// trusted checkout. Clean merges are committed and pushed without force;
-    /// a moved branch is refetched and redone. Conflicts are left for the queue.
-    async fn merge_default_into_branch(
-        &self,
-        _branch: &str,
-        _expected_sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> PortResult<UpdateMerge> {
-        Err("Updating the default branch is not available.".into())
     }
     /// Check out an existing PR branch at its current remote head for a follow-up run.
     async fn checkout_branch(
@@ -401,55 +359,6 @@ pub trait Forge: Send + Sync {
         _head_sha: &str,
     ) -> PortResult<String> {
         Ok(String::new())
-    }
-    /// Whether the pull request branch has any own changes against the default branch.
-    async fn pr_has_diff(
-        &self,
-        _branch: &str,
-        _head_sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> PortResult<bool> {
-        Ok(true)
-    }
-    /// One-time repair for a branch whose bot merge dropped changes.
-    async fn repair_lost_changes(
-        &self,
-        _branch: &str,
-        _head_sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-        _auto_ci: bool,
-    ) -> PortResult<RepairOutcome> {
-        Ok(RepairOutcome::Fine)
-    }
-    async fn prepare_repair_conflict(
-        &self,
-        branch: &str,
-        sha: &str,
-        _restored_sha: &str,
-        _default_sha: &str,
-        _merge_base: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-    ) -> PortResult<ConflictPrep> {
-        self.prepare_conflict(branch, sha, repo_dir, git_dir).await
-    }
-    async fn finish_repair_conflict_ci(
-        &self,
-        branch: &str,
-        head_sha: &str,
-        _restored_sha: &str,
-        default_sha: &str,
-        _merge_base: &str,
-        message: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-        auto_ci: bool,
-    ) -> PortResult<(ConflictFinish, bool)> {
-        let _ = default_sha;
-        self.finish_conflict_ci(branch, head_sha, message, repo_dir, git_dir, auto_ci)
-            .await
     }
     /// Publish the worktree changes on top of an existing PR branch without force.
     async fn publish_branch_update(
@@ -563,20 +472,6 @@ pub trait Forge: Send + Sync {
     ) -> PortResult<(ConflictFinish, bool)> {
         Ok((
             self.finish_conflict(branch, sha, message, repo_dir, git_dir)
-                .await?,
-            false,
-        ))
-    }
-    async fn merge_default_into_branch_ci(
-        &self,
-        branch: &str,
-        expected_sha: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-        _auto_ci: bool,
-    ) -> PortResult<(UpdateMerge, bool)> {
-        Ok((
-            self.merge_default_into_branch(branch, expected_sha, repo_dir, git_dir)
                 .await?,
             false,
         ))

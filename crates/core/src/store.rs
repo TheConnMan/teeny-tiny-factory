@@ -98,9 +98,6 @@ pub struct SavedMessage {
     pub pending_comment: bool,
 }
 
-pub const CHECK_JOB_BASE: u64 = 1_000_000_000;
-pub const QUEUE_JOB_BASE: u64 = 2_000_000_000;
-
 #[derive(Debug, Clone, Default)]
 pub struct MergeQueueRow {
     pub id: u64,
@@ -109,38 +106,9 @@ pub struct MergeQueueRow {
     pub current_sha: String,
     pub queued_at: i64,
     pub step: String,
-    pub attempts: i64,
     pub ci_started_at: i64,
-    pub check_job_started: bool,
     pub merge_sent: bool,
     pub login: String,
-}
-
-impl MergeQueueRow {
-    pub fn job_id(&self) -> u64 {
-        QUEUE_JOB_BASE + self.id
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct AutoCheckRow {
-    pub id: u64,
-    pub ticket: u64,
-    pub branch: String,
-    pub base_sha: String,
-    pub old_sha: String,
-    pub new_sha: String,
-    pub state: String,
-    pub attempts: i64,
-    pub last_error: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-impl AutoCheckRow {
-    pub fn job_id(&self) -> u64 {
-        CHECK_JOB_BASE + self.id
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +296,68 @@ fn run_number(c: &Connection, ticket: u64, run: u64) -> rusqlite::Result<u64> {
     .map(|n| n as u64)
 }
 
+pub fn apply_step_event(
+    steps: &mut Vec<WorkflowStep>,
+    key: &str,
+    state: &str,
+    summary: &str,
+    at: i64,
+) -> bool {
+    let Some(pos) = steps.iter().position(|s| s.key == key) else {
+        return false;
+    };
+    let mut changed = false;
+    let mut touch_earlier = false;
+    match state {
+        "live" => {
+            if !matches!(steps[pos].state.as_str(), "done" | "failed") {
+                if steps[pos].state != "live" {
+                    steps[pos].state = "live".into();
+                    changed = true;
+                }
+                if steps[pos].started_at == 0 {
+                    steps[pos].started_at = at;
+                    changed = true;
+                }
+                touch_earlier = true;
+            }
+        }
+        "done" | "failed" => {
+            if !matches!(steps[pos].state.as_str(), "done" | "failed") {
+                steps[pos].state = state.into();
+                if steps[pos].started_at == 0 {
+                    steps[pos].started_at = at;
+                }
+                steps[pos].ended_at = at;
+                if !summary.is_empty() {
+                    steps[pos].summary = summary.to_string();
+                }
+                changed = true;
+                touch_earlier = true;
+            } else if !summary.is_empty() && steps[pos].summary.is_empty() {
+                steps[pos].summary = summary.to_string();
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    if touch_earlier {
+        for earlier in &mut steps[..pos] {
+            if matches!(earlier.state.as_str(), "pending" | "live" | "not_reported") {
+                earlier.state = "done".into();
+                if earlier.started_at == 0 {
+                    earlier.started_at = at;
+                }
+                if earlier.ended_at == 0 {
+                    earlier.ended_at = at;
+                }
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -409,17 +439,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS merge_queue (
                id INTEGER PRIMARY KEY AUTOINCREMENT, ticket INTEGER NOT NULL UNIQUE,
                approved_sha TEXT NOT NULL DEFAULT '', current_sha TEXT NOT NULL DEFAULT '',
-               queued_at INTEGER NOT NULL, step TEXT NOT NULL DEFAULT 'updating',
-               attempts INTEGER NOT NULL DEFAULT 0, ci_started_at INTEGER NOT NULL DEFAULT 0,
-               check_job_started INTEGER NOT NULL DEFAULT 0, merge_sent INTEGER NOT NULL DEFAULT 0,
+               queued_at INTEGER NOT NULL, step TEXT NOT NULL DEFAULT 'waiting_ci',
+               ci_started_at INTEGER NOT NULL DEFAULT 0, merge_sent INTEGER NOT NULL DEFAULT 0,
                login TEXT NOT NULL DEFAULT '');
-             CREATE TABLE IF NOT EXISTS auto_checks (
-               id INTEGER PRIMARY KEY AUTOINCREMENT, ticket INTEGER NOT NULL UNIQUE,
-               branch TEXT NOT NULL DEFAULT '', base_sha TEXT NOT NULL DEFAULT '',
-               old_sha TEXT NOT NULL DEFAULT '', new_sha TEXT NOT NULL DEFAULT '',
-               state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-               last_error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
-               updated_at INTEGER NOT NULL);",
+             ",
         )?;
         for col in [
             "head_sha TEXT NOT NULL DEFAULT ''",
@@ -499,9 +522,11 @@ impl Store {
                COALESCE((SELECT MAX(started_at) FROM stages WHERE stages.run = (SELECT id FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1)), 0)
              ) > 0",
         );
-        Ok(Self {
+        let store = Self {
             conn: Arc::new(Mutex::new(conn)),
-        })
+        };
+        let _ = store.clear_legacy_meta();
+        Ok(store)
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
@@ -558,6 +583,19 @@ impl Store {
                 "INSERT INTO settings(key,value) VALUES('paused',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![v],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_legacy_meta(&self) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM settings WHERE key LIKE 'restoring:%'
+                   OR key LIKE 'repair_%'
+                   OR key = 'repair_lost_changes_v1'
+                   OR key = 'update_attempts'",
+                [],
             )?;
             Ok(())
         })
@@ -1025,18 +1063,16 @@ impl Store {
             current_sha: r.get(3)?,
             queued_at: r.get(4)?,
             step: r.get(5)?,
-            attempts: r.get(6)?,
-            ci_started_at: r.get(7)?,
-            check_job_started: r.get::<_, i64>(8)? != 0,
-            merge_sent: r.get::<_, i64>(9)? != 0,
-            login: r.get(10)?,
+            ci_started_at: r.get(6)?,
+            merge_sent: r.get::<_, i64>(7)? != 0,
+            login: r.get(8)?,
         })
     }
 
     pub fn merge_queue_all(&self) -> rusqlite::Result<Vec<MergeQueueRow>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT id,ticket,approved_sha,current_sha,queued_at,step,attempts,ci_started_at,check_job_started,merge_sent,login
+                "SELECT id,ticket,approved_sha,current_sha,queued_at,step,ci_started_at,merge_sent,login
                  FROM merge_queue ORDER BY id",
             )?;
             let rows = st.query_map([], Self::map_merge_queue)?;
@@ -1047,7 +1083,7 @@ impl Store {
     pub fn merge_queue_for(&self, ticket: u64) -> rusqlite::Result<Option<MergeQueueRow>> {
         self.with(|c| {
             c.query_row(
-                "SELECT id,ticket,approved_sha,current_sha,queued_at,step,attempts,ci_started_at,check_job_started,merge_sent,login
+                "SELECT id,ticket,approved_sha,current_sha,queued_at,step,ci_started_at,merge_sent,login
                  FROM merge_queue WHERE ticket=?1",
                 params![ticket],
                 Self::map_merge_queue,
@@ -1075,8 +1111,8 @@ impl Store {
                 return Ok(id);
             }
             c.execute(
-                "INSERT INTO merge_queue(ticket,approved_sha,current_sha,queued_at,step,attempts,ci_started_at,check_job_started,merge_sent,login)
-                 VALUES(?1,?2,?2,?3,'updating',0,0,0,0,?4)",
+                "INSERT INTO merge_queue(ticket,approved_sha,current_sha,queued_at,step,ci_started_at,merge_sent,login)
+                 VALUES(?1,?2,?2,?3,'waiting_ci',0,0,?4)",
                 params![ticket, approved_sha, now, login],
             )?;
             Ok(c.last_insert_rowid() as u64)
@@ -1087,17 +1123,14 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "UPDATE merge_queue SET approved_sha=?2, current_sha=?3, queued_at=?4,
-                   step=?5, attempts=?6, ci_started_at=?7, check_job_started=?8,
-                   merge_sent=?9, login=?10 WHERE id=?1",
+                   step=?5, ci_started_at=?6, merge_sent=?7, login=?8 WHERE id=?1",
                 params![
                     r.id,
                     r.approved_sha,
                     r.current_sha,
                     r.queued_at,
                     r.step,
-                    r.attempts,
                     r.ci_started_at,
-                    r.check_job_started as i64,
                     r.merge_sent as i64,
                     r.login
                 ],
@@ -1243,92 +1276,6 @@ impl Store {
             )?;
             let rows = st.query_map([], |r| r.get(0))?;
             rows.collect()
-        })
-    }
-
-    fn map_auto_check(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoCheckRow> {
-        Ok(AutoCheckRow {
-            id: r.get(0)?,
-            ticket: r.get(1)?,
-            branch: r.get(2)?,
-            base_sha: r.get(3)?,
-            old_sha: r.get(4)?,
-            new_sha: r.get(5)?,
-            state: r.get(6)?,
-            attempts: r.get(7)?,
-            last_error: r.get(8)?,
-            created_at: r.get(9)?,
-            updated_at: r.get(10)?,
-        })
-    }
-
-    pub fn auto_checks(&self) -> rusqlite::Result<Vec<AutoCheckRow>> {
-        self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT id,ticket,branch,base_sha,old_sha,new_sha,state,attempts,last_error,created_at,updated_at
-                 FROM auto_checks ORDER BY id",
-            )?;
-            let rows = st.query_map([], Self::map_auto_check)?;
-            rows.collect()
-        })
-    }
-
-    pub fn auto_check(&self, ticket: u64) -> rusqlite::Result<Option<AutoCheckRow>> {
-        self.with(|c| {
-            c.query_row(
-                "SELECT id,ticket,branch,base_sha,old_sha,new_sha,state,attempts,last_error,created_at,updated_at
-                 FROM auto_checks WHERE ticket=?1",
-                params![ticket],
-                Self::map_auto_check,
-            )
-            .optional()
-        })
-    }
-
-    pub fn insert_auto_check(
-        &self,
-        ticket: u64,
-        branch: &str,
-        base_sha: &str,
-        old_sha: &str,
-        state: &str,
-        now: i64,
-    ) -> rusqlite::Result<u64> {
-        self.with(|c| {
-            c.execute(
-                "INSERT INTO auto_checks(ticket,branch,base_sha,old_sha,new_sha,state,attempts,last_error,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,'',?5,0,'',?6,?6)",
-                params![ticket, branch, base_sha, old_sha, state, now],
-            )?;
-            Ok(c.last_insert_rowid() as u64)
-        })
-    }
-
-    pub fn save_auto_check(&self, r: &AutoCheckRow) -> rusqlite::Result<()> {
-        self.with(|c| {
-            c.execute(
-                "UPDATE auto_checks SET branch=?2, base_sha=?3, old_sha=?4, new_sha=?5,
-                   state=?6, attempts=?7, last_error=?8, updated_at=?9 WHERE id=?1",
-                params![
-                    r.id,
-                    r.branch,
-                    r.base_sha,
-                    r.old_sha,
-                    r.new_sha,
-                    r.state,
-                    r.attempts,
-                    r.last_error,
-                    r.updated_at
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn delete_auto_check(&self, ticket: u64) -> rusqlite::Result<()> {
-        self.with(|c| {
-            c.execute("DELETE FROM auto_checks WHERE ticket=?1", params![ticket])?;
-            Ok(())
         })
     }
 
@@ -1766,6 +1713,20 @@ impl Store {
     }
 
     pub fn apply_result(&self, r: &mut RunRow, res: &AgentResult) {
+        if !r.steps.is_empty() && !res.steps.is_empty() {
+            for step in &mut r.steps {
+                if let Some(src) = res.steps.iter().find(|s| s.key == step.key) {
+                    let outcome = match src.outcome.as_str() {
+                        "done" | "failed" | "not_reported" => src.outcome.as_str(),
+                        _ => "not_reported",
+                    };
+                    step.state = outcome.to_string();
+                    step.started_at = src.started_at;
+                    step.ended_at = src.ended_at;
+                    step.summary = src.summary.clone();
+                }
+            }
+        }
         r.unfinished = res.unfinished;
         r.summary = res.summary.clone();
         r.recommendation = res.recommendation.clone();
@@ -1813,37 +1774,7 @@ impl Store {
                 return Ok(());
             };
             let mut steps: Vec<WorkflowStep> = serde_json::from_str(&raw).unwrap_or_default();
-            let mut changed = false;
-            for step in &mut steps {
-                if step.key != key {
-                    continue;
-                }
-                match state {
-                    "live" => {
-                        if step.state != "live" {
-                            step.state = "live".into();
-                            if step.started_at == 0 {
-                                step.started_at = at;
-                            }
-                            changed = true;
-                        }
-                    }
-                    "done" | "failed" => {
-                        step.state = state.into();
-                        if step.started_at == 0 {
-                            step.started_at = at;
-                        }
-                        step.ended_at = at;
-                        if !summary.is_empty() {
-                            step.summary = summary.to_string();
-                        }
-                        changed = true;
-                    }
-                    _ => {}
-                }
-                break;
-            }
-            if changed {
+            if apply_step_event(&mut steps, key, state, summary, at) {
                 tx.execute(
                     "UPDATE runs SET steps=?2 WHERE id=?1",
                     params![run, serde_json::to_string(&steps).unwrap_or_else(|_| "[]".into())],
@@ -2077,6 +2008,28 @@ impl Store {
             };
             tx.commit()?;
             Ok(out)
+        })
+    }
+
+    pub fn ended_runs_with_steps(&self) -> rusqlite::Result<Vec<RunRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
+                        pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
+                        planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
+                 FROM runs WHERE state NOT IN ('queued','running','publishing') AND steps <> '[]' ORDER BY id",
+            )?;
+            let rows = st.query_map([], Self::map_run)?;
+            rows.collect()
+        })
+    }
+
+    pub fn logs_for_run(&self, run: u64) -> rusqlite::Result<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT line FROM logs WHERE run=?1 ORDER BY idx")?;
+            let rows = st.query_map(params![run], |r| r.get(0))?;
+            rows.collect()
         })
     }
 

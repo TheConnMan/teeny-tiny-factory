@@ -35,6 +35,7 @@ struct Gh {
     oauth_token_requests: Mutex<Vec<String>>,
     refresh_calls: AtomicU64,
     user_comment_calls: AtomicU64,
+    rerun_calls: AtomicU64,
 }
 
 impl Gh {
@@ -252,10 +253,15 @@ async fn gh_runs(State(st): State<Arc<Gh>>) -> Response {
     let conclusion = if st.ci_fail.load(Ordering::SeqCst) { "failure" } else { "success" };
     Json(json!({
         "total_count": 1,
-        "workflow_runs": [{"status": "completed", "conclusion": conclusion}]
+        "workflow_runs": [{"id": 77, "status": "completed", "conclusion": conclusion}]
     }))
     .into_response()
 }
+async fn gh_rerun(State(st): State<Arc<Gh>>, AxPath((_o, _r, _id)): AxPath<(String, String, u64)>) -> Response {
+    st.rerun_calls.fetch_add(1, Ordering::SeqCst);
+    Json(json!({"message": "Rerun requested"})).into_response()
+}
+
 async fn gh_checks(State(st): State<Arc<Gh>>) -> Response {
     if !st.allow_ci.load(Ordering::SeqCst) {
         return (
@@ -567,6 +573,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         .route("/repos/{o}/{r}/contents/.github/workflows", get(gh_workflows))
         .route("/repos/{o}/{r}/contents/tiny-factory.yaml", get(gh_workflow_file))
         .route("/repos/{o}/{r}/actions/runs", get(gh_runs))
+        .route("/repos/{o}/{r}/actions/runs/{id}/rerun", post(gh_rerun))
         .route("/repos/{o}/{r}/commits/{sha}/check-runs", get(gh_checks))
         .with_state(gh.clone());
     let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1025,25 +1032,14 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     assert_eq!(ticket(&st, 5).unwrap()["ci"], "unknown");
     assert!(ticket(&st, 5).unwrap()["ci_note"].as_str().unwrap().contains("isn't allowed"));
     assert!(ticket(&st, 5).unwrap()["ci_url"].as_str().unwrap().ends_with("/checks"));
+    gh.allow_ci.store(true, Ordering::SeqCst);
     assert_eq!(post("/tickets/5/run-ci").await["ok"], true);
     let st = get_state(&c, &base_for_spawn, &cookie).await;
     assert_eq!(ticket(&st, 5).unwrap()["ci"], "requested");
-    let hook = bare.join("hooks/pre-receive");
-    std::fs::write(
-        &hook,
-        format!("#!/bin/sh\nif [ -f \"{}\" ]; then echo blocked >&2; exit 1; fi\nexit 0\n", root.join("block-push").display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(root.join("block-push"), "x").unwrap();
     engine.tick().await.unwrap();
     let st = get_state(&c, &base_for_spawn, &cookie).await;
-    assert_eq!(ticket(&st, 5).unwrap()["ci"], "requested");
-    assert!(ticket(&st, 5).unwrap()["next"]["text"].as_str().unwrap().contains("Fix the CI push problem"));
-    std::fs::remove_file(root.join("block-push")).unwrap();
-    engine.tick().await.unwrap();
-    let st = get_state(&c, &base_for_spawn, &cookie).await;
-    assert_eq!(ticket(&st, 5).unwrap()["ci"], "unknown");
+    assert_eq!(ticket(&st, 5).unwrap()["ci"], "passed", "ticket={:?} reruns={}", ticket(&st, 5).unwrap(), gh.rerun_calls.load(Ordering::SeqCst));
+    assert_eq!(gh.rerun_calls.load(Ordering::SeqCst), 0, "Run CI on a held head uses an empty commit, not the rerun API");
 
     // Stop on an existing PR says so instead of pretending.
     let body = post("/api/stop?t=5").await;
@@ -1271,7 +1267,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         .unwrap();
     assert_eq!(cb_na.status(), 403);
     let na_body = cb_na.text().await.unwrap();
-    assert!(na_body.contains("This GitHub account isn't allowed here."), "{na_body}");
+    assert!(na_body.contains("This GitHub account isn&#39;t allowed here.") || na_body.contains("This GitHub account isn't allowed here."), "{na_body}");
     assert!(oauth.tokens().load("mallory").is_none());
     *gh.oauth_login.lock().unwrap() = "alice".to_string();
 

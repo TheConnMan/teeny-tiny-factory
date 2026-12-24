@@ -34,7 +34,41 @@ const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
 const LOGIN_HTML: &str = include_str!("../static/login.html");
 const FAVICON: &str = include_str!("../static/favicon.svg");
-const FONT: &[u8] = include_bytes!("../static/geist-mono.woff2");
+const FONTS_CSS: &str = include_str!("../static/fonts.css");
+const THEMES_CSS: &str = include_str!("../static/themes.css");
+const FONTS_TXT: &str = include_str!("../static/FONTS.txt");
+macro_rules! fonts {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../static/", $name)) as &[u8])),*]
+    };
+}
+const FONTS: &[(&str, &[u8])] = fonts![
+    "font-archivo.woff2",
+    "font-atkinson-hyperlegible-mono.woff2",
+    "font-atkinson-hyperlegible-next.woff2",
+    "font-b612.woff2",
+    "font-barlow-condensed-400.woff2",
+    "font-barlow-condensed-600.woff2",
+    "font-cabin.woff2",
+    "font-chakra-petch-400.woff2",
+    "font-chakra-petch-600.woff2",
+    "font-encode-sans-semi-condensed-400.woff2",
+    "font-encode-sans-semi-condensed-600.woff2",
+    "font-geist.woff2",
+    "font-ibm-plex-sans.woff2",
+    "font-jura.woff2",
+    "font-literata.woff2",
+    "font-michroma.woff2",
+    "font-national-park.woff2",
+    "font-overpass-mono.woff2",
+    "font-overpass.woff2",
+    "font-public-sans.woff2",
+    "font-red-hat-mono.woff2",
+    "font-sofia-sans-extra-condensed.woff2",
+    "font-sofia-sans.woff2",
+    "font-sora.woff2",
+    "geist-mono.woff2",
+];
 const OFL: &str = include_str!("../static/OFL.txt");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,15 +692,20 @@ async fn favicon() -> Response {
 async fn static_file(AxPath(file): AxPath<String>) -> Response {
     match file.as_str() {
         "app.css" => text_file(APP_CSS, "text/css; charset=utf-8"),
+        "fonts.css" => text_file(FONTS_CSS, "text/css; charset=utf-8"),
+        "themes.css" => text_file(THEMES_CSS, "text/css; charset=utf-8"),
+        "FONTS.txt" => text_file(FONTS_TXT, "text/plain; charset=utf-8"),
         "app.js" => text_file(APP_JS, "text/javascript; charset=utf-8"),
         "favicon.svg" => text_file(FAVICON, "image/svg+xml"),
         "OFL.txt" => text_file(OFL, "text/plain; charset=utf-8"),
-        "geist-mono.woff2" => {
-            let mut res = Response::new(Body::from(FONT.to_vec()));
-            res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("font/woff2"));
-            res
-        }
-        _ => html_resp(StatusCode::NOT_FOUND, "Not found".to_string()),
+        name => match FONTS.iter().find(|(n, _)| *n == name) {
+            Some((_, bytes)) => {
+                let mut res = Response::new(Body::from(*bytes));
+                res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("font/woff2"));
+                res
+            }
+            None => html_resp(StatusCode::NOT_FOUND, "Not found".to_string()),
+        },
     }
 }
 
@@ -1835,4 +1874,19 @@ mod tests {
         assert_eq!(route.status(), StatusCode::NOT_FOUND);
     }
 
+
+    #[tokio::test]
+    async fn every_file_the_page_names_is_served() {
+        for text in [APP_HTML, LOGIN_HTML, APP_CSS, FONTS_CSS, THEMES_CSS] {
+            for part in text.split("/static/").skip(1) {
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
+                    .collect();
+                let res = static_file(AxPath(name.clone())).await;
+                assert_eq!(res.status(), StatusCode::OK, "{name}");
+            }
+        }
+        assert_eq!(escape_html("a'b"), "a&#39;b");
+    }
 }

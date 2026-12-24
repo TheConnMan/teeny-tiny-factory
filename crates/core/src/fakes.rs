@@ -48,13 +48,8 @@ pub struct FakeForge {
     pub default_head: Mutex<String>,
     pub default_branch: Mutex<String>,
     pub head_by: Mutex<String>,
-    pub prepare_update_calls: Mutex<Vec<(String, String)>>,
-    pub probe_update_calls: Mutex<Vec<(String, String)>>,
-    pub branch_clean: Mutex<HashMap<String, bool>>,
-    pub merge_update_error: Mutex<Option<String>>,
-    pub merge_update_calls: Mutex<Vec<(String, String)>>,
-    pub merge_update_pushes: Mutex<Vec<(String, String, String)>>,
-    pub merged_defaults: Mutex<HashMap<String, Vec<String>>>,
+    pub update_branch_calls: Mutex<Vec<(u64, String)>>,
+    pub fail_update_branch: Mutex<Option<String>>,
     pub branch_contains: Mutex<HashMap<String, Vec<String>>>,
     pub branch_heads: Mutex<HashMap<String, String>>,
     pub branch_update_pushes: Mutex<Vec<(String, String, String)>>,
@@ -76,8 +71,6 @@ pub struct FakeForge {
     pub pr_diff: Mutex<String>,
     pub workflow_text: Mutex<String>,
     pub workflow_by_sha: Mutex<HashMap<String, String>>,
-    pub repair_outcome: Mutex<Option<crate::ports::RepairOutcome>>,
-    pub branch_has_diff: Mutex<Option<bool>>,
     merge_counter: AtomicU64,
 }
 
@@ -180,18 +173,6 @@ impl FakeForge {
         self.fail_ci.store(true, Ordering::SeqCst);
     }
 
-    pub fn set_branch_clean(&self, branch: &str, clean: bool) {
-        self.branch_clean.lock().unwrap().insert(branch.to_string(), clean);
-    }
-
-    pub fn set_merge_update_error(&self, error: &str) {
-        *self.merge_update_error.lock().unwrap() = Some(error.to_string());
-    }
-
-    pub fn clear_merge_update_error(&self) {
-        *self.merge_update_error.lock().unwrap() = None;
-    }
-
     pub fn set_branch_head(&self, branch: &str, sha: &str) {
         self.branch_heads.lock().unwrap().insert(branch.to_string(), sha.to_string());
     }
@@ -209,14 +190,6 @@ impl FakeForge {
             .lock()
             .unwrap()
             .insert(sha.to_string(), text.to_string());
-    }
-
-    pub fn set_branch_has_diff(&self, has: bool) {
-        *self.branch_has_diff.lock().unwrap() = Some(has);
-    }
-
-    pub fn set_repair_outcome(&self, outcome: crate::ports::RepairOutcome) {
-        *self.repair_outcome.lock().unwrap() = Some(outcome);
     }
 
     pub fn set_branch_contains(&self, branch: &str, base_sha: &str) {
@@ -492,6 +465,30 @@ impl Forge for FakeForge {
         Ok(MergeOutcome::Merged)
     }
 
+    async fn update_branch(&self, number: u64, expected_head_sha: &str) -> Result<(), String> {
+        self.update_branch_calls
+            .lock()
+            .unwrap()
+            .push((number, expected_head_sha.to_string()));
+        if let Some(err) = self.fail_update_branch.lock().unwrap().clone() {
+            return Err(err);
+        }
+        let branch = self
+            .prs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, p)| p.number == number)
+            .map(|(b, _)| b.clone());
+        if let Some(branch) = branch {
+            self.branch_heads
+                .lock()
+                .unwrap()
+                .insert(branch, format!("updated-{expected_head_sha}"));
+        }
+        Ok(())
+    }
+
     async fn ci_info(
         &self,
         _number: u64,
@@ -555,96 +552,6 @@ impl Forge for FakeForge {
         }))
     }
 
-    async fn prepare_update(
-        &self,
-        branch: &str,
-        sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> Result<ConflictPrep, String> {
-        self.prepare_update_calls
-            .lock()
-            .unwrap()
-            .push((branch.to_string(), sha.to_string()));
-        if let Some(&clean) = self.branch_clean.lock().unwrap().get(branch) {
-            return Ok(ConflictPrep {
-                clean,
-                new_sha: String::new(),
-                conflict_files: if clean {
-                    Vec::new()
-                } else {
-                    vec!["README.md".into()]
-                },
-                default_changes: vec!["Main change".into()],
-                default_sha: self.default_head.lock().unwrap().clone(),
-                up_to_date: false,
-            });
-        }
-        Ok(self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
-            clean: false,
-            new_sha: String::new(),
-            conflict_files: vec!["README.md".into()],
-            default_changes: vec!["Main change".into()],
-            default_sha: "main-sha".into(),
-            up_to_date: false,
-        }))
-    }
-
-    async fn probe_update(
-        &self,
-        branch: &str,
-        sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> Result<ConflictPrep, String> {
-        self.probe_update_calls
-            .lock()
-            .unwrap()
-            .push((branch.to_string(), sha.to_string()));
-        let default_sha = self.default_head.lock().unwrap().clone();
-        if self
-            .branch_contains
-            .lock()
-            .unwrap()
-            .get(branch)
-            .map(|v| v.iter().any(|b| b == &default_sha))
-            .unwrap_or(false)
-        {
-            return Ok(ConflictPrep {
-                clean: true,
-                new_sha: sha.to_string(),
-                conflict_files: Vec::new(),
-                default_changes: Vec::new(),
-                default_sha,
-                up_to_date: true,
-            });
-        }
-        if let Some(&clean) = self.branch_clean.lock().unwrap().get(branch) {
-            return Ok(ConflictPrep {
-                clean,
-                new_sha: String::new(),
-                conflict_files: if clean {
-                    Vec::new()
-                } else {
-                    vec!["README.md".into()]
-                },
-                default_changes: vec!["Main change".into()],
-                default_sha,
-                up_to_date: false,
-            });
-        }
-        let mut prep = self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
-            clean: false,
-            new_sha: String::new(),
-            conflict_files: vec!["README.md".into()],
-            default_changes: vec!["Main change".into()],
-            default_sha: "main-sha".into(),
-            up_to_date: false,
-        });
-        prep.default_sha = default_sha;
-        Ok(prep)
-    }
-
     async fn default_head(&self) -> Result<String, String> {
         Ok(self.default_head.lock().unwrap().clone())
     }
@@ -678,115 +585,6 @@ impl Forge for FakeForge {
             return Err(err);
         }
         Ok(ConflictFinish { new_sha: "conflict-merge-sha".into(), default_sha: "main-sha".into(), up_to_date: false })
-    }
-
-    async fn merge_default_into_branch(
-        &self,
-        branch: &str,
-        expected_sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> Result<crate::ports::UpdateMerge, String> {
-        self.merge_update_calls
-            .lock()
-            .unwrap()
-            .push((branch.to_string(), expected_sha.to_string()));
-        if let Some(err) = self.merge_update_error.lock().unwrap().clone() {
-            return Err(err);
-        }
-        let number = self
-            .prs
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(b, _)| b == branch)
-            .map(|(_, p)| p.number)
-            .unwrap_or(0);
-        let default_sha = self.default_head.lock().unwrap().clone();
-        let actual_head = self
-            .branch_heads
-            .lock()
-            .unwrap()
-            .get(branch)
-            .cloned()
-            .unwrap_or_else(|| format!("head-{number}"));
-        let prep = self.conflict_prep.lock().unwrap().clone();
-        let clean = self
-            .branch_clean
-            .lock()
-            .unwrap()
-            .get(branch)
-            .copied()
-            .unwrap_or_else(|| prep.as_ref().map(|p| p.clean).unwrap_or(false));
-        let conflict_files = prep
-            .as_ref()
-            .map(|p| p.conflict_files.clone())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec!["README.md".into()]);
-        let default_changes = prep
-            .as_ref()
-            .map(|p| p.default_changes.clone())
-            .unwrap_or_else(|| vec!["Main change".into()]);
-        let already = self
-            .merged_defaults
-            .lock()
-            .unwrap()
-            .get(branch)
-            .map(|v| v.iter().any(|b| b == &default_sha))
-            .unwrap_or(false)
-            || self
-                .branch_contains
-                .lock()
-                .unwrap()
-                .get(branch)
-                .map(|v| v.iter().any(|b| b == &default_sha))
-                .unwrap_or(false);
-        if already {
-            return Ok(crate::ports::UpdateMerge {
-                clean: true,
-                head_sha: actual_head.clone(),
-                new_sha: actual_head,
-                conflict_files: Vec::new(),
-                default_changes,
-                default_sha,
-            });
-        }
-        if !clean {
-            return Ok(crate::ports::UpdateMerge {
-                clean: false,
-                head_sha: actual_head,
-                new_sha: String::new(),
-                conflict_files,
-                default_changes,
-                default_sha,
-            });
-        }
-        let n = self.merge_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let new_sha = format!("{branch}-merge-{n}");
-        self.branch_heads
-            .lock()
-            .unwrap()
-            .insert(branch.to_string(), new_sha.clone());
-        self.published.lock().unwrap().push(branch.to_string());
-        self.merge_update_pushes.lock().unwrap().push((
-            branch.to_string(),
-            actual_head.clone(),
-            new_sha.clone(),
-        ));
-        self.merged_defaults
-            .lock()
-            .unwrap()
-            .entry(branch.to_string())
-            .or_default()
-            .push(default_sha.clone());
-        Ok(crate::ports::UpdateMerge {
-            clean: true,
-            head_sha: actual_head,
-            new_sha,
-            conflict_files: Vec::new(),
-            default_changes,
-            default_sha,
-        })
     }
 
     async fn checkout_branch(
@@ -840,61 +638,6 @@ impl Forge for FakeForge {
 
     async fn repo_has_ci(&self) -> Result<bool, String> {
         Ok(self.ci_has_workflows.load(Ordering::SeqCst))
-    }
-
-    async fn pr_has_diff(
-        &self,
-        _branch: &str,
-        _head_sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> Result<bool, String> {
-        Ok(self.branch_has_diff.lock().unwrap().unwrap_or(true))
-    }
-
-    async fn repair_lost_changes(
-        &self,
-        _branch: &str,
-        _head_sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-        _auto_ci: bool,
-    ) -> Result<crate::ports::RepairOutcome, String> {
-        Ok(self
-            .repair_outcome
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(crate::ports::RepairOutcome::Fine))
-    }
-
-    async fn prepare_repair_conflict(
-        &self,
-        branch: &str,
-        sha: &str,
-        _restored_sha: &str,
-        _default_sha: &str,
-        _merge_base: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-    ) -> Result<ConflictPrep, String> {
-        self.prepare_conflict(branch, sha, repo_dir, git_dir).await
-    }
-
-    async fn finish_repair_conflict_ci(
-        &self,
-        branch: &str,
-        head_sha: &str,
-        _restored_sha: &str,
-        _default_sha: &str,
-        _merge_base: &str,
-        message: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-        auto_ci: bool,
-    ) -> Result<(ConflictFinish, bool), String> {
-        self.finish_conflict_ci(branch, head_sha, message, repo_dir, git_dir, auto_ci)
-            .await
     }
 
     async fn publish_branch_update(
@@ -1005,21 +748,6 @@ impl Forge for FakeForge {
         Ok((out, self.ci_skipped.load(Ordering::SeqCst)))
     }
 
-    async fn merge_default_into_branch_ci(
-        &self,
-        branch: &str,
-        expected_sha: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-        auto_ci: bool,
-    ) -> Result<(crate::ports::UpdateMerge, bool), String> {
-        *self.last_auto_ci.lock().unwrap() = Some(auto_ci);
-        let out = self
-            .merge_default_into_branch(branch, expected_sha, repo_dir, git_dir)
-            .await?;
-        Ok((out, self.ci_skipped.load(Ordering::SeqCst)))
-    }
-
     async fn ci_failure(&self, _head_sha: &str, _branch: &str) -> Result<crate::ports::CiFailure, String> {
         Ok(self
             .ci_failure_info
@@ -1034,6 +762,14 @@ impl Forge for FakeForge {
     }
 
     async fn ci_rerun(&self, head_sha: &str, branch: &str) -> Result<(), String> {
+        if self.fail_ci.load(Ordering::SeqCst) {
+            return Err(self
+                .ci_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "CI could not be requested.".into()));
+        }
         self.ci_rerun_calls
             .lock()
             .unwrap()
