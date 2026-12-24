@@ -847,6 +847,17 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_valid_model_accepts_multi_segment_ids():
+    from factory.domain import valid_model
+
+    for value in ("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+                  "openai/gpt-4.1", "deepseek-chat", "a" * 160):
+        assert valid_model(value)
+    for value in ("", "/foo", "foo/", "foo//bar", "bad model", "foo/ bar",
+                  "foo@bar", "a" * 161, None, 4):
+        assert not valid_model(value)
+
+
 def test_workflow_model_overrides_are_snapshotted(system):
     (a, b), repo, _, pool = system
     repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
@@ -874,15 +885,12 @@ def test_workflow_model_overrides_are_snapshotted(system):
     assert task["default_model"] == "cpa/base"
     assert task["steps"][1]["model"] == "cpa/review"
     assert task["timeout"] == 7200 and task["check"] == "test -f README.md"
-    with pytest.raises(ValueError, match="active"):
-        save("reset", a.settings()["workflow_revision"])
-    assert a.settings()["workflow_custom"]
-    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Plan review", "Implement"]
+    save("reset", a.settings()["workflow_revision"])
+    assert not a.settings()["workflow_custom"]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     with pool.connection() as c:
         assert a.store.job(c, 7)["task"] == task
     a.action("stop", 7, {}, "alex")
-    save("reset", a.settings()["workflow_revision"])
-    assert not a.settings()["workflow_custom"]
     assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     assert a.state()["tickets"][0]["models"] == ["cpa/base", "cpa/review"]
 
@@ -890,7 +898,7 @@ def test_workflow_model_overrides_are_snapshotted(system):
 def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, monkeypatch):
     import socket
 
-    from factory.providers import InvalidSetup, Providers
+    from factory.providers import Providers
 
     (a, b), repo, _, pool = system
     original_resolve = socket.getaddrinfo
@@ -945,7 +953,7 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
         saving.set()
         try:
             first.update(dict(provider="model", action="save", version=str(version),
-                              base_url="https://provider.test/v1", key="new-key", model="openai/gpt-4.1"))
+                              base_url="https://provider.test/v1", key="new-key"))
         except Exception as exc:
             save_errors.append(exc)
         finally:
@@ -959,20 +967,23 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
     claim_thread.join(5)
     save_thread.join(5)
     assert not claim_thread.is_alive() and not save_thread.is_alive()
-    assert not claim_errors
-    assert len(save_errors) == 1 and isinstance(save_errors[0], InvalidSetup)
-    assert "active" in str(save_errors[0])
+    assert not claim_errors and not save_errors
     with pool.connection() as c:
         ticket = b.store.ticket(c, 7)
+        route = c.execute("SELECT model_route FROM jobs WHERE ticket=7").fetchone()["model_route"]
     assert ticket["status"] == "running"
     assert ticket["task"]["default_model"] == "openai/gpt-4.1"
     assert ticket["task"]["steps"][1]["model"] == "anthropic/claude-3.5-sonnet"
     assert ticket["models"] == ["openai/gpt-4.1", "anthropic/claude-3.5-sonnet"]
-    assert second.read()[0] == version and second.model()["key"] == "old-key"
+    assert second.read()[0] == version + 1 and second.model()["key"] == "new-key"
+    assert second.model()["model"] == "openai/gpt-4.1"
+    assert second.route(route) == {"base_url": "https://provider.test/v1", "key": "old-key"}
     a.action("stop", 7, {}, "alex")
+    version, _ = second.read()
     first.update(dict(provider="model", action="save", version=str(version),
-                      base_url="https://provider.test/v1", key="rotated-key", model="openai/gpt-4.1"))
+                      base_url="https://provider.test/v1", key="rotated-key"))
     assert second.model()["key"] == "rotated-key" and second.read()[0] == version + 1
+    assert second.model()["model"] == "openai/gpt-4.1"
     with pytest.raises(ValueError, match="changed"):
         a.action("settings", None, dict(workflow_edit="reset", workflow_revision=stale_revision,
                                         default_model="openai/gpt-4.1"), "alex")
@@ -980,6 +991,88 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
     a.action("settings", None, dict(workflow_edit="reset", workflow_revision=a.settings()["workflow_revision"],
                                     default_model="openai/gpt-4.1"), "alex")
     assert not a.settings()["workflow_custom"]
+
+
+def test_running_job_keeps_models_and_route_while_model_settings_save(system, monkeypatch):
+    import socket
+
+    from factory.providers import Providers
+
+    (a, _), _, _, pool = system
+    original_resolve = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host.endswith(".test"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original_resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    providers = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    a.providers = providers
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="connect", version=str(version),
+                          base_url="https://old.test/v1", key="old-key", model="openai/gpt-4.1"))
+    a.sync()
+    a.tick()
+    a.tick()
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert task["default_model"] == "openai/gpt-4.1"
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="save", version=str(version),
+                          base_url="https://new.test/v1", key="new-key"))
+    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    a.action("settings", None, dict(default_model=default,
+                                    workflow_revision=a.settings()["workflow_revision"]), "alex")
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        route = c.execute("SELECT model_route FROM jobs WHERE ticket=7").fetchone()["model_route"]
+    assert job["task"] == task
+    assert a.state()["tickets"][0]["models"] == ["openai/gpt-4.1"]
+    assert providers.route(route) == {"base_url": "https://old.test/v1", "key": "old-key"}
+    assert a.settings()["default_model"] == default
+    assert providers.model()["model"] == default and providers.model()["key"] == "new-key"
+
+
+def test_queued_ticket_picks_up_model_changes_on_claim(system, monkeypatch):
+    import socket
+
+    from factory.providers import Providers
+
+    (a, b), _, _, pool = system
+    original_resolve = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host.endswith(".test"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original_resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    providers = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    a.providers = b.providers = providers
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="connect", version=str(version),
+                          base_url="https://old.test/v1", key="old-key"))
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="save", version=str(version),
+                          base_url="https://new.test/v1", key="new-key"))
+    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    steps = [dict(name="Plan", do="Read", read_only=True, model=default),
+             dict(name="Implement", do="Build", model="openai/gpt-4.1")]
+    a.action("settings", None, dict(workflow_edit=steps, workflow_revision=a.settings()["workflow_revision"],
+                                    default_model=default), "alex")
+    assert providers.model()["model"] == default and providers.model()["key"] == "new-key"
+    b.tick()
+    b.tick()
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        route = c.execute("SELECT model_route FROM jobs WHERE ticket=7").fetchone()["model_route"]
+    assert job["task"]["default_model"] == default
+    assert job["task"]["steps"][0]["model"] == default
+    assert job["task"]["steps"][1]["model"] == "openai/gpt-4.1"
+    assert route is None
 
 
 def test_multi_label_and_bounded_repair(system):

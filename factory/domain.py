@@ -12,7 +12,8 @@ DEFAULT_STEPS = [
 
 
 def valid_model(value):
-    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", value)
+    return isinstance(value, str) and len(value) <= 160 and bool(
+        re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
 
 
 def workflow(text, custom=None):

@@ -15,6 +15,11 @@ class InvalidSetup(Exception):
     pass
 
 
+def valid_model(value):
+    return isinstance(value, str) and len(value) <= 160 and bool(
+        re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
+
+
 def public_ip(value):
     try:
         ip = ipaddress.ip_address(value)
@@ -152,13 +157,31 @@ class Providers:
                                 fields={k: values.get(k, "") for k in fields})
             if name == "model":
                 result[name]["key_present"] = bool(values.get("key"))
+                if not values.get("model"):
+                    result[name]["fields"].pop("model", None)
         return result
 
     def model_config(self, c=None):
         version, changes = self.read(c)
         values = (self.defaults | changes).get("model")
-        model = dict(values) if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key", "model")) else None
+        model = dict(values) if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key")) else None
         return version, model
+
+    def route(self, token):
+        return json.loads(self.box.decrypt(token)) if self.box and token else None
+
+    def set_model(self, c, model):
+        if not self.box:
+            return
+        version, changes = self.read(c)
+        old = (self.defaults | changes).get("model")
+        if not isinstance(old, dict) or old.get("model") == model:
+            return
+        changes["model"] = dict(old, model=model)
+        result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
+                              WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
+        if not result.rowcount:
+            raise ValueError("Settings changed. Reload Admin before saving.")
 
     def model(self, c=None):
         return self.model_config(c)[1]
@@ -271,11 +294,9 @@ class Providers:
             old = (self.defaults | changes).get("model") or {}
             submitted = form.get("base_url", "").strip()
             base, host, port = model_url(submitted)
-            model = form.get("model", "").strip()
+            model = form.get("model", "").strip() or old.get("model", "")
             key = form.get("key", "").strip()
-            if not model:
-                raise InvalidSetup("Enter a default model.")
-            if not re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", model):
+            if model and not valid_model(model):
                 raise InvalidSetup("Enter a valid default model name.")
             if not key:
                 if not old.get("key"):
@@ -286,10 +307,12 @@ class Providers:
             model_addresses(host, port)
             if action == "test":
                 return
-            if c.execute("SELECT to_regclass('inbox') AS t").fetchone()["t"] and c.execute(
-                    "SELECT 1 FROM inbox WHERE data->>'status' IN ('queued','running','publishing') LIMIT 1").fetchone():
-                raise InvalidSetup("Wait for active runs to finish before changing the model provider.")
-            changes["model"] = dict(base_url=base, key=key, model=model)
+            if base != old.get("base_url") or key != old.get("key"):
+                route = dict(base_url=old["base_url"], key=old["key"]) if old.get("base_url") and old.get("key") else {}
+                token = self.box.encrypt(json.dumps(route).encode())
+                if c.execute("SELECT to_regclass('jobs') AS t").fetchone()["t"]:
+                    c.execute("UPDATE jobs SET model_route=%s WHERE model_route IS NULL", (token,))
+            changes["model"] = dict(base_url=base, key=key, **({"model": model} if model else {}))
             result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
                                   WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
             if not result.rowcount:
@@ -297,10 +320,10 @@ class Providers:
 
     def check(self, name, v):
         if name == "model":
-            if not all(v.get(k) for k in self.public[name] + self.private[name]):
-                raise InvalidSetup("Enter an HTTPS base URL, API key and default model.")
+            if not all(v.get(k) for k in ("base_url",) + self.private[name]):
+                raise InvalidSetup("Enter an HTTPS base URL and API key.")
             _, host, port = model_url(v["base_url"])
-            if not re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", v["model"]):
+            if v.get("model") and not valid_model(v["model"]):
                 raise InvalidSetup("Enter a valid default model name.")
             model_addresses(host, port)
             return

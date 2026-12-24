@@ -248,13 +248,19 @@ def create_gate(db, config, providers=None):
         if scheme.lower() != "bearer" or not token or len(token) > 512:
             abort(401)
         g.digest = hashlib.sha256(token.encode()).hexdigest()
-        fields = "source" if request.endpoint == "source" else "task, checkpoint, deadline"
+        fields = "source, model_route" if request.endpoint == "source" else "task, checkpoint, deadline, model_route"
         with db.connection() as conn:
             g.job = conn.execute(f"UPDATE jobs SET contacted=coalesce(contacted,{NOW}) WHERE {LIVE} RETURNING {fields}", (g.digest,)).fetchone()
         if not g.job:
             abort(401)
-        g.provider = model_provider()
-        g.secrets = sorted(filter(None, (key, token, g.provider["key"] if g.provider else "")), key=len, reverse=True)
+        current = model_provider()
+        if g.job.get("model_route"):
+            pinned = providers.route(g.job["model_route"]) if providers else {}
+            g.provider = pinned or None
+        else:
+            g.provider = current
+        g.secrets = sorted(filter(None, {key, token, current["key"] if current else "",
+                                         g.provider["key"] if g.provider else ""}), key=len, reverse=True)
 
     def write(change, params=(), condition="", extra=(), conflict=409, log=None):
         with db.connection() as conn, conn.transaction():
