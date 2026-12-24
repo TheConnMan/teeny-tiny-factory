@@ -81,7 +81,7 @@ class Providers:
         self.box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
             b"factory/providers/v1\0" + key.encode()).digest())) if len(key) >= 32 else None
         with pool.connection() as c:
-            c.execute("SELECT pg_advisory_xact_lock(74129002)")
+            c.execute("SELECT pg_advisory_xact_lock(74129004)")
             c.execute("""CREATE TABLE IF NOT EXISTS provider_settings (
                 singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea)""")
             c.execute("INSERT INTO provider_settings VALUES(true,0,NULL) ON CONFLICT DO NOTHING")
