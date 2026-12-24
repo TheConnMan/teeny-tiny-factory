@@ -24,6 +24,8 @@ const O_NOFOLLOW: i32 = 0o400000;
 const O_NOFOLLOW: i32 = 0;
 const MAX_RESULT_BYTES: u64 = 1_048_576;
 
+mod github_auth;
+
 fn env(keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|k| std::env::var(k).ok())
@@ -177,10 +179,11 @@ struct ForgeCfg {
 struct ForgeAdapter {
     cfg: Option<ForgeCfg>,
     current: Mutex<Option<(String, Arc<tf_github::GitHub>)>>,
+    oauth: Option<Arc<github_auth::OAuthRuntime>>,
 }
 
 impl ForgeAdapter {
-    fn new(cfg: Config) -> Self {
+    fn new(cfg: Config, oauth: Option<Arc<github_auth::OAuthRuntime>>) -> Self {
         let pem = read_secret(&cfg.secrets_dir, "app.pem")
             .or_else(|| env(&["TF_GITHUB_APP_PEM"]));
         let app_id = env(&["TF_GITHUB_APP_ID"])
@@ -218,7 +221,7 @@ impl ForgeAdapter {
         if cfg.is_none() {
             eprintln!("factory: GitHub secrets missing or unreadable; forge disabled");
         }
-        Self { cfg, current: Mutex::new(None) }
+        Self { cfg, current: Mutex::new(None), oauth }
     }
 
     fn gh(&self, label: &str) -> PortResult<Arc<tf_github::GitHub>> {
@@ -346,6 +349,28 @@ impl Forge for ForgeAdapter {
             created_at: c.created_at,
             url: c.url,
         })
+    }
+
+    async fn post_comment_as(
+        &self,
+        number: u64,
+        body: &str,
+        login: &str,
+    ) -> PortResult<Option<tf_core::Comment>> {
+        let Some(oauth) = self.oauth.as_ref() else {
+            return Ok(None);
+        };
+        match oauth.post_comment_as(login, number, body).await? {
+            None => Ok(None),
+            Some(c) => Ok(Some(tf_core::Comment {
+                id: c.id,
+                author: c.author,
+                is_bot: c.is_bot,
+                body: c.body,
+                created_at: c.created_at,
+                url: c.url,
+            })),
+        }
     }
 
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> PortResult<String> {
@@ -931,6 +956,16 @@ impl Forge for ForgeAdapter {
         let gh = self.gh(&self.configured_label())?;
         gh.workflow_text().await.map_err(|e| e.to_string())
     }
+
+    async fn workflow_text_at(&self, sha: &str) -> PortResult<String> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.workflow_text_at(sha).await.map_err(|e| e.to_string())
+    }
+
+    async fn repo_has_ci(&self) -> PortResult<bool> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.repo_has_ci().await.map_err(|e| e.to_string())
+    }
 }
 
 fn rfc3339_to_epoch(s: &str) -> Option<i64> {
@@ -987,7 +1022,7 @@ struct ClusterAdapter {
 
 #[async_trait]
 impl Cluster for ClusterAdapter {
-    async fn start_job(&self, run: u64, token: &str) -> PortResult<()> {
+    async fn start_job(&self, run: u64, token: &str, timeout_secs: u64) -> PortResult<()> {
         let kube = self.kube.as_ref().ok_or("Kubernetes is not available.")?;
         let run_dir = self.data_dir.join("runs").join(run.to_string());
         let marker = run_dir.join("checkout.done");
@@ -1000,7 +1035,7 @@ impl Cluster for ClusterAdapter {
             std::fs::write(&tmp, b"ok").map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, &marker).map_err(|e| e.to_string())?;
         }
-        kube.start_job(&run.to_string(), token, self.scripted)
+        kube.start_job(&run.to_string(), token, self.scripted, timeout_secs)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1227,8 +1262,12 @@ impl Backend for BackendAdapter {
         let _ = self.engine.refresh_base_branch().await;
         let mut v = serde_json::to_value(self.engine.settings()).unwrap_or_else(|_| json!({}));
         let workflow = self.engine.workflow_text().await;
+        let (steps, error, unused) = tf_core::workflow::settings_workflow(&workflow);
         if let Some(obj) = v.as_object_mut() {
             obj.insert("workflow".into(), json!(workflow));
+            obj.insert("workflow_steps".into(), json!(steps));
+            obj.insert("workflow_error".into(), json!(error));
+            obj.insert("workflow_unused".into(), json!(unused));
         }
         v
     }
@@ -1393,21 +1432,28 @@ impl Backend for BackendAdapter {
     }
 }
 
-fn login_from_config(cfg: &Config) -> Arc<dyn Login> {
+fn login_from_config(
+    cfg: &Config,
+    oauth: Option<Arc<github_auth::OAuthRuntime>>,
+) -> Arc<dyn Login> {
+    let mut password = PasswordLogin::new(Vec::<(String, String)>::new());
     if let Some(raw) = read_secret(&cfg.secrets_dir, "admin-login") {
         if let Some((user, pass)) = raw.lines().next().and_then(|l| l.split_once(':')) {
             let user = user.trim();
             let pass = pass.trim();
             if !user.is_empty() && !pass.is_empty() {
-                return Arc::new(PasswordLogin::new([(user.to_string(), pass.to_string())]));
+                password = PasswordLogin::new([(user.to_string(), pass.to_string())]);
             }
         }
     }
     if let (Some(u), Some(p)) = (env(&["TF_ADMIN_USER"]), env(&["TF_ADMIN_PASSWORD"])) {
-        return Arc::new(PasswordLogin::new([(u, p)]));
+        password = PasswordLogin::new([(u, p)]);
     }
-    eprintln!("factory: no admin login secret found; page login is disabled");
-    Arc::new(PasswordLogin::new(Vec::<(String, String)>::new()))
+    let has_password = !password.is_empty();
+    if oauth.is_none() && !has_password {
+        eprintln!("factory: no admin login secret found; page login is disabled");
+    }
+    Arc::new(github_auth::GitHubLogin::new(password, oauth))
 }
 
 fn stripped_model(m: &str) -> String {
@@ -1512,7 +1558,8 @@ async fn main() {
         let _ = store.save_settings(&cfg.settings());
     }
 
-    let forge = Arc::new(ForgeAdapter::new(cfg.clone()));
+    let oauth = github_auth::oauth_runtime(&cfg);
+    let forge = Arc::new(ForgeAdapter::new(cfg.clone(), oauth.clone()));
     let ledger: Arc<dyn Ledger> = match tf_gate::SqliteLedger::open(
         &cfg.data_dir.join("gate.db").to_string_lossy(),
     ) {
@@ -1602,7 +1649,7 @@ async fn main() {
                 .filter(|s| !s.is_empty() && !s.contains('_')),
         );
     }
-    let web = Web::new(backend, login_from_config(&cfg))
+    let web = Web::new(backend, login_from_config(&cfg, oauth))
         .origins(origins)
         .session_file(cfg.data_dir.join("sessions.json"));
     let stop_web = stop.clone();
@@ -1900,7 +1947,7 @@ mod talk_tests {
 
     #[async_trait]
     impl Cluster for TestCluster {
-        async fn start_job(&self, run: u64, _token: &str) -> PortResult<()> {
+        async fn start_job(&self, run: u64, _token: &str, _timeout_secs: u64) -> PortResult<()> {
             self.jobs.lock().unwrap().entry(run).or_insert(JobStatus::Pending);
             Ok(())
         }
@@ -1997,7 +2044,7 @@ mod talk_tests {
             std::env::set_var("TF_GITHUB_API", &base);
         }
         let cfg = config(data_dir.clone(), secrets);
-        let forge = Arc::new(ForgeAdapter::new(cfg.clone()));
+        let forge = Arc::new(ForgeAdapter::new(cfg.clone(), None));
         let store = tf_core::Store::open_memory().unwrap();
         store.save_settings(&cfg.settings()).unwrap();
         let cluster = Arc::new(TestCluster::new());
@@ -2048,7 +2095,7 @@ mod talk_tests {
         // engine starts one run in a single poll whose task has both answers.
         st.add_comment(41, "bob", "User", "Use UTC please");
         st.add_comment(41, "alice", "User", "Also ISO dates");
-        let forge2 = Arc::new(ForgeAdapter::new(cfg.clone()));
+        let forge2 = Arc::new(ForgeAdapter::new(cfg.clone(), None));
         let engine2 = make_engine(&cfg, store.clone(), forge2, cluster.clone(), workspace.clone());
         engine2.tick().await.unwrap();
         let runs = store.runs_for_ticket(41).unwrap();

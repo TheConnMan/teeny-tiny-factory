@@ -23,6 +23,8 @@ pub struct FakeForge {
     pub fail_list: AtomicBool,
     pub fail_comments: AtomicBool,
     pub fail_post_comment: AtomicBool,
+    pub fail_user_comment: AtomicBool,
+    pub user_comment_login: Mutex<String>,
     pub fail_status: AtomicBool,
     pub fail_publish: AtomicBool,
     pub publish_error: Mutex<Option<String>>,
@@ -72,6 +74,8 @@ pub struct FakeForge {
     pub fail_close: Mutex<Option<String>>,
     pub fail_reopen: Mutex<Option<String>>,
     pub pr_diff: Mutex<String>,
+    pub workflow_text: Mutex<String>,
+    pub workflow_by_sha: Mutex<HashMap<String, String>>,
     pub repair_outcome: Mutex<Option<crate::ports::RepairOutcome>>,
     pub branch_has_diff: Mutex<Option<bool>>,
     merge_counter: AtomicU64,
@@ -163,6 +167,14 @@ impl FakeForge {
         self.fail_post_comment.store(false, Ordering::SeqCst);
     }
 
+    pub fn set_user_comment_login(&self, login: &str) {
+        *self.user_comment_login.lock().unwrap() = login.to_string();
+    }
+
+    pub fn set_fail_user_comment(&self, fail: bool) {
+        self.fail_user_comment.store(fail, Ordering::SeqCst);
+    }
+
     pub fn set_ci_error(&self, error: &str) {
         *self.ci_error.lock().unwrap() = Some(error.to_string());
         self.fail_ci.store(true, Ordering::SeqCst);
@@ -186,6 +198,17 @@ impl FakeForge {
 
     pub fn set_pr_diff(&self, diff: &str) {
         *self.pr_diff.lock().unwrap() = diff.to_string();
+    }
+
+    pub fn set_workflow_text(&self, text: &str) {
+        *self.workflow_text.lock().unwrap() = text.to_string();
+    }
+
+    pub fn set_workflow_at(&self, sha: &str, text: &str) {
+        self.workflow_by_sha
+            .lock()
+            .unwrap()
+            .insert(sha.to_string(), text.to_string());
     }
 
     pub fn set_branch_has_diff(&self, has: bool) {
@@ -302,6 +325,23 @@ impl Forge for FakeForge {
         }
         let c = self.add_comment(number, "factory-bot", body, true);
         Ok(c)
+    }
+
+    async fn post_comment_as(
+        &self,
+        number: u64,
+        body: &str,
+        login: &str,
+    ) -> Result<Option<Comment>, String> {
+        if self.fail_user_comment.load(Ordering::SeqCst) {
+            return Err("The GitHub sign-in expired. Sign in again.".into());
+        }
+        let allowed = self.user_comment_login.lock().unwrap().clone();
+        if allowed.is_empty() || !allowed.eq_ignore_ascii_case(login) {
+            return Ok(None);
+        }
+        let c = self.add_comment(number, login, body, false);
+        Ok(Some(c))
     }
 
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> Result<String, String> {
@@ -787,6 +827,21 @@ impl Forge for FakeForge {
         Ok(self.pr_diff.lock().unwrap().clone())
     }
 
+    async fn workflow_text(&self) -> Result<String, String> {
+        Ok(self.workflow_text.lock().unwrap().clone())
+    }
+
+    async fn workflow_text_at(&self, sha: &str) -> Result<String, String> {
+        if let Some(text) = self.workflow_by_sha.lock().unwrap().get(sha) {
+            return Ok(text.clone());
+        }
+        Ok(self.workflow_text.lock().unwrap().clone())
+    }
+
+    async fn repo_has_ci(&self) -> Result<bool, String> {
+        Ok(self.ci_has_workflows.load(Ordering::SeqCst))
+    }
+
     async fn pr_has_diff(
         &self,
         _branch: &str,
@@ -1063,6 +1118,7 @@ pub struct FakeCluster {
     pub fail_logs: AtomicBool,
     pub fail_start: AtomicBool,
     pub fail_delete: AtomicBool,
+    pub timeouts: Mutex<HashMap<u64, u64>>,
 }
 
 struct FakeJob {
@@ -1087,6 +1143,7 @@ impl FakeCluster {
             fail_logs: AtomicBool::new(false),
             fail_start: AtomicBool::new(false),
             fail_delete: AtomicBool::new(false),
+            timeouts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1109,14 +1166,19 @@ impl FakeCluster {
     pub fn status(&self, run: u64) -> Option<JobStatus> {
         self.jobs.lock().unwrap().get(&run).map(|j| j.status.clone())
     }
+
+    pub fn timeout_for(&self, run: u64) -> Option<u64> {
+        self.timeouts.lock().unwrap().get(&run).copied()
+    }
 }
 
 #[async_trait]
 impl Cluster for FakeCluster {
-    async fn start_job(&self, run: u64, token: &str) -> Result<(), String> {
+    async fn start_job(&self, run: u64, token: &str, timeout_secs: u64) -> Result<(), String> {
         if self.fail_start.load(Ordering::SeqCst) {
             return Err("The cluster could not start the job.".into());
         }
+        self.timeouts.lock().unwrap().insert(run, timeout_secs);
         *self.start_calls.lock().unwrap() += 1;
         let mut jobs = self.jobs.lock().unwrap();
         jobs.entry(run).or_insert_with(|| FakeJob {

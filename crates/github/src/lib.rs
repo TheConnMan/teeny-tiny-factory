@@ -235,6 +235,14 @@ struct CachedToken {
     expires_at: i64,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: i64,
+    pub refresh_expires_at: i64,
+}
+
 #[derive(Clone)]
 struct BotIdentity {
     login: String,
@@ -853,6 +861,173 @@ impl GitHub {
             number
         ));
         let value = self.post_json(&url, &token, &json!({ "body": full_body })).await?;
+        Ok(parse_comment(&value))
+    }
+
+    fn oauth_base(&self) -> String {
+        if self.api.eq_ignore_ascii_case("https://api.github.com")
+            || self.api.starts_with("https://api.github.com/")
+        {
+            "https://github.com".to_string()
+        } else {
+            self.api.trim_end_matches('/').to_string()
+        }
+    }
+
+    pub fn oauth_authorize_url(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        state: &str,
+        code_challenge: &str,
+    ) -> String {
+        format!(
+            "{}/login/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
+            self.oauth_base(),
+            enc(client_id),
+            enc(redirect_uri),
+            enc(state),
+            enc(code_challenge)
+        )
+    }
+
+    async fn oauth_token_request(
+        &self,
+        params: &[(&str, &str)],
+        secrets: &[&str],
+    ) -> Result<Value, Error> {
+        let url = format!("{}/login/oauth/access_token", self.oauth_base());
+        let body = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let req = self
+            .client
+            .post(&url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("User-Agent", "tiny-factory")
+            .body(body);
+        let resp = self.send_checked(req, secrets).await?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|_| Error::Http("Could not read the GitHub sign-in response".into()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|_| Error::Invalid("GitHub returned an invalid sign-in response".into()))?;
+        if value.get("access_token").and_then(as_str).is_none() {
+            let detail = value
+                .get("error_description")
+                .and_then(as_str)
+                .or_else(|| value.get("error").and_then(as_str))
+                .unwrap_or("GitHub did not return an access token");
+            return Err(Error::Refused(sanitize(detail, secrets)));
+        }
+        Ok(value)
+    }
+
+    fn parse_user_tokens(value: &Value, old_refresh: Option<&UserTokens>) -> Result<UserTokens, Error> {
+        let access_token = value
+            .get("access_token")
+            .and_then(as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Invalid("GitHub did not return an access token".into()))?
+            .to_string();
+        let now = unix_now();
+        let refresh_token = value
+            .get("refresh_token")
+            .and_then(as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| old_refresh.map(|o| o.refresh_token.clone()))
+            .unwrap_or_default();
+        let expires_in = value.get("expires_in").and_then(as_u64);
+        let refresh_expires_in = value.get("refresh_token_expires_in").and_then(as_u64);
+        let expires_at = match expires_in {
+            Some(secs) => now + secs as i64,
+            None => old_refresh.map(|o| o.expires_at).unwrap_or(0),
+        };
+        let refresh_expires_at = match refresh_expires_in {
+            Some(secs) => now + secs as i64,
+            None => old_refresh.map(|o| o.refresh_expires_at).unwrap_or(0),
+        };
+        Ok(UserTokens {
+            access_token,
+            refresh_token,
+            expires_at,
+            refresh_expires_at,
+        })
+    }
+
+    pub async fn exchange_oauth_code(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        code: &str,
+        code_verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<UserTokens, Error> {
+        let value = self
+            .oauth_token_request(
+                &[
+                    ("client_id", client_id),
+                    ("client_secret", client_secret),
+                    ("code", code),
+                    ("redirect_uri", redirect_uri),
+                    ("code_verifier", code_verifier),
+                ],
+                &[client_secret, code, code_verifier],
+            )
+            .await?;
+        Self::parse_user_tokens(&value, None)
+    }
+
+    pub async fn refresh_oauth_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        old: &UserTokens,
+    ) -> Result<UserTokens, Error> {
+        let value = self
+            .oauth_token_request(
+                &[
+                    ("client_id", client_id),
+                    ("client_secret", client_secret),
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &old.refresh_token),
+                ],
+                &[client_secret, &old.refresh_token],
+            )
+            .await?;
+        Self::parse_user_tokens(&value, Some(old))
+    }
+
+    pub async fn user_login_for_token(&self, token: &str) -> Result<String, Error> {
+        let value = self.get_with_bearer(&self.api_url("user"), token).await?;
+        value
+            .get("login")
+            .and_then(as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .ok_or_else(|| Error::Invalid("GitHub did not return a user login".into()))
+    }
+
+    pub async fn post_comment_as_token(
+        &self,
+        number: u64,
+        token: &str,
+        body: &str,
+    ) -> Result<Comment, Error> {
+        let url = self.api_url(&format!(
+            "repos/{}/{}/issues/{}/comments",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        let value = self
+            .post_json(&url, token, &json!({ "body": body }))
+            .await?;
         Ok(parse_comment(&value))
     }
 
@@ -4149,13 +4324,18 @@ impl GitHub {
     }
 
     pub async fn workflow_text(&self) -> Result<String, Error> {
+        self.workflow_text_at("").await
+    }
+
+    pub async fn workflow_text_at(&self, sha: &str) -> Result<String, Error> {
         let token = self.installation_token().await?;
         let default = self.default_branch(&token).await?;
+        let ref_name = if sha.trim().is_empty() { default } else { sha.trim().to_string() };
         let url = self.api_url(&format!(
             "repos/{}/{}/contents/tiny-factory.yaml?ref={}",
             enc(&self.owner),
             enc(&self.name),
-            enc(&default)
+            enc(&ref_name)
         ));
         match self.get_with_bearer(&url, &token).await {
             Ok(value) => {
@@ -4176,6 +4356,14 @@ impl GitHub {
             Err(Error::Api { status: 403, .. }) => Ok(String::new()),
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn repo_has_ci(&self) -> Result<bool, Error> {
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await?;
+        let default_head = self.default_head().await.unwrap_or_default();
+        let (has, _note) = self.workflows_at(&token, &default, &default_head).await?;
+        Ok(has.unwrap_or(false))
     }
 
     pub async fn run_ci(&self, branch: &str) -> Result<(), Error> {
@@ -5784,6 +5972,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[tokio::test]
+    async fn conflict_merge_restores_tracked_generated_file_to_default_version() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-generated-merge-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = root.join("seed");
+        std::fs::create_dir_all(seed.join("pkg/__pycache__")).unwrap();
+        let bare = root.join("remotes/o/r.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git_cmd(&["init", "--bare", bare.to_str().unwrap()], &root);
+        git_cmd(&["init", "-b", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "base\n").unwrap();
+        std::fs::write(seed.join("pkg/__pycache__/a.pyc"), "branch pyc v1").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "initial"], &seed);
+        git_cmd(&["remote", "add", "origin", bare.to_str().unwrap()], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+
+        git_cmd(&["checkout", "-b", "feature/x"], &seed);
+        std::fs::write(seed.join("README.md"), "branch\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "branch change"], &seed);
+        git_cmd(&["push", "origin", "feature/x"], &seed);
+        let branch_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "main\n").unwrap();
+        std::fs::write(seed.join("pkg/__pycache__/a.pyc"), "main pyc v2").unwrap();
+        std::fs::write(seed.join("pkg/__pycache__/only_main.pyc"), "main only pyc").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "main change"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+
+        let (api, _state) = spawn_standin().await;
+        let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key())
+            .unwrap()
+            .with_git_base(format!("file://{}", root.join("remotes").display()));
+        let repo_dir = root.join("runs/1/repo");
+        let git_dir = root.join("git/1");
+        let prep = gh
+            .prepare_conflict("feature/x", &branch_sha, &repo_dir, &git_dir)
+            .await
+            .unwrap();
+        assert!(!prep.clean);
+        assert_eq!(prep.conflict_files, vec!["README.md"]);
+        std::fs::write(repo_dir.join("README.md"), "branch\nmain\n").unwrap();
+        std::fs::write(repo_dir.join("pkg/__pycache__/a.pyc"), "agent pyc junk").unwrap();
+        std::fs::write(repo_dir.join("pkg/__pycache__/agent_new.pyc"), "new agent pyc").unwrap();
+        let fin = gh
+            .finish_conflict("feature/x", &branch_sha, "Resolve conflict", &repo_dir, &git_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/x"], &root),
+            fin.new_sha
+        );
+        assert_eq!(
+            git_cmd(
+                &["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:pkg/__pycache__/a.pyc", fin.new_sha)],
+                &root
+            ),
+            "main pyc v2",
+            "tracked generated file takes the merged default-branch version"
+        );
+        assert_eq!(
+            git_cmd(
+                &["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:pkg/__pycache__/only_main.pyc", fin.new_sha)],
+                &root
+            ),
+            "main only pyc"
+        );
+        let tree = git_cmd(&["--git-dir", bare.to_str().unwrap(), "ls-tree", "-r", "--name-only", &fin.new_sha], &root);
+        assert!(!tree.contains("agent_new.pyc"), "{tree}");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "show", &format!("{}:README.md", fin.new_sha)], &root),
+            "branch\nmain"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn update_merge_allows_default_workflow_unchanged_and_refuses_changes() {

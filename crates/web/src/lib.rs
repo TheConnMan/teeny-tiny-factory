@@ -15,15 +15,19 @@ use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use base64::Engine as _;
 use futures_util::stream::unfold;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SESSION_COOKIE: &str = "tf_session";
 const SESSION_TTL: i64 = 12 * 60 * 60;
+const OAUTH_COOKIE: &str = "tf_github_state";
+const OAUTH_TTL: i64 = 10 * 60;
 
 const APP_HTML: &str = include_str!("../static/app.html");
 const APP_CSS: &str = include_str!("../static/app.css");
@@ -115,12 +119,36 @@ pub enum LoginResult {
     Throttled,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubLoginError {
+    Denied,
+    NotAllowed,
+    Refused(String),
+}
+
 #[async_trait]
 pub trait Login: Send + Sync {
     async fn authenticate(&self, username: &str, password: &str) -> LoginResult;
     fn github_enabled(&self) -> bool {
         false
     }
+    async fn github_authorize_url(
+        &self,
+        _state: &str,
+        _code_challenge: &str,
+    ) -> Result<String, String> {
+        Err("GitHub login is not configured.".into())
+    }
+    async fn github_exchange(
+        &self,
+        _code: &str,
+        _code_verifier: &str,
+    ) -> Result<String, GithubLoginError> {
+        Err(GithubLoginError::Refused(
+            "GitHub login is not configured.".into(),
+        ))
+    }
+    async fn github_sign_out(&self, _login: &str) {}
 }
 
 pub struct PasswordLogin {
@@ -146,6 +174,9 @@ impl PasswordLogin {
             window_secs: 600,
             lock_secs: 60,
         }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.users.is_empty()
     }
     pub fn limits(mut self, max_failures: u32, window_secs: i64, lock_secs: i64) -> Self {
         self.max_failures = max_failures;
@@ -306,6 +337,9 @@ pub struct Web {
     session_file: Option<PathBuf>,
     max_streams: usize,
     keepalive_secs: u64,
+    github_rate_max: usize,
+    github_rate_window: i64,
+    github_state_ttl: i64,
 }
 
 impl Web {
@@ -317,6 +351,9 @@ impl Web {
             session_file: None,
             max_streams: 20,
             keepalive_secs: 15,
+            github_rate_max: 20,
+            github_rate_window: 60,
+            github_state_ttl: OAUTH_TTL,
         }
     }
     pub fn origins(mut self, origins: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -335,6 +372,15 @@ impl Web {
         self.keepalive_secs = n;
         self
     }
+    pub fn github_limits(mut self, max: usize, window_secs: i64) -> Self {
+        self.github_rate_max = max.max(1);
+        self.github_rate_window = window_secs.max(1);
+        self
+    }
+    pub fn github_state_ttl(mut self, secs: i64) -> Self {
+        self.github_state_ttl = secs.max(0);
+        self
+    }
     pub fn into_router(self) -> Router {
         let store = SessionStore::load(self.session_file);
         let state = AppState {
@@ -345,6 +391,16 @@ impl Web {
             streams: Arc::new(AtomicUsize::new(0)),
             max_streams: self.max_streams,
             keepalive_secs: self.keepalive_secs,
+            oauth_states: Arc::new(Mutex::new(HashMap::new())),
+            github_start_limit: Arc::new(Mutex::new(RateWindow::new(
+                self.github_rate_max,
+                self.github_rate_window,
+            ))),
+            github_callback_limit: Arc::new(Mutex::new(RateWindow::new(
+                self.github_rate_max,
+                self.github_rate_window,
+            ))),
+            github_state_ttl: self.github_state_ttl,
         };
         Router::new()
             .route("/healthz", get(healthz))
@@ -354,6 +410,7 @@ impl Web {
             .route("/login", get(login_get).post(login_post))
             .route("/logout", post(logout))
             .route("/auth/github", get(github_start))
+            .route("/auth/github/callback", get(github_callback))
             .route("/favicon.ico", get(favicon))
             .route("/static/{file}", get(static_file))
             .route("/api/state", get(api_state))
@@ -393,6 +450,46 @@ struct AppState {
     streams: Arc<AtomicUsize>,
     max_streams: usize,
     keepalive_secs: u64,
+    oauth_states: Arc<Mutex<HashMap<String, OAuthState>>>,
+    github_start_limit: Arc<Mutex<RateWindow>>,
+    github_callback_limit: Arc<Mutex<RateWindow>>,
+    github_state_ttl: i64,
+}
+
+struct OAuthState {
+    cookie: String,
+    verifier: String,
+    expires_at: i64,
+}
+
+struct RateWindow {
+    hits: VecDeque<i64>,
+    max: usize,
+    window_secs: i64,
+}
+
+impl RateWindow {
+    fn new(max: usize, window_secs: i64) -> Self {
+        Self {
+            hits: VecDeque::new(),
+            max,
+            window_secs,
+        }
+    }
+    fn allow(&mut self, now: i64) -> bool {
+        while self
+            .hits
+            .front()
+            .is_some_and(|t| now - *t >= self.window_secs)
+        {
+            self.hits.pop_front();
+        }
+        if self.hits.len() >= self.max {
+            return false;
+        }
+        self.hits.push_back(now);
+        true
+    }
 }
 
 async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
@@ -425,19 +522,39 @@ fn html_resp(status: StatusCode, body: String) -> Response {
     res
 }
 
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
+fn cookie_value(headers: &HeaderMap, wanted: &str) -> Option<String> {
     for value in headers.get_all(COOKIE) {
         let text = value.to_str().ok()?;
         for part in text.split(';') {
             let part = part.trim();
             if let Some((name, val)) = part.split_once('=') {
-                if name.trim() == SESSION_COOKIE {
+                if name.trim() == wanted {
                     return Some(val.trim().to_string());
                 }
             }
         }
     }
     None
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+fn session_cookie(headers: &HeaderMap, token: &str) -> String {
+    let mut cookie = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        SESSION_COOKIE, token, SESSION_TTL
+    );
+    if is_https(headers) {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
 fn auth(st: &AppState, headers: &HeaderMap) -> Option<Session> {
@@ -601,10 +718,7 @@ async fn login_post(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     match st.login.authenticate(username, password).await {
         LoginResult::Ok => {
             let sess = st.sessions.lock().unwrap().create(username);
-            let mut cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}", SESSION_COOKIE, sess.token, SESSION_TTL);
-            if is_https(&headers) {
-                cookie.push_str("; Secure");
-            }
+            let cookie = session_cookie(&headers, &sess.token);
             let mut res = redirect("/");
             res.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
             res
@@ -626,6 +740,7 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
     if !ct_eq(csrf.as_bytes(), sess.csrf.as_bytes()) {
         return json_error(StatusCode::FORBIDDEN, "Invalid form token.");
     }
+    st.login.github_sign_out(&sess.username).await;
     st.sessions.lock().unwrap().remove(&sess.token);
     let mut res = redirect("/login");
     let cookie = format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0", SESSION_COOKIE);
@@ -633,11 +748,163 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
     res
 }
 
+fn github_callback_error(st: &AppState, status: StatusCode, message: &str) -> Response {
+    let mut res = html_resp(status, login_page(st, Some(message)));
+    res.headers_mut().append(
+        SET_COOKIE,
+        HeaderValue::from_static(
+            "tf_github_state=; Path=/auth/github; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        ),
+    );
+    res
+}
+
 async fn github_start(State(st): State<AppState>) -> Response {
     if !st.login.github_enabled() {
         return html_resp(StatusCode::NOT_FOUND, "GitHub login is not enabled.".to_string());
     }
-    html_resp(StatusCode::OK, "GitHub login is not configured.".to_string())
+    let now = now();
+    if !st.github_start_limit.lock().unwrap().allow(now) {
+        return html_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            login_page(&st, Some("Too many GitHub sign-in attempts. Try again later.")),
+        );
+    }
+    let state = random_hex(32);
+    let cookie = random_hex(32);
+    let verifier = random_hex(32);
+    let challenge = pkce_challenge(&verifier);
+    {
+        let mut map = st.oauth_states.lock().unwrap();
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= 1000 {
+            return html_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                login_page(&st, Some("Too many GitHub sign-in attempts. Try again later.")),
+            );
+        }
+        map.insert(
+            state.clone(),
+            OAuthState {
+                cookie: cookie.clone(),
+                verifier,
+                expires_at: now + st.github_state_ttl,
+            },
+        );
+    }
+    let url = match st.login.github_authorize_url(&state, &challenge).await {
+        Ok(u) => u,
+        Err(e) => {
+            st.oauth_states.lock().unwrap().remove(&state);
+            return github_callback_error(&st, StatusCode::BAD_REQUEST, &e);
+        }
+    };
+    let mut res = redirect(&url);
+    let state_cookie = format!(
+        "{}={}; Path=/auth/github; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
+        OAUTH_COOKIE, cookie, OAUTH_TTL
+    );
+    res.headers_mut()
+        .append(SET_COOKIE, HeaderValue::from_str(&state_cookie).unwrap());
+    res
+}
+
+async fn github_callback(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !st.login.github_enabled() {
+        return html_resp(StatusCode::NOT_FOUND, "GitHub login is not enabled.".to_string());
+    }
+    let now = now();
+    if !st.github_callback_limit.lock().unwrap().allow(now) {
+        return github_callback_error(
+            &st,
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many GitHub sign-in attempts. Try again later.",
+        );
+    }
+    let state = q.get("state").map(String::as_str).unwrap_or("");
+    if state.is_empty() {
+        return github_callback_error(
+            &st,
+            StatusCode::BAD_REQUEST,
+            "GitHub sign-in expired or was already used. Try again.",
+        );
+    }
+    let found = {
+        let map = st.oauth_states.lock().unwrap();
+        map.get(state)
+            .map(|e| (e.cookie.clone(), e.verifier.clone(), e.expires_at))
+    };
+    let Some((expected_cookie, verifier, expires_at)) = found else {
+        return github_callback_error(
+            &st,
+            StatusCode::BAD_REQUEST,
+            "GitHub sign-in expired or was already used. Try again.",
+        );
+    };
+    if expires_at <= now {
+        st.oauth_states.lock().unwrap().remove(state);
+        return github_callback_error(
+            &st,
+            StatusCode::BAD_REQUEST,
+            "GitHub sign-in expired or was already used. Try again.",
+        );
+    }
+    let cookie = cookie_value(&headers, OAUTH_COOKIE).unwrap_or_default();
+    if cookie.is_empty() || !ct_eq(cookie.as_bytes(), expected_cookie.as_bytes()) {
+        return github_callback_error(
+            &st,
+            StatusCode::BAD_REQUEST,
+            "GitHub sign-in did not match this browser. Try again.",
+        );
+    }
+    st.oauth_states.lock().unwrap().remove(state);
+    if let Some(err) = q.get("error").filter(|e| !e.is_empty()) {
+        let msg = if err == "access_denied" {
+            "GitHub sign-in was cancelled."
+        } else {
+            "GitHub sign-in was refused."
+        };
+        return github_callback_error(&st, StatusCode::BAD_REQUEST, msg);
+    }
+    let code = q.get("code").cloned().unwrap_or_default();
+    if code.is_empty() {
+        return github_callback_error(
+            &st,
+            StatusCode::BAD_REQUEST,
+            "GitHub sign-in was refused.",
+        );
+    }
+    match st.login.github_exchange(&code, &verifier).await {
+        Ok(login) => {
+            let sess = st.sessions.lock().unwrap().create(&login);
+            let mut res = redirect("/");
+            let cookie = session_cookie(&headers, &sess.token);
+            res.headers_mut()
+                .append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+            res.headers_mut().append(
+                SET_COOKIE,
+                HeaderValue::from_static(
+                    "tf_github_state=; Path=/auth/github; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+                ),
+            );
+            res
+        }
+        Err(GithubLoginError::NotAllowed) => github_callback_error(
+            &st,
+            StatusCode::FORBIDDEN,
+            "This GitHub account isn't allowed here.",
+        ),
+        Err(GithubLoginError::Denied) => {
+            github_callback_error(&st, StatusCode::BAD_REQUEST, "GitHub sign-in was cancelled.")
+        }
+        Err(GithubLoginError::Refused(msg)) => {
+            github_callback_error(&st, StatusCode::BAD_REQUEST, &msg)
+        }
+    }
 }
 
 async fn api_state(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -1259,4 +1526,313 @@ mod tests {
         let new_etag = third.headers().get("etag").unwrap().to_str().unwrap().to_string();
         assert_ne!(new_etag, etag);
     }
+    struct FakeGitHubLogin {
+        enabled: AtomicBool,
+        challenge: Mutex<String>,
+        expected_code: Mutex<String>,
+        login: Mutex<String>,
+        not_allowed: AtomicBool,
+        denied: AtomicBool,
+        signed_out: Mutex<Vec<String>>,
+    }
+
+    impl FakeGitHubLogin {
+        fn new(enabled: bool) -> Self {
+            Self {
+                enabled: AtomicBool::new(enabled),
+                challenge: Mutex::new(String::new()),
+                expected_code: Mutex::new("good-code".into()),
+                login: Mutex::new("Alice".into()),
+                not_allowed: AtomicBool::new(false),
+                denied: AtomicBool::new(false),
+                signed_out: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Login for FakeGitHubLogin {
+        async fn authenticate(&self, username: &str, password: &str) -> LoginResult {
+            if username == "alice" && password == "pw" {
+                LoginResult::Ok
+            } else {
+                LoginResult::Invalid
+            }
+        }
+        fn github_enabled(&self) -> bool {
+            self.enabled.load(Ordering::SeqCst)
+        }
+        async fn github_authorize_url(
+            &self,
+            state: &str,
+            code_challenge: &str,
+        ) -> Result<String, String> {
+            *self.challenge.lock().unwrap() = code_challenge.to_string();
+            Ok(format!(
+                "https://github.test/login/oauth/authorize?state={}&redirect_uri=https%3A%2F%2Ffactory.test%2Fauth%2Fgithub%2Fcallback&code_challenge={}&code_challenge_method=S256",
+                state, code_challenge
+            ))
+        }
+        async fn github_exchange(
+            &self,
+            code: &str,
+            code_verifier: &str,
+        ) -> Result<String, GithubLoginError> {
+            if self.not_allowed.load(Ordering::SeqCst) {
+                return Err(GithubLoginError::NotAllowed);
+            }
+            if self.denied.load(Ordering::SeqCst) {
+                return Err(GithubLoginError::Denied);
+            }
+            if code != self.expected_code.lock().unwrap().as_str() {
+                return Err(GithubLoginError::Refused(
+                    "GitHub sign-in expired or was already used. Try again.".into(),
+                ));
+            }
+            if pkce_challenge(code_verifier) != *self.challenge.lock().unwrap() {
+                return Err(GithubLoginError::Refused(
+                    "GitHub sign-in did not match this browser. Try again.".into(),
+                ));
+            }
+            Ok(self.login.lock().unwrap().clone())
+        }
+        async fn github_sign_out(&self, login: &str) {
+            self.signed_out.lock().unwrap().push(login.to_string());
+        }
+    }
+
+    fn query_param(url: &str, name: &str) -> String {
+        let q = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+        for part in q.split('&') {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            if k == name {
+                return v.to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn set_cookie_value(res: &reqwest::Response, name: &str) -> (String, String) {
+        for v in res.headers().get_all(SET_COOKIE) {
+            let raw = v.to_str().unwrap();
+            if raw.starts_with(&format!("{name}=")) {
+                let first = raw.split(';').next().unwrap().to_string();
+                return (first, raw.to_string());
+            }
+        }
+        panic!("missing cookie {name}");
+    }
+
+    async fn spawn_fake_web(
+        login: Arc<FakeGitHubLogin>,
+        configure: impl FnOnce(Web) -> Web,
+    ) -> (String, Arc<FakeBackend>) {
+        let backend = Arc::new(FakeBackend {
+            now: AtomicI64::new(0),
+            changed: AtomicBool::new(false),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let web = configure(Web::new(backend.clone(), login)).origins([base.clone()]);
+        let router = web.into_router();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (base, backend)
+    }
+
+    #[tokio::test]
+    async fn github_oauth_full_flow_state_pkce_cookie_session_and_errors() {
+        let login = Arc::new(FakeGitHubLogin::new(true));
+        let (base, _) = spawn_fake_web(login.clone(), |w| w).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let start = client
+            .get(format!("{base}/auth/github"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::SEE_OTHER);
+        let location = start.headers().get("location").unwrap().to_str().unwrap().to_string();
+        assert!(location.contains("code_challenge_method=S256"), "{location}");
+        assert!(location.contains("redirect_uri=https%3A%2F%2Ffactory.test%2Fauth%2Fgithub%2Fcallback"), "{location}");
+        let state = query_param(&location, "state");
+        assert!(!state.is_empty());
+        let (state_cookie, raw_state_cookie) = set_cookie_value(&start, OAUTH_COOKIE);
+        assert!(raw_state_cookie.contains("HttpOnly"), "{raw_state_cookie}");
+        assert!(raw_state_cookie.contains("Secure"), "{raw_state_cookie}");
+        assert!(raw_state_cookie.contains("SameSite=Lax"), "{raw_state_cookie}");
+        assert!(raw_state_cookie.contains("Max-Age=600"), "{raw_state_cookie}");
+
+        // Wrong state, missing state and wrong browser cookie are refused on the login page.
+        let bad = client
+            .get(format!("{base}/auth/github/callback?code=good-code&state=wrong"))
+            .header("cookie", &state_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let body = bad.text().await.unwrap();
+        assert!(body.contains("expired or was already used"), "{body}");
+        let missing = client
+            .get(format!("{base}/auth/github/callback?code=good-code"))
+            .header("cookie", &state_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        let wrong_cookie = client
+            .get(format!("{base}/auth/github/callback?code=good-code&state={state}"))
+            .header("cookie", format!("{}={}", OAUTH_COOKIE, "not-the-cookie"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_cookie.status(), StatusCode::BAD_REQUEST);
+        assert!(wrong_cookie.text().await.unwrap().contains("did not match this browser"));
+
+        // Success creates a session cookie that works on the redirect back.
+        let ok = client
+            .get(format!("{base}/auth/github/callback?code=good-code&state={state}"))
+            .header("cookie", &state_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        assert_eq!(ok.headers().get("location").unwrap().to_str().unwrap(), "/");
+        let (session_cookie, raw_session) = set_cookie_value(&ok, SESSION_COOKIE);
+        assert!(raw_session.contains("SameSite=Lax"), "{raw_session}");
+        let state_cleared = ok
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .any(|v| {
+                let s = v.to_str().unwrap();
+                s.starts_with(&format!("{OAUTH_COOKIE}=;")) && s.contains("Max-Age=0")
+            });
+        assert!(state_cleared, "state cookie must be cleared");
+        let state_body: Value = client
+            .get(format!("{base}/api/state"))
+            .header("cookie", &session_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state_body["me"], "Alice");
+
+        // Reusing the same state fails even with the same cookie.
+        let reused = client
+            .get(format!("{base}/auth/github/callback?code=good-code&state={state}"))
+            .header("cookie", &state_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reused.status(), StatusCode::BAD_REQUEST);
+        assert!(reused.text().await.unwrap().contains("expired or was already used"));
+
+        // Logout asks the Login port to drop the user's tokens.
+        let csrf = state_body["csrf"].as_str().unwrap().to_string();
+        let logout = client
+            .post(format!("{base}/logout"))
+            .header("cookie", &session_cookie)
+            .header("origin", &base)
+            .form(&[("csrf", csrf)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::SEE_OTHER);
+        assert_eq!(*login.signed_out.lock().unwrap(), vec!["Alice".to_string()]);
+
+        // Denied and not-allowed callbacks return one plain sentence on the login page.
+        let start2 = client.get(format!("{base}/auth/github")).send().await.unwrap();
+        let loc2 = start2.headers().get("location").unwrap().to_str().unwrap().to_string();
+        let state2 = query_param(&loc2, "state");
+        let (cookie2, _) = set_cookie_value(&start2, OAUTH_COOKIE);
+        let denied = client
+            .get(format!("{base}/auth/github/callback?error=access_denied&state={state2}"))
+            .header("cookie", &cookie2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let denied_body = denied.text().await.unwrap();
+        assert!(denied_body.contains("GitHub sign-in was cancelled."), "{denied_body}");
+
+        login.not_allowed.store(true, Ordering::SeqCst);
+        let start3 = client.get(format!("{base}/auth/github")).send().await.unwrap();
+        let loc3 = start3.headers().get("location").unwrap().to_str().unwrap().to_string();
+        let state3 = query_param(&loc3, "state");
+        let (cookie3, _) = set_cookie_value(&start3, OAUTH_COOKIE);
+        let not_allowed = client
+            .get(format!("{base}/auth/github/callback?code=good-code&state={state3}"))
+            .header("cookie", &cookie3)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_allowed.status(), StatusCode::FORBIDDEN);
+        let na_body = not_allowed.text().await.unwrap();
+        assert!(na_body.contains("This GitHub account isn&#39;t allowed here.") || na_body.contains("This GitHub account isn't allowed here."), "{na_body}");
+    }
+
+    #[tokio::test]
+    async fn github_oauth_expired_state_rate_limits_and_disabled() {
+        let login = Arc::new(FakeGitHubLogin::new(true));
+        let (base, _) = spawn_fake_web(login.clone(), |w| w.github_state_ttl(0)).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start = client.get(format!("{base}/auth/github")).send().await.unwrap();
+        let loc = start.headers().get("location").unwrap().to_str().unwrap().to_string();
+        let state = query_param(&loc, "state");
+        let (cookie, _) = set_cookie_value(&start, OAUTH_COOKIE);
+        let expired = client
+            .get(format!("{base}/auth/github/callback?code=good-code&state={state}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::BAD_REQUEST);
+        assert!(expired.text().await.unwrap().contains("expired or was already used"));
+
+        // Start rate limit.
+        let login2 = Arc::new(FakeGitHubLogin::new(true));
+        let (base2, _) = spawn_fake_web(login2, |w| w.github_limits(2, 60)).await;
+        assert_eq!(client.get(format!("{base2}/auth/github")).send().await.unwrap().status(), StatusCode::SEE_OTHER);
+        assert_eq!(client.get(format!("{base2}/auth/github")).send().await.unwrap().status(), StatusCode::SEE_OTHER);
+        let limited = client.get(format!("{base2}/auth/github")).send().await.unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.text().await.unwrap().contains("Too many GitHub sign-in attempts"));
+
+        // Callback rate limit.
+        let login3 = Arc::new(FakeGitHubLogin::new(true));
+        let (base3, _) = spawn_fake_web(login3, |w| w.github_limits(2, 60)).await;
+        for _ in 0..2 {
+            let r = client
+                .get(format!("{base3}/auth/github/callback?code=good-code"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+        let limited = client
+            .get(format!("{base3}/auth/github/callback?code=good-code"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Disabled keeps the page and route unchanged.
+        let login4 = Arc::new(FakeGitHubLogin::new(false));
+        let (base4, _) = spawn_fake_web(login4, |w| w).await;
+        let page = client.get(format!("{base4}/login")).send().await.unwrap().text().await.unwrap();
+        assert!(!page.contains("Continue with GitHub"));
+        let route = client.get(format!("{base4}/auth/github")).send().await.unwrap();
+        assert_eq!(route.status(), StatusCode::NOT_FOUND);
+    }
+
 }

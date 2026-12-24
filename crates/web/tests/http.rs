@@ -775,6 +775,15 @@ async fn github_button_renders_only_when_enabled() {
         fn github_enabled(&self) -> bool {
             true
         }
+        async fn github_authorize_url(
+            &self,
+            state: &str,
+            code_challenge: &str,
+        ) -> Result<String, String> {
+            Ok(format!(
+                "https://github.example/login/oauth/authorize?state={state}&code_challenge={code_challenge}&code_challenge_method=S256"
+            ))
+        }
     }
     let fake = Fake::new();
     let srv = spawn(move |base| Web::new(fake.clone(), Arc::new(GhLogin)).origins([base.clone()]))
@@ -783,5 +792,7 @@ async fn github_button_renders_only_when_enabled() {
     assert!(html.contains(r#"<a class="btn" href="/auth/github">Continue with GitHub</a>"#));
     assert!(!html.contains("{{"));
     let res = client().get(format!("{}/auth/github", srv.base)).send().await.unwrap();
-    assert_eq!(res.status(), 200);
+    assert_eq!(res.status(), 303);
+    let loc = res.headers().get("location").unwrap().to_str().unwrap();
+    assert!(loc.contains("code_challenge_method=S256"), "{loc}");
 }

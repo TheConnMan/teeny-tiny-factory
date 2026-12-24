@@ -182,8 +182,8 @@ impl Kube {
         Ok((code, value))
     }
 
-    pub async fn start_job(&self, run_id: &str, token: &str, scripted: bool) -> Result<()> {
-        let job = self.job_spec(run_id, token, scripted);
+    pub async fn start_job(&self, run_id: &str, token: &str, scripted: bool, timeout_secs: u64) -> Result<()> {
+        let job = self.job_spec(run_id, token, scripted, timeout_secs);
         let path = format!(
             "/apis/batch/v1/namespaces/{}/jobs",
             self.config.namespace
@@ -198,7 +198,7 @@ impl Kube {
         }
     }
 
-    fn job_spec(&self, run_id: &str, token: &str, scripted: bool) -> Value {
+    fn job_spec(&self, run_id: &str, token: &str, scripted: bool, timeout_secs: u64) -> Value {
         let name = Self::job_name(run_id);
         let labels = json!({"app": "agent", "run": run_id});
         let ns = &self.config.namespace;
@@ -212,7 +212,7 @@ impl Kube {
             },
             "spec": {
                 "backoffLimit": 0,
-                "activeDeadlineSeconds": 1800,
+                "activeDeadlineSeconds": timeout_secs.max(1),
                 "ttlSecondsAfterFinished": 3600,
                 "template": {
                     "metadata": {"labels": labels},
@@ -719,7 +719,7 @@ mod tests {
         })
         .await;
         let kube = Kube::with_base_url(&srv.base, cfg()).unwrap();
-        kube.start_job("run42", "tok-secret", true).await.unwrap();
+        kube.start_job("run42", "tok-secret", true, 1800).await.unwrap();
         let reqs = srv.reqs.lock().unwrap().clone();
         assert_eq!(reqs.len(), 1);
         let r = &reqs[0];

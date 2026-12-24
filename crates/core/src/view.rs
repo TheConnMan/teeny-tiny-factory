@@ -68,6 +68,16 @@ pub struct StageEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepEntry {
+    pub key: String,
+    pub name: String,
+    pub state: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Check {
     pub command: String,
     pub passed: bool,
@@ -133,6 +143,8 @@ pub struct Ticket {
     pub models: Vec<String>,
     pub timeline: Vec<TimelineEntry>,
     pub stages: Vec<StageEntry>,
+    pub steps: Vec<StepEntry>,
+    pub ci_expected: bool,
     pub can_stop: bool,
     pub can_retry: bool,
     pub can_dismiss: bool,

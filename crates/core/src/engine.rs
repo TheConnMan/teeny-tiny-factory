@@ -32,6 +32,20 @@ fn is_update_trigger(trigger: &str) -> bool {
     trigger.starts_with("update:")
 }
 
+fn is_workflow_trigger(trigger: &str) -> bool {
+    trigger.starts_with("label:") || trigger.starts_with("answer:") || trigger.starts_with("retry:")
+}
+
+fn format_timeout(secs: u64) -> String {
+    if secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
 fn is_message_followup(run: &RunRow) -> bool {
     run.followup
         && !is_update_trigger(&run.trigger)
@@ -975,6 +989,29 @@ impl Engine {
             });
         }
         let stages: Vec<StageEntry> = self.store.stages_for_run(latest.id)?;
+        let steps: Vec<crate::view::StepEntry> = runs
+            .iter()
+            .rev()
+            .find(|r| !r.steps.is_empty())
+            .map(|r| {
+                r.steps
+                    .iter()
+                    .map(|st| crate::view::StepEntry {
+                        key: st.key.clone(),
+                        name: st.name.clone(),
+                        state: st.state.clone(),
+                        started_at: st.started_at,
+                        ended_at: st.ended_at,
+                        summary: st.summary.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ci_expected = match self.store.get_meta(&format!("ci_expected:{}", t.number)).as_str() {
+            "1" => true,
+            "0" => false,
+            _ => latest.ci_has_workflows,
+        };
         let mut models = Vec::new();
         for r in &runs {
             for m in [&r.planner_model, &r.implementer_model] {
@@ -1281,6 +1318,8 @@ impl Engine {
             },
             timeline,
             stages,
+            steps,
+            ci_expected,
             can_stop,
             can_retry,
             can_dismiss,
@@ -1322,6 +1361,7 @@ impl Engine {
                 self.poll_answers(&settings, now);
             }
             self.wait_background().await;
+            self.prepare_queued_configs(now).await;
             let _ = self.refresh_base_branch().await;
             self.repair_lost_pr_changes_once(now).await;
             self.poll_prs(now);
@@ -1755,7 +1795,7 @@ impl Engine {
                             "Restored changes lost in an automatic update.",
                         );
                         let _ = self.store.touch_ticket(t.number, now);
-                        if !self.store.paused() && !base.is_empty() {
+                        if !base.is_empty() {
                             let _ = self
                                 .store
                                 .set_meta(&format!("restoring:{}", t.number), "1");
@@ -2446,12 +2486,15 @@ impl Engine {
                 ci_failures: String::new(),
                 pr_diff: String::new(),
                 lost_lines: String::new(),
+                steps: Vec::new(),
+                check_command: String::new(),
+                setup_command: String::new(),
             };
             if let Err(e) = self.workspace.write_task(job_id, &task).await {
                 self.note_check_error(rec, &e, now).await;
                 continue;
             }
-            match self.cluster.start_job(job_id, "").await {
+            match self.cluster.start_job(job_id, "", 1800).await {
                 Ok(()) => {
                     let mut rec = rec;
                     rec.state = "checking".into();
@@ -2613,7 +2656,7 @@ impl Engine {
                             let _ = e.store.upsert_issue(&issue, now);
                         }
                         if accept_new {
-                            e.accept_issue(&settings, issue, now);
+                            e.accept_issue(&settings, issue, now).await;
                         }
                     }
                     if let Ok(active) = e.store.active_runs() {
@@ -2629,7 +2672,7 @@ impl Engine {
         });
     }
 
-    fn accept_issue(&self, settings: &Settings, issue: Issue, now: i64) {
+    async fn accept_issue(&self, settings: &Settings, issue: Issue, now: i64) {
         let Some(ev) = issue.label_event.as_ref() else {
             return;
         };
@@ -2662,6 +2705,27 @@ impl Engine {
         }
     }
 
+    fn trusted_tf_marker(
+        &self,
+        ticket: u64,
+        c: &Comment,
+        settings: &Settings,
+        own_login: &str,
+    ) -> bool {
+        if !c.body.contains("<!-- tf:") {
+            return false;
+        }
+        if !own_login.is_empty() && c.author.eq_ignore_ascii_case(own_login) {
+            return true;
+        }
+        if c.is_bot || !is_allowed(settings, &c.author) {
+            return false;
+        }
+        self.store
+            .trusted_stored_marker(ticket, c.id, &c.body)
+            .unwrap_or(false)
+    }
+
     fn poll_answers(&self, settings: &Settings, now: i64) {
         let tickets = match self.store.all_tickets() {
             Ok(t) => t,
@@ -2692,7 +2756,10 @@ impl Engine {
                             .max()
                             .unwrap_or(0);
                         let chosen = comments.into_iter().find(|c| {
-                            if c.is_bot || c.body.contains("<!-- tf:") {
+                            if c.is_bot {
+                                return false;
+                            }
+                            if e.trusted_tf_marker(ticket, c, &settings, &own_login) {
                                 return false;
                             }
                             if !is_allowed(&settings, &c.author) {
@@ -2710,7 +2777,7 @@ impl Engine {
                             let trigger = format!("answer:{}", c.id);
                             let id = format!("gh:{}", c.id);
                             let safe = neutralize_person_text(c.body.trim());
-                            let _ = e.store.save_answer_run(
+                            if let Ok(saved) = e.store.save_answer_run(
                                 ticket,
                                 &id,
                                 &trigger,
@@ -2721,7 +2788,11 @@ impl Engine {
                                 now,
                                 &settings.planner_model,
                                 &settings.implementer_model,
-                            );
+                            ) {
+                                if saved.created {
+                                    let _ = e.prepare_run_config(saved.run, now).await;
+                                }
+                            }
                         }
                         e.clear_ticket_error(ticket, now);
                         true
@@ -2743,6 +2814,106 @@ impl Engine {
             1
         } else {
             0
+        }
+    }
+
+    async fn fail_run_config(&self, mut run: RunRow, sentence: String, now: i64) -> bool {
+        run.state = "failed".into();
+        run.failure = sentence.clone();
+        run.ended_at = now;
+        run.updated_at = now;
+        if let Ok(s) = self.gate.spent(run.id).await {
+            run.cost_usd = Some(s);
+        }
+        let _ = self.store.save_run(&run);
+        let _ = self
+            .store
+            .set_meta(&format!("workflow_ready:{}", run.id), "1");
+        let _ = self.store.add_timeline(
+            run.ticket,
+            run.id,
+            now,
+            &format!("Run failed: {sentence}"),
+        );
+        let _ = self
+            .store
+            .add_message(run.ticket, run.id, now, "agent", "", &sentence);
+        let _ = self.store.touch_ticket(run.ticket, now);
+        self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
+        let _ = self.gate.revoke(run.id).await;
+        let _ = self.store.clear_ticket_error(run.ticket, now);
+        self.announce(run.ticket);
+        true
+    }
+
+    async fn prepare_run_config(&self, run_id: u64, now: i64) -> bool {
+        let Ok(Some(run)) = self.store.run(run_id) else {
+            return false;
+        };
+        if self.store.get_meta(&format!("workflow_ready:{}", run_id)) == "1" {
+            return false;
+        }
+        let default_sha = match self.forge.default_head().await {
+            Ok(h) if !h.is_empty() => h,
+            _ => self.store.get_meta("default_head"),
+        };
+        let text = match self.forge.workflow_text_at(&default_sha).await {
+            Ok(t) => t,
+            Err(e) => {
+                let sentence = format!(
+                    "tiny-factory.yaml could not be read: {}.",
+                    plain_reason(&e).trim_end_matches('.')
+                );
+                return self.fail_run_config(run, sentence, now).await;
+            }
+        };
+        let parsed = match crate::workflow::parse_tiny_factory(&text) {
+            Ok(p) => p,
+            Err(sentence) => {
+                return self.fail_run_config(run, sentence, now).await;
+            }
+        };
+        let mut run = run;
+        if is_workflow_trigger(&run.trigger) && !run.followup {
+            run.steps = parsed.steps;
+        } else {
+            run.steps = Vec::new();
+        }
+        let _ = self.store.save_run(&run);
+        let _ = self
+            .store
+            .set_meta(&format!("workflow_check:{}", run.id), &parsed.check_command);
+        let _ = self
+            .store
+            .set_meta(&format!("workflow_setup:{}", run.id), &parsed.setup_command);
+        let _ = self
+            .store
+            .set_meta(&format!("workflow_timeout:{}", run.id), &parsed.timeout_secs.to_string());
+        let _ = self.store.set_meta(
+            &format!("workflow_unused:{}", run.id),
+            &serde_json::to_string(&parsed.unused).unwrap_or_else(|_| "[]".into()),
+        );
+        let _ = self
+            .store
+            .set_meta(&format!("workflow_ready:{}", run.id), "1");
+        let ci_key = format!("ci_expected:{}", run.ticket);
+        if self.store.get_meta(&ci_key).is_empty() {
+            let has = self.forge.repo_has_ci().await.unwrap_or(false);
+            let _ = self.store.set_meta(&ci_key, if has { "1" } else { "0" });
+        }
+        false
+    }
+
+    async fn prepare_queued_configs(&self, now: i64) {
+        let Ok(active) = self.store.active_runs() else {
+            return;
+        };
+        for run in active {
+            if run.state == "queued"
+                && self.store.get_meta(&format!("workflow_ready:{}", run.id)) != "1"
+            {
+                self.prepare_run_config(run.id, now).await;
+            }
         }
     }
 
@@ -2836,6 +3007,16 @@ impl Engine {
         };
         if run.state != "running" || self.is_cancelled(run_id) {
             return;
+        }
+        if self.store.get_meta(&format!("workflow_ready:{}", run_id)) != "1" {
+            let _ = self.prepare_run_config(run_id, now).await;
+            let Ok(Some(fresh)) = self.store.run(run_id) else {
+                return;
+            };
+            run = fresh;
+            if run.state != "running" || self.is_cancelled(run_id) {
+                return;
+            }
         }
         let is_conflict = run.trigger.starts_with("conflict:");
         let is_update = is_update_trigger(&run.trigger);
@@ -3120,7 +3301,10 @@ impl Engine {
         let prev_state = prev.as_ref().map(|p| p.state.clone()).unwrap_or_default();
         let mut answer_comments = HashSet::new();
         for c in &comments {
-            if c.is_bot || is_ours(c) || c.body.contains("<!-- tf:") || !is_allowed(&settings, &c.author) {
+            if c.is_bot || is_ours(c) || !is_allowed(&settings, &c.author) {
+                continue;
+            }
+            if self.trusted_tf_marker(run.ticket, c, &settings, &own_login) {
                 continue;
             }
             let qualifies = match prev_state.as_str() {
@@ -3146,7 +3330,10 @@ impl Engine {
         let mut entries: Vec<(i64, u64, TaskComment)> = Vec::new();
         let mut order = 0u64;
         for c in comments {
-            if c.body.contains("<!-- tf:answer:") || c.body.contains("<!-- tf:message:") {
+            let trusted_marker = self.trusted_tf_marker(run.ticket, &c, &settings, &own_login);
+            if (c.body.contains("<!-- tf:answer:") || c.body.contains("<!-- tf:message:"))
+                && trusted_marker
+            {
                 continue;
             }
             let ours = is_ours(&c);
@@ -3234,6 +3421,13 @@ impl Engine {
         let ci_failures = self.store.get_meta(&format!("ci_failures:{}", run.id));
         let pr_diff = self.store.get_meta(&format!("pr_diff:{}", run.id));
         let lost_lines = self.store.get_meta(&format!("conflict_lost_lines:{}", run.id));
+        let check_command = self.store.get_meta(&format!("workflow_check:{}", run.id));
+        let setup_command = self.store.get_meta(&format!("workflow_setup:{}", run.id));
+        let steps = if is_workflow_trigger(&run.trigger) && !run.followup {
+            run.steps.clone()
+        } else {
+            Vec::new()
+        };
         if is_update || is_conflict || run.followup {
             let run_dir = self.data_dir.join("runs").join(run_id.to_string());
             let _ = std::fs::create_dir_all(&run_dir);
@@ -3263,6 +3457,9 @@ impl Engine {
             ci_failures,
             pr_diff,
             lost_lines,
+            steps,
+            check_command,
+            setup_command,
         };
         let Some(write_res) = self.cancellable(run_id, self.workspace.write_task(run_id, &task)).await else {
             let _ = self.gate.revoke(run_id).await;
@@ -3277,7 +3474,14 @@ impl Engine {
             let _ = self.workspace.remove(run_id).await;
             return;
         }
-        let start_res = self.cancellable(run_id, self.cluster.start_job(run.id, &token)).await;
+        let timeout_secs: u64 = self
+            .store
+            .get_meta(&format!("workflow_timeout:{}", run.id))
+            .parse()
+            .unwrap_or(1800);
+        let start_res = self
+            .cancellable(run_id, self.cluster.start_job(run.id, &token, timeout_secs))
+            .await;
         match start_res {
             None => {
                 let _ = self.cluster.delete_job(run.id).await;
@@ -3310,9 +3514,18 @@ impl Engine {
             .unwrap_or(now);
         let mut stage: Option<&str> = None;
         let mut output: Option<(&str, &str)> = None;
+        let mut step_update: Option<(String, String, String)> = None;
         let raw_storage;
         if let Some(v) = parsed.as_ref() {
             match v.get("type").and_then(|t| t.as_str()) {
+                Some("step") => {
+                    let key = v.get("key").and_then(|x| x.as_str()).unwrap_or("");
+                    let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                    let summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("");
+                    if !key.is_empty() && matches!(state, "live" | "done" | "failed") {
+                        step_update = Some((key.to_string(), state.to_string(), summary.to_string()));
+                    }
+                }
                 Some("stage") => {
                     let st = v.get("stage").and_then(|x| x.as_str()).unwrap_or("");
                     if matches!(st, "planning" | "working" | "checking") {
@@ -3339,6 +3552,11 @@ impl Engine {
                 output = Some(("raw", raw_storage.as_str()));
             }
         }
+        if let Some((key, state, summary)) = step_update {
+            let _ = self
+                .store
+                .update_run_step(run.id, &key, &state, &summary, at);
+        }
         if let Ok(Some(out)) = self.store.record_log_line(run.ticket, run.id, idx, line, at, stage, output) {
             let _ = self.output_tx.send(OutputEvent { ticket: run.ticket, line: out });
         }
@@ -3363,6 +3581,14 @@ impl Engine {
         run.state = state.to_string();
         run.ended_at = now;
         run.updated_at = now;
+        for step in &mut run.steps {
+            if matches!(step.state.as_str(), "pending" | "live") {
+                if step.state == "live" && step.started_at > 0 && step.ended_at == 0 {
+                    step.ended_at = now;
+                }
+                step.state = "not_reported".into();
+            }
+        }
         if let Ok(s) = self.gate.spent(run.id).await {
             run.cost_usd = Some(s);
         }
@@ -3487,7 +3713,7 @@ impl Engine {
 
     fn retry_pending_answer_comments(&self) {
         let pending = self.store.pending_answer_comments().unwrap_or_default();
-        for (id, ticket, name, text) in pending {
+        for (id, ticket, name, text, _comment_id, _marker) in pending {
             if self.inflight.lock().unwrap().contains(&format!("answer-comment:{id}")) {
                 continue;
             }
@@ -3499,8 +3725,76 @@ impl Engine {
         }
     }
 
+    async fn find_marker_comment_for_person(
+        &self,
+        ticket: u64,
+        marker: &str,
+        name: &str,
+    ) -> Option<Comment> {
+        let stored_id = self.store.comment_id_for_marker(marker).unwrap_or(0);
+        let own = self.forge.own_login().await.unwrap_or_default();
+        let settings = self.store.get_settings();
+        let comments = self.forge.comments(ticket).await.ok()?;
+        comments.into_iter().find(|c| {
+            if !c.body.contains(marker) {
+                return false;
+            }
+            let author_ok = (!own.is_empty() && c.author.eq_ignore_ascii_case(&own))
+                || (c.author.eq_ignore_ascii_case(name) && is_allowed(&settings, &c.author));
+            if !author_ok {
+                return false;
+            }
+            stored_id == 0 || c.id == stored_id
+        })
+    }
+
+    fn ask_github_signin_again(&self, ticket: u64) {
+        let text = "Sign in with GitHub again on the page to post your comments as yourself.";
+        let timeline = self.store.timeline_for_ticket(ticket).unwrap_or_default();
+        if timeline.iter().any(|e| e.text == text) {
+            return;
+        }
+        let now = now_unix();
+        let run = self
+            .store
+            .latest_run(ticket)
+            .ok()
+            .flatten()
+            .map(|r| r.id)
+            .unwrap_or(0);
+        let _ = self.store.add_timeline(ticket, run, now, text);
+        let _ = self.store.touch_ticket(ticket, now);
+    }
+
     async fn post_answer_comment(&self, ticket: u64, id: &str, name: &str, text: &str) -> bool {
-        let marker = format!("<!-- tf:answer:{id} -->");
+        let marker = format!("<!-- tf:answer:{} -->", id);
+        let _ = self.store.prepare_answer_comment(id, &marker);
+        if let Some(c) = self
+            .find_marker_comment_for_person(ticket, &marker, name)
+            .await
+        {
+            let _ = self.store.record_answer_comment(id, c.id, &marker);
+            return true;
+        }
+        let plain = format!("{}\n\n{}", text.trim_end(), marker);
+        let mut fallback_notice = false;
+        match self.forge.post_comment_as(ticket, &plain, name).await {
+            Ok(Some(c)) => {
+                let _ = self.store.record_answer_comment(id, c.id, &marker);
+                return true;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                if let Some(c) = self
+                    .find_marker_comment_for_person(ticket, &marker, name)
+                    .await
+                {
+                    let _ = self.store.record_answer_comment(id, c.id, &marker);
+                    return true;
+                }
+                fallback_notice = true;
+            }
+        }
         let quote = text
             .lines()
             .map(|line| format!("> {line}"))
@@ -3508,8 +3802,11 @@ impl Engine {
             .join("\n");
         let body = format!("**{}** answered in the factory:\n\n{}", name, quote);
         match self.ensure_marker_comment(ticket, &marker, &body).await {
-            Ok(_) => {
-                let _ = self.store.mark_answer_comment_done(id);
+            Ok(c) => {
+                let _ = self.store.record_answer_comment(id, c.id, &marker);
+                if fallback_notice {
+                    self.ask_github_signin_again(ticket);
+                }
                 true
             }
             Err(_) => false,
@@ -3527,7 +3824,7 @@ impl Engine {
 
     fn retry_pending_message_comments(&self) {
         let pending = self.store.pending_message_comments().unwrap_or_default();
-        for (id, ticket, name, text) in pending {
+        for (id, ticket, name, text, _comment_id, _marker) in pending {
             let key = format!("message-comment:{}", safe_message_id(&id));
             if self.inflight.lock().unwrap().contains(&key) {
                 continue;
@@ -3542,6 +3839,33 @@ impl Engine {
 
     async fn post_message_comment(&self, ticket: u64, id: &str, name: &str, text: &str) -> bool {
         let marker = format!("<!-- tf:message:{} -->", safe_message_id(id));
+        let _ = self.store.prepare_message_comment(id, &marker);
+        if let Some(c) = self
+            .find_marker_comment_for_person(ticket, &marker, name)
+            .await
+        {
+            let _ = self.store.record_message_comment(id, c.id, &marker);
+            return true;
+        }
+        let plain = format!("{}\n\n{}", text.trim_end(), marker);
+        let mut fallback_notice = false;
+        match self.forge.post_comment_as(ticket, &plain, name).await {
+            Ok(Some(c)) => {
+                let _ = self.store.record_message_comment(id, c.id, &marker);
+                return true;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                if let Some(c) = self
+                    .find_marker_comment_for_person(ticket, &marker, name)
+                    .await
+                {
+                    let _ = self.store.record_message_comment(id, c.id, &marker);
+                    return true;
+                }
+                fallback_notice = true;
+            }
+        }
         let quote = text
             .lines()
             .map(|line| format!("> {line}"))
@@ -3549,8 +3873,11 @@ impl Engine {
             .join("\n");
         let body = format!("**{}** sent a message in the factory:\n\n{}", name, quote);
         match self.ensure_marker_comment(ticket, &marker, &body).await {
-            Ok(_) => {
-                let _ = self.store.mark_message_comment_done(id);
+            Ok(c) => {
+                let _ = self.store.record_message_comment(id, c.id, &marker);
+                if fallback_notice {
+                    self.ask_github_signin_again(ticket);
+                }
                 true
             }
             Err(_) => false,
@@ -3753,6 +4080,16 @@ impl Engine {
                 self.start_run_job(run.id, cap, now).await;
             }
             JobStatus::Failed(reason) => {
+                if reason.to_ascii_lowercase().contains("timed out") {
+                    let secs: u64 = self
+                        .store
+                        .get_meta(&format!("workflow_timeout:{}", run.id))
+                        .parse()
+                        .unwrap_or(1800);
+                    let note = format!("The run hit the {} time limit.", format_timeout(secs));
+                    self.fail_run(run, &note, now).await;
+                    return;
+                }
                 let has_result = match self
                     .cancellable(run.id, self.workspace.read_result(run.id))
                     .await
@@ -5879,6 +6216,14 @@ impl Engine {
         run.state = "stopped".into();
         run.ended_at = now;
         run.updated_at = now;
+        for step in &mut run.steps {
+            if matches!(step.state.as_str(), "pending" | "live") {
+                if step.state == "live" && step.started_at > 0 && step.ended_at == 0 {
+                    step.ended_at = now;
+                }
+                step.state = "not_reported".into();
+            }
+        }
         let _ = self.store.save_run(&run);
         if pending_pr_lookup {
             self.add_pending_pr_lookup(run.id, now);
@@ -5958,6 +6303,7 @@ impl Engine {
                 let _ = self.store.clear_ticket_error(ticket, now);
                 let _ = self.store.add_timeline(ticket, run_id, now, "Retry requested.");
                 let _ = self.store.touch_ticket(ticket, now);
+                let _ = self.prepare_run_config(run_id, now).await;
                 self.emit_diff(before);
                 Ok(())
             }
@@ -6045,6 +6391,7 @@ impl Engine {
             .store
             .set_meta(&format!("messages_held:{ticket}"), "");
         let _ = self.store.set_dismissed(ticket, false, now);
+        let _ = self.prepare_run_config(saved.run, now).await;
         if !self.store.paused() {
             self.start_queued(&settings, now);
         }
@@ -6839,9 +7186,12 @@ impl Engine {
                         ci_failures: String::new(),
                         pr_diff: String::new(),
                         lost_lines: String::new(),
+                        steps: Vec::new(),
+                        check_command: String::new(),
+                        setup_command: String::new(),
                     };
                     if self.workspace.write_task(job_id, &task).await.is_err()
-                        || self.cluster.start_job(job_id, "").await.is_err()
+                        || self.cluster.start_job(job_id, "", 1800).await.is_err()
                     {
                         self.drop_queue_entry(&q, "Could not start the merge check.", now)
                             .await;
@@ -6859,7 +7209,7 @@ impl Engine {
                 match status {
                     JobStatus::Pending | JobStatus::Running => return,
                     JobStatus::Missing => {
-                        let _ = self.cluster.start_job(job_id, "").await;
+                        let _ = self.cluster.start_job(job_id, "", 1800).await;
                         return;
                     }
                     JobStatus::Succeeded | JobStatus::Failed(_) => {
@@ -7273,6 +7623,11 @@ impl Engine {
                 self.emit_diff(before);
             }
             return Ok(serde_json::json!({"merged_by": login, "queued": false}));
+        }
+        if self.store.get_meta(&format!("restoring:{}", ticket)) == "1" {
+            return Err(EngineError::plain(
+                "Restoring changes lost in an automatic update.",
+            ));
         }
         if run.state != "pr_open" || run.pr_number == 0 {
             return Err(EngineError::plain("This ticket has no open pull request to merge."));
@@ -11068,6 +11423,418 @@ mod tests {
         assert_eq!(f.store.get_meta("restoring:41"), "");
         assert_eq!(f.store.get_meta(&format!("repair_conflict:{}", upd.id)), "");
         assert!(t.timeline.iter().any(|e| e.text == "Restored changes lost in an automatic update."));
+    }
+
+    #[tokio::test]
+    async fn workflow_prepares_queued_steps_task_timeout_and_ci_expected() {
+        let f = setup();
+        let mut settings = f.store.get_settings();
+        settings.max_concurrent = 1;
+        f.store.save_settings(&settings).unwrap();
+        let text = "image: python:3.12-slim\nsetup: echo setup\ncheck: echo check\ntimeout: 1m\nworkflow:\n  - name: Plan\n    read_only: true\n    do: think\n  - name: Build\n    do: build\n";
+        f.forge.set_workflow_at("sha-a", text);
+        *f.forge.default_head.lock().unwrap() = "sha-a".into();
+        f.forge.push_issue(issue(201, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let r1 = f.store.latest_run(201).unwrap().unwrap().id;
+        f.forge.push_issue(issue(202, "alice", 2));
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(202).unwrap();
+        assert_eq!(t.status, "queued");
+        assert!(t.ci_expected, "repo has CI workflows from the start");
+        assert_eq!(
+            t.steps.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+            vec!["s0", "s1", "check"]
+        );
+        assert!(t.steps.iter().all(|s| s.state == "pending"));
+        let r2 = f.store.latest_run(202).unwrap().unwrap().id;
+        assert!(f.workspace.tasks.lock().unwrap().get(&r2).is_none());
+
+        f.workspace.set_result(r1, pr_result());
+        f.cluster.set_status(r1, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        f.engine.tick().await.unwrap();
+        let task = f.workspace.tasks.lock().unwrap().get(&r2).cloned().unwrap();
+        assert_eq!(task.steps.len(), 3);
+        assert_eq!(task.check_command, "echo check");
+        assert_eq!(task.setup_command, "echo setup");
+        assert!(task.steps.iter().all(|s| s.state == "pending"));
+        assert_eq!(f.cluster.timeout_for(r2), Some(60));
+        assert_eq!(f.store.get_meta(&format!("workflow_unused:{}", r2)), "[\"image\"]");
+
+        let g = setup();
+        g.forge.ci_has_workflows.store(false, std::sync::atomic::Ordering::SeqCst);
+        g.forge.push_issue(issue(203, "alice", 3));
+        g.engine.tick().await.unwrap();
+        let t = g.engine.ticket(203).unwrap();
+        assert!(!t.ci_expected);
+        let r = g.store.latest_run(203).unwrap().unwrap().id;
+        assert_eq!(g.cluster.timeout_for(r), Some(1800), "default timeout");
+    }
+
+    #[tokio::test]
+    async fn workflow_broken_config_fails_ticket_plainly_without_starting_job() {
+        let f = setup();
+        let cases = [
+            ("mystery: 1\n", "mystery"),
+            ("workflow:\n  - name: One\n    do: x\n  - name: Two\n    read_only: true\n    do: y\n", "read_only"),
+            ("workflow: [\n", "not valid YAML"),
+        ];
+        for (i, (text, needle)) in cases.into_iter().enumerate() {
+            let n = 220 + i as u64;
+            f.forge.set_workflow_at("sha-a", text);
+            *f.forge.default_head.lock().unwrap() = "sha-a".into();
+            f.forge.push_issue(issue(n, "alice", n));
+            f.engine.tick().await.unwrap();
+            let t = f.engine.ticket(n).unwrap();
+            assert_eq!(t.status, "failed", "{text}");
+            assert!(
+                t.failure.to_ascii_lowercase().contains("tiny-factory.yaml"),
+                "{}",
+                t.failure
+            );
+            assert!(t.failure.contains(needle), "{}", t.failure);
+            assert!(!t.failure.contains('\n'), "one plain sentence: {}", t.failure);
+            let run = f.store.latest_run(n).unwrap().unwrap().id;
+            assert_eq!(f.cluster.timeout_for(run), None, "no job for broken config");
+            assert!(f.workspace.tasks.lock().unwrap().get(&run).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_file_change_only_affects_new_runs_and_old_runs_keep_their_steps() {
+        let f = setup();
+        f.forge.set_workflow_at(
+            "sha-1",
+            "check: echo one\nworkflow:\n  - name: First step\n    do: first\n  - name: First build\n    do: build one\n",
+        );
+        *f.forge.default_head.lock().unwrap() = "sha-1".into();
+        f.forge.push_issue(issue(301, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run1 = f.store.latest_run(301).unwrap().unwrap().id;
+        let t = f.engine.ticket(301).unwrap();
+        assert_eq!(
+            t.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["First step", "First build", "Check"]
+        );
+        f.workspace.set_result(
+            run1,
+            AgentResult {
+                outcome: "question".into(),
+                question: "Which way?".into(),
+                recommendation: "This way.".into(),
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(run1, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(301).unwrap().status, "question");
+
+        f.forge.set_workflow_at(
+            "sha-2",
+            "check: echo two\nworkflow:\n  - name: Second step\n    read_only: true\n    do: second\n  - name: Second build\n    do: build two\n",
+        );
+        *f.forge.default_head.lock().unwrap() = "sha-2".into();
+        f.forge.add_comment(301, "alice", "Use the new steps.", false);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(301).unwrap();
+        assert_eq!(t.run, 2);
+        assert_eq!(
+            t.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["Second step", "Second build", "Check"]
+        );
+        let run2 = f.store.latest_run(301).unwrap().unwrap().id;
+        let task = f.workspace.tasks.lock().unwrap().get(&run2).cloned().unwrap();
+        assert_eq!(task.check_command, "echo two");
+        assert_eq!(task.steps[0].name, "Second step");
+        assert!(task.steps[0].read_only);
+        let old = f.store.run(run1).unwrap().unwrap();
+        assert_eq!(
+            old.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["First step", "First build", "Check"]
+        );
+        let unrelated_id = f
+            .store
+            .create_run(999, "label:999", "failed", now_unix(), "m", "m")
+            .unwrap()
+            .unwrap();
+        let unrelated = f.store.run(unrelated_id).unwrap().unwrap();
+        assert!(unrelated.steps.is_empty(), "old rows have no steps");
+    }
+
+    #[tokio::test]
+    async fn workflow_steps_survive_restart_and_unreported_never_become_done() {
+        let f = setup();
+        f.forge.set_workflow_at(
+            "sha-a",
+            "workflow:\n  - name: Plan\n    read_only: true\n    do: plan\n  - name: Build\n    do: build\n",
+        );
+        *f.forge.default_head.lock().unwrap() = "sha-a".into();
+        f.forge.push_issue(issue(401, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(401).unwrap().unwrap().id;
+        f.cluster.push_log(run, r#"{"type":"step","key":"s0","name":"Plan","state":"live"}"#);
+        f.cluster.push_log(run, r#"{"type":"step","key":"s0","name":"Plan","state":"done","summary":"planned it"}"#);
+        f.cluster.push_log(run, r#"{"type":"step","key":"s1","name":"Build","state":"live"}"#);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(401).unwrap();
+        assert_eq!(
+            t.steps.iter().map(|s| s.state.as_str()).collect::<Vec<_>>(),
+            vec!["done", "live", "pending"]
+        );
+        assert_eq!(t.steps[0].summary, "planned it");
+        assert!(t.steps[0].started_at > 0 && t.steps[0].ended_at > 0);
+
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        engine2.tick().await.unwrap();
+        let t = engine2.ticket(401).unwrap();
+        assert_eq!(
+            t.steps.iter().map(|s| s.state.as_str()).collect::<Vec<_>>(),
+            vec!["done", "live", "pending"],
+            "restart keeps step state"
+        );
+        assert_eq!(t.steps[0].summary, "planned it");
+
+        f.workspace.set_result(
+            run,
+            AgentResult {
+                outcome: "question".into(),
+                question: "Done?".into(),
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        engine2.tick().await.unwrap();
+        let t = engine2.ticket(401).unwrap();
+        assert_eq!(t.status, "question");
+        assert_eq!(
+            t.steps.iter().map(|s| s.state.as_str()).collect::<Vec<_>>(),
+            vec!["done", "not_reported", "not_reported"]
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_timeout_is_passed_to_job_and_failure_names_the_limit() {
+        let f = setup();
+        f.forge.set_workflow_at("sha-a", "timeout: 1m\nworkflow:\n  - name: Build\n    do: build\n");
+        *f.forge.default_head.lock().unwrap() = "sha-a".into();
+        f.forge.push_issue(issue(501, "alice", 1));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(501).unwrap().unwrap().id;
+        assert_eq!(f.cluster.timeout_for(run), Some(60));
+        f.cluster.set_status(run, JobStatus::Failed("DeadlineExceeded: timed out".into()));
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(501).unwrap();
+        assert_eq!(t.status, "failed");
+        assert_eq!(t.failure, "The run hit the 1m time limit.");
+    }
+
+    #[tokio::test]
+    async fn repair_conflict_queued_while_paused_survives_restart_and_blocks_merge() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        let head = f.engine.ticket(41).unwrap().head_sha;
+        f.forge.branch_heads.lock().unwrap().insert(branch.clone(), head.clone());
+        f.forge.set_repair_outcome(crate::ports::RepairOutcome::Restored {
+            new_sha: head.clone(),
+            conflict: true,
+            conflict_files: vec!["docs/PRICING.md".into()],
+            default_sha: "main-head-1".into(),
+            restored_base: "restored-base".into(),
+            merge_base: "merge-base-sha".into(),
+        });
+        f.store.set_meta("repair_lost_changes_v1", "").unwrap();
+        f.engine.pause().await.unwrap();
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.store.get_meta("repair_lost_changes_v1"), "1");
+        let upd = f.store.latest_run(41).unwrap().unwrap();
+        assert_eq!(upd.state, "queued");
+        assert!(upd.trigger.starts_with("update:"));
+        assert_eq!(f.store.get_meta("restoring:41"), "1");
+        assert!(f.store.get_meta(&format!("repair_conflict:{}", upd.id)).contains("restored-base"));
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.next.text, "Restoring changes lost in an automatic update.");
+        assert!(!t.can_merge);
+        assert_eq!(f.cluster.status(upd.id), None, "paused does not start");
+        let err = f.engine.merge(41, &head, "alice").await.unwrap_err();
+        assert!(err.error.contains("Restoring"), "{}", err.error);
+
+        // Restart while still paused keeps the pending restore queued.
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        engine2.tick().await.unwrap();
+        let upd = f.store.latest_run(41).unwrap().unwrap();
+        assert_eq!(upd.state, "queued");
+        assert_eq!(f.cluster.status(upd.id), None);
+
+        // Resume starts it, and Merge still refuses while it runs.
+        engine2.resume().await.unwrap();
+        engine2.tick().await.unwrap();
+        let upd = f.store.latest_run(41).unwrap().unwrap();
+        assert_eq!(upd.state, "running");
+        assert!(f.cluster.status(upd.id).is_some());
+        let err = engine2.merge(41, &head, "alice").await.unwrap_err();
+        assert!(err.error.contains("Restoring"), "{}", err.error);
+
+        // The pushed repair clears Restoring and allows Merge again.
+        let branch_sha = "repair-pushed-sha";
+        f.workspace.set_result(upd.id, pr_result());
+        f.cluster.set_status(upd.id, JobStatus::Succeeded);
+        f.forge.branch_heads.lock().unwrap().insert(branch.clone(), branch_sha.into());
+        engine2.tick().await.unwrap();
+        let t = engine2.ticket(41).unwrap();
+        assert_eq!(f.store.get_meta("restoring:41"), "");
+        assert_eq!(f.store.get_meta(&format!("repair_conflict:{}", upd.id)), "");
+        assert!(t.can_merge, "merge allowed after restore pushed");
+    }
+
+    #[tokio::test]
+    async fn user_posted_comment_is_plain_marker_stored_and_ignored_by_poller() {
+        let f = setup();
+        f.forge.set_user_comment_login("alice");
+        make_question_ticket(&f, 201).await;
+        f.engine
+            .answer(201, "Use UTC", "ans-user-1", "alice")
+            .await
+            .unwrap();
+        f.engine.tick().await.unwrap();
+        let marker = "<!-- tf:answer:ans-user-1 -->";
+        let comments: Vec<_> = f
+            .forge
+            .comments_for(201)
+            .into_iter()
+            .filter(|c| c.body.contains(marker))
+            .collect();
+        assert_eq!(comments.len(), 1);
+        let c = &comments[0];
+        assert_eq!(c.author, "alice");
+        assert!(!c.is_bot);
+        assert_eq!(c.body, format!("Use UTC\n\n{marker}"));
+        assert!(!c.body.contains("answered in the factory"));
+        assert!(!c.body.contains("> "));
+        assert!(f.store.trusted_stored_marker(201, c.id, &c.body).unwrap());
+        assert!(!f.store.trusted_stored_marker(201, c.id + 99, &c.body).unwrap());
+
+        // The poller sees a stored user marker after a question and starts nothing.
+        make_question_ticket(&f, 202).await;
+        f.engine
+            .answer(202, "Real answer", "ans-stored", "alice")
+            .await
+            .unwrap();
+        f.engine.tick().await.unwrap();
+        let mut run2 = f.store.latest_run(202).unwrap().unwrap();
+        run2.state = "question".into();
+        run2.question = "Q2?".into();
+        run2.question_comment_id = 0;
+        run2.question_at = 0;
+        run2.ended_at = now_unix();
+        f.store.save_run(&run2).unwrap();
+        let before = f.store.runs_for_ticket(202).unwrap().len();
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.store.runs_for_ticket(202).unwrap().len(), before);
+        assert_eq!(f.engine.ticket(202).unwrap().status, "question");
+        let stored_marker = "<!-- tf:answer:ans-stored -->";
+
+        // A stranger copying a marker gains nothing.
+        make_question_ticket(&f, 203).await;
+        let before = f.store.runs_for_ticket(203).unwrap().len();
+        f.forge.add_comment(
+            203,
+            "mallory",
+            &format!("Stolen\n\n{stored_marker}"),
+            false,
+        );
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.store.runs_for_ticket(203).unwrap().len(), before);
+        assert_eq!(f.engine.ticket(203).unwrap().status, "question");
+    }
+
+    #[tokio::test]
+    async fn user_posted_message_is_one_comment_and_failed_user_post_falls_back_once() {
+        let f = setup();
+        f.forge.set_user_comment_login("alice");
+        f.forge.push_issue(issue(204, "alice", 204));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(204).unwrap().unwrap().id;
+        f.engine
+            .message(204, "Hello from Brian", "msg-user-1", "alice")
+            .await
+            .unwrap();
+        f.engine
+            .message(204, "Hello from Brian", "msg-user-1", "alice")
+            .await
+            .unwrap();
+        f.engine.tick().await.unwrap();
+        let marker = "<!-- tf:message:msg-user-1 -->";
+        let comments: Vec<_> = f
+            .forge
+            .comments_for(204)
+            .into_iter()
+            .filter(|c| c.body.contains(marker))
+            .collect();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].author, "alice");
+        assert!(!comments[0].is_bot);
+        assert_eq!(comments[0].body, format!("Hello from Brian\n\n{marker}"));
+        assert!(!comments[0].body.contains("sent a message in the factory"));
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        f.engine.tick().await.unwrap();
+        assert_eq!(
+            f.store.runs_for_ticket(204).unwrap().len(),
+            2,
+            "one message run only"
+        );
+
+        // Revoked user token falls back to one bot comment and asks for sign-in again.
+        let g = setup();
+        make_question_ticket(&g, 205).await;
+        g.forge.set_user_comment_login("alice");
+        g.forge.set_fail_user_comment(true);
+        g.engine
+            .answer(205, "Use UTC", "ans-fallback", "alice")
+            .await
+            .unwrap();
+        g.engine.tick().await.unwrap();
+        let fallback_marker = "<!-- tf:answer:ans-fallback -->";
+        let comments: Vec<_> = g
+            .forge
+            .comments_for(205)
+            .into_iter()
+            .filter(|c| c.body.contains(fallback_marker))
+            .collect();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].author, "factory-bot");
+        assert!(comments[0].is_bot);
+        assert!(comments[0].body.contains("**alice** answered in the factory:"));
+        assert!(comments[0].body.contains("> Use UTC"));
+        let t = g.engine.ticket(205).unwrap();
+        assert!(t
+            .timeline
+            .iter()
+            .any(|e| e.text.contains("Sign in with GitHub again")));
+        g.engine.tick().await.unwrap();
+        assert_eq!(
+            g.forge
+                .comments_for(205)
+                .into_iter()
+                .filter(|c| c.body.contains(fallback_marker))
+                .count(),
+            1
+        );
     }
 
 }

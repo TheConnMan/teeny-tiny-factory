@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{Path as AxPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -25,6 +27,14 @@ struct Gh {
     ci_fail: AtomicBool,
     merge_conflict: AtomicBool,
     merge_calls: Mutex<Vec<Value>>,
+    workflow_b64: Mutex<String>,
+    oauth_token: Mutex<String>,
+    oauth_refresh: Mutex<String>,
+    oauth_login: Mutex<String>,
+    user_token_revoked: AtomicBool,
+    oauth_token_requests: Mutex<Vec<String>>,
+    refresh_calls: AtomicU64,
+    user_comment_calls: AtomicU64,
 }
 
 impl Gh {
@@ -48,6 +58,18 @@ impl Gh {
     fn pr_count(&self) -> usize {
         self.prs.lock().unwrap().len()
     }
+    fn user_token(&self) -> String {
+        let t = self.oauth_token.lock().unwrap().clone();
+        if t.is_empty() { "user-token-1".into() } else { t }
+    }
+    fn refresh_token(&self) -> String {
+        let t = self.oauth_refresh.lock().unwrap().clone();
+        if t.is_empty() { "refresh-1".into() } else { t }
+    }
+    fn user_login(&self) -> String {
+        let l = self.oauth_login.lock().unwrap().clone();
+        if l.is_empty() { "alice".into() } else { l }
+    }
 }
 
 async fn gh_installation() -> Json<Value> {
@@ -56,8 +78,52 @@ async fn gh_installation() -> Json<Value> {
 async fn gh_token() -> Json<Value> {
     Json(json!({"token": "ghs-test", "expires_at": "2099-01-01T00:00:00Z"}))
 }
-async fn gh_user() -> Json<Value> {
-    Json(json!({"login": "tf-bot[bot]", "id": 9, "type": "Bot"}))
+async fn gh_user(State(st): State<Arc<Gh>>, headers: HeaderMap) -> Response {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth == format!("Bearer {}", st.user_token()) {
+        if st.user_token_revoked.load(Ordering::SeqCst) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"message": "Bad credentials"})))
+                .into_response();
+        }
+        return Json(json!({"login": st.user_login(), "id": 10, "type": "User"}))
+            .into_response();
+    }
+    Json(json!({"login": "tf-bot[bot]", "id": 9, "type": "Bot"})).into_response()
+}
+
+async fn gh_oauth_token(State(st): State<Arc<Gh>>, body: Bytes) -> Response {
+    let text = String::from_utf8_lossy(&body).to_string();
+    st.oauth_token_requests.lock().unwrap().push(text.clone());
+    if text.contains("grant_type=refresh_token") {
+        let n = st.refresh_calls.fetch_add(1, Ordering::SeqCst) + 2;
+        *st.oauth_token.lock().unwrap() = format!("user-token-{n}");
+        return Json(json!({
+            "access_token": st.user_token(),
+            "token_type": "bearer",
+            "refresh_token": st.refresh_token(),
+            "expires_in": 3600,
+            "refresh_token_expires_in": 86400,
+        }))
+        .into_response();
+    }
+    if !text.contains("code=good-code") || !text.contains("code_verifier=") {
+        return Json(json!({
+            "error": "bad_verification_code",
+            "error_description": "The code passed is incorrect or expired."
+        }))
+        .into_response();
+    }
+    Json(json!({
+        "access_token": st.user_token(),
+        "token_type": "bearer",
+        "refresh_token": st.refresh_token(),
+        "expires_in": 3600,
+        "refresh_token_expires_in": 86400,
+    }))
+    .into_response()
 }
 async fn gh_repo() -> Json<Value> {
     Json(json!({"default_branch": "main"}))
@@ -83,18 +149,34 @@ async fn gh_comments(
 async fn gh_post_comment(
     State(st): State<Arc<Gh>>,
     AxPath((_o, _r, n)): AxPath<(String, String, u64)>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let as_user = auth == format!("Bearer {}", st.user_token());
+    if as_user && st.user_token_revoked.load(Ordering::SeqCst) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"message": "Bad credentials"})))
+            .into_response();
+    }
+    let (login, kind) = if as_user {
+        st.user_comment_calls.fetch_add(1, Ordering::SeqCst);
+        (st.user_login(), "User")
+    } else {
+        ("tf-bot[bot]".to_string(), "Bot")
+    };
     let id = st.next_comment.fetch_add(1, Ordering::SeqCst) + 1;
     let c = json!({
         "id": id,
         "body": body.get("body").and_then(Value::as_str).unwrap_or(""),
         "created_at": "2026-01-03T00:00:00Z",
         "html_url": format!("https://example.test/o/r/issues/{n}#c{id}"),
-        "user": {"login": "tf-bot[bot]", "type": "Bot"}
+        "user": {"login": login, "type": kind}
     });
     st.comments.lock().unwrap().entry(n).or_default().push(c.clone());
-    Json(c)
+    Json(c).into_response()
 }
 async fn gh_list_pulls(
     State(st): State<Arc<Gh>>,
@@ -143,6 +225,15 @@ async fn gh_get_pull(
         return Json(pr.clone());
     }
     Json(json!({"number": n, "state": "closed", "merged": false}))
+}
+async fn gh_workflow_file(State(st): State<Arc<Gh>>) -> Response {
+    let content = st.workflow_b64.lock().unwrap().clone();
+    Json(json!({
+        "name": "tiny-factory.yaml",
+        "encoding": "base64",
+        "content": content,
+    }))
+    .into_response()
 }
 async fn gh_workflows(State(st): State<Arc<Gh>>) -> Response {
     if st.no_workflows.load(Ordering::SeqCst) {
@@ -380,6 +471,25 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn walk(root: &Path, dir: &Path, needle: &str, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return; };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, needle, out);
+            } else if let Ok(bytes) = std::fs::read(&p) {
+                if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                    out.push(p.strip_prefix(root).unwrap_or(&p).to_path_buf());
+                }
+            }
+        }
+    }
+    walk(root, root, needle, &mut out);
+    out
+}
+
 async fn post_form(c: &reqwest::Client, url: &str, base: &str, cookie: &str, csrf: &str) -> Value {
     c.post(url)
         .header("cookie", cookie)
@@ -432,11 +542,14 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     git(&seed, &["commit", "-m", "initial"]);
     git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
     git(&seed, &["push", "origin", "main"]);
+    let web_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", web_listener.local_addr().unwrap());
 
     let gh = Arc::new(Gh::default());
     let gh_app = Router::new()
         .route("/repos/{o}/{r}/installation", get(gh_installation))
         .route("/app/installations/{id}/access_tokens", post(gh_token))
+        .route("/login/oauth/access_token", post(gh_oauth_token))
         .route("/user", get(gh_user))
         .route("/repos/{o}/{r}", get(gh_repo))
         .route("/repos/{o}/{r}/issues", get(gh_issues))
@@ -452,6 +565,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         .route("/repos/{o}/{r}/pulls/{n}", get(gh_get_pull))
         .route("/repos/{o}/{r}/pulls/{n}/merge", axum::routing::put(gh_merge))
         .route("/repos/{o}/{r}/contents/.github/workflows", get(gh_workflows))
+        .route("/repos/{o}/{r}/contents/tiny-factory.yaml", get(gh_workflow_file))
         .route("/repos/{o}/{r}/actions/runs", get(gh_runs))
         .route("/repos/{o}/{r}/commits/{sha}/check-runs", get(gh_checks))
         .with_state(gh.clone());
@@ -460,6 +574,16 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     tokio::spawn(async move {
         let _ = axum::serve(gh_listener, gh_app).await;
     });
+    let oauth = crate::github_auth::OAuthRuntime::from_parts(
+        "test-client",
+        "client-secret-xyz",
+        &base,
+        vec!["alice".to_string()],
+        &gh_url,
+        "o/r",
+        &data_dir,
+    )
+    .unwrap();
 
     let kube_st = Arc::new(KubeSt::default());
     let kube_app = Router::new()
@@ -483,7 +607,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
 
     let forge = Arc::new(ForgeAdapter {
         cfg: Some(ForgeCfg {
-            api: gh_url,
+            api: gh_url.clone(),
             git_base: Some(format!("file://{}", root.join("remotes").display())),
             owner: "o".into(),
             name: "r".into(),
@@ -492,6 +616,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
             bot_login: Some("tf-bot[bot]".into()),
         }),
         current: Mutex::new(None),
+        oauth: Some(oauth.clone()),
     });
     let kube = tf_kube::Kube::with_base_url(
         kube_url,
@@ -540,14 +665,18 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
             .with_retry_base(0),
     );
     let backend = BackendAdapter::new(engine.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let web = Web::new(backend, Arc::new(PasswordLogin::new([("alice", "secret")])))
-        .origins([base.clone()])
-        .into_router();
+    let web = Web::new(
+        backend,
+        Arc::new(crate::github_auth::GitHubLogin::new(
+            PasswordLogin::new([("alice", "secret")]),
+            Some(oauth.clone()),
+        )),
+    )
+    .origins([base.clone()])
+    .into_router();
     let base_for_spawn = base.clone();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, web).await;
+        let _ = axum::serve(web_listener, web).await;
     });
     let c = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -704,6 +833,49 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     assert_eq!(settings_body["auto_ci"], false);
     assert_eq!(settings_body["base_branch"], "main");
     assert_eq!(settings_body["workflow"], "", "no workflow file reads as empty");
+    assert_eq!(settings_body["workflow_error"], "");
+    assert_eq!(settings_body["workflow_unused"], json!([]));
+    assert_eq!(settings_body["workflow_steps"][0]["name"], "Plan");
+    assert_eq!(settings_body["workflow_steps"][0]["read_only"], true);
+    assert_eq!(settings_body["workflow_steps"][1]["name"], "Implement");
+    *gh.workflow_b64.lock().unwrap() = "aW1hZ2U6IHB5dGhvbjozLjEyLXNsaW0Kc2V0dXA6ICJ0cnVlIgpjaGVjazogcHl0aG9uMyAtbSB1bml0dGVzdAp0aW1lb3V0OiAzMG0Kd29ya2Zsb3c6CiAgLSBDaGVjayB0aGF0IHRoZSB0aWNrZXQgaXMgdHJ1ZSB0b2RheSBhbmQgbmVlZHMgYSBjb2RlIGNoYW5nZQogIC0gUmVwcm9kdWNlIHRoZSBwcm9ibGVtIHdpdGggYSBmYWlsaW5nIHRlc3QKICAtIE1ha2UgdGhlIHNtYWxsZXN0IGZpeAogIC0gUnVuIHRoZSBjaGVjayBhbmQgbGlzdCBhbnl0aGluZyB5b3UgY291bGRuJ3QgdGVzdAo=".to_string();
+    let live_settings: Value = c
+        .get(format!("{base_for_spawn}/api/settings"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live_settings["workflow_error"], "");
+    assert_eq!(live_settings["workflow_unused"], json!(["image"]));
+    assert_eq!(live_settings["workflow_steps"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        live_settings["workflow_steps"][0]["do"],
+        "Check that the ticket is true today and needs a code change"
+    );
+    assert_eq!(live_settings["workflow_steps"][0]["read_only"], false);
+    *gh.workflow_b64.lock().unwrap() = "bXlzdGVyeTogMQo=".to_string();
+    let bad_settings: Value = c
+        .get(format!("{base_for_spawn}/api/settings"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_settings["workflow_steps"], json!([]));
+    assert_eq!(bad_settings["workflow_unused"], json!([]));
+    assert!(
+        bad_settings["workflow_error"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("tiny-factory.yaml")
+    );
+    *gh.workflow_b64.lock().unwrap() = String::new();
     let mut bad_auto = form.clone();
     bad_auto.push(("update_prs".to_string(), "sometimes".to_string()));
     let body: Value = c
@@ -986,5 +1158,320 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     assert!(!merged_call["commit_message"].as_str().unwrap().contains("skip ci"));
     assert_eq!(merged_call["merge_method"], "squash");
 
+    // GitHub user sign-in, state/PKCE cookie, encrypted token storage, user comments and fallback.
+    let login_page = c.get(format!("{base}/login")).send().await.unwrap().text().await.unwrap();
+    assert!(login_page.contains("Continue with GitHub"));
+    let qp = |url: &str, name: &str| -> String {
+        let q = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+        for part in q.split('&') {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            if k == name {
+                return v.to_string();
+            }
+        }
+        String::new()
+    };
+    let cookie_pair = |res: &reqwest::Response, name: &str| -> (String, String) {
+        for v in res.headers().get_all("set-cookie") {
+            let raw = v.to_str().unwrap();
+            if raw.starts_with(&format!("{name}=")) {
+                return (raw.split(';').next().unwrap().to_string(), raw.to_string());
+            }
+        }
+        panic!("missing cookie {name}");
+    };
+    let start = c.get(format!("{base}/auth/github")).send().await.unwrap();
+    assert_eq!(start.status(), 303);
+    let loc = start.headers().get("location").unwrap().to_str().unwrap().to_string();
+    assert!(loc.starts_with(&format!("{gh_url}/login/oauth/authorize?")), "{loc}");
+    let encoded_redirect = format!(
+        "{}%2Fauth%2Fgithub%2Fcallback",
+        base.replace(':', "%3A").replace('/', "%2F")
+    );
+    assert!(loc.contains(&format!("redirect_uri={encoded_redirect}")), "{loc}");
+    assert!(loc.contains("client_id=test-client"), "{loc}");
+    assert!(loc.contains("code_challenge_method=S256"), "{loc}");
+    let state = qp(&loc, "state");
+    let challenge = qp(&loc, "code_challenge");
+    assert!(!state.is_empty() && !challenge.is_empty());
+    let (state_cookie, raw_state) = cookie_pair(&start, "tf_github_state");
+    assert!(raw_state.contains("HttpOnly") && raw_state.contains("Secure") && raw_state.contains("SameSite=Lax"), "{raw_state}");
+    let callback = c
+        .get(format!("{base}/auth/github/callback?code=good-code&state={state}"))
+        .header("cookie", &state_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), 303);
+    assert_eq!(callback.headers().get("location").unwrap().to_str().unwrap(), "/");
+    let (session_cookie, raw_session) = cookie_pair(&callback, "tf_session");
+    assert!(raw_session.contains("SameSite=Lax"), "{raw_session}");
+    let token_reqs = gh.oauth_token_requests.lock().unwrap().clone();
+    assert_eq!(token_reqs.len(), 1);
+    let token_req = &token_reqs[0];
+    assert!(token_req.contains("code=good-code"), "{token_req}");
+    assert!(token_req.contains("client_id=test-client"), "{token_req}");
+    assert!(token_req.contains(&format!("redirect_uri={encoded_redirect}")), "{token_req}");
+    let verifier = token_req
+        .split('&')
+        .find_map(|p| p.strip_prefix("code_verifier="))
+        .expect("code_verifier in token request");
+    let digest = ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes());
+    let expected_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref());
+    assert_eq!(expected_challenge, challenge, "PKCE S256 verifier must match challenge");
+    let gh_state: Value = c
+        .get(format!("{base}/api/state"))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gh_state["me"], "alice");
+    assert!(oauth.tokens().load("alice").is_some());
+    let token_file = std::fs::read_to_string(data_dir.join("github-user-tokens.json")).unwrap();
+    assert!(!token_file.contains("user-token-1"), "{token_file}");
+    assert!(!token_file.contains("refresh-1"), "{token_file}");
+    let state_json = serde_json::to_string(&gh_state).unwrap();
+    assert!(!state_json.contains("user-token-1") && !state_json.contains("refresh-1"));
+    let app_page = c
+        .get(format!("{base}/"))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!app_page.contains("user-token-1") && !app_page.contains("refresh-1"));
+    let gh_csrf = gh_state["csrf"].as_str().unwrap().to_string();
+    let logout = c
+        .post(format!("{base}/logout"))
+        .header("cookie", &session_cookie)
+        .header("origin", &base)
+        .form(&[("csrf", gh_csrf)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 303);
+    assert!(oauth.tokens().load("alice").is_none(), "signing out deletes tokens");
+
+    // Login not on the allowed people list is refused and its token is dropped at once.
+    *gh.oauth_login.lock().unwrap() = "mallory".to_string();
+    let start_na = c.get(format!("{base}/auth/github")).send().await.unwrap();
+    let loc_na = start_na.headers().get("location").unwrap().to_str().unwrap().to_string();
+    let state_na = qp(&loc_na, "state");
+    let (cookie_na, _) = cookie_pair(&start_na, "tf_github_state");
+    let cb_na = c
+        .get(format!("{base}/auth/github/callback?code=good-code&state={state_na}"))
+        .header("cookie", &cookie_na)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_na.status(), 403);
+    let na_body = cb_na.text().await.unwrap();
+    assert!(na_body.contains("This GitHub account isn't allowed here."), "{na_body}");
+    assert!(oauth.tokens().load("mallory").is_none());
+    *gh.oauth_login.lock().unwrap() = "alice".to_string();
+
+    // Sign in again for the user-comment flow.
+    let start2 = c.get(format!("{base}/auth/github")).send().await.unwrap();
+    let loc2 = start2.headers().get("location").unwrap().to_str().unwrap().to_string();
+    let state2 = qp(&loc2, "state");
+    let (cookie2, _) = cookie_pair(&start2, "tf_github_state");
+    let cb2 = c
+        .get(format!("{base}/auth/github/callback?code=good-code&state={state2}"))
+        .header("cookie", &cookie2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb2.status(), 303);
+    let (gh_cookie, _) = cookie_pair(&cb2, "tf_session");
+    let gh_state2: Value = c
+        .get(format!("{base}/api/state"))
+        .header("cookie", &gh_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gh_csrf2 = gh_state2["csrf"].as_str().unwrap().to_string();
+
+    gh.add_issue(9);
+    engine.tick().await.unwrap();
+    let run9 = engine.store().latest_run(9).unwrap().unwrap().id;
+    let send_message = |text: &str, id: &str| {
+        let c = c.clone();
+        let base = base.clone();
+        let cookie = gh_cookie.clone();
+        let csrf = gh_csrf2.clone();
+        let text = text.to_string();
+        let id = id.to_string();
+        async move {
+            c.post(format!("{base}/api/message"))
+                .header("cookie", &cookie)
+                .header("origin", &base)
+                .form(&[
+                    ("csrf", csrf.as_str()),
+                    ("number", "9"),
+                    ("text", text.as_str()),
+                    ("id", id.as_str()),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let msg_body = send_message("Hello from Brian", "msg-user-1").await;
+    assert_eq!(msg_body["ok"], true, "{msg_body}");
+    assert_eq!(send_message("Hello from Brian", "msg-user-1").await["ok"], true);
+    engine.tick().await.unwrap();
+    engine.tick().await.unwrap();
+    let user_comments: Vec<Value> = gh
+        .comments_for(9)
+        .into_iter()
+        .filter(|c| c["body"].as_str().unwrap_or("").contains("<!-- tf:message:msg-user-1 -->"))
+        .collect();
+    assert_eq!(user_comments.len(), 1, "one user comment for a double-submitted message");
+    assert_eq!(user_comments[0]["user"]["login"], "alice");
+    assert_eq!(user_comments[0]["user"]["type"], "User");
+    assert_eq!(
+        user_comments[0]["body"],
+        "Hello from Brian\n\n<!-- tf:message:msg-user-1 -->"
+    );
+    assert!(!user_comments[0]["body"].as_str().unwrap().contains("sent a message in the factory"));
+    assert_eq!(
+        engine.store().runs_for_ticket(9).unwrap().len(),
+        1,
+        "the comment poller does not start another run for the user's own comment"
+    );
+
+    // Expired access token refreshes before posting as the user.
+    let now = tf_core::engine::now_unix();
+    oauth
+        .tokens()
+        .save(
+            "alice",
+            &tf_github::UserTokens {
+                access_token: "expired-access".into(),
+                refresh_token: "refresh-1".into(),
+                expires_at: now - 10,
+                refresh_expires_at: now + 1000,
+            },
+        )
+        .unwrap();
+    assert_eq!(send_message("After refresh", "msg-user-refresh").await["ok"], true);
+    engine.tick().await.unwrap();
+    assert_eq!(gh.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(oauth.tokens().load("alice").unwrap().access_token, "user-token-2");
+    let refreshed: Vec<Value> = gh
+        .comments_for(9)
+        .into_iter()
+        .filter(|c| c["body"].as_str().unwrap_or("").contains("<!-- tf:message:msg-user-refresh -->"))
+        .collect();
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0]["user"]["login"], "alice");
+    assert_eq!(refreshed[0]["body"], "After refresh\n\n<!-- tf:message:msg-user-refresh -->");
+
+    // Revoked token falls back once to the bot wording and asks for sign-in again.
+    gh.user_token_revoked.store(true, Ordering::SeqCst);
+    assert_eq!(send_message("Fallback message", "msg-user-fallback").await["ok"], true);
+    engine.tick().await.unwrap();
+    engine.tick().await.unwrap();
+    let fallback: Vec<Value> = gh
+        .comments_for(9)
+        .into_iter()
+        .filter(|c| c["body"].as_str().unwrap_or("").contains("<!-- tf:message:msg-user-fallback -->"))
+        .collect();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0]["user"]["login"], "tf-bot[bot]");
+    let fallback_body = fallback[0]["body"].as_str().unwrap();
+    assert!(fallback_body.contains("**alice** sent a message in the factory:"), "{fallback_body}");
+    assert!(fallback_body.contains("> Fallback message"), "{fallback_body}");
+    assert!(oauth.tokens().load("alice").is_none(), "revoked token dropped");
+    let state9 = get_state(&c, &base, &gh_cookie).await;
+    let t9 = ticket(&state9, 9).unwrap();
+    assert!(t9["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"].as_str().unwrap_or("").contains("Sign in with GitHub again")));
+    engine.tick().await.unwrap();
+    assert_eq!(
+        gh.comments_for(9)
+            .into_iter()
+            .filter(|c| c["body"].as_str().unwrap_or("").contains("<!-- tf:message:msg-user-fallback -->"))
+            .count(),
+        1,
+        "fallback comment is not doubled"
+    );
+    assert_eq!(
+        engine.store().runs_for_ticket(9).unwrap().len(),
+        1,
+        "messages sent while the ticket runs wait and the comments start no extra runs"
+    );
+    let _ = run9;
+
+    // User tokens never appear in any file under the data directory.
+    for needle in ["user-token-1", "user-token-2", "refresh-1"] {
+        let hits = files_containing(&data_dir, needle);
+        assert!(hits.is_empty(), "token text {needle} leaked into {hits:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn github_login_is_enabled_only_with_client_id_public_url_and_secret_file() {
+    let _g = crate::TEST_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "tf-oauth-gate-{}",
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let secrets = root.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let keys = [
+        "TF_REPO",
+        "TF_REPO_OWNER",
+        "TF_REPO_NAME",
+        "TF_ALLOWED_LOGINS",
+        "TF_SECRETS_DIR",
+        "TF_DATA_DIR",
+        "TF_GITHUB_CLIENT_ID",
+        "TF_PUBLIC_URL",
+        "TF_GITHUB_API",
+    ];
+    let old: Vec<(&str, Option<String>)> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+    unsafe {
+        std::env::remove_var("TF_REPO");
+        std::env::set_var("TF_REPO_OWNER", "o");
+        std::env::set_var("TF_REPO_NAME", "r");
+        std::env::set_var("TF_ALLOWED_LOGINS", "alice");
+        std::env::set_var("TF_SECRETS_DIR", &secrets);
+        std::env::set_var("TF_DATA_DIR", &root);
+        std::env::set_var("TF_GITHUB_CLIENT_ID", "client-id");
+        std::env::set_var("TF_PUBLIC_URL", "https://factory.example");
+        std::env::remove_var("TF_GITHUB_API");
+    }
+    let cfg = Config::from_env().unwrap();
+    assert!(crate::github_auth::oauth_runtime(&cfg).is_none(), "missing secret file");
+    std::fs::write(secrets.join("github-client-secret"), "client-secret\n").unwrap();
+    unsafe { std::env::remove_var("TF_GITHUB_CLIENT_ID"); }
+    assert!(crate::github_auth::oauth_runtime(&cfg).is_none(), "missing client id");
+    unsafe { std::env::set_var("TF_GITHUB_CLIENT_ID", "client-id"); std::env::remove_var("TF_PUBLIC_URL"); }
+    assert!(crate::github_auth::oauth_runtime(&cfg).is_none(), "missing public url");
+    unsafe { std::env::set_var("TF_PUBLIC_URL", "https://factory.example"); }
+    assert!(crate::github_auth::oauth_runtime(&cfg).is_some(), "all three present");
+    for (k, v) in old {
+        match v {
+            Some(v) => unsafe { std::env::set_var(k, v); },
+            None => unsafe { std::env::remove_var(k); },
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

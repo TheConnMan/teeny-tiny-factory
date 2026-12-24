@@ -178,6 +178,24 @@ pub struct TaskComment {
     pub allowed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkflowStep {
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, rename = "do")]
+    pub do_text: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub ended_at: i64,
+    #[serde(default)]
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub run: u64,
@@ -216,6 +234,12 @@ pub struct Task {
     pub pr_diff: String,
     #[serde(default)]
     pub lost_lines: String,
+    #[serde(default)]
+    pub steps: Vec<WorkflowStep>,
+    #[serde(default)]
+    pub check_command: String,
+    #[serde(default)]
+    pub setup_command: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -260,6 +284,16 @@ pub trait Forge: Send + Sync {
     /// Find a comment carrying `marker` that was posted by the bot. Only bot-authored comments count as our own.
     async fn find_comment(&self, number: u64, marker: &str) -> PortResult<Option<Comment>>;
     async fn post_comment(&self, number: u64, body: &str) -> PortResult<Comment>;
+    /// Post a comment as the signed-in GitHub person when their stored token is available.
+    /// Ok(None) means no user token is available; Err means the user post failed.
+    async fn post_comment_as(
+        &self,
+        _number: u64,
+        _body: &str,
+        _login: &str,
+    ) -> PortResult<Option<Comment>> {
+        Ok(None)
+    }
     /// Clone the repo into repo_dir using the private git_dir; returns base sha.
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> PortResult<String>;
     async fn publish(
@@ -452,6 +486,12 @@ pub trait Forge: Send + Sync {
     async fn workflow_text(&self) -> PortResult<String> {
         Ok(String::new())
     }
+    async fn workflow_text_at(&self, _sha: &str) -> PortResult<String> {
+        self.workflow_text().await
+    }
+    async fn repo_has_ci(&self) -> PortResult<bool> {
+        Ok(false)
+    }
     async fn ci_failure(&self, _head_sha: &str, _branch: &str) -> PortResult<CiFailure> {
         Ok(CiFailure::default())
     }
@@ -546,7 +586,7 @@ pub trait Forge: Send + Sync {
 #[async_trait]
 pub trait Cluster: Send + Sync {
     /// Idempotent by job name derived from run.
-    async fn start_job(&self, run: u64, token: &str) -> PortResult<()>;
+    async fn start_job(&self, run: u64, token: &str, timeout_secs: u64) -> PortResult<()>;
     async fn job_status(&self, run: u64) -> PortResult<JobStatus>;
     /// Lines strictly after `since` (a line index), safe to reread after restart.
     async fn logs(&self, run: u64, since: u64) -> PortResult<Vec<String>>;

@@ -49,6 +49,16 @@ pub struct Comment {
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
+pub struct TaskStep {
+    pub key: String,
+    pub name: String,
+    pub read_only: bool,
+    #[serde(rename = "do")]
+    pub do_text: String,
+}
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
 pub struct Task {
     pub run: i64,
     pub number: i64,
@@ -73,6 +83,9 @@ pub struct Task {
     pub ci_failures: String,
     pub pr_diff: String,
     pub lost_lines: String,
+    pub steps: Vec<TaskStep>,
+    pub check_command: String,
+    pub setup_command: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -230,6 +243,9 @@ impl Runner {
     }
     fn stage(&self, s: &str) {
         self.emit(json!({"type":"stage","stage":s}));
+    }
+    fn step_event(&self, key: &str, name: &str, state: &str, summary: &str) {
+        self.emit(json!({"type":"step","key":key,"name":name,"state":state,"summary":summary}));
     }
     fn out_line(&self, kind: &str, text: &str) {
         self.emit(json!({"type":"out","kind":kind,"text":text}));
@@ -573,7 +589,15 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
     r.out.title = task.title.clone();
     if task.kind == "check" {
         r.stage("checking");
-        if let Some(cmd) = read_repo_check(&r.repo) {
+        let cmd = if !task.check_command.trim().is_empty() {
+            Some(task.check_command.trim().to_string())
+        } else {
+            match read_repo_check(&r.repo) {
+                Ok(c) => c,
+                Err(e) => { r.fail(&e, true); return 1; }
+            }
+        };
+        if let Some(cmd) = cmd {
             let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
             if !ok {
                 r.fail(&format!("Check failed: {}", cut(&out, 300)), true);
@@ -589,6 +613,10 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
         r.finish("pr");
         return 0;
     }
+    let _setup_guard = match run_setup(r, task) {
+        Ok(g) => g,
+        Err(e) => { r.out_line("say", &e); r.fail(&e, true); return 1; }
+    };
     r.stage("planning");
     if body.contains("scripted: question") {
         let q = format!(
@@ -644,7 +672,15 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
             }
         }
         r.stage("checking");
-        if let Some(cmd) = read_repo_check(&r.repo) {
+        let cmd = if !task.check_command.trim().is_empty() {
+            Some(task.check_command.trim().to_string())
+        } else {
+            match read_repo_check(&r.repo) {
+                Ok(c) => c,
+                Err(e) => { r.fail(&e, true); return 1; }
+            }
+        };
+        if let Some(cmd) = cmd {
             let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
             if !ok {
                 r.fail(&format!("Conflict check failed: {}", cut(&out, 300)), true);
@@ -659,6 +695,9 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
         r.out_line("say", &r.out.summary.clone());
         r.finish("pr");
         return 0;
+    }
+    if task.kind.is_empty() {
+        return run_scripted_workflow(r, task);
     }
     let plan = "Scripted plan: make one small harmless documentation edit.".to_string();
     r.out_line("plan", &plan);
@@ -804,6 +843,476 @@ fn scripted_edit(repo: &Path, task: &Task) -> Result<String, String> {
     Ok(name)
 }
 
+
+fn default_task_steps() -> Vec<TaskStep> {
+    vec![
+        TaskStep {
+            key: "s0".into(),
+            name: "Plan".into(),
+            read_only: true,
+            do_text: "Read the ticket and repository, decide build, question or no_pr, and return the plan.".into(),
+        },
+        TaskStep {
+            key: "s1".into(),
+            name: "Implement".into(),
+            read_only: false,
+            do_text: "Implement the plan with the smallest complete change, run the whole test suite, and report what you changed and tested.".into(),
+        },
+        TaskStep {
+            key: "check".into(),
+            name: "Check".into(),
+            read_only: false,
+            do_text: String::new(),
+        },
+    ]
+}
+
+fn effective_steps(task: &Task) -> Vec<TaskStep> {
+    if task.steps.is_empty() {
+        default_task_steps()
+    } else {
+        task.steps.clone()
+    }
+}
+
+fn summaries_text(summaries: &[(String, String)]) -> String {
+    if summaries.is_empty() {
+        return "None.".into();
+    }
+    summaries
+        .iter()
+        .map(|(name, sum)| format!("- {}: {}", name, if sum.trim().is_empty() { "Done." } else { sum.trim() }))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn read_only_step_prompt(
+    repo: &Path,
+    work: &Path,
+    ticket: &str,
+    step: &TaskStep,
+    plan: &str,
+    summaries: &[(String, String)],
+) -> String {
+    let mut p = planner_prompt(repo, work, ticket);
+    p.push_str(&format!(
+        "\n\nWorkflow step: {}\nThis step's instructions:\n{}\n\nCurrent plan:\n{}\n\nEarlier steps:\n{}\n\nReturn the plan for this step; a later read-only review returns the plan it approves or corrects plus a short summary of what it found or changed. Use decision build for a plan, question for one question, or no_pr with the reason. Keep the JSON keys decision, title, summary, plan, test_command, question, recommendation, evidence, reason.",
+        step.name,
+        step.do_text,
+        if plan.trim().is_empty() { "(none yet)" } else { plan.trim() },
+        summaries_text(summaries)
+    ));
+    p
+}
+
+fn implementer_step_prompt(
+    repo: &Path,
+    work: &Path,
+    ticket: &str,
+    step: &TaskStep,
+    plan: &str,
+    summaries: &[(String, String)],
+) -> String {
+    let mut p = implementer_prompt(repo, work, ticket, plan);
+    p.push_str(&format!(
+        "\n\nWorkflow step: {}\nThis step's instructions:\n{}\n\nEarlier steps:\n{}",
+        step.name,
+        step.do_text,
+        summaries_text(summaries)
+    ));
+    p
+}
+
+enum CheckResult {
+    Passed(String),
+    Failed(String),
+    EndQuestion,
+    EndNoPr,
+}
+
+fn run_workflow_check(
+    r: &mut Runner,
+    task: &Task,
+    ticket: &str,
+    test_cmd: &str,
+    impl_json_path: &Path,
+    temp_git: &bool,
+) -> CheckResult {
+    let test_cmd = test_cmd.trim();
+    if test_cmd.is_empty() {
+        r.out.untested.push("no test command was provided by the planner".into());
+        r.out_line("say", "No test command was provided by the planner.");
+        return CheckResult::Passed("No check command was found in the repository.".into());
+    }
+    let implementer_model = model_arg(&task.implementer_model);
+    let mut last_fail = String::new();
+    let mut passed = false;
+    let mut attempts = 0;
+    loop {
+        let (ok, output) = run_shell_timeout(test_cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+        if let Some(sig) = signal_received() {
+            cleanup_temp_git(&r.repo, temp_git);
+            return CheckResult::Failed(format!("The run was terminated by signal {sig}."));
+        }
+        if ok {
+            passed = true;
+            r.out_line("run", &format!("Ran {}: passed", cut(test_cmd, 80)));
+            r.out.tested.push(format!("ran `{test_cmd}`: passed"));
+            break;
+        }
+        last_fail = output;
+        r.out_line("run", &format!("Ran {}: failed", cut(test_cmd, 80)));
+        if attempts >= 2 {
+            break;
+        }
+        attempts += 1;
+        r.out_line("say", &format!("Tests failed, asking implementer to repair ({attempts}/2)."));
+        let repair_prompt = repair_test_prompt(test_cmd, &last_fail, ticket);
+        let val = match call_model_json(
+            r,
+            &implementer_model,
+            &repair_prompt,
+            impl_json_path,
+            "implementer",
+            &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
+        ) {
+            Ok(v) => v,
+            Err(e) => return CheckResult::Failed(e),
+        };
+        let o2 = str_field(&val, "outcome").to_lowercase().replace('-', "_");
+        if o2 == "question" || o2 == "question?" {
+            if str_field(&val, "question").trim().is_empty() {
+                return CheckResult::Failed("The implementer asked a question without a question.".into());
+            }
+            apply_impl_fields(r, &val, &task.title);
+            return CheckResult::EndQuestion;
+        }
+        if o2 == "no_pr" || o2 == "no pr" {
+            if str_field(&val, "reason").trim().is_empty() {
+                return CheckResult::Failed("The implementer declined without a reason.".into());
+            }
+            apply_impl_fields(r, &val, &task.title);
+            return CheckResult::EndNoPr;
+        }
+        if o2 != "pr" {
+            return CheckResult::Failed(format!("implementer returned unknown outcome '{}'", o2));
+        }
+        apply_impl_fields(r, &val, &task.title);
+    }
+    if !passed {
+        let msg = format!(
+            "Tests failed after 2 repair attempts: `{}`: {}",
+            cut(test_cmd, 80),
+            cut(&last_fail, 300)
+        );
+        r.out.untested.push(format!("`{test_cmd}` still failed"));
+        r.out_line("say", &msg);
+        return CheckResult::Failed(msg);
+    }
+    CheckResult::Passed("The combined tree passed the check.".into())
+}
+
+fn run_workflow_real(
+    r: &mut Runner,
+    task: &Task,
+    temp_git: bool,
+    before: &std::collections::BTreeMap<String, (u64, u64)>,
+    setup_guard: &mut Option<SetupGuard>,
+) -> i32 {
+    let steps = effective_steps(task);
+    let ticket = ticket_text(task);
+    let mut current_plan = String::new();
+    let mut summaries: Vec<(String, String)> = Vec::new();
+    let mut test_cmd = task.check_command.trim().to_string();
+    let mut last_plan_test_cmd = String::new();
+    let mut last_impl_json = r.work.join("implement.json");
+    for step in &steps {
+        r.step_event(&step.key, &step.name, "live", "");
+        if step.key == "check" {
+            r.stage("checking");
+            let cmd = if !test_cmd.trim().is_empty() {
+                test_cmd.clone()
+            } else {
+                last_plan_test_cmd.clone()
+            };
+            match run_workflow_check(r, task, &ticket, &cmd, &last_impl_json, &temp_git) {
+                CheckResult::Passed(summary) => {
+                    r.step_event(&step.key, &step.name, "done", &summary);
+                }
+                CheckResult::Failed(reason) => {
+                    r.step_event(&step.key, &step.name, "failed", &reason);
+                    cleanup_temp_git(&r.repo, &temp_git);
+                    r.out_line("say", &reason);
+                    r.fail(&reason, true);
+                    return 1;
+                }
+                CheckResult::EndQuestion => {
+                    r.step_event(&step.key, &step.name, "done", "");
+                    cleanup_temp_git(&r.repo, &temp_git);
+                    r.finish("question");
+                    return 0;
+                }
+                CheckResult::EndNoPr => {
+                    r.step_event(&step.key, &step.name, "done", "");
+                    cleanup_temp_git(&r.repo, &temp_git);
+                    r.finish("no_pr");
+                    return 0;
+                }
+            }
+            continue;
+        }
+        if step.read_only {
+            r.stage("planning");
+            let backup = snapshot_full(&r.repo);
+            let before_step = snapshot(&r.repo);
+            let prompt = read_only_step_prompt(&r.repo, &r.work, &ticket, step, &current_plan, &summaries);
+            let model = model_arg(&task.planner_model);
+            let json_path = if task.steps.is_empty() && step.key == "s0" {
+                r.work.join("plan.json")
+            } else {
+                r.work.join(format!("step-{}.json", step.key))
+            };
+            let val = match call_model_json(
+                r,
+                &model,
+                &prompt,
+                &json_path,
+                "planner",
+                &["decision", "title", "summary", "plan", "test_command", "question", "recommendation", "evidence", "reason"],
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    r.step_event(&step.key, &step.name, "failed", &e);
+                    cleanup_temp_git(&r.repo, &temp_git);
+                    r.out_line("say", &e);
+                    r.fail(&e, true);
+                    return 1;
+                }
+            };
+            let after_step = snapshot(&r.repo);
+            if after_step != before_step {
+                let changed: Vec<String> = after_step
+                    .keys()
+                    .filter(|k| before_step.get(*k) != Some(&after_step[*k]))
+                    .cloned()
+                    .collect();
+                let _ = restore_full(&r.repo, &backup);
+                r.out_line(
+                    "say",
+                    &format!(
+                        "Read-only step {} changed files; put them back: {}.",
+                        step.name,
+                        changed.join(", ")
+                    ),
+                );
+            }
+            let decision = str_field(&val, "decision").to_lowercase().replace('-', "_");
+            if decision == "question" || decision == "question?" {
+                let q = str_field(&val, "question");
+                if q.trim().is_empty() {
+                    let e = "The planner asked a question without a question.".to_string();
+                    r.step_event(&step.key, &step.name, "failed", &e);
+                    cleanup_temp_git(&r.repo, &temp_git);
+                    r.fail(&e, true);
+                    return 1;
+                }
+                r.out.question = q.clone();
+                r.out.recommendation = str_field(&val, "recommendation");
+                r.out.evidence = str_field(&val, "evidence");
+                r.out.summary = str_field(&val, "summary");
+                r.out_line("say", &format!("Question: {}", cut(&q, 200)));
+                r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.finish("question");
+                return 0;
+            }
+            if decision == "no_pr" || decision == "no pr" {
+                let reason = str_field(&val, "reason");
+                if reason.trim().is_empty() {
+                    let e = "The planner declined without a reason.".to_string();
+                    r.step_event(&step.key, &step.name, "failed", &e);
+                    cleanup_temp_git(&r.repo, &temp_git);
+                    r.fail(&e, true);
+                    return 1;
+                }
+                r.out.reason = reason.clone();
+                r.out.summary = str_field(&val, "summary");
+                r.out_line("say", &format!("No PR: {}", cut(&reason, 200)));
+                r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.finish("no_pr");
+                return 0;
+            }
+            if !decision.is_empty() && decision != "build" {
+                let e = format!("planner returned unknown decision '{}'", decision);
+                r.step_event(&step.key, &step.name, "failed", &e);
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.fail(&e, true);
+                return 1;
+            }
+            let plan_md = str_field(&val, "plan");
+            if !plan_md.trim().is_empty() {
+                current_plan = plan_md;
+            }
+            r.out.plan = current_plan.clone();
+            r.out.title = nonempty(str_field(&val, "title"), &task.title);
+            let tc = str_field(&val, "test_command");
+            if !tc.trim().is_empty() {
+                last_plan_test_cmd = tc;
+            }
+            let summary = str_field(&val, "summary");
+            if !summary.trim().is_empty() {
+                r.out.summary = summary.clone();
+            }
+            r.out_line("plan", &format!("Plan: {}", cut(&current_plan, 200)));
+            r.step_event(&step.key, &step.name, "done", &summary);
+            summaries.push((step.name.clone(), summary));
+            continue;
+        }
+        r.stage("working");
+        let prompt = implementer_step_prompt(&r.repo, &r.work, &ticket, step, &current_plan, &summaries);
+        let model = model_arg(&task.implementer_model);
+        let json_path = if task.steps.is_empty() {
+            r.work.join("implement.json")
+        } else {
+            r.work.join(format!("step-{}.json", step.key))
+        };
+        last_impl_json = json_path.clone();
+        let val = match call_model_json(
+            r,
+            &model,
+            &prompt,
+            &json_path,
+            "implementer",
+            &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                r.step_event(&step.key, &step.name, "failed", &e);
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.out_line("say", &e);
+                r.fail(&e, true);
+                return 1;
+            }
+        };
+        let outcome = str_field(&val, "outcome").to_lowercase().replace('-', "_");
+        if outcome == "question" || outcome == "question?" {
+            if str_field(&val, "question").trim().is_empty() {
+                let e = "The implementer asked a question without a question.".to_string();
+                r.step_event(&step.key, &step.name, "failed", &e);
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.fail(&e, true);
+                return 1;
+            }
+            apply_impl_fields(r, &val, &task.title);
+            r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.finish("question");
+            return 0;
+        }
+        if outcome == "no_pr" || outcome == "no pr" {
+            if str_field(&val, "reason").trim().is_empty() {
+                let e = "The implementer declined without a reason.".to_string();
+                r.step_event(&step.key, &step.name, "failed", &e);
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.fail(&e, true);
+                return 1;
+            }
+            apply_impl_fields(r, &val, &task.title);
+            r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.finish("no_pr");
+            return 0;
+        }
+        if outcome != "pr" {
+            let e = format!("implementer returned unknown outcome '{}'", outcome);
+            r.step_event(&step.key, &step.name, "failed", &e);
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.fail(&e, true);
+            return 1;
+        }
+        apply_impl_fields(r, &val, &task.title);
+        let summary = str_field(&val, "summary");
+        r.step_event(&step.key, &step.name, "done", &summary);
+        summaries.push((step.name.clone(), summary));
+    }
+    if let Some(g) = setup_guard.as_ref() {
+        g.restore();
+    }
+    let after = snapshot(&r.repo);
+    if after == *before {
+        cleanup_temp_git(&r.repo, &temp_git);
+        let e = "Implementer reported a PR but changed no files".to_string();
+        r.out_line("say", &e);
+        r.fail(&e, true);
+        return 1;
+    }
+    let changed: Vec<String> = after
+        .iter()
+        .filter(|(k, v)| before.get(*k) != Some(*v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    r.out.decisions.push(format!("changed files: {}", changed.join(", ")));
+    cleanup_temp_git(&r.repo, &temp_git);
+    r.finish("pr");
+    0
+}
+
+fn run_scripted_workflow(r: &mut Runner, task: &Task) -> i32 {
+    let steps = effective_steps(task);
+    let mut edited_name: Option<String> = None;
+    let mut plan = String::new();
+    let mut summaries: Vec<String> = Vec::new();
+    for step in &steps {
+        r.step_event(&step.key, &step.name, "live", "");
+        if step.key == "check" {
+            r.stage("checking");
+            r.out_line("run", "Ran scripted check: ok");
+            r.step_event(&step.key, &step.name, "done", "The combined tree passed the check.");
+            continue;
+        }
+        if step.read_only {
+            r.stage("planning");
+            let p = format!("Scripted plan for {}: make one small harmless documentation edit.", step.name);
+            r.out_line("plan", &p);
+            plan = format!("- {p}");
+            r.out.plan = plan.clone();
+            let summary = format!("Scripted plan from {}.", step.name);
+            r.step_event(&step.key, &step.name, "done", &summary);
+            summaries.push(format!("- {}: {}", step.name, summary));
+            continue;
+        }
+        r.stage("working");
+        let edited = match scripted_edit(&r.repo, task) {
+            Ok(p) => p,
+            Err(e) => {
+                r.step_event(&step.key, &step.name, "failed", &e);
+                r.out_line("say", &format!("Could not edit repository: {e}"));
+                r.fail(&format!("scripted edit failed: {e}"), true);
+                return 1;
+            }
+        };
+        r.out_line("edit", &format!("Edited {edited}"));
+        edited_name = Some(edited);
+    }
+    if plan.is_empty() {
+        r.out.plan = "- Scripted plan: make one small harmless documentation edit.".into();
+    }
+    let edited = edited_name.unwrap_or_else(|| "NOTE.md".into());
+    let summary = format!(
+        "Scripted change: added a short note to {edited} for ticket #{}.",
+        task.number
+    );
+    r.out_line("say", &summary);
+    r.out.summary = summary;
+    r.out.tested = vec![format!("scripted edit applied to {edited}")];
+    r.out.untested = vec![];
+    r.out.decisions = vec![];
+    r.out.unfinished = false;
+    r.finish("pr");
+    0
+}
+
 // ---------- real ----------
 
 fn run_real(r: &mut Runner, task: &Task) -> i32 {
@@ -819,7 +1328,15 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
     }
     if task.kind == "check" {
         r.stage("checking");
-        if let Some(cmd) = read_repo_check(&r.repo) {
+        let cmd = if !task.check_command.trim().is_empty() {
+            Some(task.check_command.trim().to_string())
+        } else {
+            match read_repo_check(&r.repo) {
+                Ok(c) => c,
+                Err(e) => { r.fail(&e, true); return 1; }
+            }
+        };
+        if let Some(cmd) = cmd {
             let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
             if !ok {
                 r.out_line("run", &format!("Ran {}: failed", cut(&cmd, 80)));
@@ -844,6 +1361,18 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
     }
     let temp_git = prepare_temp_git(&r.repo);
     let before = snapshot(&r.repo);
+    let mut setup_guard = match run_setup(r, task) {
+        Ok(g) => g,
+        Err(e) => {
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.out_line("say", &e);
+            r.fail(&e, true);
+            return 1;
+        }
+    };
+    if task.kind.is_empty() {
+        return run_workflow_real(r, task, temp_git, &before, &mut setup_guard);
+    }
 
     let mut ticket = ticket_text(task);
     if task.kind == "conflict" {
@@ -886,7 +1415,20 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
     };
     let decision = str_field(&plan_val, "decision").to_lowercase().replace('-', "_");
     let plan_md = str_field(&plan_val, "plan");
-    let test_cmd = read_repo_check(&r.repo).unwrap_or_else(|| str_field(&plan_val, "test_command"));
+    let test_cmd = if !task.check_command.trim().is_empty() {
+        task.check_command.trim().to_string()
+    } else {
+        match read_repo_check(&r.repo) {
+            Ok(Some(c)) => c,
+            Ok(None) => str_field(&plan_val, "test_command"),
+            Err(e) => {
+                cleanup_temp_git(&r.repo, &temp_git);
+                r.out_line("say", &e);
+                r.fail(&e, true);
+                return 1;
+            }
+        }
+    };
     r.out.plan = plan_md.clone();
     r.out.title = nonempty(str_field(&plan_val, "title"), &task.title);
     if decision == "question" || decision == "question?" {
@@ -1063,6 +1605,9 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
         }
     }
 
+    if let Some(g) = setup_guard.as_ref() {
+        g.restore();
+    }
     let after = snapshot(&r.repo);
     if after == before {
         cleanup_temp_git(&r.repo, &temp_git);
@@ -1331,59 +1876,162 @@ fn write_opencode_config(task: &Task) -> PathBuf {
     path
 }
 
-fn read_repo_check(repo: &Path) -> Option<String> {
-    let text = read_untrusted(&repo.join("tiny-factory.yaml"), 65536).ok()?;
-    parse_yaml_check(&text)
+fn read_repo_check(repo: &Path) -> Result<Option<String>, String> {
+    let text = match read_untrusted(&repo.join("tiny-factory.yaml"), 65536) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let root: serde_yaml::Value = serde_yaml::from_str(trimmed).map_err(|e| {
+        let line = e.to_string();
+        let first = line.lines().next().unwrap_or("it is not valid YAML");
+        format!("tiny-factory.yaml is not valid YAML: {}.", first.trim().trim_end_matches('.'))
+    })?;
+    if root.is_null() {
+        return Ok(None);
+    }
+    let Some(map) = root.as_mapping() else {
+        return Err("tiny-factory.yaml must be a mapping.".into());
+    };
+    for key in map.keys() {
+        let k = key.as_str().unwrap_or("");
+        if !matches!(k, "check" | "workflow" | "timeout" | "setup" | "image") {
+            return Err(format!("tiny-factory.yaml has an unknown key '{}'.", k));
+        }
+    }
+    match map.get(serde_yaml::Value::String("check".into())) {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { Ok(None) } else { Ok(Some(t.to_string())) }
+        }
+        Some(_) => Err("tiny-factory.yaml check must be a string.".into()),
+    }
 }
 
-fn parse_yaml_check(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].trim_end();
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            if let Some(rest) = line.strip_prefix("check:") {
-                let rest = rest.trim();
-                if rest == "|" || rest == ">" || rest == "|-" || rest == ">-" {
-                    let mut parts = Vec::new();
-                    let mut j = i + 1;
-                    while j < lines.len() {
-                        let l = lines[j];
-                        if l.trim().is_empty() {
-                            j += 1;
-                            continue;
-                        }
-                        if !l.starts_with(' ') && !l.starts_with('\t') {
-                            break;
-                        }
-                        parts.push(l.trim());
-                        j += 1;
-                    }
-                    let joined = if rest.starts_with('>') { parts.join(" ") } else { parts.join("\n") };
-                    let cmd = joined.trim().to_string();
-                    if !cmd.is_empty() {
-                        return Some(cmd);
-                    }
-                } else {
-                    let mut v = rest.to_string();
-                    if v.len() >= 2
-                        && ((v.starts_with('"') && v.ends_with('"'))
-                            || (v.starts_with('\'') && v.ends_with('\'')))
-                    {
-                        v = v[1..v.len() - 1].to_string();
-                    } else if let Some(pos) = v.find(" #") {
-                        v.truncate(pos);
-                    }
-                    let cmd = v.trim().to_string();
-                    if !cmd.is_empty() && cmd != "null" && cmd != "~" {
-                        return Some(cmd);
+fn snapshot_full(repo: &Path) -> std::collections::BTreeMap<String, (Vec<u8>, u32)> {
+    let mut out = std::collections::BTreeMap::new();
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (Vec<u8>, u32)>) {
+        let Ok(rd) = fs::read_dir(dir) else { return; };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue; };
+            if meta.is_dir() {
+                walk(root, &p, out);
+            } else if meta.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    if let Ok(bytes) = fs::read(&p) {
+                        use std::os::unix::fs::PermissionsExt;
+                        out.insert(rel.to_string_lossy().replace('\\', "/"), (bytes, meta.permissions().mode() & 0o777));
                     }
                 }
             }
         }
-        i += 1;
     }
-    None
+    walk(repo, repo, &mut out);
+    out
+}
+
+fn restore_full(repo: &Path, snap: &std::collections::BTreeMap<String, (Vec<u8>, u32)>) -> Result<(), String> {
+    if let Ok(rd) = fs::read_dir(repo) {
+        for e in rd.flatten() {
+            if e.file_name() == ".git" {
+                continue;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(&p).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    for (rel, (bytes, mode)) in snap {
+        let path = repo.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(*mode));
+    }
+    Ok(())
+}
+
+struct SetupGuard {
+    repo: PathBuf,
+    baseline: std::collections::BTreeMap<String, (Vec<u8>, u32)>,
+    after: std::collections::BTreeMap<String, (u64, u64)>,
+    before: std::collections::BTreeMap<String, (u64, u64)>,
+}
+
+impl SetupGuard {
+    fn restore(&self) {
+        let current = snapshot(&self.repo);
+        for path in current.keys() {
+            if !self.before.contains_key(path) {
+                let _ = fs::remove_file(self.repo.join(path));
+            }
+        }
+        for (path, h) in &self.after {
+            if self.before.get(path) == Some(h) {
+                continue;
+            }
+            if self.before.contains_key(path) {
+                if current.get(path) == Some(h) {
+                    if let Some((bytes, mode)) = self.baseline.get(path) {
+                        let p = self.repo.join(path);
+                        if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+                        let _ = fs::write(&p, bytes);
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(*mode));
+                    }
+                }
+            }
+        }
+        for path in self.before.keys() {
+            if !self.after.contains_key(path) && !current.contains_key(path) {
+                if let Some((bytes, mode)) = self.baseline.get(path) {
+                    let p = self.repo.join(path);
+                    if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+                    let _ = fs::write(&p, bytes);
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(*mode));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SetupGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn run_setup(r: &mut Runner, task: &Task) -> Result<Option<SetupGuard>, String> {
+    let cmd = task.setup_command.trim();
+    if cmd.is_empty() {
+        return Ok(None);
+    }
+    let before = snapshot(&r.repo);
+    let baseline = snapshot_full(&r.repo);
+    r.out_line("run", "Running setup.");
+    let (ok, out) = run_shell_timeout(cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+    if !ok {
+        let end: String = out.chars().rev().take(500).collect::<String>().chars().rev().collect();
+        let end = end.split_whitespace().collect::<Vec<_>>().join(" ");
+        return Err(format!("Setup failed: {}", end));
+    }
+    let after = snapshot(&r.repo);
+    Ok(Some(SetupGuard { repo: r.repo.clone(), baseline, after, before }))
 }
 
 fn opencode_bin() -> String {
@@ -2029,6 +2677,7 @@ fn run_shell_timeout(
     let mut c = Command::new("sh");
     c.arg("-c").arg(cmd).current_dir(cwd);
     apply_env(&mut c, env);
+    c.env_remove("MODEL_TOKEN");
     c.env("PYTHONDONTWRITEBYTECODE", "1");
     c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     let mut child = match c.spawn() {
@@ -2142,6 +2791,28 @@ fn snapshot(repo: &Path) -> BTreeMap<String, (u64, u64)> {
     map
 }
 
+fn is_generated_agent_path(rel: &str) -> bool {
+    for comp in rel.split('/') {
+        if matches!(
+            comp,
+            "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | "node_modules"
+                | ".venv"
+        ) || comp.ends_with(".egg-info")
+        {
+            return true;
+        }
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.ends_with(".pyc")
+        || name.ends_with(".pyo")
+        || name == ".coverage"
+        || name == ".DS_Store"
+}
+
 fn walk_snapshot(root: &Path, dir: &Path, map: &mut BTreeMap<String, (u64, u64)>) {
     let rd = match fs::read_dir(dir) {
         Ok(r) => r,
@@ -2161,13 +2832,24 @@ fn walk_snapshot(root: &Path, dir: &Path, map: &mut BTreeMap<String, (u64, u64)>
             continue;
         }
         if meta.is_dir() {
+            let rel_dir = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_generated_agent_path(&rel_dir) {
+                continue;
+            }
             walk_snapshot(root, &p, map);
         } else if meta.is_file() {
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)
                 .to_string_lossy()
-                .to_string();
+                .replace('\\', "/");
+            if is_generated_agent_path(&rel) {
+                continue;
+            }
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             if let Ok(mut f) = File::open(&p) {
                 let mut buf = [0u8; 8192];
@@ -2725,6 +3407,225 @@ printf '%s\n' '{"type":"error","error":{"message":"usage_limit_reached: you have
         assert!(ticket.contains("Keep both sides unless one truly replaces the other"), "{ticket}");
         assert!(ticket.contains("def test_discount_percent"), "{ticket}");
         assert!(ticket.contains("def test_negative_discount_surcharge"), "{ticket}");
+    }
+
+    fn workflow_task(steps: Value, setup: &str, check: &str) -> Value {
+        let mut t = base_task();
+        t["scripted"] = json!(false);
+        t["steps"] = steps;
+        t["setup_command"] = json!(setup);
+        t["check_command"] = json!(check);
+        t
+    }
+
+    #[test]
+    fn workflow_three_steps_review_plan_reaches_implement_and_read_only_restores() {
+        let _g = LOCK.lock().unwrap();
+        disable_network_check();
+        let work = temp_dir("wf-three");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        let bin = fake_opencode(
+            &work,
+            r##"#!/bin/sh
+out="$TF_WORK_DIR"
+prompt=""
+for a in "$@"; do prompt="$a"; done
+case "$prompt" in
+  *"Workflow step: Plan review"*)
+    echo "review" >> "$out/order"
+    cat > "$out/step-s1.json" <<'EOF'
+{"decision":"build","plan":"# CORRECTED PLAN\n- do it","summary":"reviewed plan"}
+EOF
+    ;;
+  *"Workflow step: Plan"*)
+    echo "plan" >> "$out/order"
+    echo "read only edit" >> "$out/repo/README.md"
+    cat > "$out/step-s0.json" <<'EOF'
+{"decision":"build","plan":"# ORIGINAL PLAN\n- old","summary":"planned"}
+EOF
+    ;;
+  *"Workflow step: Implement"*)
+    echo "implement" >> "$out/order"
+    printf '%s' "$prompt" > "$out/implement_prompt.txt"
+    echo "implemented" >> "$out/repo/README.md"
+    cat > "$out/step-s2.json" <<'EOF'
+{"outcome":"pr","title":"T","summary":"implemented it","tested":["unit"],"untested":[],"decisions":[],"unfinished":false,"question":"","recommendation":"","evidence":"","reason":""}
+EOF
+    ;;
+esac
+printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_test","part":{"id":"prt_f","type":"step-finish","reason":"stop","cost":0.001,"tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"##,
+        );
+        let steps = json!([
+            {"key":"s0","name":"Plan","read_only":true,"do":"plan the work"},
+            {"key":"s1","name":"Plan review","read_only":true,"do":"review the plan"},
+            {"key":"s2","name":"Implement","read_only":false,"do":"implement the plan"},
+            {"key":"check","name":"Check","read_only":false,"do":""}
+        ]);
+        write_task(&work, workflow_task(steps, "", "true"));
+        setenv("TF_WORK_DIR", &work);
+        setenv("OPENCODE_BIN", &bin);
+        let code = block_on(run());
+        let res = read_result(&work);
+        assert_eq!(code, 0, "result: {res:?}");
+        assert_eq!(res["outcome"], "pr");
+        assert_eq!(res["plan"], "# CORRECTED PLAN\n- do it");
+        let order = fs::read_to_string(work.join("order")).unwrap();
+        assert_eq!(order.lines().collect::<Vec<_>>(), vec!["plan", "review", "implement"]);
+        let readme = fs::read_to_string(repo.join("README.md")).unwrap();
+        assert!(readme.contains("implemented"), "{readme}");
+        assert!(!readme.contains("read only edit"), "read-only change must be put back: {readme}");
+        let prompt = fs::read_to_string(work.join("implement_prompt.txt")).unwrap();
+        assert!(prompt.contains("CORRECTED PLAN"), "{prompt}");
+        assert!(!prompt.contains("ORIGINAL PLAN"), "{prompt}");
+        assert!(prompt.contains("planned"), "{prompt}");
+        assert!(prompt.contains("reviewed plan"), "{prompt}");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn workflow_question_in_second_step_ends_run() {
+        let _g = LOCK.lock().unwrap();
+        disable_network_check();
+        let work = temp_dir("wf-question");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        let bin = fake_opencode(
+            &work,
+            r##"#!/bin/sh
+out="$TF_WORK_DIR"
+prompt=""
+for a in "$@"; do prompt="$a"; done
+case "$prompt" in
+  *"Workflow step: Plan review"*)
+    echo "review" >> "$out/order"
+    cat > "$out/step-s1.json" <<'EOF'
+{"decision":"question","question":"Which helper should I keep?","recommendation":"Keep the small one.","evidence":"both exist","summary":"asking"}
+EOF
+    ;;
+  *"Workflow step: Plan"*)
+    echo "plan" >> "$out/order"
+    cat > "$out/step-s0.json" <<'EOF'
+{"decision":"build","plan":"# PLAN","summary":"planned"}
+EOF
+    ;;
+  *"Workflow step: Implement"*)
+    echo "implement" >> "$out/order"
+    cat > "$out/step-s2.json" <<'EOF'
+{"outcome":"pr","title":"T","summary":"done","tested":[],"untested":[],"decisions":[],"unfinished":false,"question":"","recommendation":"","evidence":"","reason":""}
+EOF
+    ;;
+esac
+printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_test","part":{"id":"prt_f","type":"step-finish","reason":"stop","cost":0.001,"tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"##,
+        );
+        let steps = json!([
+            {"key":"s0","name":"Plan","read_only":true,"do":"plan"},
+            {"key":"s1","name":"Plan review","read_only":true,"do":"review"},
+            {"key":"s2","name":"Implement","read_only":false,"do":"implement"},
+            {"key":"check","name":"Check","read_only":false,"do":""}
+        ]);
+        write_task(&work, workflow_task(steps, "", "true"));
+        setenv("TF_WORK_DIR", &work);
+        setenv("OPENCODE_BIN", &bin);
+        let code = block_on(run());
+        let res = read_result(&work);
+        assert_eq!(code, 0, "{res:?}");
+        assert_eq!(res["outcome"], "question");
+        assert_eq!(res["question"], "Which helper should I keep?");
+        let order = fs::read_to_string(work.join("order")).unwrap();
+        assert_eq!(order.lines().collect::<Vec<_>>(), vec!["plan", "review"]);
+        assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# Demo\n");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn workflow_setup_failure_and_cleanup_and_generated_only_change() {
+        let _g = LOCK.lock().unwrap();
+        disable_network_check();
+        let work = temp_dir("wf-setup-fail");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        let mut t = workflow_task(json!([]), "echo setupout; echo boom >&2; exit 3", "true");
+        t["scripted"] = json!(true);
+        write_task(&work, t);
+        setenv("TF_WORK_DIR", &work);
+        let code = block_on(run());
+        let res = read_result(&work);
+        assert_eq!(code, 1);
+        assert_eq!(res["outcome"], "failed");
+        let reason = res["reason"].as_str().unwrap();
+        assert!(reason.contains("Setup failed"), "{reason}");
+        assert!(reason.contains("boom") || reason.contains("setupout"), "{reason}");
+        let _ = fs::remove_dir_all(&work);
+
+        let work = temp_dir("wf-setup-ok");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        let mut t = workflow_task(json!([]), "echo scratch > setup.txt", "true");
+        t["scripted"] = json!(true);
+        write_task(&work, t);
+        setenv("TF_WORK_DIR", &work);
+        let code = block_on(run());
+        let res = read_result(&work);
+        assert_eq!(code, 0, "{res:?}");
+        assert_eq!(res["outcome"], "pr");
+        assert!(!repo.join("setup.txt").exists(), "setup file must not remain for PR");
+        assert!(fs::read_to_string(repo.join("README.md")).unwrap().contains("Scripted agent run"));
+        let _ = fs::remove_dir_all(&work);
+
+        let work = temp_dir("wf-pyc");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(repo.join("pkg/__pycache__")).unwrap();
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        fs::write(repo.join("pkg/__pycache__/a.pyc"), "base pyc").unwrap();
+        let bin = fake_opencode(
+            &work,
+            r##"#!/bin/sh
+out="$TF_WORK_DIR"
+prompt=""
+for a in "$@"; do prompt="$a"; done
+case "$prompt" in
+  *"Workflow step: Plan"*)
+    cat > "$out/step-s0.json" <<'EOF'
+{"decision":"build","plan":"# PLAN","summary":"planned"}
+EOF
+    ;;
+  *"Workflow step: Implement"*)
+    cat > "$out/step-s1.json" <<'EOF'
+{"outcome":"pr","title":"T","summary":"implemented","tested":[],"untested":[],"decisions":[],"unfinished":false,"question":"","recommendation":"","evidence":"","reason":""}
+EOF
+    ;;
+esac
+printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_test","part":{"id":"prt_f","type":"step-finish","reason":"stop","cost":0.001,"tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"##,
+        );
+        let steps = json!([
+            {"key":"s0","name":"Plan","read_only":true,"do":"plan"},
+            {"key":"s1","name":"Implement","read_only":false,"do":"implement"},
+            {"key":"check","name":"Check","read_only":false,"do":""}
+        ]);
+        write_task(
+            &work,
+            workflow_task(steps, "", "printf changed > pkg/__pycache__/a.pyc"),
+        );
+        setenv("TF_WORK_DIR", &work);
+        setenv("OPENCODE_BIN", &bin);
+        let code = block_on(run());
+        let res = read_result(&work);
+        assert_eq!(code, 1, "generated-only change must not count: {res:?}");
+        assert!(res["reason"].as_str().unwrap().contains("no files"), "{:?}", res["reason"]);
+        let _ = fs::remove_dir_all(&work);
     }
 
 }

@@ -695,7 +695,7 @@
                 s.max_concurrent = max_concurrent;
                 store.save_settings(&s).unwrap();
             }
-            let forge = Arc::new(ForgeAdapter::new(cfg.clone()));
+            let forge = Arc::new(ForgeAdapter::new(cfg.clone(), None));
             let ledger: Arc<dyn Ledger> = Arc::new(
                 tf_gate::SqliteLedger::open(&self.data_dir.join("gate.db").to_string_lossy()).unwrap(),
             );
@@ -721,7 +721,7 @@
                 .with_data_dir(self.data_dir.clone())
                 .with_cleanup_delay(retention)
                 .with_retry_base(0)
-                .with_bg_wait(80)
+                .with_bg_wait(250)
                 .with_agent_urls("http://127.0.0.1:1/v1", "http://127.0.0.1:1", true)
         }
 
@@ -855,7 +855,10 @@
         let e2 = engine.clone();
         let started = std::time::Instant::now();
         let tick = tokio::spawn(async move { e2.tick().await.unwrap() });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while engine.ticket(2).is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         // Page state is readable while the slow call is outstanding.
         assert!(engine.ticket(2).is_some());
         assert!(engine.tickets().len() >= 2);
