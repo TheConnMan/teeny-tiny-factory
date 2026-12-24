@@ -1,38 +1,70 @@
 <!doctype html>
-<html lang="en" data-look="console">
+<html lang="en" data-look="console" data-mode="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <title>Decision inbox · Teeny Tiny Factory</title>
 <link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<link rel="stylesheet" href="/static/fonts.css">
+<link rel="stylesheet" href="/static/themes.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
-<div class="shell" id="app">
-  <header class="topbar">
-    <a class="brand" href="/" data-go="inbox">Teeny Tiny Factory</a>
-    <nav class="nav" aria-label="Views">
-      <button class="nav-i" data-nav-filter="all">Inbox</button>
-      <button class="nav-i" data-nav-filter="working">Working</button>
-      <button class="nav-i" data-nav-filter="done">Done</button>
-      <a class="nav-i" href="/admin" data-go="admin">Admin</a>
-    </nav>
-    <span class="pill" role="status">Connecting</span>
-    <button class="btn" data-action="pause" disabled>Pause</button>
-  </header>
-  <p class="connection" role="status" hidden></p>
-  <main class="main" id="main" tabindex="-1">
+<div class="shell app-shell" id="app">
+  <aside class="sidebar" id="sidebar" aria-label="Tickets">
+    <div class="side-top">
+      <a class="brand" href="/" data-go="inbox" data-focus="brand">Teeny Tiny Factory</a>
+      <button class="side-search" type="button" data-quick-open data-focus="side-search" aria-label="Search tickets and commands">
+        <span class="side-search-ico" data-icon-search aria-hidden="true"></span>
+        <span class="side-search-text">Search</span>
+        <span class="quick-hint side-k" data-quick-hint>Ctrl K</span>
+      </button>
+    </div>
+    <div class="side-main" id="side-main"></div>
+    <div class="side-shelves" id="side-shelves"></div>
+    <div class="side-footer" id="side-footer">
+      <button class="side-icon-btn" type="button" data-go="admin" data-focus="admin-btn" title="Admin" aria-label="Admin"><span data-icon-admin aria-hidden="true"></span></button>
+      <button class="side-icon-btn daynight-btn" type="button" data-theme-mode-toggle data-focus="mode-btn" title="Switch to light" aria-label="Switch to light"></button>
+      <div class="theme-pick">
+        <button class="theme-btn" type="button" data-theme-toggle data-theme-toggle aria-haspopup="menu" aria-expanded="false" aria-label="Theme" title="Theme">
+          <span class="theme-dots" data-theme-btn-dots data-look="console" aria-hidden="true"><span class="td td-bg"></span><span class="td td-accent"></span><span class="td td-fg"></span></span>
+          <span class="theme-name" data-theme-name>Console</span>
+        </button>
+        <div class="theme-menu" data-theme-menu role="menu" aria-label="Theme" hidden></div>
+      </div>
+      <button class="side-icon-btn" type="button" data-action="pause" data-focus="pause-btn" disabled title="Pause" aria-label="Pause"><span data-icon-pause aria-hidden="true"></span></button>
+      <button class="side-icon-btn" type="button" data-logout title="Sign out" aria-label="Sign out"><span data-icon-logout aria-hidden="true"></span></button>
+      <button class="pill" type="button" data-focus="pause-pill" title="Status">Connecting</button>
+    </div>
+  </aside>
+  <button class="side-show" type="button" data-sidebar-toggle title="Show sidebar (Ctrl+B)" aria-label="Show sidebar" hidden></button>
+  <div class="side-resizer" data-side-resizer role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
+  <main class="main-pane" id="main" tabindex="-1">
     <div id="view" aria-live="off"></div>
-    <form class="logout-form" method="post" action="/logout" hidden>
-      <input type="hidden" name="csrf">
-      <button class="btn">Sign out</button>
-    </form>
   </main>
+  <p class="connection" role="status" hidden></p>
+  <form class="logout-form" method="post" action="/logout" hidden>
+    <input type="hidden" name="csrf">
+    <button class="btn">Sign out</button>
+  </form>
 </div>
 
+<div id="quick" class="quick-overlay" data-quick-overlay hidden>
+  <div class="quick-panel" role="dialog" aria-modal="true" aria-label="Quick switcher">
+    <div class="quick-top">
+      <input id="quick-input" class="quick-input" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="quick-list" aria-label="Search tickets and commands" placeholder="Jump to a ticket or command" autocomplete="off" spellcheck="false">
+    </div>
+    <div id="quick-list" class="quick-list" role="listbox" aria-label="Results"></div>
+  </div>
+</div>
+<div id="theme-toast" class="theme-toast" role="status" aria-live="polite" hidden></div>
+<div id="undo-bar" class="undo-bar" role="status" aria-live="polite" hidden>
+  <span class="undo-text"></span>
+  <button class="btn sm undo-btn" type="button" data-undo-clear>Undo</button>
+</div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden>
   <span class="toast-text"></span>
   <button class="icon-btn" type="button" data-toast-close aria-label="Dismiss message">
