@@ -2,7 +2,9 @@
 
 Label a GitHub issue to get a pull request, a question or a reason why the work stopped. The shared inbox shows comments and worker progress. Merging requires an explicit decision on a particular commit.
 
-Start with the [north star](NORTH_STAR.md), [architecture](ARCHITECTURE.md), [installation and recovery guide](DEPLOYMENT.md) or [local tests and failure drills](TESTING.md).
+**[Try one ticket](DEPLOYMENT.md#try-one-ticket)** · [Architecture](ARCHITECTURE.md) · [North star](NORTH_STAR.md) · [Tests and failure drills](TESTING.md)
+
+Already have a factory URL? Sign in, open **Admin** using the sliders in the sidebar, and follow [Connect GitHub and run a ticket](DEPLOYMENT.md#connect-github-and-run-a-ticket). You can leave Linear, Slack, webhooks and GitHub sign-in off for the first run.
 
 ## Run it
 
@@ -10,7 +12,7 @@ Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforceme
 
 Create a Secret named `factory` with these keys.
 
-1. `app.json` with the GitHub App id and `app.pem` with its signing key. Install the app on the selected repository with access to issues, pull requests, contents, checks and Actions.
+1. Optional when connecting through Admin. Use `app.json` with the GitHub App id and `app.pem` with its signing key. Install the app on the selected repository with access to issues, pull requests, contents, checks and Actions.
 2. `database-url` with the PostgreSQL connection string, `worker-secret` with at least 32 random bytes encoded as text, and `model-key` for the model endpoint. Keep the same worker secret on all replicas.
 3. `admin-login` containing one username and password separated by a colon. Optional `team-logins` has one username, role and password per line separated by colons. Roles are admin, member and viewer. Restart the replicas after changes.
 4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Allowed GitHub users sign in as members and can post as themselves. Use a local admin account for settings or set TF_GITHUB_ADMIN to one allowed GitHub login. The sliders button opens Admin at the bottom of the sidebar. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.

@@ -3339,7 +3339,7 @@ function wfRow(st, i, total) {
         btn('button.icon-btn.is-down', { 'data-wf-down': '', 'aria-label': `Move step ${n} down`, disabled: i === total - 1 }, icon('arrowUp', 14)),
         btn('button.icon-btn.danger', { 'data-wf-del': '', 'aria-label': `Delete step ${n}`, disabled: total <= 1 }, icon('x', 14)))),
     h('label.wf-field', h('span', { text: 'Instructions' }),
-      h('textarea.in.wf-do', { rows: '2', 'data-wf': 'do', 'aria-label': `Step ${n} instructions`,
+      h('textarea.in.wf-do', { rows: '8', 'data-wf': 'do', 'aria-label': `Step ${n} instructions`,
         placeholder: 'What this step should do', text: st.do })),
     h('div.wf-row-meta',
       h('label.wf-check', h('input', { type: 'checkbox', 'data-wf': 'read_only', checked: st.read_only }),
@@ -3350,7 +3350,6 @@ function wfRow(st, i, total) {
 }
 
 function buildWorkflowSection(set) {
-  const oldApi = typeof set.default_model !== 'string';
   const steps = wfReadSteps(set);
   const wfText = typeof set.workflow === 'string' ? set.workflow : '';
   const wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
@@ -3366,16 +3365,6 @@ function buildWorkflowSection(set) {
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
-  if (oldApi) {
-    section.append(
-      h('p.wf-upgrade', { role: 'status', text: 'Workflow editing is waiting for a server upgrade. Reload after the upgrade to edit steps.' }),
-      steps.length ? h('ol.wf-steps', ...steps.map((st, i) => h('li.wf-step',
-        h('div.wf-step-static', h('span.wf-step-num', { text: `${i + 1}.` }), h('span.wf-step-name', { text: st.name || 'Step' }),
-          st.read_only && h('span.wf-tag', { text: 'read only' }), st.model && h('span.wf-tag', { text: st.model })),
-        h('p.wf-step-do', { class: st.do ? null : 'wf-step-do-empty', text: st.do || 'No details.' })))) : null,
-      checkRow);
-    return section;
-  }
   const defaultModel = h('div.field.wf-default',
     h('label', { for: 'f-default_model', text: 'Default model' }),
     h('div.input-wrap', h('input.in', { id: 'f-default_model', name: 'default_model', type: 'text',
@@ -3634,7 +3623,8 @@ function providerSetup() {
         const choice = options.includes(picker.value) ? picker.value : active;
         const state = data[choice];
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
-        rowStatus.textContent = state.mounted ? 'Deployment' : state.configured ? 'Configured' : 'Not set up';
+        rowStatus.title = state.mounted ? 'Configured when the factory was installed.' : '';
+        rowStatus.textContent = state.configured ? 'Configured' : 'Not set up';
         toggle.textContent = state.configured ? 'Configure' : 'Set up';
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
@@ -3787,18 +3777,14 @@ async function onSaveSettings(e) {
     params.set('label_source', box.dataset.source);
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
-  if (typeof set.default_model === 'string') {
-    params.set('workflow_revision', set.workflow_revision);
-    params.set('default_model', val('default_model'));
-    const editor = $('[data-wf-editor]', form);
-    const reset = editor?.dataset.wfReset === 'true';
-    const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
-    if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {
-      params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
-
-    }
+  params.set('workflow_revision', set.workflow_revision);
+  params.set('default_model', val('default_model'));
+  const editor = $('[data-wf-editor]', form);
+  const reset = editor?.dataset.wfReset === 'true';
+  const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
+  if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {
+    params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
   }
-
   const res = await postAction('/api/settings', params);
   S.saving = false;
   if (saveBtn) saveBtn.disabled = false;
