@@ -7,6 +7,14 @@ pub struct Person {
     pub chat: String,
 }
 
+fn default_auto_update_existing() -> bool {
+    true
+}
+
+fn default_base_branch() -> String {
+    "main".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub repo: String,
@@ -17,6 +25,10 @@ pub struct Settings {
     pub spend_limit_usd: f64,
     pub max_concurrent: usize,
     pub people: Vec<Person>,
+    #[serde(default = "default_auto_update_existing")]
+    pub auto_update: bool,
+    #[serde(default = "default_base_branch")]
+    pub base_branch: String,
 }
 
 impl Default for Settings {
@@ -28,8 +40,10 @@ impl Default for Settings {
             planner_model: String::new(),
             implementer_model: String::new(),
             spend_limit_usd: 5.0,
-            max_concurrent: 2,
+            max_concurrent: 3,
             people: Vec::new(),
+            auto_update: false,
+            base_branch: default_base_branch(),
         }
     }
 }
@@ -50,6 +64,10 @@ pub struct StageEntry {
 pub struct Check {
     pub command: String,
     pub passed: bool,
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub head_sha: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +160,7 @@ pub struct SettingsInput {
     pub spend_limit_usd: f64,
     pub max_concurrent: usize,
     pub people: Vec<Person>,
+    pub auto_update: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

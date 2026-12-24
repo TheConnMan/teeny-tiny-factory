@@ -67,6 +67,7 @@ pub struct Task {
     pub summary: String,
     pub default_changes: Vec<String>,
     pub default_branch_changes: Vec<String>,
+    pub conflict_retry: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -565,6 +566,24 @@ fn apply_env(cmd: &mut Command, env: &[(String, String)]) {
 fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
     let body = task.body.to_lowercase();
     r.out.title = task.title.clone();
+    if task.kind == "check" {
+        r.stage("checking");
+        if let Some(cmd) = read_repo_check(&r.repo) {
+            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+            if !ok {
+                r.fail(&format!("Check failed: {}", cut(&out, 300)), true);
+                return 1;
+            }
+            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
+            r.out.tested.push(format!("ran `{cmd}`: passed"));
+            r.out.summary = "The combined tree passed the check.".into();
+        } else {
+            r.out.untested.push("no test command was found in the repository".into());
+            r.out.summary = "No check command was found in the repository.".into();
+        }
+        r.finish("pr");
+        return 0;
+    }
     r.stage("planning");
     if body.contains("scripted: question") {
         let q = format!(
@@ -590,25 +609,6 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
         r.out.evidence = evidence;
         r.out.summary = "Scripted run declined to open a PR.".into();
         r.finish("no_pr");
-        return 0;
-    }
-    if task.kind == "check" {
-        r.stage("working");
-        r.stage("checking");
-        if let Some(cmd) = read_repo_check(&r.repo) {
-            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
-            if !ok {
-                r.fail(&format!("Check failed: {}", cut(&out, 300)), true);
-                return 1;
-            }
-            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
-            r.out.tested.push(format!("ran `{cmd}`: passed"));
-            r.out.summary = "The combined tree passed the check.".into();
-        } else {
-            r.out.untested.push("no test command was found in the repository".into());
-            r.out.summary = "No check command was found in the repository.".into();
-        }
-        r.finish("pr");
         return 0;
     }
     if task.kind == "conflict" {
@@ -802,15 +802,9 @@ fn scripted_edit(repo: &Path, task: &Task) -> Result<String, String> {
 // ---------- real ----------
 
 fn run_real(r: &mut Runner, task: &Task) -> i32 {
-    let _opencode_config = write_opencode_config(task);
     if let Some(sig) = signal_received() {
         let e = format!("terminated by signal {sig}");
         r.fail(&e, true);
-        return 1;
-    }
-    if let Err(e) = wait_gate(&task.gate_url) {
-        r.out_line("say", &e);
-        r.fail(&e, false);
         return 1;
     }
     if let Err(e) = wait_network_isolated() {
@@ -837,15 +831,30 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
         r.finish("pr");
         return 0;
     }
+    let _opencode_config = write_opencode_config(task);
+    if let Err(e) = wait_gate(&task.gate_url) {
+        r.out_line("say", &e);
+        r.fail(&e, false);
+        return 1;
+    }
     let temp_git = prepare_temp_git(&r.repo);
     let before = snapshot(&r.repo);
 
     let mut ticket = ticket_text(task);
     if task.kind == "conflict" {
         ticket.push_str(&format!(
-            "\n\nMerge conflict fix for the open pull request. PR summary: {}. Conflicting files: {}. What landed on the default branch since: {}. Keep what both sides meant; the docs and tests are the authority; change nothing beyond the conflict; leave no conflict markers; run the whole check. Ask one question if the two sides truly want opposite behavior.",
+            "\n\nMerge conflict fix for the open pull request, not a fresh ticket request. PR summary: {}. Conflicting files: {}. What landed on the default branch since: {}. Keep what both sides meant; the docs and tests are the authority; change nothing beyond the conflict; resolve every conflict marker in the working tree; run the whole check. Do not choose no_pr because the ticket's work already appears present: the merge conflict itself is the task. Ask one question only if the two sides truly want opposite behavior.",
             task.pr_summary,
             task.conflict_files.join(", "),
+            task.default_changes.join("; ")
+        ));
+        if task.conflict_retry {
+            ticket.push_str("\n\nA previous attempt did not resolve this conflict and conflict markers are still in the working tree. Resolve every conflict marker now and return outcome pr with the resolution; do not return no_pr because the work already appears done.");
+        }
+    }
+    if task.kind == "fix" {
+        ticket.push_str(&format!(
+            "\n\nFollow-up fix on the open pull request branch, not a fresh ticket request. The check failed after the default branch was merged. Failure: {}. Fix the failing tests with the smallest complete change, run the whole check, and do not decline because the ticket's work already appears present.",
             task.default_changes.join("; ")
         ));
     }

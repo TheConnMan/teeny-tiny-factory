@@ -78,6 +78,20 @@ pub struct ConflictPrep {
     pub default_changes: Vec<String>,
     #[serde(default)]
     pub default_sha: String,
+    #[serde(default)]
+    pub up_to_date: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpdateMerge {
+    pub clean: bool,
+    /// The branch head that was actually merged (may differ if the branch moved).
+    pub head_sha: String,
+    /// The new branch head after a clean merge, or the existing head when already merged.
+    pub new_sha: String,
+    pub conflict_files: Vec<String>,
+    pub default_changes: Vec<String>,
+    pub default_sha: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -85,6 +99,8 @@ pub struct ConflictFinish {
     pub new_sha: String,
     #[serde(default)]
     pub default_sha: String,
+    #[serde(default)]
+    pub up_to_date: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -156,6 +172,8 @@ pub struct Task {
     pub default_changes: Vec<String>,
     #[serde(default)]
     pub default_branch_changes: Vec<String>,
+    #[serde(default)]
+    pub conflict_retry: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -263,7 +281,43 @@ pub trait Forge: Send + Sync {
     ) -> PortResult<ConflictPrep> {
         self.prepare_conflict(branch, sha, repo_dir, git_dir).await
     }
+    /// Deterministic merge of the default branch into an open PR branch in the
+    /// trusted checkout. Clean merges are committed and pushed without force;
+    /// a moved branch is refetched and redone. Conflicts are left for the queue.
+    async fn merge_default_into_branch(
+        &self,
+        _branch: &str,
+        _expected_sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> PortResult<UpdateMerge> {
+        Err("Updating the default branch is not available.".into())
+    }
+    /// Check out an existing PR branch at its current remote head for a follow-up run.
+    async fn checkout_branch(
+        &self,
+        _branch: &str,
+        _expected_sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> PortResult<String> {
+        Err("Checking out a branch is not available.".into())
+    }
+    /// Publish the worktree changes on top of an existing PR branch without force.
+    async fn publish_branch_update(
+        &self,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+        _branch: &str,
+        _old_sha: &str,
+        _message: &str,
+    ) -> PortResult<PublishOutcome> {
+        Err("Updating a pull request branch is not available.".into())
+    }
     async fn default_head(&self) -> PortResult<String> {
+        Ok(String::new())
+    }
+    async fn default_branch(&self) -> PortResult<String> {
         Ok(String::new())
     }
     async fn head_by(&self, _sha: &str) -> PortResult<String> {
@@ -280,6 +334,10 @@ pub trait Forge: Send + Sync {
         Err("Fixing conflicts is not available.".into())
     }
     async fn run_ci(&self, branch: &str) -> PortResult<()>;
+    /// The repository's workflow file text on the default branch, size-capped, empty when absent.
+    async fn workflow_text(&self) -> PortResult<String> {
+        Ok(String::new())
+    }
 }
 
 #[async_trait]

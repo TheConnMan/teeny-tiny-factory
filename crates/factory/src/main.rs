@@ -121,7 +121,7 @@ impl Config {
                 "go-deepseek-v4.1-flash",
             ),
             spend_limit_usd: parse(&["TF_SPEND_LIMIT_USD"], 5.0),
-            max_concurrent: parse(&["TF_MAX_CONCURRENT"], 2).max(1),
+            max_concurrent: parse(&["TF_MAX_CONCURRENT"], 3).max(1),
             allowed,
             channel: env_or(&["TF_CHANNEL"], ""),
             gate_ip: env_or(
@@ -157,6 +157,8 @@ impl Config {
                 .iter()
                 .map(|g| Person { github: g.clone(), chat: String::new() })
                 .collect(),
+            auto_update: false,
+            base_branch: String::new(),
         }
     }
 }
@@ -471,6 +473,7 @@ impl Forge for ForgeAdapter {
             conflict_files: prep.conflict_files,
             default_changes: prep.default_changes,
             default_sha: prep.default_sha,
+            up_to_date: prep.up_to_date,
         })
     }
 
@@ -492,12 +495,72 @@ impl Forge for ForgeAdapter {
             conflict_files: prep.conflict_files,
             default_changes: prep.default_changes,
             default_sha: prep.default_sha,
+            up_to_date: prep.up_to_date,
+        })
+    }
+
+    async fn merge_default_into_branch(
+        &self,
+        branch: &str,
+        expected_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<tf_core::UpdateMerge> {
+        let gh = self.gh(&self.configured_label())?;
+        let out = gh
+            .merge_default_into_branch(branch, expected_sha, repo_dir, git_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::UpdateMerge {
+            clean: out.clean,
+            head_sha: out.head_sha,
+            new_sha: out.new_sha,
+            conflict_files: out.conflict_files,
+            default_changes: out.default_changes,
+            default_sha: out.default_sha,
+        })
+    }
+
+    async fn checkout_branch(
+        &self,
+        branch: &str,
+        expected_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<String> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.checkout_branch(branch, expected_sha, repo_dir, git_dir)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn publish_branch_update(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        old_sha: &str,
+        message: &str,
+    ) -> PortResult<CorePublish> {
+        let gh = self.gh(&self.configured_label())?;
+        let out = gh
+            .publish_branch_update(repo_dir, git_dir, branch, old_sha, message)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(match out {
+            tf_github::PublishOutcome::Pushed { .. } => CorePublish::Pushed,
+            tf_github::PublishOutcome::NoChanges => CorePublish::NoChanges,
         })
     }
 
     async fn default_head(&self) -> PortResult<String> {
         let gh = self.gh(&self.configured_label())?;
         gh.default_head().await.map_err(|e| e.to_string())
+    }
+
+    async fn default_branch(&self) -> PortResult<String> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.base_branch().await.map_err(|e| e.to_string())
     }
 
     async fn head_by(&self, sha: &str) -> PortResult<String> {
@@ -530,12 +593,21 @@ impl Forge for ForgeAdapter {
             .finish_conflict(branch, sha, message, repo_dir, git_dir)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(tf_core::ConflictFinish { new_sha: out.new_sha, default_sha: out.default_sha })
+        Ok(tf_core::ConflictFinish {
+            new_sha: out.new_sha,
+            default_sha: out.default_sha,
+            up_to_date: out.up_to_date,
+        })
     }
 
     async fn run_ci(&self, branch: &str) -> PortResult<()> {
         let gh = self.gh(&self.configured_label())?;
         gh.run_ci(branch).await.map_err(|e| e.to_string())
+    }
+
+    async fn workflow_text(&self) -> PortResult<String> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.workflow_text().await.map_err(|e| e.to_string())
     }
 }
 
@@ -826,7 +898,13 @@ impl Backend for BackendAdapter {
     }
 
     async fn settings(&self) -> Value {
-        serde_json::to_value(self.engine.settings()).unwrap_or_else(|_| json!({}))
+        let _ = self.engine.refresh_base_branch().await;
+        let mut v = serde_json::to_value(self.engine.settings()).unwrap_or_else(|_| json!({}));
+        let workflow = self.engine.workflow_text().await;
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("workflow".into(), json!(workflow));
+        }
+        v
     }
 
     async fn save_settings(&self, fields: HashMap<String, String>) -> Result<(), UserError> {
@@ -866,6 +944,17 @@ impl Backend for BackendAdapter {
             },
             None => cur.max_concurrent,
         };
+        let auto_update = match fields.get("auto_update") {
+            Some(raw) => match raw.trim() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(UserError::new("The auto_update setting must be true or false.")
+                        .field("auto_update", "Enter true or false."));
+                }
+            },
+            None => cur.auto_update,
+        };
         let input = SettingsInput {
             repo: get("repo", cur.repo.clone()),
             label: get("label", cur.label.clone()),
@@ -875,6 +964,7 @@ impl Backend for BackendAdapter {
             spend_limit_usd,
             max_concurrent,
             people,
+            auto_update,
         };
         self.engine.update_settings(input).await.map_err(engine_err)
     }
