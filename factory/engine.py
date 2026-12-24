@@ -13,6 +13,9 @@ def safe(text):
     return text.replace("<!--", "<!\u200b--").replace("@", "@\u200b")
 
 
+PR_STATUSES = ("pr_open", "waiting_ci", "merging")
+
+
 class Engine:
     def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False, slack=False):
         self.ticket_source = "both"
@@ -311,6 +314,20 @@ class Engine:
         t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
+    def _apply_pr(self, t, pr, project=True):
+        if project:
+            project_pr(t, pr)
+        approval = t.pop("approval", None)
+        if approval and (
+            t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
+            and now() - approval["at"] < 86400 and not t["conflict"]
+        ):
+            if t["ci"] == "passed" and view(t)["can_merge"]:
+                self.host.merge(t["pr_number"], t["head_sha"])
+                t.update(status="merged", merged_by=approval["actor"])
+            elif t["status"] == "waiting_ci":
+                t.update(status="merging", approval=approval)
+
     def sync(self):
         started = time.time()
         with self.store.lock(-1) as sync:
@@ -341,29 +358,14 @@ class Engine:
             self.store.put(sync, "workflow", self.host.workflow())
             if pulls:
                 self.store.put(sync, "base", next(iter(pulls.values()))["base"]["ref"])
+            refreshed = set()
             for issue in issues:
                 n = issue["number"]
                 try:
                     self.refresh(issue, pulls.get(n), settings, importing)
                 except BlockingIOError:
                     continue
-            # GitHub can close the linked issue as part of an external merge.
-            visible = {issue["number"] for issue in issues}
-            for row in self.store.pending_reviews(sync):
-                n = row["number"]
-                pull = pulls.get(n)
-                if n in visible or not pull or pull["state"] != "closed":
-                    continue
-                try:
-                    with self.store.lock(n) as c:
-                        ticket = self.store.ticket(c, n)
-                        if (ticket.get("pr_number") == pull["number"]
-                                and ticket["status"] in ("pr_open", "waiting_ci", "merging")):
-                            project_pr(ticket, pull)
-                            ticket.pop("approval", None)
-                            self.save(c, ticket)
-                except BlockingIOError:
-                    continue
+                refreshed.add(n)
             if self.linear and self.ticket_source != "github":
                 initial = not self.store.get("linear_synced")
                 try:
@@ -372,11 +374,27 @@ class Engine:
                             self.refresh(issue, pulls.get(issue["number"]), settings, initial)
                         except BlockingIOError:
                             continue
+                        refreshed.add(issue["number"])
                 except RuntimeError:
                     self.store.put(sync, "linear_delayed", True)
                 else:
                     self.store.put(sync, "linear_delayed", False)
                     self.store.put(sync, "linear_synced", started)
+            # GitHub can close the linked issue as part of an external merge.
+            for row in self.store.pending_reviews(sync):
+                n = row["number"]
+                if n in refreshed:
+                    continue
+                try:
+                    with self.store.lock(n) as c:
+                        ticket = self.store.ticket(c, n)
+                        if (not ticket or ticket.get("status") not in PR_STATUSES
+                                or not ticket.get("pr_number")):
+                            continue
+                        self._apply_pr(ticket, self.host.pr(ticket["pr_number"]))
+                        self.save(c, ticket)
+                except BlockingIOError:
+                    continue
             self.store.put(sync, "failures", 0)
             self.store.put(sync, "synced", started)
 
@@ -399,10 +417,14 @@ class Engine:
                          status="no_pr", summary="Waiting for an authorized label.")
             if t["status"] in ACTIVE:
                 return
+            targeted = None
+            if pull is None and t["status"] in PR_STATUSES and t.get("pr_number"):
+                targeted = self.host.pr(t["pr_number"])
+                pull = targeted
             comments = self.linear.comments(linear_id) if linear_id else (
                 self.tracker.comments(n) if issue.get("comments") else [])
             if pull:
-                pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
+                pr = targeted or (self.host.pr(pull["number"]) if pull["state"] == "open" else pull)
                 # pulls() only returns this app's branches in the configured repository.
                 imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
                 own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
@@ -415,24 +437,18 @@ class Engine:
                     t.update(failure="", ended_at=t.get("ended_at") or now())
                     for step in t.get("steps", []):
                         step["state"] = "done"
-                    project_pr(t, pr)
-                if not recovered and not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
-                        and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
-                    project_pr(t, pr)
+                    self._apply_pr(t, pr)
+                elif not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
+                          and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
+                    self._apply_pr(t, pr)
+                else:
+                    self._apply_pr(t, pr, project=False)
                 replies = self.host.comments(pull["number"])
                 if linear_id:
                     replies = [dict(r, id=epoch(r["created_at"]) * 1000000) for r in replies]
                 comments += replies
-            if approval := t.pop("approval", None):
-                if not pull:
-                    t.update(status="failed", failure="The approved pull request is missing.")
-                elif (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
-                      and now() - approval["at"] < 86400 and not t["conflict"]):
-                    if t["ci"] == "passed" and view(t)["can_merge"]:
-                        self.host.merge(t["pr_number"], t["head_sha"])
-                        t.update(status="merged", merged_by=approval["actor"])
-                    elif t["status"] == "waiting_ci":
-                        t.update(status="merging", approval=approval)
+            elif approval := t.pop("approval", None):
+                t.update(status="failed", failure="The approved pull request is missing.")
             comments.sort(key=lambda x: x["id"])
             bot = self.linear.login if linear_id else self.tracker.login
             t["messages"] = thread(issue, comments, bot)

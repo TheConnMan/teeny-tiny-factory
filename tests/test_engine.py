@@ -681,6 +681,87 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_pending_pr_refreshes_with_or_without_label_without_duplicate_lookup(system):
+    (a, b), repo, _, _ = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="waiting_ci", run=1, pr_number=9, head_sha="abc",
+                      published_sha="abc", branch="teeny-tiny/7-1")
+        a.save(c, ticket)
+    calls = []
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main"), html_url="https://example.test/9",
+             ci="failed", mergeable=False, mergeable_state="clean")
+    repo.pr = lambda number: calls.append(number) or p
+    repo.pulls = lambda: []
+    b.sync()
+    assert calls == [9]
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["ci"] == "failed"
+    calls.clear()
+    b.sync()
+    assert calls == [9]
+    repo.issues = lambda label: []
+    calls.clear()
+    b.sync()
+    assert calls == [9]
+
+
+def test_deferred_merge_survives_label_removal(system):
+    (a, b), repo, _, _ = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="merging", run=1, pr_number=9, head_sha="abc",
+                      published_sha="abc", branch="teeny-tiny/7-1",
+                      approval=dict(sha="abc", actor="alex", pr=9, at=int(time.time())))
+        a.save(c, ticket)
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main"), html_url="https://example.test/9",
+             ci="passed", mergeable=True, mergeable_state="clean")
+    calls = []
+
+    def merge(number, sha):
+        assert number == 9 and sha == "abc"
+        repo.merged += 1
+
+    repo.pr = lambda number: calls.append(number) or p
+    repo.merge = merge
+    repo.issues = lambda label: []
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "merged" and ticket["merged_by"] == "alex"
+    assert repo.merged == 1 and calls == [9]
+    with a.store.lock(7) as c:
+        assert "approval" not in a.store.ticket(c, 7)
+
+
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("visible", [False, True])
+def test_external_pull_close_or_merge_with_or_without_visible_issue(system, merged, visible):
+    (a, b), repo, _, _ = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="pr_open", run=1, pr_number=9, head_sha="abc",
+                      published_sha="abc", branch="teeny-tiny/7-1")
+        a.save(c, ticket)
+    p = dict(number=9, state="closed", merged=merged,
+             head=dict(ref="teeny-tiny/7-1", sha="abc"), base=dict(ref="main"),
+             html_url="https://example.test/9", ci="passed")
+    if merged:
+        p["merged_at"] = "2026-01-01T00:00:00Z"
+    calls = []
+    repo.pr = lambda number: calls.append(number) or p
+    repo.pulls = lambda: []
+    if not visible:
+        repo.issues = lambda label: []
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == ("merged" if merged else "closed")
+    assert calls == [9]
+
+
 def test_workflow_model_overrides_are_snapshotted(system):
     (a, b), repo, _, pool = system
     repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"

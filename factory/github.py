@@ -214,7 +214,7 @@ class GitHub:
         )
 
     def pulls(self):
-        return [p for p in self._pages("/pulls", state="all") if self._owned(p)]
+        return [p for p in self._pages("/pulls", state="open") if self._owned(p)]
 
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")

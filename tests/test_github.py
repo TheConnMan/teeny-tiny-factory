@@ -142,7 +142,6 @@ def test_issue_event_identity_and_cache(github):
 
 def test_all_factory_pulls(github):
     gh, pending, calls = github
-    closed = dict(PULL, state="closed")
     pending.extend(
         [
             more(
@@ -154,11 +153,11 @@ def test_all_factory_pulls(github):
                     dict(PULL, head=dict(HEAD, ref="other")),
                 ]
             ),
-            [closed],
+            [PULL],
         ]
     )
-    assert gh.pulls() == [closed]
-    assert all(r.url.params["state"] == "all" for r in calls)
+    assert gh.pulls() == [PULL]
+    assert all(r.url.params["state"] == "open" for r in calls)
     assert gh.login == BOT["login"]
 
 

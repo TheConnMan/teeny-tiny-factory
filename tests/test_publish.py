@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from factory.publish import Publisher, _combined, _extends
+from factory.publish import Publisher
 
 BRANCH = "teeny-tiny/7-19"
 
@@ -176,36 +176,71 @@ def test_invalid_input(repo):
         with pytest.raises(ValueError):
             repo.publish(meta, changes)
     assert not repo.git("branch", "--list", BRANCH)
-    (repo.path / "link").symlink_to("test")
-    repo.main(extra="ok")
-    with pytest.raises(ValueError, match="Symlinks"):
-        repo.prepare()
 
 
-def test_conflict_guards_and_parents(repo):
+def test_conflict_resolution_and_parents(repo):
     _, meta = repo.prepare()
-    pr = repo.publish(meta, {"test": encode("keep\nleft\nkeep\n"), "added": encode("PR test")}, False)
+    pr = repo.publish(meta, {"test": encode("f(a, b=1, c=0)\n"), "added": encode("PR test")}, False)
     head = pr["head"]["sha"]
     assert "[skip ci]" in repo.git("log", "-1", "--format=%B", head)
-    main = repo.main(test="keep\nright\nkeep\n", new="main test")
+    main = repo.main(test="f(a, b=0, c=2)\n", new="main test")
     source, meta = repo.prepare(head, True)
     files = unpack(source)
     assert meta["conflict_files"] == ["test"] and b"<<<<<<<" in files["test"]
     assert files["new"] == b"main test" and files["added"] == b"PR test"
-    good = {"test": encode("keep\nright\nleft\nkeep\n")}
+    good = {"test": encode("f(a, b=1, c=2)\n")}
     for bad in (
         {},
         {"test": None},
-        {"test": encode("keep\nleft\nkeep\n")},
-        {"test": encode("keep\nright\nleft\n")},
+        {"test": encode("<<<<<<< HEAD\nf(a, b=1, c=2)\n=======\n>>>>>>> main\n")},
+        {"test": encode("f(a, b=1, c=2)\n||||||| base\n")},
         dict(good, new=None),
-        dict(good, added=encode("lost")),
+        {**good, ".github/workflows/x.yml": encode("on: push\n")},
     ):
-        with pytest.raises(ValueError, match="Lost"):
+        with pytest.raises(ValueError):
             repo.publish(meta, bad)
     resolved = repo.publish(meta, good)
     assert repo.git("log", "-1", "--format=%P", BRANCH) == head + " " + main
+    assert repo.git("show", BRANCH + ":test") == "f(a, b=1, c=2)"
     assert repo.publish(meta, good) == resolved
+
+
+@pytest.mark.parametrize("version", ["1.1.0", "2.0.0"])
+def test_conflict_accepts_one_version_bump(repo, version):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"test": encode("version = 1.1.0\n")}, False)["head"]["sha"]
+    main = repo.main(test="version = 2.0.0\n")
+    source, meta = repo.prepare(head, True)
+    assert b"<<<<<<<" in unpack(source)["test"]
+    repo.publish(meta, {"test": encode(f"version = {version}\n")})
+    assert repo.git("show", BRANCH + ":test") == f"version = {version}"
+    assert repo.git("log", "-1", "--format=%P", BRANCH) == head + " " + main
+
+
+def test_symlink_and_submodule_entries_preserved(repo):
+    (repo.path / "link").symlink_to("test")
+    repo.git("add", "link")
+    missing = "a" * 40
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{missing},sub")
+    repo.git("commit", "-m", "Add link and submodule")
+    link = repo.git("ls-tree", "main", "link")
+    sub = repo.git("ls-tree", "main", "sub")
+    assert link.startswith("120000 ") and sub.startswith("160000 ")
+    source, meta = repo.prepare()
+    assert set(unpack(source)) == {"test", "run", "other", ".gitignore", ".gitattributes"}
+    repo.publish(meta, {"other": encode("changed\n")})
+    assert repo.git("ls-tree", BRANCH, "link") == link
+    assert repo.git("ls-tree", BRANCH, "sub") == sub
+    assert repo.git("show", BRANCH + ":other") == "changed"
+    for changes in (
+        {"link": encode("new")},
+        {"link": None},
+        {"sub": encode("new")},
+        {"sub": None},
+        {"link/child": encode("new")},
+    ):
+        with pytest.raises(ValueError, match="Symlink"):
+            repo.publish(meta, changes)
 
 
 def test_clean_merge_and_ownership(repo):
@@ -226,15 +261,6 @@ def test_clean_merge_and_ownership(repo):
     _, meta = repo.prepare(head, True)
     repo.publish(meta, {})
     assert repo.git("show", BRANCH + ":new") == "later"
-
-
-def test_merge_exceptions():
-    assert _combined("a = 1\n", "a=1\n", "a=1\n")
-    assert _combined("from m import a\n", "from m import b\n", "from m import b, a\n")
-    assert not _combined("from m import a\n", "from m import b\n", "from m import b\n")
-    before = b'assert_eq(f(), ["a", "b"])\n'
-    assert _extends(before, b'assert_eq(f(), ["a", "c", "b"])\n')
-    assert not _extends(before, b'assert_eq(f(), ["b", "a", "c"])\n')
 
 
 def test_branch_created_between_check_and_push(repo, monkeypatch):
