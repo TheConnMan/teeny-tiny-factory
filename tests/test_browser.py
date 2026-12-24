@@ -553,6 +553,7 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
     (tmp_path / "admin-login").write_text("alex:sample")
     repo.workflow = lambda: "check: true-command"
     node.sync()
+    save_ticket(node, 7, status="stopped")
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -592,6 +593,67 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
                 page.mouse.wheel(0, 3000)
                 expect(page.locator(".form-foot")).to_be_in_viewport()
                 fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32), lambda _: "")
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=model]")
+            card.get_by_text("Set up", exact=True).click()
+            card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            card.get_by_label("API key", exact=True).fill("browser-model-key")
+            card.get_by_label("Default model", exact=True).fill("openai/gpt-4.1")
+            fits(page)
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card).to_contain_text("Saved")
+            status = providers.status()["model"]
+            assert status["configured"] and status["key_present"]
+            assert status["fields"] == {"base_url": "https://provider.test/v1", "model": "openai/gpt-4.1"}
+            assert "browser-model-key" not in page.content()
+            page.reload()
+            card = page.locator("[data-provider-row=model]")
+            expect(card).to_contain_text("Configured")
+            card.get_by_text("Configure", exact=True).click()
+            expect(card.get_by_label("API key", exact=True)).to_have_value("")
+            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            expect(workflow.locator("#f-default_model")).to_have_value("openai/gpt-4.1")
+            assert workflow.locator("#f-default_model").evaluate("el => el.readOnly")
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/admin")
+            fits(phone)
+            model = phone.locator("[data-provider-row=model]")
+            model.get_by_text("Configure", exact=True).click()
+            fits(phone)
+            model.get_by_label("Default model", exact=True).fill("anthropic/claude-3.5-sonnet")
+            model.get_by_role("button", name="Save", exact=True).click()
+            expect(model).to_contain_text("Saved")
+            expect(phone.locator(".providers > .hint")).to_contain_text("Saved")
+            assert providers.status()["model"]["fields"]["model"] == "anthropic/claude-3.5-sonnet"
+            assert providers.model()["key"] == "browser-model-key"
+            fits(phone)
             assert not errors
         finally:
             browser.close()

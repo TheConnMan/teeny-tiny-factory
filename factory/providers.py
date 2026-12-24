@@ -1,8 +1,11 @@
 """Shared, versioned provider configuration. Secrets never enter the public projection."""
 import base64
 import hashlib
+import ipaddress
 import json
 import re
+import socket
+from urllib.parse import urlsplit
 
 import httpx
 from cryptography.fernet import Fernet
@@ -12,10 +15,65 @@ class InvalidSetup(Exception):
     pass
 
 
+def public_ip(value):
+    try:
+        ip = ipaddress.ip_address(value)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.is_global and not (
+            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+            or ip.is_multicast or ip.is_unspecified)
+    except ValueError:
+        return False
+
+
+def model_url(raw):
+    if not isinstance(raw, str) or not raw or len(raw) > 2048 or any(c.isspace() for c in raw) or "\\" in raw:
+        raise InvalidSetup("Enter an HTTPS base URL.")
+    if "@" in raw or "?" in raw or "#" in raw:
+        raise InvalidSetup("Use a base URL without credentials, a query string or a fragment.")
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        raise InvalidSetup("Enter a valid HTTPS base URL.") from None
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise InvalidSetup("Use an HTTPS base URL.")
+    if parsed.username is not None or parsed.password is not None:
+        raise InvalidSetup("Remove credentials from the base URL.")
+    if parsed.query or parsed.fragment:
+        raise InvalidSetup("Remove the query string or fragment from the base URL.")
+    if port is not None and not 1 <= port <= 65535:
+        raise InvalidSetup("Enter a valid port in the base URL.")
+    host = parsed.hostname.lower()
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and port != 443:
+        netloc += f":{port}"
+    return f"https://{netloc}{parsed.path.rstrip('/')}", host, port or 443
+
+
+def model_addresses(host, port):
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise InvalidSetup("The base URL host could not be resolved.") from None
+    ips = []
+    for info in infos:
+        ip = info[4][0]
+        if not public_ip(ip):
+            raise InvalidSetup("The base URL must resolve only to public addresses.")
+        if ip not in ips:
+            ips.append(ip)
+    if not ips:
+        raise InvalidSetup("The base URL host could not be resolved.")
+    return ips
+
+
 class Providers:
     invalid = InvalidSetup
-    public = dict(github=("app_id",), linear=("team", "users"), slack=("channel", "users"))
-    private = dict(github=("pem",), linear=("key",), slack=("bot_token", "app_token"))
+    public = dict(github=("app_id",), linear=("team", "users"), slack=("channel", "users"),
+                  model=("base_url", "model"))
+    private = dict(github=("pem",), linear=("key",), slack=("bot_token", "app_token"), model=("key",))
 
     def __init__(self, pool, key, defaults, github, linear):
         self.pool, self.defaults = pool, defaults
@@ -28,9 +86,14 @@ class Providers:
                 singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea)""")
             c.execute("INSERT INTO provider_settings VALUES(true,0,NULL) ON CONFLICT DO NOTHING")
 
-    def read(self):
-        with self.pool.connection() as c:
+    def read(self, c=None):
+        if c is None:
+            with self.pool.connection() as c:
+                row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
+        else:
             row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
+        if not row:
+            return 0, {}
         changes = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
         return row["version"], changes
 
@@ -42,10 +105,30 @@ class Providers:
             values = data.get(name) or {}
             result[name] = dict(configured=bool(values), mounted=name not in changes and bool(values),
                                 fields={k: values.get(k, "") for k in fields})
+            if name == "model":
+                result[name]["key_present"] = bool(values.get("key"))
         return result
+
+    def model_config(self, c=None):
+        version, changes = self.read(c)
+        values = (self.defaults | changes).get("model")
+        model = dict(values) if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key", "model")) else None
+        return version, model
+
+    def model(self, c=None):
+        return self.model_config(c)[1]
+
+    def model_target(self, raw):
+        base, host, port = model_url(raw)
+        return host, port, urlsplit(base).path.rstrip("/") + "/chat/completions"
+
+    def model_addresses(self, host, port):
+        return model_addresses(host, port)
 
     def update(self, form):
         name, action = form.get("provider"), form.get("action")
+        if name == "model":
+            return self.update_model(form)
         version, changes = self.read()
         data = self.defaults | changes
         if not self.box:
@@ -79,7 +162,53 @@ class Providers:
             if not result.rowcount:
                 raise InvalidSetup("Settings changed. Reload Admin before saving.")
 
+    def update_model(self, form):
+        action = form.get("action")
+        if action not in ("connect", "save", "test"):
+            raise InvalidSetup("Unknown provider action.")
+        if not self.box:
+            raise InvalidSetup("Set a shared provider encryption key before setup.")
+        with self.pool.connection() as c, c.transaction():
+            c.execute("SELECT pg_advisory_xact_lock(-5)")
+            version, changes = self.read(c)
+            if str(version) != str(form.get("version")):
+                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            old = (self.defaults | changes).get("model") or {}
+            submitted = form.get("base_url", "").strip()
+            base, host, port = model_url(submitted)
+            model = form.get("model", "").strip()
+            key = form.get("key", "").strip()
+            if not model:
+                raise InvalidSetup("Enter a default model.")
+            if not re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", model):
+                raise InvalidSetup("Enter a valid default model name.")
+            if not key:
+                if not old.get("key"):
+                    raise InvalidSetup("Enter an API key for the first setup.")
+                if base != old.get("base_url"):
+                    raise InvalidSetup("Enter a new API key when changing the base URL.")
+                key = old["key"]
+            model_addresses(host, port)
+            if action == "test":
+                return
+            if c.execute("SELECT to_regclass('inbox') AS t").fetchone()["t"] and c.execute(
+                    "SELECT 1 FROM inbox WHERE data->>'status' IN ('queued','running','publishing') LIMIT 1").fetchone():
+                raise InvalidSetup("Wait for active runs to finish before changing the model provider.")
+            changes["model"] = dict(base_url=base, key=key, model=model)
+            result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
+                                  WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
+            if not result.rowcount:
+                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+
     def check(self, name, v):
+        if name == "model":
+            if not all(v.get(k) for k in self.public[name] + self.private[name]):
+                raise InvalidSetup("Enter an HTTPS base URL, API key and default model.")
+            _, host, port = model_url(v["base_url"])
+            if not re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", v["model"]):
+                raise InvalidSetup("Enter a valid default model name.")
+            model_addresses(host, port)
+            return
         if not all(v.values()):
             raise InvalidSetup("Fill in all required fields.")
         try:

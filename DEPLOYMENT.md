@@ -162,9 +162,17 @@ Open Admin and choose Connections. Set up GitHub for the configured repository, 
 
 Back up the shared `provider-key` separately from PostgreSQL. Without that optional key the factory uses the shared worker secret for encryption. Keep the same key across upgrades and restores. Changing it without re-encrypting the saved settings prevents startup.
 
+## Model provider
+
+Open Admin → Connections → Model and choose **Set up**. Enter an HTTPS OpenAI-compatible base URL such as `https://api.openai.com/v1` or `https://openrouter.ai/api/v1`, the API key, and the default model ID from that provider (for example `openai/gpt-4.1-mini`). Only public destinations are accepted; credentials, query strings and fragments are rejected. Save validates the URL and public DNS answers without sending a completion request. The key is encrypted with the shared provider key and never returned to browsers, logs, tickets or workers. Until the first save, the deployment's `model-key` and `TF_MODEL_UPSTREAM` settings continue to serve requests unchanged.
+
+The saved URL, key and default model are stored together in PostgreSQL and used by both replicas on the next request. Workflow shows the provider default as read-only; step overrides remain editable in Workflow. Provider or model changes are rejected while any run is queued, running or publishing.
+
+To rotate an idle installation, wait for active runs to finish, then open Admin → Connections → Model. Replace the key and save without changing the URL to keep the endpoint; changing the base URL requires entering a new key. A blank key keeps the saved key only when the normalized URL is unchanged. Save reports **Saved**, not verified, because no paid request is sent.
+
 ## Workflow models
 
-In Admin, Workflow sets one default model. Each step can override it with a model available at the configured endpoint. Edit, reorder or reset steps here. Admin saves steps to PostgreSQL. Reset restores the repository workflow. Setup, check and timeout stay in tiny-factory.yaml. Running jobs retain their workflow and worker image across compatible rolling upgrades. Use immutable image tags and retain older images until their jobs finish. Changes to the worker protocol require a migration before rollout.
+In Admin, Workflow sets one default model unless a model provider is configured. Each step can override it with a model available at the configured endpoint. Edit, reorder or reset steps here. Admin saves steps to PostgreSQL. Reset restores the repository workflow. Setup, check and timeout stay in tiny-factory.yaml. Running jobs retain their workflow and worker image across compatible rolling upgrades. Use immutable image tags and retain older images until their jobs finish. Changes to the worker protocol require a migration before rollout.
 
 In Connections, choose GitHub or Linear for tickets. Choose one or more start labels per source. Any selected label applied by an approved person can start work, including on existing tickets. Automatic CI and conflict repairs are opt-in and share one attempt per factory PR. The repair gets a fresh run budget and requires the last factory-published revision for tracked runs. An imported app PR can also enter repair when the start label was applied by an authorized user. Merge still requires approval. Dependabot triage needs alerts read permission. Admin shows up to 20 open alerts by severity with the first patched version when available. It never publishes advisory details to tickets or Slack. A mapped Slack user can reply `retry` to a failed run for a fresh attempt under current limits.
 
