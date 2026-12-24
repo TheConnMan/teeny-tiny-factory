@@ -623,9 +623,14 @@ function counts(tickets) {
   return c;
 }
 
+const currentSidebarTicket = () => (S.route === 'inbox' && S.missingTicket === null && S.selected != null
+  ? findTicket(S.selected) : null);
+const sidebarTicket = (t, cur) => !isClearedHidden(t.number) && (matchesMine(t) || (cur && t.number === cur.number));
+
 function visibleTickets() {
   if (!S.data) return [];
-  const all = S.data.tickets.filter((t) => !isClearedHidden(t.number) && matchesMine(t));
+  const cur = currentSidebarTicket();
+  const all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
   return [
     ...GROUPS.flatMap((g) => all.filter((t) => displayGroup(t) === g)),
     ...all.filter((t) => !GROUPS.includes(displayGroup(t)))
@@ -2595,7 +2600,8 @@ function renderInbox(opts = {}) {
 
   const sideShelves = $('#side-shelves');
   if (sideShelves) {
-    const all = S.data.tickets.filter((t) => !isClearedHidden(t.number) && matchesMine(t));
+    const cur = currentSidebarTicket();
+    const all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
     const defs = [
       ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
       ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
@@ -2604,16 +2610,25 @@ function renderInbox(opts = {}) {
       const rows = groupRows(all, key);
       if (!rows.length) open = S.emptyOpen.has(key);
       const expanded = S.shelfExpanded === key;
-      return h('section.shelf', { class: open ? 'is-open' : null, 'data-shelf': key },
+      const curHere = !!cur && rows.some((t) => t.number === cur.number);
+      const pinned = !open && curHere;
+      let shown = rows;
+      if (!open) shown = pinned ? [cur] : [];
+      else if (!expanded && rows.length > 4) {
+        shown = rows.slice(0, 4);
+        if (curHere && !shown.some((t) => t.number === cur.number)) shown = [...shown, cur];
+      }
+      const more = open && !expanded ? rows.length - shown.length : 0;
+      return h('section.shelf', { class: [open && 'is-open', pinned && 'is-pinned'], 'data-shelf': key },
         btn('button.shelf-head', { 'data-shelf-toggle': key, 'aria-expanded': String(open), 'data-focus': 'shelf-' + key },
           h('span.shelf-caret', icon('chevronRight', 12)), h('span.shelf-label', { text: label }),
           h('span.shelf-count', { text: String(rows.length) })),
-        open && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) : [
-          h('div.shelf-list', { class: expanded ? 'is-expanded' : null, 'data-shelf-list': key },
-            ...(expanded ? rows : rows.slice(0, 4)).map(buildRow)),
-          rows.length > 4 && !expanded && btn('button.shelf-more', {
+        (open || pinned) && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) : [
+          h('div.shelf-list', { class: [expanded && open && 'is-expanded', pinned && 'is-pinned'], 'data-shelf-list': key },
+            ...shown.map(buildRow)),
+          more > 0 && btn('button.shelf-more', {
             'data-shelf-more': key, 'data-focus': 'shelf-more-' + key
-          }, h('span', { text: `${rows.length - 4} more` }))
+          }, h('span', { text: `${more} more` }))
         ]));
     })));
   }

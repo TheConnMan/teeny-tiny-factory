@@ -787,6 +787,8 @@ dialog.quick-overlay{
 .shelf-head{flex:none}
 .shelf-list{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:0 0 4px;max-height:min(33vh,240px)}
 .shelf-list.is-expanded{max-height:33vh}
+.shelf.is-pinned{flex:0 0 auto}
+.shelf-list.is-pinned{overflow-y:hidden;max-height:none}
 .shelf-empty{flex:none;padding:4px 12px 10px;font-size:var(--fs-small);line-height:1.35;color:var(--muted)}
 .shelf-more{flex:none;align-self:flex-start;border:0;background:transparent;color:var(--muted);padding:4px 12px 8px;font-size:var(--fs-small);line-height:1.2;cursor:pointer}
 .shelf-more:hover{color:var(--fg)}

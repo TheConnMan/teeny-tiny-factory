@@ -1,12 +1,34 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
 from contextlib import contextmanager
 from threading import Thread
+import time
 
 from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
 
 from factory.web import create_app
 from test_engine import system
+
+
+def seed_tickets(node, tickets):
+    now = int(time.time())
+    with node.store.lock(0) as conn:
+        for item in tickets:
+            node.store.save(conn, {
+                "number": item["number"], "title": item["title"], "body": item.get("body", item["title"]),
+                "created_at": now, "updated_at": item.get("updated_at", now),
+                "status": item.get("status", "stopped"), "started_by": item.get("started_by", "alex"),
+                "run": 0, "messages": [{"at": now, "who": "ticket", "text": item.get("body", item["title"])}],
+                "summary": "", "steps": [],
+            })
+
+
+def save_ticket(node, number, **changes):
+    with node.store.lock(number) as conn:
+        ticket = node.store.ticket(conn, number)
+        ticket.update(changes)
+        ticket["updated_at"] = int(time.time()) + 1
+        node.store.save(conn, ticket)
 
 
 @contextmanager
@@ -138,5 +160,169 @@ def test_ticket_markdown_on_phone(system, tmp_path):
             assert body.locator("ol li").all_text_contents() == ["Count", "Total"]
             assert not body.locator("script").count() and not errors
             fits(page)
+        finally:
+            browser.close()
+
+
+def test_collapsed_shelf_pins_current_ticket_and_keyboard(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 7, "title": "Done current", "status": "stopped", "updated_at": now + 30},
+        {"number": 8, "title": "Done sibling", "status": "stopped", "updated_at": now + 20},
+        {"number": 9, "title": "Working current", "status": "queued", "updated_at": now + 10},
+        {"number": 10, "title": "Working sibling", "status": "queued", "updated_at": now + 5},
+        {"number": 11, "title": "Other done", "status": "stopped", "started_by": "sam", "updated_at": now + 40},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            done = page.locator('.shelf[data-shelf="done"]')
+            working = page.locator('.shelf[data-shelf="working"]')
+            expect(done.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(done.locator(".shelf-label")).to_have_text("Done")
+            expect(done.locator(".row")).to_have_count(1)
+            expect(done.locator(".row")).to_have_attribute("data-ticket", "7")
+            expect(page.locator('.sidebar .row[data-ticket="7"]')).to_have_count(1)
+            expect(page.locator('.sidebar .row[data-ticket="8"]')).to_have_count(0)
+            expect(page.locator('.sidebar .row[data-ticket="11"]')).to_have_count(0)
+            expect(done.locator(".row-link")).to_have_attribute("aria-current", "true")
+
+            working.locator(".shelf-head").click()
+            expect(working.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(page.locator('.sidebar .row[data-ticket="9"]')).to_have_count(0)
+
+            page.goto(origin + "/t/9")
+            expect(done.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(done.locator(".row")).to_have_count(0)
+            expect(working.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(working.locator(".row")).to_have_count(1)
+            expect(working.locator(".row")).to_have_attribute("data-ticket", "9")
+            expect(page.locator('.sidebar .row[data-ticket="10"]')).to_have_count(0)
+
+            page.keyboard.press("k")
+            expect(working.locator(".row")).to_have_count(1)
+            expect(working.locator(".row")).to_have_attribute("data-ticket", "10")
+            expect(page.locator('[data-focus="row-10"]')).to_be_focused()
+            page.keyboard.press("j")
+            expect(working.locator(".row")).to_have_count(1)
+            expect(working.locator(".row")).to_have_attribute("data-ticket", "9")
+            expect(page.locator('[data-focus="row-9"]')).to_be_focused()
+            page.keyboard.press("j")
+            expect(done.locator(".row")).to_have_count(1)
+            expect(done.locator(".row")).to_have_attribute("data-ticket", "11")
+            expect(page.locator('.sidebar .row[data-ticket="9"]')).to_have_count(0)
+            expect(page.locator('[data-focus="row-11"]')).to_be_focused()
+            page.keyboard.press("k")
+            expect(working.locator(".row")).to_have_count(1)
+            expect(working.locator(".row")).to_have_attribute("data-ticket", "9")
+
+            working.locator(".shelf-head").click()
+            expect(working.locator(".shelf-head")).to_have_attribute("aria-expanded", "true")
+            expect(working.locator(".row")).to_have_count(2)
+            working.locator(".shelf-head").click()
+            expect(working.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(working.locator(".row")).to_have_count(1)
+            expect(working.locator(".row")).to_have_attribute("data-ticket", "9")
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_pinned_current_follows_live_status_changes(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 20, "title": "Live ticket", "status": "queued", "updated_at": now + 20},
+        {"number": 21, "title": "Done sibling", "status": "stopped", "updated_at": now + 10},
+        {"number": 22, "title": "Other done", "status": "stopped", "started_by": "sam", "updated_at": now + 30},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/20")
+            working = page.locator('.shelf[data-shelf="working"]')
+            done = page.locator('.shelf[data-shelf="done"]')
+            working.locator(".shelf-head").click()
+            expect(working.locator(".row")).to_have_count(1)
+            expect(working.locator(".row")).to_have_attribute("data-ticket", "20")
+
+            save_ticket(node, 20, status="merged")
+            expect(working.locator(".row")).to_have_count(0, timeout=10000)
+            expect(working.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(done.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(done.locator(".row")).to_have_count(1, timeout=10000)
+            expect(done.locator(".row")).to_have_attribute("data-ticket", "20")
+            expect(done.locator(".shelf-count")).to_have_text("3")
+            expect(page.locator('.sidebar .row[data-ticket="20"]')).to_have_count(1)
+            expect(page.locator('.sidebar .row[data-ticket="21"]')).to_have_count(0)
+
+            save_ticket(node, 20, status="pr_open")
+            expect(done.locator(".row")).to_have_count(0, timeout=10000)
+            expect(page.locator('#side-main .row[data-ticket="20"]')).to_have_count(1, timeout=10000)
+            expect(page.locator('.sidebar .row[data-ticket="20"]')).to_have_count(1)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_pinned_current_respects_filter_and_mobile(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 30, "title": "Mine done", "status": "stopped", "started_by": "alex", "updated_at": now + 10},
+        {"number": 31, "title": "Other current", "status": "stopped", "started_by": "sam", "updated_at": now + 20},
+        {"number": 32, "title": "Mine working", "status": "queued", "started_by": "alex", "updated_at": now + 30},
+        {"number": 33, "title": "Other working", "status": "queued", "started_by": "sam", "updated_at": now + 40},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/31")
+            done = page.locator('.shelf[data-shelf="done"]')
+            working = page.locator('.shelf[data-shelf="working"]')
+            expect(done.locator(".row")).to_have_count(1)
+            expect(done.locator(".row")).to_have_attribute("data-ticket", "31")
+            expect(page.locator('.sidebar .row[data-ticket="33"]')).to_have_count(1)
+            page.locator('[data-mine="mine"]').click()
+            expect(page.locator('[data-mine="mine"]')).to_have_attribute("aria-pressed", "true")
+            expect(done.locator(".row")).to_have_count(1)
+            expect(done.locator(".row")).to_have_attribute("data-ticket", "31")
+            expect(page.locator('.sidebar .row[data-ticket="30"]')).to_have_count(0)
+            expect(page.locator('.sidebar .row[data-ticket="32"]')).to_have_count(1)
+            expect(page.locator('.sidebar .row[data-ticket="33"]')).to_have_count(0)
+            page.locator('[data-mine="all"]').click()
+            expect(page.locator('.sidebar .row[data-ticket="33"]')).to_have_count(1)
+            expect(page.locator('.sidebar .row[data-ticket="30"]')).to_have_count(0)
+            done.locator(".shelf-head").click()
+            expect(done.locator(".row")).to_have_count(2)
+            expect(page.locator('.sidebar .row[data-ticket="31"]')).to_have_count(1)
+            done.locator(".shelf-head").click()
+            expect(done.locator(".row")).to_have_count(1)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/t/31")
+            fits(phone)
+            p_done = phone.locator('.shelf[data-shelf="done"]')
+            expect(p_done.locator(".shelf-head")).to_have_attribute("aria-expanded", "false")
+            expect(p_done.locator(".row")).to_have_count(1)
+            expect(p_done.locator(".row")).to_have_attribute("data-ticket", "31")
+            expect(phone.locator('.sidebar .row[data-ticket="30"]')).to_have_count(0)
+            phone.locator(".back").click()
+            expect(phone).to_have_url(origin + "/")
+            expect(p_done.locator(".row")).to_have_count(1)
+            expect(p_done.locator(".row")).to_have_attribute("data-ticket", "31")
+            fits(phone)
+            assert not errors
         finally:
             browser.close()
