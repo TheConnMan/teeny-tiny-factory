@@ -62,9 +62,8 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
     save_ticket(node, 80, run=1, started_at=now - 120, ended_at=now - 5,
                 summary="Published change.", failure="Publication is unconfirmed: the push was not confirmed.",
                 pr_number=9, head_sha="a" * 40, published_sha="b" * 40, ci="none",
-                steps=[dict(key="s0", name="Plan", state="done", started_at=now - 120,
-                            ended_at=now - 100, summary="Checked scope", cost_usd=0.01),
-                       dict(key="s1", name="Implement", state="live", started_at=now - 100)])
+                steps=[dict(key="s0", name="Plan", state="done", cost_usd=0.01),
+                       dict(key="s1", name="Implement", state="live")])
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -76,6 +75,11 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
             expect(detail).to_contain_text("Failed")
             expect(detail).not_to_contain_text("Working")
             expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(0)
+            expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-label')).to_have_text("Plan")
+            expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "done")
+            expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-time')).to_have_text("$0.010")
+            expect(page.locator('.tracker-step[data-step="wf_s1"] .tracker-label')).to_have_text("Implement")
+            expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "done")
             expect(page.locator(".work-line.is-running")).to_have_count(0)
             expect(page.locator(".composer-status-text")).to_have_text("Failed")
             page.reload()
@@ -87,19 +91,19 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
 
             save_ticket(node, 80, status="waiting_ci", ci="running", failure="", mergeable=True, conflict=False,
                         head_sha="c" * 40, summary="Confirmed on GitHub.",
-                        steps=[dict(key="s0", name="Plan", state="done", started_at=now - 120,
-                                    ended_at=now - 100, summary="Checked scope", cost_usd=0.01),
-                               dict(key="s1", name="Implement", state="done", started_at=now - 100,
-                                    ended_at=now - 20)])
+                        steps=[dict(key="s0", name="Plan", state="done", cost_usd=0.01),
+                               dict(key="s1", name="Implement", state="done", cost_usd=0.02)])
             expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI", timeout=10000)
             expect(page.locator(".outcome.failure")).to_have_count(0)
-            expect(page.locator(".detail-pane")).not_to_contain_text("Publication is unconfirmed")
-            expect(page.locator(".detail-pane")).to_contain_text("Checked scope")
+            expect(page.locator(".detail-pane")).to_contain_text("Confirmed on GitHub.")
+            expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "done")
+            expect(page.locator('.tracker-step[data-step="wf_s1"] .tracker-time')).to_have_text("$0.020")
             page.reload()
             expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
             expect(page.locator(".outcome.failure")).to_have_count(0)
             expect(page.locator(".detail-pane")).not_to_contain_text("Publication is unconfirmed")
-            expect(page.locator(".detail-pane")).to_contain_text("Checked scope")
+            expect(page.locator(".detail-pane")).to_contain_text("Confirmed on GitHub.")
+            expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "done")
             assert not errors
         finally:
             browser.close()
@@ -112,7 +116,7 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
     seed_tickets(node, [
         {"number": 60, "title": "Tabbed ticket", "status": "stopped", "updated_at": now},
     ])
-    save_ticket(node, 60, plan="1. Inspect tabs\n2. Share helpers", evidence="Tabs covered.")
+    save_ticket(node, 60, tested=["Verified change."])
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -120,20 +124,21 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/t/60")
             chat = page.get_by_role("tab", name="Chat")
-            plan = page.get_by_role("tab", name="Plan")
-            evidence = page.get_by_role("tab", name="Evidence")
+            tests = page.get_by_role("tab", name="Tests")
+            expect(page.get_by_role("tab", name="Plan")).to_have_count(0)
+            expect(page.get_by_role("tab", name="Evidence")).to_have_count(0)
             expect(chat).to_have_attribute("aria-selected", "true")
             expect(page.locator("#panel-chat")).to_be_visible()
-            expect(page.locator("#panel-plan")).to_be_hidden()
-            expect(page.locator("#panel-evidence")).to_be_hidden()
+            expect(page.locator("#panel-tests")).to_be_hidden()
+            expect(page.locator(".check-list.tested")).to_contain_text("Verified change.")
 
             chat.focus()
             page.keyboard.press("ArrowLeft")
-            expect(evidence).to_be_focused()
-            expect(evidence).to_have_attribute("aria-selected", "true")
-            expect(evidence).to_have_attribute("tabindex", "0")
+            expect(tests).to_be_focused()
+            expect(tests).to_have_attribute("aria-selected", "true")
+            expect(tests).to_have_attribute("tabindex", "0")
             expect(chat).to_have_attribute("tabindex", "-1")
-            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(page.locator("#panel-tests")).to_be_visible()
             expect(page.locator("#panel-chat")).to_be_hidden()
 
             page.keyboard.press("Home")
@@ -142,30 +147,29 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
             expect(page.locator("#panel-chat")).to_be_visible()
 
             page.keyboard.press("End")
-            expect(evidence).to_be_focused()
-            expect(evidence).to_have_attribute("aria-selected", "true")
-            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(tests).to_be_focused()
+            expect(tests).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-tests")).to_be_visible()
 
             page.keyboard.press("ArrowRight")
             expect(chat).to_be_focused()
             expect(page.locator("#panel-chat")).to_be_visible()
             page.keyboard.press("ArrowRight")
-            expect(plan).to_be_focused()
-            expect(plan).to_have_attribute("aria-selected", "true")
-            expect(page.locator("#panel-plan")).to_be_visible()
-            expect(page.locator("#panel-chat")).to_be_hidden()
+            expect(tests).to_be_focused()
+            expect(tests).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-tests")).to_be_visible()
             page.keyboard.press("ArrowDown")
-            expect(evidence).to_be_focused()
-            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(chat).to_be_focused()
+            expect(page.locator("#panel-chat")).to_be_visible()
             page.keyboard.press("ArrowUp")
-            expect(plan).to_be_focused()
-            expect(page.locator("#panel-plan")).to_be_visible()
+            expect(tests).to_be_focused()
+            expect(page.locator("#panel-tests")).to_be_visible()
 
-            save_ticket(node, 60, plan="")
-            expect(plan).to_have_count(0, timeout=10000)
+            save_ticket(node, 60, tested=[])
+            expect(tests).to_have_count(0, timeout=10000)
             expect(chat).to_have_attribute("aria-selected", "true")
             expect(page.locator("#panel-chat")).to_be_visible()
-            expect(page.locator("#panel-plan")).to_have_count(0)
+            expect(page.locator("#panel-tests")).to_have_count(0)
             assert not errors
         finally:
             browser.close()
@@ -318,6 +322,93 @@ def test_mobile_merge_rejects_new_head(system, tmp_path):
                 merge.click()
             assert response.value.json()["ok"] is True and repo.merged == 1
             expect(page.locator(".merge-btn")).to_have_count(0)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_run_ci_button_for_member_and_hidden_for_viewer_or_ineligible(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    (tmp_path / "team-logins").write_text("reader:viewer:sample\nwriter:member:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    reruns = []
+    repo.rerun = lambda number, sha: reruns.append((number, sha))
+    node.sync()
+    save_ticket(node, 7, status="pr_open", ci="passed", mergeable=True, conflict=False)
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            member = login(browser, origin, "writer", 1280, errors)
+            member.goto(origin + "/t/7")
+            member.get_by_role("tab", name="Tests").click()
+            expect(member.get_by_role("button", name="Run CI")).to_have_count(0)
+
+            save_ticket(node, 7, ci="failed")
+            viewer = login(browser, origin, "reader", 1280, errors)
+            viewer.goto(origin + "/t/7")
+            viewer.get_by_role("tab", name="Tests").click()
+            expect(viewer.get_by_role("button", name="Run CI")).to_have_count(0)
+
+            member.reload()
+            member.get_by_role("tab", name="Tests").click()
+            run_ci = member.get_by_role("button", name="Run CI")
+            expect(run_ci).to_be_visible()
+            state = member.request.get(origin + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 7)
+            assert ticket["can_run_ci"] is True
+            with member.expect_response("**/tickets/7/run-ci") as response:
+                run_ci.click()
+            assert response.value.json()["ok"]
+            expect(member.locator(".composer-status-text")).to_contain_text("Waiting for CI", timeout=10000)
+            expect(member.get_by_role("button", name="Run CI")).to_have_count(0)
+            expect(member.locator('.check-ci[data-ci="running"]')).to_be_visible()
+            assert reruns == [(9, ticket["head_sha"])]
+            state = member.request.get(origin + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 7)
+            assert ticket["status"] == "waiting_ci" and ticket["ci"] == "running"
+            assert ticket["can_run_ci"] is False
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_deferred_merge_can_be_cancelled(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    repo.pr = lambda number: dict(repo.pull(), ci="running", mergeable=True)
+    node.sync()
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+            with page.expect_response("**/api/merge?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"]
+            assert response.value.json()["ticket"]["status"] == "merging"
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge-cancel", timeout=10000)
+            expect(merge).to_contain_text("Cancel merge")
+            expect(page.locator(".composer-status-text")).to_have_text("Merging")
+            expect(page.locator('.shelf[data-shelf="merging"] .row[data-ticket="7"]')).to_have_count(1)
+
+            with page.expect_response("**/api/merge/cancel?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"]
+            assert response.value.json()["ticket"]["status"] == "waiting_ci"
+            expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge", timeout=10000)
+            expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
+            assert repo.merged == 0
             assert not errors
         finally:
             browser.close()
@@ -645,7 +736,7 @@ def test_waiting_for_contact_shows_queued_shelf_detail_and_stop(system, tmp_path
         {"number": 7, "title": "Waiting worker", "status": "running", "updated_at": now},
     ])
     save_ticket(node, 7, status="running", run=1, started_at=now, steps=[
-        dict(key="s0", name="Plan", state="live", started_at=now),
+        dict(key="s0", name="Plan", state="live"),
         dict(key="s1", name="Implement", state="pending"),
     ])
     grant = "browser-worker-grant"
@@ -912,7 +1003,7 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             card.get_by_label("Default model", exact=True).fill("openai/gpt-4.1")
             fits(page)
             card.get_by_role("button", name="Save", exact=True).click()
-            expect(card).to_contain_text("Saved")
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
             status = providers.status()["model"]
             assert status["configured"] and status["key_present"]
             assert status["fields"] == {"base_url": "https://provider.test/v1", "model": "openai/gpt-4.1"}
@@ -934,7 +1025,7 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             fits(phone)
             model.get_by_label("Default model", exact=True).fill("anthropic/claude-3.5-sonnet")
             model.get_by_role("button", name="Save", exact=True).click()
-            expect(model).to_contain_text("Saved")
+            expect(model.locator("[data-provider-status]")).to_have_text("Saved")
             expect(phone.locator(".providers > .hint")).to_contain_text("Saved")
             assert providers.status()["model"]["fields"]["model"] == "anthropic/claude-3.5-sonnet"
             assert providers.model()["key"] == "browser-model-key"
