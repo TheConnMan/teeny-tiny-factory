@@ -82,7 +82,7 @@ def project_pr(t, pr):
              head_sha=pr["head"]["sha"], conflict=dirty, ci=ci, ci_url=pr.get("ci_url", ""),
              merged_by=(pr.get("merged_by") or {}).get("login", ""), additions=pr.get("additions"),
              deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
-             mergeable=pr.get("mergeable") is True, status=status)
+             mergeable=pr.get("mergeable") is True and pr.get("mergeable_state") != "blocked", status=status)
 
 
 def view(t, waiting=False, can_reopen=True):

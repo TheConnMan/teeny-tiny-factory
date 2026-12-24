@@ -250,8 +250,7 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
 
 
 def model_id(raw: str) -> str:
-    value = raw.strip()
-    return value[4:] if value.startswith("cpa/") else value
+    return raw.strip()
 
 
 def write_opencode_config(home: Path, internal_url: str, grant: str, models: list[str]) -> Path:
@@ -261,7 +260,7 @@ def write_opencode_config(home: Path, internal_url: str, grant: str, models: lis
         mid: {
             "name": mid,
             "tool_call": True, "reasoning": False, "attachment": False,
-            "limit": {"context": 1000000, "output": 16384}, "options": {"thinking": {"type": "disabled"}},
+            "limit": {"context": 1000000, "output": 16384},
         }
         for raw in models if (mid := model_id(raw))
     }

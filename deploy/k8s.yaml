@@ -82,6 +82,9 @@ spec:
             - {name: TF_GITHUB_ADMIN, value: "__GITHUB_ADMIN__"}
             - {name: TF_ORIGINS, value: "__ORIGINS__"}
             - {name: TF_MODEL_UPSTREAM, value: "__MODEL_UPSTREAM__"}
+            - {name: TF_PRICE_INPUT_PER_M, value: "__PRICE_INPUT_PER_M__"}
+            - {name: TF_PRICE_CACHED_INPUT_PER_M, value: "__PRICE_CACHED_INPUT_PER_M__"}
+            - {name: TF_PRICE_OUTPUT_PER_M, value: "__PRICE_OUTPUT_PER_M__"}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: ["ALL"]}

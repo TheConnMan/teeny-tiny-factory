@@ -307,13 +307,15 @@ fi
     assert "OC_MODEL_TOKEN=\n" in dumped_env
 
     assert (tmp_path / "models").read_text().splitlines() == [
-        "factory/custom-plan", "factory/fw-deepseek-v4.1-flash-ultrafast"
+        "factory/cpa/custom-plan", "factory/cpa/fw-deepseek-v4.1-flash-ultrafast"
     ]
-    cfg = json.loads(cfg_dump.read_text())
+    cfg_text = cfg_dump.read_text()
+    assert "thinking" not in cfg_text
+    cfg = json.loads(cfg_text)
     assert set(cfg["provider"]) == {"factory"}
     assert cfg["provider"]["factory"]["options"]["baseURL"] == f"{srv.url}/v1"
     assert cfg["provider"]["factory"]["options"]["apiKey"] == GRANT
-    assert set(cfg["provider"]["factory"]["models"]) == {"custom-plan", "fw-deepseek-v4.1-flash-ultrafast"}
+    assert set(cfg["provider"]["factory"]["models"]) == {"cpa/custom-plan", "cpa/fw-deepseek-v4.1-flash-ultrafast"}
     assert not (tmp_path / "home" / ".config" / "opencode" / "opencode.json").exists()
 
     assert [c["index"] for c in srv.checkpoints] == [1, 2, 3]
@@ -340,8 +342,9 @@ def test_openrouter_model_ids_are_preserved_with_factory_provider(tmp_path):
     assert provider["name"] == "Factory"
     assert provider["options"]["baseURL"] == "http://internal/v1"
     assert set(provider["models"]) == {
-        "openai/gpt-4.1", "legacy-plan", "anthropic/claude-3.5-sonnet"
+        "openai/gpt-4.1", "cpa/legacy-plan", "anthropic/claude-3.5-sonnet", "cpa/openai/gpt-4.1"
     }
+    assert all("thinking" not in entry.get("options", {}) for entry in provider["models"].values())
 
 
 def test_read_only_step_reverts_mutations_and_symlinks(tmp_path):

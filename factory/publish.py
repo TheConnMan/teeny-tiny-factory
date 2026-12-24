@@ -239,7 +239,7 @@ class Publisher:
         self.host = host
 
     @contextmanager
-    def _repo(self, number, branch):
+    def _repo(self, number, branch, deadline=None):
         if (
             type(number) != int
             or number < 1
@@ -270,15 +270,19 @@ class Publisher:
                         env[f"GIT_{role}_NAME"] = host.login
                         env[f"GIT_{role}_EMAIL"] = host.author_email
                         env[f"GIT_{role}_DATE"] = f"@{date} +0000"
-                proc = subprocess.run(
-                    ["git", *args],
-                    check=False,
-                    cwd=directory,
-                    env=env,
-                    input=data,
-                    capture_output=True,
-                    timeout=120,
-                )
+                timeout = 120 if deadline is None else min(120, max(0, deadline - time.time()))
+                try:
+                    proc = subprocess.run(
+                        ["git", *args],
+                        check=False,
+                        cwd=directory,
+                        env=env,
+                        input=data,
+                        capture_output=True,
+                        timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"Git {args[0]} timed out.") from None
                 if proc.returncode not in (0, allow):
                     raise RuntimeError(f"Git {args[0]} failed.")
                 return proc.stdout
@@ -296,8 +300,8 @@ class Publisher:
                     raise ValueError("Branch moved during fetch.")
             yield git, directory, default, sha, remote, remote_url
 
-    def prepare(self, number, branch, head, conflict=False):
-        with self._repo(number, branch) as (git, _, default, sha, remote, _):
+    def prepare(self, number, branch, head, conflict=False, deadline=None):
+        with self._repo(number, branch, deadline) as (git, _, default, sha, remote, _):
             if remote != head or (conflict and not head):
                 raise ValueError("Unexpected branch head.")
             meta = {
@@ -315,7 +319,7 @@ class Publisher:
     def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):
         host = self.host
         deadline = deadline if deadline is not None else meta.get("deadline") or time.time() + 2
-        with self._repo(number, branch) as (git, directory, default, sha, remote, remote_url):
+        with self._repo(number, branch, deadline) as (git, directory, default, sha, remote, remote_url):
             head, base = meta["head"], meta["base"]
             if (branch != meta["branch"] or default != meta["default"] or base != (head or meta["default_sha"])
                     or not all(re.fullmatch("[a-f0-9]{40}", x) for x in (base, meta["default_sha"]))

@@ -22,7 +22,7 @@ from .publish import Publisher
 from .providers import Providers
 from .slack import SlackBot
 from .store import Store
-from .web import create_app
+from .web import accounts, create_app
 
 
 def loop(step, delay):
@@ -43,6 +43,9 @@ def provider_store(pool, config, secret):
     defaults = dict(
         code="bitbucket" if has_bb and not has_gh else "github",
         tickets=("both" if (lkey or jtok) else "github") if has_gh else ("jira" if jtok else "linear" if lkey else "github"),
+        signin=dict(client_id=config.get("TF_GITHUB_CLIENT_ID", ""),
+                    secret=secret("github-client-secret"),
+                    public=config.get("TF_PUBLIC_URL", "").rstrip("/")),
     )
     if has_gh:
         defaults["github"] = dict(app_id=str(app_id), pem=pem)
@@ -72,7 +75,15 @@ def provider_store(pool, config, secret):
 
     key = config.get("TF_PROVIDER_KEY") or secret("provider-key") or config["TF_WORKER_SECRET"]
     config["TF_PROVIDER_KEY"] = key
-    return Providers(pool, key, defaults, github, linear, jira, bitbucket)
+    directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
+
+    def local_admin():
+        try:
+            return any(role == "admin" for role, _ in accounts(config, directory).values())
+        except (OSError, ValueError):
+            return False
+
+    return Providers(pool, key, defaults, github, linear, local_admin, jira, bitbucket)
 
 
 class Disconnected:

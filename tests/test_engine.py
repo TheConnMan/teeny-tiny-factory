@@ -476,6 +476,168 @@ def test_merge_waits_for_matching_checks_and_can_cancel(system):
     assert gh.merged == 1
 
 
+def test_refused_deferred_merge_is_isolated_and_next_ticket_imports(system):
+    (a, _), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    a.sync()
+    fields = {"sha": gh.pull()["head"]["sha"]}
+    a.action("merge", 7, fields, "alex")
+
+    def refuse(number, sha):
+        raise ValueError("Branch protection blocked the merge.")
+
+    gh.merge = refuse
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True)
+    issue7 = gh.issues("teeny-tiny")[0]
+    issue8 = dict(number=8, title="Second change", body="Another change.",
+                  html_url="https://test/8", label_id=2, label_actor="alex", comments=0,
+                  user=dict(login="alex"), created_at="2026-01-02T00:00:00Z",
+                  updated_at="2026-01-02T00:00:00Z")
+    gh.issues = lambda label: [issue7, issue8]
+    with a.store.lock(-1) as c:
+        a.store.put(c, "synced", 0)
+    a.sync()
+    with a.store.lock(7) as c:
+        stored = a.store.ticket(c, 7)
+    assert stored["status"] == "failed" and "approval" not in stored
+    assert "refused" in stored["failure"].lower()
+    assert "blocked the merge" in stored["failure"]
+    assert a.store.get("synced") > 0
+    tickets = {t["number"]: t for t in a.state()["tickets"]}
+    assert tickets[8]["status"] == "queued"
+
+
+def test_blocked_pull_request_is_not_merged(system):
+    (a, b), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    checks = "running"
+    gh.pr = lambda n: dict(gh.pull(), ci=checks, mergeable=True)
+    a.sync()
+    a.action("merge", 7, {"sha": gh.pull()["head"]["sha"]}, "alex")
+    checks = "passed"
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True, mergeable_state="blocked")
+    calls = []
+    gh.merge = lambda number, sha: calls.append((number, sha))
+    b.sync()
+    assert not calls
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    assert not ticket["mergeable"] and not ticket["can_merge"]
+
+
+def test_git_prepare_timeout_isolated_per_ticket(system, monkeypatch):
+    (a, _), gh, _, pool = system
+    issue7 = gh.issues("teeny-tiny")[0]
+    issue8 = dict(issue7, number=8, title="Second", html_url="https://test/8")
+    gh.issues = lambda label: [issue7, issue8]
+    a.sync()
+    a.tick()
+    with pool.connection() as c:
+        assert {a.store.ticket(c, n)["status"] for n in (7, 8)} == {"running"}
+    real_run = subprocess.run
+    calls = []
+
+    def timeout_once(*args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr("factory.publish.subprocess.run", timeout_once)
+    a.tick()
+    with pool.connection() as c:
+        ticket7 = a.store.ticket(c, 7)
+        assert ticket7["status"] == "running" and ticket7["errors"] == 1
+        assert not a.store.ticket(c, 8).get("errors")
+        assert a.store.job(c, 8)["prepared"]
+    assert calls and all(value is not None and 0 < value <= 120 for value in calls)
+
+
+def test_git_publish_timeout_isolated_per_ticket(system, monkeypatch):
+    (a, _), repo, jobs, pool = system
+    existing_pr(a, repo, jobs, pool)
+    key = max(jobs.started)
+    gate = create_gate(pool, {}).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    response = gate.post("/result", json=dict(status="pr", summary="Done",
+                                               files={"README.md": encode("second\n")}))
+    assert response.status_code == 200
+    now = int(time.time())
+    with a.store.lock(8) as c:
+        a.store.save(c, dict(number=8, title="Second", body="Change", created_at=now, updated_at=now,
+                             status="queued", started_by="alex", run=0, request="", kind="work",
+                             steps=[], messages=[]))
+    real_run = subprocess.run
+    calls = []
+
+    def timeout_once(*args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr("factory.publish.subprocess.run", timeout_once)
+    a.tick()
+    assert calls and calls[0] <= 120
+    with pool.connection() as c:
+        ticket7 = a.store.ticket(c, 7)
+        assert ticket7["status"] == "running" and ticket7["errors"] == 1
+        assert a.store.ticket(c, 8)["status"] == "running"
+        assert a.store.job(c, 7)["result"] is not None
+
+
+def test_git_timeout_retries_reach_terminal_failure(system, monkeypatch):
+    (a, _), _, _, pool = system
+    a.sync()
+    a.tick()
+
+    def always_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
+
+    monkeypatch.setattr("factory.publish.subprocess.run", always_timeout)
+    for errors in range(1, 5):
+        a.tick()
+        with pool.connection() as c:
+            ticket = a.store.ticket(c, 7)
+        assert ticket["status"] == "running" and ticket["errors"] == errors
+    a.tick()
+    with pool.connection() as c:
+        ticket = a.store.ticket(c, 7)
+    assert ticket["status"] == "failed"
+    assert ticket["failure"] == "Agent service unavailable."
+
+
+def test_expired_unprepared_job_skips_git_and_advances_next(system, monkeypatch):
+    (a, _), _, _, pool = system
+    a.sync()
+    a.tick()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["started_at"] = 0
+        a.save(c, ticket)
+    with pool.connection() as c:
+        assert a.store.job(c, 7)["deadline"] is None
+    monkeypatch.setattr(a.publisher, "prepare",
+                        lambda *args, **kwargs: pytest.fail("Git prepare ran for an expired job"))
+    now = int(time.time())
+    with a.store.lock(8) as c:
+        a.store.save(c, dict(number=8, title="Second", body="Change", created_at=now, updated_at=now,
+                             status="queued", started_by="alex", run=0, request="", kind="work",
+                             steps=[], messages=[]))
+    a.tick()
+    tickets = {t["number"]: t for t in a.state()["tickets"]}
+    assert tickets[7]["status"] == "failed" and "limit" in tickets[7]["failure"]
+    with pool.connection() as c:
+        assert a.store.ticket(c, 8)["status"] == "running"
+        assert a.store.job(c, 7) is None
+        assert a.store.job(c, 8) is not None
+
+
 def test_web_reply_uses_token_and_tracks_sent_and_last_comment(system):
     (a, _), gh, _, _ = system
     a.sync()

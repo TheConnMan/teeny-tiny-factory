@@ -7,6 +7,7 @@ export TF_GITHUB_ADMIN="${TF_GITHUB_ADMIN:-}"
 export TF_LINEAR_TEAM="${TF_LINEAR_TEAM:-}" TF_SLACK_CHANNEL="${TF_SLACK_CHANNEL:-}"
 export TF_JIRA_URL="${TF_JIRA_URL:-}" TF_JIRA_PROJECT="${TF_JIRA_PROJECT:-}" TF_JIRA_EMAIL="${TF_JIRA_EMAIL:-}" TF_BITBUCKET_USER="${TF_BITBUCKET_USER:-}"
 export TF_IMPORT_EXISTING="${TF_IMPORT_EXISTING:-false}"
+export TF_PRICE_INPUT_PER_M="${TF_PRICE_INPUT_PER_M:-1}" TF_PRICE_CACHED_INPUT_PER_M="${TF_PRICE_CACHED_INPUT_PER_M:-0.1}" TF_PRICE_OUTPUT_PER_M="${TF_PRICE_OUTPUT_PER_M:-2}"
 cd "$(dirname "$0")"
 cluster() {
   kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" "$@"
@@ -18,7 +19,8 @@ from pathlib import Path
 manifest = Path("k8s.yaml").read_text()
 for key in ("NAMESPACE", "IMAGE", "AGENT_IMAGE", "REPO", "ALLOWED_LOGINS", "ORIGINS", "MODEL_UPSTREAM",
             "PUBLIC_URL", "GITHUB_ADMIN", "GITHUB_CLIENT_ID", "IMPORT_EXISTING", "LINEAR_TEAM",
-            "JIRA_URL", "JIRA_PROJECT", "JIRA_EMAIL", "BITBUCKET_USER", "SLACK_CHANNEL"):
+            "JIRA_URL", "JIRA_PROJECT", "JIRA_EMAIL", "BITBUCKET_USER", "SLACK_CHANNEL",
+            "PRICE_INPUT_PER_M", "PRICE_CACHED_INPUT_PER_M", "PRICE_OUTPUT_PER_M"):
     value = os.environ[key if key in ("NAMESPACE", "IMAGE", "AGENT_IMAGE") else "TF_" + key]
     if any(c in value for c in '"\\\n\r'):
         raise SystemExit(f"Invalid {key}")

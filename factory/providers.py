@@ -77,16 +77,19 @@ class Providers:
     private = dict(github=("pem",), bitbucket=("token",), linear=("key",),
                    jira=("token",), slack=("bot_token", "app_token"), model=("key",))
 
-    def __init__(self, pool, key, defaults, github, linear, jira=None, bitbucket=None):
+    def __init__(self, pool, key, defaults, github, linear, local_admin=None, jira=None, bitbucket=None):
         self.pool, self.defaults = pool, defaults
-        self.github, self.linear, self.jira, self.bitbucket = github, linear, jira, bitbucket
+        self.github, self.linear, self.local_admin = github, linear, local_admin
+        self.jira, self.bitbucket = jira, bitbucket
         self.box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
             b"factory/providers/v1\0" + key.encode()).digest())) if len(key) >= 32 else None
         with pool.connection() as c:
-            c.execute("SELECT pg_advisory_xact_lock(74129002)")
+            c.execute("SELECT pg_advisory_xact_lock(74129004)")
             c.execute("""CREATE TABLE IF NOT EXISTS provider_settings (
                 singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea)""")
             c.execute("INSERT INTO provider_settings VALUES(true,0,NULL) ON CONFLICT DO NOTHING")
+            c.execute("ALTER TABLE provider_settings ADD COLUMN IF NOT EXISTS signin_version bigint NOT NULL DEFAULT 0")
+            c.execute("ALTER TABLE provider_settings ADD COLUMN IF NOT EXISTS signin_payload bytea")
 
     def read(self, c=None):
         if c is None:
@@ -99,10 +102,50 @@ class Providers:
         changes = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
         return row["version"], changes
 
+    def read_signin(self, c=None):
+        if c is None:
+            with self.pool.connection() as c:
+                row = c.execute("SELECT signin_version,signin_payload FROM provider_settings").fetchone()
+        else:
+            row = c.execute("SELECT signin_version,signin_payload FROM provider_settings").fetchone()
+        if not row:
+            return 0, {}
+        saved = json.loads(self.box.decrypt(row["signin_payload"])) if row["signin_payload"] else {}
+        return row["signin_version"], saved
+
+    def signin(self, c=None):
+        version, saved = self.read_signin(c)
+        mounted = self.defaults.get("signin") or {}
+        public = (mounted.get("public") or "").rstrip("/")
+        if version == 0:
+            value, source = mounted, "mounted"
+            enabled = bool(value.get("client_id") and value.get("secret") and public)
+        else:
+            value = saved or {}
+            source = "saved" if value.get("enabled") else "disabled"
+            enabled = bool(value.get("enabled") and value.get("client_id") and value.get("secret") and public)
+        if version == 0 and not enabled:
+            source = "off"
+        active = version == 0 or bool(value.get("enabled"))
+        client_id = value.get("client_id", "") if active else ""
+        secret = value.get("secret", "") if active else ""
+        state = dict(mounted="Mounted", saved="Saved", disabled="Disabled", off="Not set up")[source]
+        return dict(version=version, configured=enabled, mounted=source == "mounted",
+                    disabled=source == "disabled", state=state, client_id=client_id,
+                    secret=secret, public=public, callback=public + "/auth/github/callback" if public else "")
+
+    def signin_public(self):
+        value = self.signin()
+        return dict(version=value["version"], configured=value["configured"], mounted=value["mounted"],
+                    disabled=value["disabled"], state=value["state"], callback=value["callback"],
+                    fields=dict(client_id=value["client_id"]))
+
     def status(self):
         version, changes = self.read()
         data = self.defaults | changes
         result = dict(version=version, tickets=data["tickets"], code=data.get("code", "github"), writable=bool(self.box))
+        result["signin"] = self.signin_public()
+        result["signin_version"] = result["signin"]["version"]
         for name, fields in self.public.items():
             values = data.get(name) or {}
             result[name] = dict(configured=bool(values), mounted=name not in changes and bool(values),
@@ -131,6 +174,8 @@ class Providers:
         name, action = form.get("provider"), form.get("action")
         if name == "model":
             return self.update_model(form)
+        if name == "signin":
+            return self.update_signin(form)
         version, changes = self.read()
         data = self.defaults | changes
         if not self.box:
@@ -173,6 +218,44 @@ class Providers:
                                   WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
             if not result.rowcount:
                 raise InvalidSetup("Settings changed. Reload Admin before saving.")
+
+    def update_signin(self, form):
+        action = form.get("action")
+        if not self.box:
+            raise InvalidSetup("Set a shared provider encryption key before setup.")
+        if action in ("connect", "save", "enable", "rotate"):
+            enabled = True
+        elif action in ("disable", "disconnect"):
+            enabled = False
+        else:
+            raise InvalidSetup("Unknown provider action.")
+        public = ((self.defaults.get("signin") or {}).get("public") or "").rstrip("/")
+        with self.pool.connection() as c, c.transaction():
+            c.execute("SELECT pg_advisory_xact_lock(74129005)")
+            version, _ = self.read_signin(c)
+            if str(version) != str(form.get("version")):
+                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            if enabled:
+                if not public.startswith(("https://", "http://")):
+                    raise InvalidSetup("Set TF_PUBLIC_URL before enabling GitHub sign-in.")
+                client_id = form.get("client_id", "").strip()
+                secret = (form.get("client_secret") or form.get("secret") or "").strip()
+                if not client_id or not secret:
+                    raise InvalidSetup("Enter the GitHub OAuth Client ID and client secret.")
+                value = dict(enabled=True, client_id=client_id, secret=secret)
+            else:
+                if not (self.local_admin and self.local_admin()):
+                    raise InvalidSetup("Keep a local administrator account before disabling GitHub sign-in.")
+                value = dict(enabled=False)
+            result = c.execute("""UPDATE provider_settings SET signin_version=signin_version+1, signin_payload=%s
+                                  WHERE signin_version=%s""",
+                               (self.box.encrypt(json.dumps(value).encode()), version))
+            if not result.rowcount:
+                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            if c.execute("SELECT to_regclass('web_oauth') AS t").fetchone()["t"]:
+                c.execute("DELETE FROM web_oauth")
+            if not enabled and c.execute("SELECT to_regclass('web_sessions') AS t").fetchone()["t"]:
+                c.execute("DELETE FROM web_sessions WHERE github IS NOT NULL")
 
     def update_model(self, form):
         action = form.get("action")
