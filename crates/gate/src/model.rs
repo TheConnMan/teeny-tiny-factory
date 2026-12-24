@@ -44,6 +44,7 @@ pub struct GateState {
     pub ledger: Arc<dyn Ledger>,
     pub config: ModelGateConfig,
     pub client: reqwest::Client,
+    sessions: std::sync::Mutex<std::collections::HashMap<i64, String>>,
 }
 
 impl GateState {
@@ -52,7 +53,18 @@ impl GateState {
             ledger,
             config,
             client: reqwest::Client::new(),
+            sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn session_for_run(&self, run: i64) -> String {
+        let mut map = self.sessions.lock().unwrap();
+        map.entry(run).or_insert_with(|| {
+            use rand::RngCore;
+            let mut b = [0u8; 12];
+            rand::rngs::OsRng.fill_bytes(&mut b);
+            format!("sess-{run}-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+        }).clone()
     }
 }
 
@@ -264,6 +276,12 @@ async fn chat(
         }
     };
 
+    let session_header = headers
+        .get("x-opencode-session")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| state.session_for_run(grant.run));
     let url = format!(
         "{}/chat/completions",
         state.config.upstream_base.trim_end_matches('/')
@@ -276,6 +294,8 @@ async fn chat(
             .client
             .post(&url)
             .header(header::AUTHORIZATION, format!("Bearer {}", state.config.api_key))
+            .header(header::USER_AGENT, "ticket-coding-agent/1.0")
+            .header("x-opencode-session", session_header.clone())
             .header(header::CONTENT_TYPE, "application/json")
             .body(body_text.clone())
             .send()

@@ -305,4 +305,65 @@ mod tests {
         assert_eq!(ledger.spent(11), 0.0);
     }
 
+
+    #[tokio::test]
+    async fn upstream_gets_our_user_agent_and_stable_run_session() {
+        use axum::http::HeaderMap;
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+                let seen = seen2.clone();
+                async move {
+                    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    let sess = headers.get("x-opencode-session").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    seen.lock().unwrap().push((ua, sess));
+                    Json(json!({
+                        "choices": [{"message": {"content": "ok"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 0}}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}/v1");
+        let ledger = Arc::new(MemoryLedger::new());
+        let token = ledger.issue(9, 1.0);
+        let gate = start_gate(config(base), ledger.clone()).await;
+        let client = reqwest::Client::new();
+        let payload = json!({"model": "m1", "messages": [{"role": "user", "content": "hello"}]});
+        for _ in 0..2 {
+            let resp = client
+                .post(format!("{gate}/v1/chat/completions"))
+                .bearer_auth(&token)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }
+        let resp = client
+            .post(format!("{gate}/v1/chat/completions"))
+            .bearer_auth(&token)
+            .header("x-opencode-session", "client-chosen-session")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|(ua, _)| ua == "ticket-coding-agent/1.0"), "{seen:?}");
+        assert!(!seen[0].1.is_empty());
+        assert_eq!(seen[0].1, seen[1].1, "session must stay stable for the run");
+        assert_ne!(seen[0].1, token);
+        assert_eq!(seen[2].1, "client-chosen-session");
+    }
+
 }

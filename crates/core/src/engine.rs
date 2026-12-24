@@ -5254,6 +5254,20 @@ mod tests {
         assert_eq!(t.pr_url, pr_url);
         assert!(t.merge_note.contains("Conflict markers"), "{}", t.merge_note);
         assert_eq!(t.head_sha, sha);
+
+        // Retrying the fix after that failure must be accepted again.
+        *f.forge.conflict_finish_error.lock().unwrap() = None;
+        *f.forge.conflict_prep.lock().unwrap() = Some(ConflictPrep {
+            clean: true,
+            new_sha: "second-fix-sha".into(),
+            default_sha: "default-sha".into(),
+            conflict_files: vec![],
+            default_changes: vec![],
+        });
+        f.engine.fix_conflict(112, &sha).await.unwrap();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(112).unwrap();
+        assert_eq!(t.head_sha, "second-fix-sha");
     }
 
 

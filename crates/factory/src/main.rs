@@ -114,11 +114,11 @@ impl Config {
             label: env_or(&["TF_LABEL"], "teeny-tiny"),
             planner_model: env_or(
                 &["TF_PLANNER_MODEL"],
-                "cpa/fw-deepseek-v4.1-flash-ultrafast",
+                "go-deepseek-v4.1-flash",
             ),
             implementer_model: env_or(
                 &["TF_IMPLEMENTER_MODEL"],
-                "cpa/fw-deepseek-v4.1-flash-ultrafast",
+                "go-deepseek-v4.1-flash",
             ),
             spend_limit_usd: parse(&["TF_SPEND_LIMIT_USD"], 5.0),
             max_concurrent: parse(&["TF_MAX_CONCURRENT"], 2).max(1),
