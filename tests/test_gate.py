@@ -36,7 +36,7 @@ def pool(tmp_path_factory):
 
 @pytest.fixture
 def gate(pool):
-    task = {"default_model": "cpa/plan", "steps": [{"model": "code"}], "spend_limit_usd": 0.05}
+    task = {"default_model": "plan", "steps": [{"model": "code"}], "spend_limit_usd": 0.05}
     with pool.connection() as c:
         c.execute("TRUNCATE jobs,logs")
         c.execute(
@@ -130,7 +130,9 @@ def test_model(gate, pool, monkeypatch):
         assert method == "POST" and url == "https://mock.invalid/v1/chat/completions"
         assert kwargs["headers"]["Authorization"] == "Bearer " + KEY
         assert GRANT.encode() not in kwargs["content"]
-        assert json.loads(kwargs["content"])["max_tokens"] == 16384
+        payload = json.loads(kwargs["content"])
+        assert payload["model"] == "plan" and payload["max_tokens"] == 16384
+        assert "thinking" not in payload
         with ThreadPoolExecutor(1) as executor:
             assert executor.submit(gate.post, CHAT, json=PROMPT).result().status_code == 402
         return httpx.Response(
@@ -145,7 +147,7 @@ def test_model(gate, pool, monkeypatch):
         assert c.execute("SELECT spent FROM jobs").fetchone()["spent"] == pytest.approx(0.000024)
 
 
-def test_model_preserves_openrouter_ids_and_strips_reserved_gateway_prefix(gate, pool, monkeypatch):
+def test_model_preserves_ids_verbatim(gate, pool, monkeypatch):
     task = {
         "default_model": "openai/gpt-4.1",
         "steps": [{"model": "anthropic/claude-3.5-sonnet"}, {"model": "cpa/legacy-plan"}],
@@ -156,15 +158,17 @@ def test_model_preserves_openrouter_ids_and_strips_reserved_gateway_prefix(gate,
     seen = []
 
     def respond(method, url, **kwargs):
-        seen.append(json.loads(kwargs["content"])["model"])
+        payload = json.loads(kwargs["content"])
+        assert "thinking" not in payload
+        seen.append(payload["model"])
         return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
 
     monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(respond(*a, **kw)))
-    for rejected in ("gpt-4.1", "claude-3.5-sonnet", "cpa/legacy-plan", "cpa/openai/gpt-4.1"):
+    for rejected in ("gpt-4.1", "claude-3.5-sonnet", "legacy-plan", "cpa/openai/gpt-4.1"):
         assert gate.post(CHAT, json=dict(PROMPT, model=rejected)).status_code == 403
-    for accepted in ("openai/gpt-4.1", "anthropic/claude-3.5-sonnet", "legacy-plan"):
+    for accepted in ("openai/gpt-4.1", "anthropic/claude-3.5-sonnet", "cpa/legacy-plan"):
         assert gate.post(CHAT, json=dict(PROMPT, model=accepted)).status_code == 200
-    assert seen == ["openai/gpt-4.1", "anthropic/claude-3.5-sonnet", "legacy-plan"]
+    assert seen == ["openai/gpt-4.1", "anthropic/claude-3.5-sonnet", "cpa/legacy-plan"]
 
 
 def test_upstream_failure(gate, monkeypatch):
