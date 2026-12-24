@@ -88,11 +88,21 @@ Return to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
 1. Install a GitHub App on just the target repository. Give it read and write for contents, issues, pull requests and Actions (reruns), plus read for checks and metadata. Keep branch protection in place. Create the `teeny-tiny` label. Check the default branch's `tiny-factory.yaml` and ensure its setup and check commands work in the isolated worker without network downloads. The workflow's optional `image` key does not select the worker. Only `AGENT_IMAGE` does. Test first on a disposable repository.
 2. In a protected directory outside the checkout, create one file per [Secret key](#run-it). Include only required files and keys for enabled integrations. For preconfigured GitHub the names are `app.json` (numeric `id` field), `app.pem`, `database-url`, `worker-secret`, `model-key` and `admin-login`. For two-way Slack Socket Mode add `slack-bot-token`, `slack-app-token` and `slack-users.json` alongside `TF_SLACK_CHANNEL`. Generate the worker key once with `openssl rand -hex 32`. Redirect its output to the protected file. Use separate local users for team access. Back up the keys separately. Keep optional integrations disabled until their destinations are approved.
 
-### Browser checks
+### Browser and self-host checks
 
-The standard worker includes Node, Python and pytest. A job cannot download a browser or dependencies during setup. Build a separate image from the exact worker release in a trusted build environment. Install your project's pinned Playwright package, its matching Chromium build and OS dependencies at build time. Use a shared browser path readable by UID 1000. Keep the worker entry point and restore `USER agent`. Test a headless page load under the same network, memory and security policy before rolling it out.
+The standard worker stays lightweight: it includes Node, Python and pytest but no browser dependencies. A job cannot download a browser or packages during setup. Build the optional `deploy/agent/Dockerfile.self-test` from the exact trusted standard worker image in a trusted build environment. It installs Python 3.12, the pins from `requirements.txt` and `tests/requirements.txt`, and the matching Playwright Chromium shell and system libraries at build time, with the browser readable by UID 1000 and the worker entrypoint and `USER agent` preserved. The candidate source is not baked into the image; the worker receives the job snapshot from the gate.
 
-Set `AGENT_IMAGE` to the immutable browser image and rerun `deploy/ship.sh`. This selects the image for all new jobs in this factory. Admin can change the steps but cannot install packages or select another image. Set the check command in `tiny-factory.yaml` to run your offline browser test against a local server. Keep the old worker available for replacement attempts.
+```sh
+worker=$(docker build -f deploy/agent/Dockerfile -q .)
+self_test=$(docker build -f deploy/agent/Dockerfile.self-test --build-arg WORKER_IMAGE="$worker" -q .)
+# Push immutable references and use the self-test digest or tag as AGENT_IMAGE.
+```
+
+Set `AGENT_IMAGE` to the immutable self-test image and rerun `deploy/ship.sh`. `AGENT_IMAGE` selects the image deployment-wide for every new job in this factory. Admin can change workflow steps but cannot install packages or select another image per ticket. Keep the old worker pullable for replacement attempts.
+
+The single offline command is `python3 -m pytest -q tests/test_self_host.py`; the full authoritative suite is `python3 -m pytest -q`. The self-host test runs a disposable candidate factory from the job snapshot through browser login, an authorized fixture ticket, visible progress, a real child check and a local PR awaiting review, plus failure, timeout and nesting refusal cases. It uses only loopback ports, synthetic tracker/code-host grants, local Git and disposable PostgreSQL, and cleans up children, listeners, database resources and its workspace under 600 seconds.
+
+When a selected repository has no `tiny-factory.yaml` check command, a planner can request the offline command for that ticket by returning `test_command: python3 -m pytest -q tests/test_self_host.py` in its planner JSON; the worker uses that as the check unless `tiny-factory.yaml` supplies `check`, which takes precedence. For a repository with a check command, set it to run your offline browser or self-host test against a local server. Before rolling out a new self-test image, manually accept it from a clean snapshot without `.git` as UID 1000 under 1 CPU, 1 GiB memory, 2 GiB ephemeral storage and the existing network limits, and confirm the default worker image behavior is unchanged.
 
 ## Upgrade and roll back
 

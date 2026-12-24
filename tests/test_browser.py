@@ -1,70 +1,10 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
-from contextlib import contextmanager
 import json
-from threading import Thread
 import time
 
 from playwright.sync_api import expect, sync_playwright
-from werkzeug.serving import make_server
 
-from factory.web import create_app
-from test_engine import system
-
-
-def seed_tickets(node, tickets):
-    now = int(time.time())
-    with node.store.lock(0) as conn:
-        for item in tickets:
-            node.store.save(conn, {
-                "number": item["number"], "title": item["title"], "body": item.get("body", item["title"]),
-                "created_at": now, "updated_at": item.get("updated_at", now),
-                "status": item.get("status", "stopped"), "started_by": item.get("started_by", "alex"),
-                "run": 0, "messages": [{"at": now, "who": "ticket", "text": item.get("body", item["title"])}],
-                "summary": "", "steps": [],
-            })
-
-
-def save_ticket(node, number, **changes):
-    with node.store.lock(number) as conn:
-        ticket = node.store.ticket(conn, number)
-        ticket.update(changes)
-        ticket["updated_at"] = int(time.time()) + 1
-        node.store.save(conn, ticket)
-
-
-@contextmanager
-def serve(node, pool, directory, providers=None):
-    server = make_server("127.0.0.1", 0, None, threaded=True)
-    origin = f"http://127.0.0.1:{server.server_port}"
-    server.app = create_app(node, pool, dict(TF_ORIGINS=origin, TF_SECRETS_DIR=str(directory),
-                                              TF_REPO=node.repo), providers)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield origin
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(2)
-
-
-def login(browser, origin, name, width, errors):
-    page = browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
-    page.set_default_timeout(5000)
-    page.on("pageerror", lambda error: errors.append(str(error)))
-    page.goto(origin)
-    expect(page).to_have_url(origin + "/login")
-    fits(page)
-    page.locator('[name=username]').fill(name)
-    page.locator('[name=password]').fill("sample")
-    page.locator('form button').click()
-    expect(page).to_have_url(origin + "/")
-    expect(page.locator(".logout-form input")).not_to_have_value("")
-    return page
-
-
-def fits(page):
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+from support import fits, login, save_ticket, seed_tickets, serve
 
 
 def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
