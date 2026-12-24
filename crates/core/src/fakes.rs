@@ -43,17 +43,22 @@ pub struct FakeForge {
     pub conflict_finish_error: Mutex<Option<String>>,
     pub conflict_prepare_calls: Mutex<Vec<(String, String)>>,
     pub conflict_finish_calls: Mutex<Vec<(String, String)>>,
+    pub default_head: Mutex<String>,
+    pub head_by: Mutex<String>,
+    pub prepare_update_calls: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeForge {
     pub fn new() -> Self {
         Self {
-            base_sha: Mutex::new("base-sha".into()),
+            base_sha: Mutex::new("main-head-1".into()),
             next_comment: Mutex::new(1),
             next_pr: Mutex::new(1),
             ci_has_workflows: AtomicBool::new(true),
             mergeable: Mutex::new(Some(true)),
             merge_state: Mutex::new(String::new()),
+            default_head: Mutex::new("main-head-1".into()),
+            head_by: Mutex::new(String::new()),
             ..Default::default()
         }
     }
@@ -157,10 +162,11 @@ impl Forge for FakeForge {
     }
 
     async fn find_comment(&self, number: u64, marker: &str) -> Result<Option<Comment>, String> {
+        let own = self.own_login().await.unwrap_or_default();
         Ok(self
             .comments_for(number)
             .into_iter()
-            .find(|c| c.is_bot && c.body.contains(marker)))
+            .find(|c| !own.is_empty() && c.author.eq_ignore_ascii_case(&own) && c.body.contains(marker)))
     }
 
     async fn post_comment(&self, number: u64, body: &str) -> Result<Comment, String> {
@@ -355,8 +361,42 @@ impl Forge for FakeForge {
             new_sha: String::new(),
             conflict_files: vec!["README.md".into()],
             default_changes: vec!["Main change".into()],
+            default_sha: "main-sha".into(),
         }))
     }
+
+    async fn prepare_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> Result<ConflictPrep, String> {
+        self.prepare_update_calls
+            .lock()
+            .unwrap()
+            .push((branch.to_string(), sha.to_string()));
+        Ok(self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
+            clean: false,
+            new_sha: String::new(),
+            conflict_files: vec!["README.md".into()],
+            default_changes: vec!["Main change".into()],
+            default_sha: "main-sha".into(),
+        }))
+    }
+
+    async fn default_head(&self) -> Result<String, String> {
+        Ok(self.default_head.lock().unwrap().clone())
+    }
+
+    async fn head_by(&self, _sha: &str) -> Result<String, String> {
+        Ok(self.head_by.lock().unwrap().clone())
+    }
+
+    async fn own_login(&self) -> Result<String, String> {
+        Ok("factory-bot".into())
+    }
+
 
     async fn finish_conflict(
         &self,
@@ -373,7 +413,7 @@ impl Forge for FakeForge {
         if let Some(err) = self.conflict_finish_error.lock().unwrap().clone() {
             return Err(err);
         }
-        Ok(ConflictFinish { new_sha: "conflict-merge-sha".into() })
+        Ok(ConflictFinish { new_sha: "conflict-merge-sha".into(), default_sha: "main-sha".into() })
     }
 
     async fn run_ci(&self, branch: &str) -> Result<(), String> {

@@ -76,11 +76,15 @@ pub struct ConflictPrep {
     pub new_sha: String,
     pub conflict_files: Vec<String>,
     pub default_changes: Vec<String>,
+    #[serde(default)]
+    pub default_sha: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ConflictFinish {
     pub new_sha: String,
+    #[serde(default)]
+    pub default_sha: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -189,6 +193,10 @@ pub trait Forge: Send + Sync {
     /// Open issues carrying the label, each with the newest `labeled` event for it.
     async fn list_labelled_issues(&self, label: &str) -> PortResult<Vec<Issue>>;
     async fn comments(&self, number: u64) -> PortResult<Vec<Comment>>;
+    /// The login of our own app bot, if known.
+    async fn own_login(&self) -> PortResult<String> {
+        Ok("factory-bot".into())
+    }
     /// Find a comment carrying `marker` that was posted by the bot. Only bot-authored comments count as our own.
     async fn find_comment(&self, number: u64, marker: &str) -> PortResult<Option<Comment>>;
     async fn post_comment(&self, number: u64, body: &str) -> PortResult<Comment>;
@@ -245,6 +253,21 @@ pub trait Forge: Send + Sync {
         _git_dir: &Path,
     ) -> PortResult<ConflictPrep> {
         Err("Fixing conflicts is not available.".into())
+    }
+    async fn prepare_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<ConflictPrep> {
+        self.prepare_conflict(branch, sha, repo_dir, git_dir).await
+    }
+    async fn default_head(&self) -> PortResult<String> {
+        Ok(String::new())
+    }
+    async fn head_by(&self, _sha: &str) -> PortResult<String> {
+        Ok(String::new())
     }
     async fn finish_conflict(
         &self,

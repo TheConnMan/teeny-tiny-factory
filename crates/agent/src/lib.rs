@@ -592,12 +592,32 @@ fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
         r.finish("no_pr");
         return 0;
     }
+    if task.kind == "check" {
+        r.stage("working");
+        r.stage("checking");
+        if let Some(cmd) = read_repo_check(&r.repo) {
+            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+            if !ok {
+                r.fail(&format!("Check failed: {}", cut(&out, 300)), true);
+                return 1;
+            }
+            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
+            r.out.tested.push(format!("ran `{cmd}`: passed"));
+            r.out.summary = "The combined tree passed the check.".into();
+        } else {
+            r.out.untested.push("no test command was found in the repository".into());
+            r.out.summary = "No check command was found in the repository.".into();
+        }
+        r.finish("pr");
+        return 0;
+    }
     if task.kind == "conflict" {
         r.stage("working");
         if body.contains("scripted: markers")
             || body.contains("scripted: leave markers")
             || body.contains("scripted: conflict markers")
             || body.contains("scripted: leave conflict markers")
+            || (body.contains("scripted") && body.contains("marker"))
         {
             r.out_line("say", "Scripted conflict run left the conflict markers in place.");
             r.out.summary = "Scripted conflict run left markers.".into();
@@ -797,6 +817,25 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
         r.out_line("say", &e);
         r.fail(&e, false);
         return 1;
+    }
+    if task.kind == "check" {
+        r.stage("checking");
+        if let Some(cmd) = read_repo_check(&r.repo) {
+            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+            if !ok {
+                r.out_line("run", &format!("Ran {}: failed", cut(&cmd, 80)));
+                r.fail(&format!("Check failed: {}", cut(&out, 300)), true);
+                return 1;
+            }
+            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
+            r.out.tested.push(format!("ran `{cmd}`: passed"));
+            r.out.summary = "The combined tree passed the check.".into();
+        } else {
+            r.out.untested.push("no test command was found in the repository".into());
+            r.out.summary = "No check command was found in the repository.".into();
+        }
+        r.finish("pr");
+        return 0;
     }
     let temp_git = prepare_temp_git(&r.repo);
     let before = snapshot(&r.repo);
@@ -1409,6 +1448,9 @@ fn run_opencode(
         } else {
             raw
         };
+        if is_usage_limit_error(&detail) {
+            return Err(usage_limit_sentence(&detail));
+        }
         return Err(format!(
             "opencode exited with {}: {}",
             status.code().unwrap_or(-1),
@@ -1416,6 +1458,9 @@ fn run_opencode(
         ));
     }
     if let Some(e) = tr.error {
+        if is_usage_limit_error(&e) {
+            return Err(usage_limit_sentence(&e));
+        }
         return Err(format!("opencode error: {}", cut(&e, 300)));
     }
     if !tr.saw_stop {
@@ -1666,6 +1711,62 @@ fn gate_backoff_ms() -> u64 {
         .max(1)
 }
 
+fn is_usage_limit_error(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    l.contains("usage_limit_reached")
+        || l.contains("usage limit reached")
+        || l.contains("usage limit is reached")
+        || (l.contains("usage limit") && (l.contains("reset") || l.contains("reached")))
+}
+
+fn extract_reset_display(err: &str) -> Option<String> {
+    let lower = err.to_ascii_lowercase();
+    for marker in ["resets on", "resets at", "reset on", "reset at"] {
+        if let Some(i) = lower.find(marker) {
+            let tail = &err[i + marker.len()..];
+            let bytes = tail.as_bytes();
+            for j in 0..bytes.len().saturating_sub(4) {
+                let d1 = bytes[j].is_ascii_digit();
+                let d2 = j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit();
+                // Match H:MM or HH:MM, ensuring the hour starts at a non-digit boundary.
+                let m = if d1 && bytes[j + 1] == b':' && j + 3 < bytes.len()
+                    && bytes[j + 2].is_ascii_digit()
+                    && bytes[j + 3].is_ascii_digit()
+                    && (j == 0 || !bytes[j - 1].is_ascii_digit())
+                {
+                    Some((1usize, j))
+                } else if d1
+                    && d2
+                    && j + 4 < bytes.len()
+                    && bytes[j + 2] == b':'
+                    && bytes[j + 3].is_ascii_digit()
+                    && bytes[j + 4].is_ascii_digit()
+                    && (j == 0 || !bytes[j - 1].is_ascii_digit())
+                {
+                    Some((2usize, j))
+                } else {
+                    None
+                };
+                if let Some((len, at)) = m {
+                    let hour: u32 = tail[at..at + len].parse().ok()?;
+                    let minute: u32 = tail[at + len + 1..at + len + 3].parse().ok()?;
+                    if hour <= 23 && minute <= 59 {
+                        return Some(format!("{:02}:{:02} UTC", hour, minute));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn usage_limit_sentence(err: &str) -> String {
+    match extract_reset_display(err) {
+        Some(time) => format!("The model's usage limit is reached. It resets at {time}."),
+        None => "The model's usage limit is reached.".to_string(),
+    }
+}
+
 fn is_transient_gate_error(err: &str) -> bool {
     let l = err.to_ascii_lowercase();
     [
@@ -1711,6 +1812,9 @@ fn run_opencode_with_retry(r: &Runner, model: &str, prompt: &str) -> Result<Mode
         match run_opencode(r, model, prompt) {
             Ok(run) => return Ok(run),
             Err(e) => {
+                if is_usage_limit_error(&e) {
+                    return Err(usage_limit_sentence(&e));
+                }
                 if !is_transient_gate_error(&e) || start.elapsed() >= budget {
                     return Err(e);
                 }
@@ -2484,4 +2588,37 @@ printf '%s\n' '{"type":"step_finish","part":{"reason":"stop"}}'
         disable_network_check();
         let _ = fs::remove_dir_all(&work);
     }
+
+    #[test]
+    fn usage_limit_ends_with_plain_sentence_not_crash() {
+        let _g = LOCK.lock().unwrap();
+        disable_network_check();
+        let work = temp_dir("usage-limit");
+        set_home(&work);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        let bin = fake_opencode(
+            &work,
+            r##"#!/bin/sh
+printf '%s\n' '{"type":"error","error":{"message":"usage_limit_reached: you have reached your quota. It resets on 2026-12-24T00:53:00Z"}}'
+"##,
+        );
+        let mut t = base_task();
+        t["scripted"] = json!(false);
+        write_task(&work, t);
+        setenv("TF_WORK_DIR", &work);
+        setenv("OPENCODE_BIN", &bin);
+        setenv("TF_AGENT_GATE_WAIT_MS", "0");
+        let code = block_on(run());
+        assert_eq!(code, 1);
+        let res = read_result(&work);
+        assert_eq!(res["outcome"], "failed");
+        assert_eq!(
+            res["reason"],
+            "The model's usage limit is reached. It resets at 00:53 UTC."
+        );
+        let _ = fs::remove_dir_all(&work);
+    }
+
 }

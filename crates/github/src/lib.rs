@@ -139,11 +139,13 @@ pub struct ConflictPrep {
     pub new_sha: String,
     pub conflict_files: Vec<String>,
     pub default_changes: Vec<String>,
+    pub default_sha: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConflictFinish {
     pub new_sha: String,
+    pub default_sha: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -189,6 +191,7 @@ pub struct GitHub {
     etags: StdMutex<HashMap<String, CachedGet>>,
     workflows_cache: StdMutex<HashMap<String, (i64, bool, String)>>,
     ci_denials: StdMutex<HashMap<String, (i64, String)>>,
+    default_head_kind: StdMutex<u8>,
 }
 
 impl GitHub {
@@ -221,6 +224,7 @@ impl GitHub {
             etags: StdMutex::new(HashMap::new()),
             workflows_cache: StdMutex::new(HashMap::new()),
             ci_denials: StdMutex::new(HashMap::new()),
+            default_head_kind: StdMutex::new(0),
         })
     }
 
@@ -1466,6 +1470,35 @@ impl GitHub {
                 new_entries.insert(path.clone(), entry.clone());
             }
         }
+        let default_sha = parents.get(1).copied().unwrap_or(base_sha);
+        let default_ls = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["ls-tree", "-r", "-z", "--full-tree", default_sha],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        let default_entries = parse_ls_tree(&default_ls)?;
+        let workflows = |entries: &HashMap<String, (String, String)>| -> Vec<(String, String, String)> {
+            let mut out: Vec<(String, String, String)> = entries
+                .iter()
+                .filter(|(path, _)| path.starts_with(".github/workflows/"))
+                .map(|(path, (mode, sha))| (path.clone(), mode.clone(), sha.clone()))
+                .collect();
+            out.sort();
+            out
+        };
+        if workflows(&new_entries) != workflows(&default_entries) {
+            return Err(Error::Refused(
+                "Changes under .github/workflows must match the default branch".into(),
+            ));
+        }
         self.git(
             &git_base_args_with(Some(git_dir), None, &["read-tree", "--empty"]),
             None,
@@ -1561,12 +1594,159 @@ impl GitHub {
         }
     }
 
+    pub async fn default_head(&self) -> Result<String, Error> {
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await?;
+        let kind = *self.default_head_kind.lock().unwrap();
+        let urls = [
+            (
+                1u8,
+                self.api_url(&format!(
+                    "repos/{}/{}/git/ref/heads/{}",
+                    enc(&self.owner),
+                    enc(&self.name),
+                    enc(&default)
+                )),
+            ),
+            (
+                2u8,
+                self.api_url(&format!(
+                    "repos/{}/{}/branches/{}",
+                    enc(&self.owner),
+                    enc(&self.name),
+                    enc(&default)
+                )),
+            ),
+            (
+                3u8,
+                self.api_url(&format!(
+                    "repos/{}/{}/commits/{}",
+                    enc(&self.owner),
+                    enc(&self.name),
+                    enc(&default)
+                )),
+            ),
+        ];
+        let mut last_err = None;
+        for (k, url) in urls {
+            if kind != 0 && kind != k {
+                continue;
+            }
+            match self.get_cached(&url, &token).await {
+                Ok((value, _)) => {
+                    let sha = if k == 1 {
+                        value
+                            .get("object")
+                            .and_then(|o| o.get("sha"))
+                            .and_then(as_str)
+                            .or_else(|| value.get("sha").and_then(as_str))
+                    } else if k == 2 {
+                        value
+                            .get("commit")
+                            .and_then(|c| c.get("sha"))
+                            .and_then(as_str)
+                            .or_else(|| value.get("sha").and_then(as_str))
+                    } else {
+                        value.get("sha").and_then(as_str)
+                    };
+                    if let Some(sha) = sha {
+                        if !sha.is_empty() {
+                            *self.default_head_kind.lock().unwrap() = k;
+                            return Ok(sha.to_string());
+                        }
+                    }
+                    last_err = Some(Error::Invalid("GitHub did not return the default branch head".into()));
+                }
+                Err(Error::Api { status: 404, .. }) => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| Error::Invalid("GitHub did not return the default branch head".into())))
+    }
+
+    pub async fn own_login(&self) -> Result<String, Error> {
+        let token = self.installation_token().await?;
+        Ok(self.bot_identity(&token).await?.login)
+    }
+
+    pub async fn head_by(&self, sha: &str) -> Result<String, Error> {
+        if sha.is_empty() {
+            return Ok(String::new());
+        }
+        let token = self.installation_token().await?;
+        let bot = self.bot_identity(&token).await?;
+        let url = self.api_url(&format!(
+            "repos/{}/{}/commits/{}",
+            enc(&self.owner),
+            enc(&self.name),
+            enc(sha)
+        ));
+        let value = match self.get_cached(&url, &token).await {
+            Ok((value, _)) => value,
+            Err(_) => return Ok(String::new()),
+        };
+        let mut fields: Vec<String> = Vec::new();
+        if let Some(login) = value
+            .get("author")
+            .and_then(|a| a.get("login"))
+            .and_then(as_str)
+        {
+            fields.push(login.to_string());
+        }
+        if let Some(commit_author) = value.get("commit").and_then(|c| c.get("author")) {
+            if let Some(name) = commit_author.get("name").and_then(as_str) {
+                fields.push(name.to_string());
+            }
+            if let Some(email) = commit_author.get("email").and_then(as_str) {
+                fields.push(email.to_string());
+            }
+        }
+        if fields.is_empty() {
+            return Ok(String::new());
+        }
+        let login = bot.login.to_ascii_lowercase();
+        let email = bot.email.to_ascii_lowercase();
+        let ours = fields.iter().any(|f| {
+            let low = f.to_ascii_lowercase();
+            low == login
+                || low == email
+                || low.ends_with(&format!("+{login}@users.noreply.github.com"))
+                || low == "tiny-factory[bot]"
+        });
+        Ok(if ours { "factory" } else { "other" }.to_string())
+    }
+
+
     pub async fn prepare_conflict(
         &self,
         branch: &str,
         sha: &str,
         repo_dir: &Path,
         git_dir: &Path,
+    ) -> Result<ConflictPrep, Error> {
+        self.prepare_conflict_inner(branch, sha, repo_dir, git_dir, true).await
+    }
+
+    pub async fn prepare_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> Result<ConflictPrep, Error> {
+        self.prepare_conflict_inner(branch, sha, repo_dir, git_dir, false).await
+    }
+
+    async fn prepare_conflict_inner(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        push_clean: bool,
     ) -> Result<ConflictPrep, Error> {
         validate_branch(self, branch).await?;
         let token = self.installation_token().await?;
@@ -1735,6 +1915,15 @@ impl GitHub {
             )
             .await?;
         if merge_out.status.success() {
+            if !push_clean {
+                return Ok(ConflictPrep {
+                    clean: true,
+                    new_sha: String::new(),
+                    conflict_files: Vec::new(),
+                    default_changes,
+                    default_sha,
+                });
+            }
             let bot = _bot;
             let new_sha = self
                 .commit_conflict_worktree(
@@ -1761,6 +1950,7 @@ impl GitHub {
                 new_sha,
                 conflict_files: Vec::new(),
                 default_changes,
+                default_sha,
             });
         }
         let files_out = self
@@ -1793,6 +1983,7 @@ impl GitHub {
             new_sha: String::new(),
             conflict_files,
             default_changes,
+            default_sha,
         })
     }
 
@@ -1844,7 +2035,7 @@ impl GitHub {
                 30,
             )
             .await;
-        Ok(ConflictFinish { new_sha })
+        Ok(ConflictFinish { new_sha, default_sha: merge_head })
     }
 
     pub async fn run_ci(&self, branch: &str) -> Result<(), Error> {
@@ -3311,6 +3502,269 @@ mod tests {
             .await
             .unwrap_err();
         assert!(moved_err.to_string().contains("branch changed"), "{moved_err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[tokio::test]
+    async fn update_merge_allows_default_workflow_unchanged_and_refuses_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-workflow-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        let bare = root.join("remotes/o/r.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git_cmd(&["init", "--bare", bare.to_str().unwrap()], &root);
+        git_cmd(&["init", "-b", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "base\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "initial"], &seed);
+        git_cmd(&["remote", "add", "origin", bare.to_str().unwrap()], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+
+        git_cmd(&["checkout", "-b", "feature/conflict"], &seed);
+        std::fs::write(seed.join("README.md"), "branch\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "branch readme"], &seed);
+        git_cmd(&["push", "origin", "feature/conflict"], &seed);
+        let conflict_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "main"], &seed);
+        git_cmd(&["checkout", "-b", "feature/clean"], &seed);
+        std::fs::write(seed.join("note.txt"), "note\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "add note"], &seed);
+        git_cmd(&["push", "origin", "feature/clean"], &seed);
+        let clean_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "main"], &seed);
+        git_cmd(&["checkout", "-b", "feature/evil"], &seed);
+        std::fs::write(seed.join("evil.txt"), "evil\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "add evil"], &seed);
+        git_cmd(&["push", "origin", "feature/evil"], &seed);
+        let evil_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "main\n").unwrap();
+        std::fs::create_dir_all(seed.join(".github/workflows")).unwrap();
+        std::fs::write(seed.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "add workflow"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+        let main_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        let (api, _state) = spawn_standin().await;
+        let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key())
+            .unwrap()
+            .with_git_base(format!("file://{}", root.join("remotes").display()));
+
+        // Clean update brings the default branch workflow unchanged.
+        let clean_repo = root.join("runs/clean/repo");
+        let clean_git = root.join("git/clean");
+        let prep = gh
+            .prepare_update("feature/clean", &clean_sha, &clean_repo, &clean_git)
+            .await
+            .unwrap();
+        assert!(prep.clean);
+        assert_eq!(
+            std::fs::read_to_string(clean_repo.join(".github/workflows/ci.yml")).unwrap(),
+            "name: ci\n"
+        );
+        let fin = gh
+            .finish_conflict("feature/clean", &clean_sha, "Update with main", &clean_repo, &clean_git)
+            .await
+            .unwrap();
+        assert_eq!(git_cmd(&["rev-parse", "refs/heads/feature/clean"], &bare), fin.new_sha);
+        assert_eq!(
+            git_cmd(&["show", &format!("{}:.github/workflows/ci.yml", fin.new_sha)], &bare),
+            "name: ci"
+        );
+        let parents = git_cmd(&["rev-list", "--parents", "-n", "1", &fin.new_sha], &bare);
+        assert_eq!(parents.split_whitespace().count(), 3);
+        assert!(parents.contains(&main_sha));
+
+        // Conflict update also carries the default workflow unchanged.
+        let c_repo = root.join("runs/conflict/repo");
+        let c_git = root.join("git/conflict");
+        let prep = gh
+            .prepare_conflict("feature/conflict", &conflict_sha, &c_repo, &c_git)
+            .await
+            .unwrap();
+        assert!(!prep.clean);
+        assert_eq!(prep.conflict_files, vec!["README.md"]);
+        std::fs::write(c_repo.join("README.md"), "branch\nmain\n").unwrap();
+        let fin = gh
+            .finish_conflict("feature/conflict", &conflict_sha, "Resolve conflict", &c_repo, &c_git)
+            .await
+            .unwrap();
+        assert_eq!(git_cmd(&["rev-parse", "refs/heads/feature/conflict"], &bare), fin.new_sha);
+        assert_eq!(
+            git_cmd(&["show", &format!("{}:.github/workflows/ci.yml", fin.new_sha)], &bare),
+            "name: ci"
+        );
+
+        // Changing or adding workflow files in the merge result is refused.
+        let e_repo = root.join("runs/evil/repo");
+        let e_git = root.join("git/evil");
+        let prep = gh
+            .prepare_update("feature/evil", &evil_sha, &e_repo, &e_git)
+            .await
+            .unwrap();
+        assert!(prep.clean);
+        std::fs::write(e_repo.join(".github/workflows/ci.yml"), "name: evil\n").unwrap();
+        let err = gh
+            .finish_conflict("feature/evil", &evil_sha, "Update with main", &e_repo, &e_git)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(".github/workflows"), "{err}");
+        assert_eq!(git_cmd(&["rev-parse", "refs/heads/feature/evil"], &bare), evil_sha);
+        std::fs::write(e_repo.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        std::fs::write(e_repo.join(".github/workflows/extra.yml"), "name: extra\n").unwrap();
+        let err = gh
+            .finish_conflict("feature/evil", &evil_sha, "Update with main", &e_repo, &e_git)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(".github/workflows"), "{err}");
+        assert_eq!(git_cmd(&["rev-parse", "refs/heads/feature/evil"], &bare), evil_sha);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[tokio::test]
+    async fn update_merge_keeps_default_workflows_unchanged_and_refuses_edits() {
+        let root = std::env::temp_dir().join(format!(
+            "tf-wf-update-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        let bare = root.join("remotes/o/r.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git_cmd(&["init", "--bare", bare.to_str().unwrap()], &root);
+        git_cmd(&["init", "-b", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "base\nline\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "initial"], &seed);
+        git_cmd(&["remote", "add", "origin", bare.to_str().unwrap()], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+
+        git_cmd(&["checkout", "-b", "feature/conflict"], &seed);
+        std::fs::write(seed.join("README.md"), "branch\nline\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "branch change"], &seed);
+        git_cmd(&["push", "origin", "feature/conflict"], &seed);
+        let conflict_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "main"], &seed);
+        git_cmd(&["checkout", "-b", "feature/clean"], &seed);
+        std::fs::write(seed.join("CLEAN.md"), "clean\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "clean branch"], &seed);
+        git_cmd(&["push", "origin", "feature/clean"], &seed);
+        let clean_sha = git_cmd(&["rev-parse", "HEAD"], &seed);
+
+        git_cmd(&["checkout", "main"], &seed);
+        std::fs::write(seed.join("README.md"), "main\nline\n").unwrap();
+        std::fs::create_dir_all(seed.join(".github/workflows")).unwrap();
+        std::fs::write(seed.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "main workflow"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+
+        let (api, _state) = spawn_standin().await;
+        let gh = GitHub::new(&api, "o", "r", "tf", 1, test_key())
+            .unwrap()
+            .with_git_base(format!("file://{}", root.join("remotes").display()));
+
+        // A conflict fix that keeps main's new workflow unchanged is allowed.
+        let repo_dir = root.join("runs/1/repo");
+        let git_dir = root.join("git/1");
+        let prep = gh
+            .prepare_conflict("feature/conflict", &conflict_sha, &repo_dir, &git_dir)
+            .await
+            .unwrap();
+        assert!(!prep.clean);
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join(".github/workflows/ci.yml")).unwrap(),
+            "name: ci\n"
+        );
+        std::fs::write(repo_dir.join("README.md"), "branch\nmain\nline\n").unwrap();
+        let fin = gh
+            .finish_conflict(
+                "feature/conflict",
+                &conflict_sha,
+                "Resolve conflict in README",
+                &repo_dir,
+                &git_dir,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/conflict"], &root),
+            fin.new_sha
+        );
+        assert_eq!(
+            git_cmd(
+                &[
+                    "--git-dir",
+                    bare.to_str().unwrap(),
+                    "show",
+                    "feature/conflict:.github/workflows/ci.yml",
+                ],
+                &root,
+            ),
+            "name: ci"
+        );
+
+        // A clean update merge carrying main's workflow unchanged is allowed.
+        let repo_dir = root.join("runs/2/repo");
+        let git_dir = root.join("git/2");
+        let prep = gh
+            .prepare_update("feature/clean", &clean_sha, &repo_dir, &git_dir)
+            .await
+            .unwrap();
+        assert!(prep.clean);
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/clean"], &root),
+            clean_sha,
+            "prepare_update must not push before the check passes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join(".github/workflows/ci.yml")).unwrap(),
+            "name: ci\n"
+        );
+
+        // Editing that workflow in the merge result is refused.
+        std::fs::write(repo_dir.join(".github/workflows/ci.yml"), "name: evil\n").unwrap();
+        let err = gh
+            .finish_conflict("feature/clean", &clean_sha, "Update with main", &repo_dir, &git_dir)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(".github/workflows"), "{err}");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/clean"], &root),
+            clean_sha
+        );
+
+        // Adding a workflow file that main does not have is refused too.
+        std::fs::write(repo_dir.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        std::fs::write(repo_dir.join(".github/workflows/extra.yml"), "name: extra\n").unwrap();
+        let err = gh
+            .finish_conflict("feature/clean", &clean_sha, "Update with main", &repo_dir, &git_dir)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(".github/workflows"), "{err}");
+        assert_eq!(
+            git_cmd(&["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/feature/clean"], &root),
+            clean_sha
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

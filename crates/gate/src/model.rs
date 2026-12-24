@@ -198,6 +198,13 @@ struct StreamState {
     guard: SettleGuard,
 }
 
+fn is_usage_limit(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("usage_limit_reached")
+        || text.contains("usage limit reached")
+        || (text.contains("usage limit") && (text.contains("reset") || text.contains("reached")))
+}
+
 async fn chat(
     State(state): State<Arc<GateState>>,
     headers: HeaderMap,
@@ -263,6 +270,7 @@ async fn chat(
     );
     let mut last_err = false;
     let mut upstream_resp = None;
+    let mut last_limited: Option<(reqwest::header::HeaderMap, Bytes)> = None;
     for attempt in 0..=state.config.retries {
         let result = state
             .client
@@ -276,6 +284,24 @@ async fn chat(
             Ok(resp) => {
                 let status = resp.status();
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                    let headers = resp.headers().clone();
+                    let bytes = resp.bytes().await.unwrap_or_default();
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS && is_usage_limit(&bytes) {
+                        state.ledger.settle(grant.run, estimate, 0.0);
+                        let content_type = headers
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("application/json")
+                            .to_string();
+                        return Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header(header::CONTENT_TYPE, content_type)
+                            .body(Body::from(bytes))
+                            .unwrap();
+                    }
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        last_limited = Some((headers, bytes));
+                    }
                     if attempt < state.config.retries {
                         let wait = state.config.backoff_ms.saturating_mul(1u64 << attempt.min(10));
                         tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -301,6 +327,18 @@ async fn chat(
 
     let Some(resp) = upstream_resp else {
         state.ledger.settle(grant.run, estimate, 0.0);
+        if let Some((headers, bytes)) = last_limited {
+            let content_type = headers
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes))
+                .unwrap();
+        }
         if last_err {
             return plain(StatusCode::BAD_GATEWAY, "Upstream model service is unavailable.");
         }

@@ -67,6 +67,9 @@ pub struct RunRow {
     pub ci_has_workflows: bool,
     pub check_command: String,
     pub check_passed: bool,
+    pub update_agent: bool,
+    pub head_by: String,
+    pub merged_default_sha: String,
 }
 
 #[derive(Debug, Clone)]
@@ -299,7 +302,9 @@ impl Store {
                merged_by TEXT NOT NULL DEFAULT '', ci_state TEXT NOT NULL DEFAULT '',
                ci_url TEXT NOT NULL DEFAULT '', ci_note TEXT NOT NULL DEFAULT '',
                ci_has_workflows INTEGER NOT NULL DEFAULT 0, check_command TEXT NOT NULL DEFAULT '',
-               check_passed INTEGER NOT NULL DEFAULT 0);
+               check_passed INTEGER NOT NULL DEFAULT 0,
+               update_agent INTEGER NOT NULL DEFAULT 0, head_by TEXT NOT NULL DEFAULT '',
+               merged_default_sha TEXT NOT NULL DEFAULT '');
              CREATE TABLE IF NOT EXISTS stages (
                run INTEGER NOT NULL, stage TEXT NOT NULL, started_at INTEGER NOT NULL,
                PRIMARY KEY (run, stage));
@@ -337,6 +342,9 @@ impl Store {
             "ci_has_workflows INTEGER NOT NULL DEFAULT 0",
             "check_command TEXT NOT NULL DEFAULT ''",
             "check_passed INTEGER NOT NULL DEFAULT 0",
+            "update_agent INTEGER NOT NULL DEFAULT 0",
+            "head_by TEXT NOT NULL DEFAULT ''",
+            "merged_default_sha TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = conn.execute(&format!("ALTER TABLE runs ADD COLUMN {col}"), []);
         }
@@ -606,6 +614,10 @@ impl Store {
                 ],
             )?;
             tx.execute(
+                "DELETE FROM runs WHERE ticket=?1 AND state='queued' AND trigger LIKE 'update:%'",
+                params![ticket],
+            )?;
+            tx.execute(
                 "INSERT INTO messages(ticket,run,at,who,name,text) VALUES(?1,?2,?3,'person',?4,?5)",
                 params![ticket, run_id, now, name, text],
             )?;
@@ -868,7 +880,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha
                  FROM runs WHERE id=?1",
                 params![id],
                 Self::map_run,
@@ -922,6 +934,9 @@ impl Store {
             ci_has_workflows: r.get::<_, i64>(40)? != 0,
             check_command: r.get(41)?,
             check_passed: r.get::<_, i64>(42)? != 0,
+            update_agent: r.get::<_, i64>(43)? != 0,
+            head_by: r.get(44)?,
+            merged_default_sha: r.get(45)?,
         })
     }
 
@@ -931,7 +946,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha
                  FROM runs WHERE ticket=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![ticket], Self::map_run)?;
@@ -949,7 +964,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha
                  FROM runs WHERE state=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![state], Self::map_run)?;
@@ -963,7 +978,7 @@ impl Store {
                 "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
                         pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
                         planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed
+                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha
                  FROM runs WHERE state IN ('queued','running','publishing') ORDER BY id",
             )?;
             let rows = st.query_map([], Self::map_run)?;
@@ -982,7 +997,8 @@ impl Store {
                    result_title=?26, result_reason=?27, job_started_at=?28,
                    head_sha=?29, prev_head_sha=?30, mergeable=?31, merge_state=?32, merge_note=?33,
                    merged_by=?34, ci_state=?35, ci_url=?36, ci_note=?37, ci_has_workflows=?38,
-                   check_command=?39, check_passed=?40
+                   check_command=?39, check_passed=?40,
+                   update_agent=?41, head_by=?42, merged_default_sha=?43
                  WHERE id=?1",
                 params![
                     r.id,
@@ -1024,7 +1040,10 @@ impl Store {
                     r.ci_note,
                     r.ci_has_workflows as i64,
                     r.check_command,
-                    r.check_passed as i64
+                    r.check_passed as i64,
+                    r.update_agent as i64,
+                    r.head_by,
+                    r.merged_default_sha
                 ],
             )?;
             Ok(())
@@ -1073,6 +1092,33 @@ impl Store {
                 })
             })?;
             rows.collect()
+        })
+    }
+
+    pub fn add_timeline_quiet(&self, ticket: u64, run: u64, at: i64, text: &str) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO timeline(ticket,run,at,text) VALUES(?1,?2,?3,?4)",
+                params![ticket, run, at, text],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_queued_updates(&self, ticket: u64) -> rusqlite::Result<usize> {
+        self.with(|c| {
+            let n = c.execute(
+                "DELETE FROM runs WHERE ticket=?1 AND state='queued' AND trigger LIKE 'update:%'",
+                params![ticket],
+            )?;
+            Ok(n)
+        })
+    }
+
+    pub fn delete_run(&self, run: u64) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM runs WHERE id=?1", params![run])?;
+            Ok(())
         })
     }
 

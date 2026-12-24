@@ -258,4 +258,51 @@ mod tests {
         let resp2 = String::from_utf8_lossy(&buf[..n2]);
         assert!(resp2.contains("405"), "got {resp2}");
     }
+
+    async fn usage_limit_upstream(
+        axum::extract::State(calls): axum::extract::State<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Response {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "usage_limit_reached: plan quota used. It resets on 2026-12-24T00:53:00Z"
+                }
+            })),
+        )
+            .into_response()
+    }
+
+    #[tokio::test]
+    async fn usage_limit_429_is_passed_through_without_retries() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(usage_limit_upstream))
+            .with_state(calls.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let ledger = Arc::new(MemoryLedger::new());
+        let token = ledger.issue(11, 1.0);
+        let gate = start_gate(config(format!("http://{addr}/v1")), ledger.clone()).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{gate}/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&json!({"model": "m1", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 429);
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("usage_limit_reached"), "{text}");
+        assert!(text.contains("00:53"), "{text}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(ledger.spent(11), 0.0);
+    }
+
 }

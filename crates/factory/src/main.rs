@@ -311,14 +311,19 @@ impl Forge for ForgeAdapter {
 
     async fn find_comment(&self, number: u64, marker: &str) -> PortResult<Option<tf_core::Comment>> {
         let all = self.comments(number).await?;
-        let bot_login = self.cfg.as_ref().and_then(|c| c.bot_login.clone());
+        let mut bot_login = self.cfg.as_ref().and_then(|c| c.bot_login.clone());
+        if bot_login.is_none() {
+            if let Ok(gh) = self.gh(&self.configured_label()) {
+                bot_login = gh.own_login().await.ok();
+            }
+        }
         Ok(all.into_iter().find(|c| {
             if !c.body.contains(marker) {
                 return false;
             }
             match &bot_login {
-                Some(login) => c.author.eq_ignore_ascii_case(login),
-                None => c.is_bot,
+                Some(login) if !login.is_empty() => c.author.eq_ignore_ascii_case(login),
+                _ => false,
             }
         }))
     }
@@ -465,8 +470,52 @@ impl Forge for ForgeAdapter {
             new_sha: prep.new_sha,
             conflict_files: prep.conflict_files,
             default_changes: prep.default_changes,
+            default_sha: prep.default_sha,
         })
     }
+
+    async fn prepare_update(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+    ) -> PortResult<tf_core::ConflictPrep> {
+        let gh = self.gh(&self.configured_label())?;
+        let prep = gh
+            .prepare_update(branch, sha, repo_dir, git_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::ConflictPrep {
+            clean: prep.clean,
+            new_sha: prep.new_sha,
+            conflict_files: prep.conflict_files,
+            default_changes: prep.default_changes,
+            default_sha: prep.default_sha,
+        })
+    }
+
+    async fn default_head(&self) -> PortResult<String> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.default_head().await.map_err(|e| e.to_string())
+    }
+
+    async fn head_by(&self, sha: &str) -> PortResult<String> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.head_by(sha).await.map_err(|e| e.to_string())
+    }
+
+
+    async fn own_login(&self) -> PortResult<String> {
+        if let Some(login) = self.cfg.as_ref().and_then(|c| c.bot_login.clone()) {
+            if !login.is_empty() {
+                return Ok(login);
+            }
+        }
+        let gh = self.gh(&self.configured_label())?;
+        gh.own_login().await.map_err(|e| e.to_string())
+    }
+
 
     async fn finish_conflict(
         &self,
@@ -481,7 +530,7 @@ impl Forge for ForgeAdapter {
             .finish_conflict(branch, sha, message, repo_dir, git_dir)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(tf_core::ConflictFinish { new_sha: out.new_sha })
+        Ok(tf_core::ConflictFinish { new_sha: out.new_sha, default_sha: out.default_sha })
     }
 
     async fn run_ci(&self, branch: &str) -> PortResult<()> {
@@ -1521,7 +1570,8 @@ mod talk_tests {
         )
         .unwrap();
         assert!(task.comments.iter().any(|c| c.author == "ours" && c.text.contains(&view.question)));
-        assert!(task.comments.iter().any(|c| c.author == "mallory" && c.text == "old stranger comment"));
+        assert!(!task.comments.iter().any(|c| c.author == "mallory" || c.text == "old stranger comment"));
+        assert!(!task.comments.iter().any(|c| c.text.contains("old stranger comment")));
         assert!(task.comments.iter().any(|c| c.author == "alice" && c.text == "edited old allowed comment"));
         assert!(task.comments.iter().any(|c| c.author == "bob" && c.text == "Use UTC please"));
         assert!(task.comments.iter().any(|c| c.author == "alice" && c.text == "Also ISO dates"));
