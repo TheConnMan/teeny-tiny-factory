@@ -89,6 +89,17 @@ esac
     values = {item["name"]: item["value"] for item in app["env"]}
     for name in ("AGENT_IMAGE", "TF_REPO", "TF_ORIGINS", "TF_IMPORT_EXISTING", "TF_MODEL_UPSTREAM", "TF_SLACK_CHANNEL"):
         assert values[name] == env[name]
+    assert values["TF_PRICE_INPUT_PER_M"] == "1"
+    assert values["TF_PRICE_CACHED_INPUT_PER_M"] == "0.1"
+    assert values["TF_PRICE_OUTPUT_PER_M"] == "2"
+    env.update(TF_PRICE_INPUT_PER_M="3.5", TF_PRICE_CACHED_INPUT_PER_M="0.7", TF_PRICE_OUTPUT_PER_M="12")
+    subprocess.run(["deploy/ship.sh"], env=env, check=True, timeout=10)
+    custom = yaml.safe_load((tmp_path / "rendered").read_text())
+    custom_app, = custom["spec"]["template"]["spec"]["containers"]
+    custom_values = {item["name"]: item["value"] for item in custom_app["env"]}
+    assert custom_values["TF_PRICE_INPUT_PER_M"] == "3.5"
+    assert custom_values["TF_PRICE_CACHED_INPUT_PER_M"] == "0.7"
+    assert custom_values["TF_PRICE_OUTPUT_PER_M"] == "12"
     service = resources["Service", "factory"]["spec"]
     assert service["selector"] == deployment["template"]["metadata"]["labels"]
     assert {p["name"]: p["port"] for p in service["ports"]} == {"web": 8080, "gate": 8081, "hooks": 8083}
