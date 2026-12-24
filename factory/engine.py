@@ -13,6 +13,10 @@ def safe(text):
     return text.replace("<!--", "<!\u200b--").replace("@", "@\u200b")
 
 
+def account_id(value):
+    return value if type(value) is int and 0 < value < 2**53 else None
+
+
 class Engine:
     def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False, slack=False):
         self.ticket_source = "both"
@@ -184,7 +188,7 @@ class Engine:
                     paused=self.store.get("paused", False), sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.linear and self.store.get("linear_delayed")),
                     tickets=[view(t, t.get("status") == "running" and not contacts.get(t["number"], True)) for t in self.store.tickets()])
 
-    def action(self, cmd, number, fields, login, token=None):
+    def action(self, cmd, number, fields, login, token=None, github_id=None):
         with self.store.lock(number or 0) as c:
             if cmd in ("pause", "resume"):
                 self.store.put(c, "paused", cmd == "pause")
@@ -244,13 +248,13 @@ class Engine:
                 t = self.store.ticket(c, number)
                 if not t:
                     raise ValueError("Ticket not found.")
-                self.change(c, t, cmd, fields, login, token)
+                self.change(c, t, cmd, fields, login, token, github_id)
                 t["updated_at"] = now()
                 self.save(c, t)
                 return {"ticket": view(t)}
         return {}
 
-    def change(self, c, t, cmd, fields, login, token):
+    def change(self, c, t, cmd, fields, login, token, github_id=None):
         n = t["number"]
         pr = t.get("pr_number")
         sha = fields.get("sha", "")
@@ -265,7 +269,7 @@ class Engine:
             if not view(t)["can_" + cmd]:
                 raise ValueError("Refresh the ticket before replying.")
             self._comment_reply(t, n, login, body, identity, token)
-            self.queue(c, t, login, body, "message" if cmd == "message" else "work")
+            self.queue(c, t, login, body, "message" if cmd == "message" else "work", github_id=github_id)
         elif cmd == "stop" and t["status"] in ACTIVE:
             job = self.store.job(c, n)
             if job:
@@ -273,7 +277,7 @@ class Engine:
             self.store.cancel(c, n)
             t.update(status="stopped", ended_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
-            self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
+            self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"), github_id=github_id)
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
             t.pop("approval")
             t.update(status="waiting_ci")
@@ -299,15 +303,20 @@ class Engine:
                 self.host.merge(pr, sha)
                 t.update(status="merged", merged_by=login)
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
-                self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
+                self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict", github_id=github_id)
             else:
                 raise ValueError("Check the current pull request before continuing.")
         else:
             raise ValueError("This action is no longer available.")
 
-    def queue(self, c, t, actor, request="", kind="work"):
+    def queue(self, c, t, actor, request="", kind="work", github_id=None):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
+        account = account_id(github_id)
+        if account:
+            t["started_by_id"] = account
+        else:
+            t.pop("started_by_id", None)
         t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
@@ -391,12 +400,17 @@ class Engine:
             if linear_id:
                 t.update(linear_id=linear_id, identifier=issue["identifier"])
             actor = issue.get("label_actor", "")
+            actor_id = account_id(issue.get("label_actor_id"))
             allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
             t.update(number=n, title=issue["title"], body=issue.get("body") or "",
                      created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"])
             if first:
                 t.update(started_by=actor, run=0, updated_at=epoch(issue["updated_at"]),
                          status="no_pr", summary="Waiting for an authorized label.")
+                if actor_id:
+                    t["started_by_id"] = actor_id
+                else:
+                    t.pop("started_by_id", None)
             if t["status"] in ACTIVE:
                 return
             comments = self.linear.comments(linear_id) if linear_id else (
@@ -447,7 +461,7 @@ class Engine:
                 elif importing:
                     t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
                 elif actor.lower() in allowed and issue.get("label_id"):
-                    self.queue(c, t, actor)
+                    self.queue(c, t, actor, github_id=actor_id)
             for comment in reversed(comments):
                 user = comment["user"]["login"]
                 text = comment.get("body") or ""
@@ -458,7 +472,7 @@ class Engine:
                 if (user.lower() in allowed and comment["user"].get("type") == "User"
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
                         and view(t)["can_message"] and not first):
-                    self.queue(c, t, user, text)
+                    self.queue(c, t, user, text, github_id=comment["user"].get("id"))
                     break
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
@@ -468,7 +482,8 @@ class Engine:
                     request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
                                "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
                                + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(c, t, actor if imported else t["started_by"], request, kind)
+                    self.queue(c, t, actor if imported else t["started_by"], request, kind,
+                               github_id=actor_id if imported else t.get("started_by_id"))
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 

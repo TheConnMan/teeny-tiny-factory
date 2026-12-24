@@ -20,11 +20,12 @@ COOKIE = "tf_session"
 OAUTH = "tf_github_state"
 FLAGS = dict(secure=True, httponly=True, samesite="Lax")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
-       "img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+       "img-src 'self' data: https://avatars.githubusercontent.com/u/; connect-src 'self'; form-action 'self'; "
+       "frame-ancestors 'none'; base-uri 'none'")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS web_sessions (
     sid text PRIMARY KEY, login text NOT NULL, csrf text NOT NULL, github bytea,
-    expires timestamptz NOT NULL);
+    github_id bigint, expires timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS web_streams (
     id text PRIMARY KEY, sid text REFERENCES web_sessions ON DELETE CASCADE, expires timestamptz);
 CREATE TABLE IF NOT EXISTS web_attempts (
@@ -119,6 +120,7 @@ def create_app(engine, db, config, providers=None):
     with db.connection() as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(74129001)")
         conn.execute(SCHEMA)
+        conn.execute("ALTER TABLE web_sessions ADD COLUMN IF NOT EXISTS github_id bigint")
 
     @app.after_request
     def headers(response):
@@ -191,15 +193,17 @@ def create_app(engine, db, config, providers=None):
         return ((STATIC / "login.html").read_text().replace("{{github}}", link)
                 .replace("{{hidden}}", "").replace("{{error}}", message)), status
 
-    def signed_in(name, token=None, ttl=43200):
+    def signed_in(name, token=None, ttl=43200, github_id=None):
         # Only the browser holds the random key needed to decrypt this session's GitHub token.
         key = secrets.token_hex(32)
         encrypted = Fernet(base64.urlsafe_b64encode(bytes.fromhex(key))).encrypt(token.encode()) if token else None
+        account = github_id if type(github_id) is int and 0 < github_id < 2**53 else None
         with db.connection() as conn:
             conn.execute("DELETE FROM web_sessions WHERE expires<=now() OR sid=%s",
                          (digest(request.cookies.get(COOKIE, "")),))
-            conn.execute("INSERT INTO web_sessions VALUES (%s,%s,%s,%s,now()+%s*interval '1 second')",
-                         (digest(key), name, secrets.token_hex(32), encrypted, ttl))
+            conn.execute("""INSERT INTO web_sessions(sid,login,csrf,github,github_id,expires)
+                            VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second')""",
+                         (digest(key), name, secrets.token_hex(32), encrypted, account, ttl))
         response = redirect("/", 303)
         response.set_cookie(COOKIE, key, max_age=ttl, **FLAGS)
         return response
@@ -283,12 +287,14 @@ def create_app(engine, db, config, providers=None):
             if not isinstance(token, str) or not token or ttl <= 0:
                 raise ValueError
             url = config.get("TF_GITHUB_API", "https://api.github.com").rstrip("/") + "/user"
-            name = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()["login"]
+            profile = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()
+            name = profile["login"]
+            account = profile.get("id")
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return login_page("GitHub sign-in was refused.", 400)
         if not isinstance(name, str) or name.lower() not in allowed:
             return login_page("This GitHub account is not allowed here.", 403)
-        return signed_in(name, token, ttl)
+        return signed_in(name, token, ttl, account)
 
     def online():
         with db.connection() as conn:
@@ -409,7 +415,9 @@ def create_app(engine, db, config, providers=None):
                 key = base64.urlsafe_b64encode(bytes.fromhex(request.cookies[COOKIE]))
                 token = Fernet(key).decrypt(user["github"]).decode()
             try:
-                result = engine.action(cmd, ticket, fields, user["login"], token=token)
+                github_id = user.get("github_id") if github else None
+                extra = {"github_id": github_id} if type(github_id) is int and 0 < github_id < 2**53 else {}
+                result = engine.action(cmd, ticket, fields, user["login"], token=token, **extra)
             except ValueError as exc:
                 return error(200, str(exc))
             except BlockingIOError:

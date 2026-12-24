@@ -84,7 +84,7 @@ const S = {
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(),
   mergeFadeFor: null, mergePending: new Set(), mergeCancelPending: new Set(),
-  closePending: new Set(), mergeMoment: null, trackerPrev: {}
+  closePending: new Set(), mergeMoment: null, trackerPrev: {}, loadedAvatars: new Set(), failedAvatars: new Set()
 };
 
 /* ---------- core helpers ---------- */
@@ -2372,6 +2372,25 @@ function buildNeedsHeading(rows) {
       btn('button.mine-btn', { class: S.mineOnly ? 'is-on' : null, 'data-mine': 'mine', 'aria-pressed': String(S.mineOnly) }, h('span', { text: 'Mine' }))));
 }
 
+const avatarAccount = (t) => (Number.isSafeInteger(t?.started_by_id) && t.started_by_id > 0
+  ? t.started_by_id : null);
+function avatarNode(id) {
+  const key = String(id);
+  if (S.failedAvatars.has(key)) return null;
+  const img = h('img.row-avatar', {
+    'data-key': 'avatar-' + id, src: `https://avatars.githubusercontent.com/u/${id}?s=32&v=4`,
+    alt: '', 'aria-hidden': 'true', crossorigin: 'anonymous', referrerpolicy: 'no-referrer',
+    decoding: 'async', draggable: 'false', class: S.loadedAvatars.has(key) ? 'is-loaded' : null
+  });
+  img.addEventListener('load', () => { S.loadedAvatars.add(key); img.classList.add('is-loaded'); });
+  img.addEventListener('error', () => {
+    S.loadedAvatars.delete(key);
+    S.failedAvatars.add(key);
+    img.remove();
+  });
+  return img;
+}
+
 function buildRow(t) {
   const title = t.title || '(untitled)', selected = S.selected === t.number;
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
@@ -2397,8 +2416,9 @@ function buildRow(t) {
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
   const cls = (!merging && group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
     + (gliding ? 'is-gliding ' : '') + (S.mergeMoment?.ticket === t.number ? 'is-merged ' : '') + (err ? 'has-error' : '');
+  const account = login ? avatarAccount(t) : null;
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
-      'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
+      'aria-label': 'Started by ' + login }, login.slice(0, 2).toUpperCase(), account ? avatarNode(account) : null)
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
   const age = since > 0
     ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
