@@ -474,6 +474,97 @@ def test_merge_waits_for_matching_checks_and_can_cancel(system):
     assert gh.merged == 1
 
 
+def test_web_reply_uses_token_and_tracks_sent_and_last_comment(system):
+    (a, _), gh, _, _ = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="question", question="Need input")
+        a.save(c, ticket)
+    calls = []
+    gh.comment = lambda *args: calls.append(args) or {"id": 123}
+    fields = dict(id="web-1", text="Use the token path.")
+    result = a.action("answer", 7, fields, "alex", "user-token")
+    identity = hashlib.sha256(b"alex:7:web-1").hexdigest()
+    assert result["ticket"]["status"] == "queued"
+    assert calls == [(7, "Use the token path.", f"<!-- tf:answer:{identity} -->", "user-token")]
+    a.action("answer", 7, fields, "alex", "user-token")
+    assert len(calls) == 1
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+    assert ticket["sent"] == [identity]
+    assert ticket["last_comment"] == 123
+    assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Use the token path."
+
+
+def test_linear_reply_tracks_history_and_rejects_disconnected(system):
+    (a, _), _, _, _ = system
+    a.sync()
+    calls = []
+
+    class LinearFake:
+        login = "factory[bot]"
+
+        def comment(self, issue_id, body, marker):
+            calls.append((issue_id, body, marker))
+            return {"id": 55}
+
+    a.linear = LinearFake()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(linear_id="linear-7", status="question", question="Need input")
+        a.save(c, ticket)
+    fields = dict(id="linear-1", text="Answer @alex")
+    assert a.action("answer", 7, fields, "alex", "user-token")["ticket"]["status"] == "queued"
+    identity = hashlib.sha256(b"alex:7:linear-1").hexdigest()
+    assert calls == [("linear-7", "alex\nAnswer @\u200balex", f"<!-- tf:local:{identity} -->")]
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+    assert ticket["sent"] == [identity]
+    assert ticket["last_comment"] == 55
+    assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Answer @alex"
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["status"] = "question"
+        a.save(c, ticket)
+    a.linear = None
+    with pytest.raises(ValueError, match="Linear is disconnected"):
+        a.action("answer", 7, dict(id="linear-2", text="Another reply"), "alex", None)
+    assert len(calls) == 1
+
+
+def test_slack_reply_routes_linear_and_keeps_disconnected_guard(system):
+    (a, _), _, _, _ = system
+    a.sync()
+    calls = []
+
+    class LinearFake:
+        login = "factory[bot]"
+
+        def comment(self, issue_id, body, marker):
+            calls.append((issue_id, body, marker))
+            return {"id": 321}
+
+    a.linear = LinearFake()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(linear_id="linear-7", status="running")
+        a.save(c, ticket)
+        a.store.bind_slack_thread(c, "C1", "100.1", 7)
+    msg = dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="Hello from Slack")
+    identity = hashlib.sha256(b"alex:7:slack:C1:100.2").hexdigest()
+    assert a.handle_slack(msg) == 7
+    assert calls == [("linear-7", "alex\nHello from Slack", f"<!-- tf:local:{identity} -->")]
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+    assert ticket["sent"] == [identity]
+    assert ticket["last_comment"] == 321
+    assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Hello from Slack"
+    a.linear = None
+    assert a.handle_slack(dict(msg, ts="100.3", text="Again")) is None
+    assert len(calls) == 1
+
+
 def test_import_and_followup_are_idempotent(system):
     (a, b), gh, _, pool = system
     a.import_existing = True

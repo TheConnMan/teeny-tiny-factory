@@ -192,6 +192,19 @@ def test_limits(gate, monkeypatch):
     assert gate.post("/log", json={"text": "x" * (4 * 1024 * 1024)}).status_code == 413
 
 
+def test_httpx_upstream_status_and_body_limit(gate, pool, monkeypatch):
+    import factory.gate as module
+
+    for status, expected in ((429, 429), (503, 502)):
+        monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(status)))
+        assert gate.post(CHAT, json=PROMPT).status_code == expected
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET reserved=0, spent=0")
+    body = b"x" * (module.MAX_BODY + 1)
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(200, content=body)))
+    assert gate.post(CHAT, json=PROMPT).status_code == 502
+
+
 def _model_provider(pool, monkeypatch, ip="93.184.216.34"):
     import socket
 
@@ -300,6 +313,60 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(
         200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))
     assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 200
+
+
+def test_pinned_transport_enforces_body_limit_and_headers(pool, monkeypatch):
+    import socket
+
+    import factory.gate as module
+
+    providers = _model_provider(pool, monkeypatch)
+    task = {"default_model": "openai/gpt-4.1", "steps": [], "spend_limit_usd": 10}
+    _openrouter_job(pool, task)
+    seen = []
+
+    class RawSocket:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def makefile(self, *args, **kwargs):
+            return io.BufferedReader(io.BytesIO(self.raw))
+
+    class Connection:
+        def __init__(self, host, port, ip, timeout):
+            seen.append(("connect", host, port, ip, timeout))
+            self.host, self.port, self.ip, self.sock = host, port, ip, None
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            seen.append((method, path, headers))
+
+        def getresponse(self):
+            body = b"x" * (module.MAX_BODY + 1)
+            raw = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                   + body)
+            response = http.client.HTTPResponse(RawSocket(raw))
+            response.begin()
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(module, "PinnedHTTPSConnection", Connection)
+    config = dict(TF_PROVIDER_KEY="provider-secret-" * 3, TF_MODEL_KEY=KEY,
+                  TF_MODEL_UPSTREAM="https://legacy.invalid/v1")
+    gate = create_gate(pool, config, providers).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
+    assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 502
+    assert seen[0][:4] == ("connect", "provider.test", 443, "93.184.216.34")
+    assert seen[0][4] > 0
+    method, path, headers = seen[1]
+    assert method == "POST" and path == "/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer " + "saved-provider-key"
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Accept-Encoding"] == "identity"
 
 
 OR_BASE = "https://openrouter.ai/api/v1"
