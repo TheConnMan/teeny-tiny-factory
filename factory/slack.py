@@ -1,18 +1,12 @@
 """Two-way Slack Socket Mode and Block Kit adapter for one configured channel."""
-import base64
-import hashlib
 import json
-import os
 import re
-import socket
-import ssl
-import struct
 from time import sleep
-from urllib.parse import urlparse
 
 import httpx
+import websocket
+from websocket import ABNF, WebSocketConnectionClosedException, WebSocketTimeoutException
 
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 STATUS_LABELS = {
     "queued": "Queued",
     "running": "Running",
@@ -35,122 +29,8 @@ class SlackRateLimit(RuntimeError):
         self.retry_after = max(1, int(retry_after))
 
 
-class Socket:
-    """Minimal RFC 6455 client for Slack Socket Mode (ws:// and wss://)."""
-
-    def __init__(self, url, timeout=15):
-        parsed = urlparse(url)
-        if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
-            raise ValueError("Expected a WebSocket URL.")
-        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
-        raw = socket.create_connection((parsed.hostname, port), timeout=timeout)
-        if parsed.scheme == "wss":
-            raw = ssl.create_default_context().wrap_socket(raw, server_hostname=parsed.hostname)
-        self.sock = raw
-        key = base64.b64encode(os.urandom(16)).decode()
-        path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        host = parsed.hostname if parsed.port is None else f"{parsed.hostname}:{port}"
-        req = (
-            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
-            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(req.encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                self.close()
-                raise RuntimeError("WebSocket handshake closed.")
-            buf += chunk
-            if len(buf) > 16384:
-                self.close()
-                raise RuntimeError("WebSocket handshake too large.")
-        head, self._buf = buf.split(b"\r\n\r\n", 1)
-        lines = head.decode("latin1").split("\r\n")
-        if not lines or " 101 " not in lines[0]:
-            self.close()
-            raise RuntimeError("WebSocket upgrade rejected.")
-        headers = {k.lower(): v.strip() for line in lines[1:] if ":" in line for k, v in [line.split(":", 1)]}
-        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
-        if headers.get("sec-websocket-accept") != accept:
-            self.close()
-            raise RuntimeError("WebSocket accept mismatch.")
-
-    def _read_exact(self, n):
-        while len(self._buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self._buf)))
-            if not chunk:
-                return None
-            self._buf += chunk
-        out, self._buf = self._buf[:n], self._buf[n:]
-        return out
-
-    def _send_frame(self, opcode, data):
-        mask = os.urandom(4)
-        length = len(data)
-        header = bytearray([0x80 | opcode])
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        header.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-        self.sock.sendall(bytes(header) + masked)
-
-    def send(self, text):
-        self._send_frame(0x1, text.encode("utf-8"))
-
-    def recv(self, timeout=30):
-        self.sock.settimeout(timeout)
-        fragments = []
-        while True:
-            head = self._read_exact(2)
-            if head is None:
-                return None
-            b1, b2 = head
-            fin, opcode = bool(b1 & 0x80), b1 & 0x0F
-            masked, length = bool(b2 & 0x80), b2 & 0x7F
-            if length == 126:
-                ext = self._read_exact(2)
-                if ext is None:
-                    return None
-                length = struct.unpack("!H", ext)[0]
-            elif length == 127:
-                ext = self._read_exact(8)
-                if ext is None:
-                    return None
-                length = struct.unpack("!Q", ext)[0]
-            mask = self._read_exact(4) if masked else b""
-            payload = self._read_exact(length) if length else b""
-            if payload is None or (masked and mask is None):
-                return None
-            if masked:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if opcode == 0x8:
-                return None
-            if opcode == 0x9:
-                self._send_frame(0xA, payload)
-                continue
-            if opcode == 0xA:
-                continue
-            if opcode in (0x0, 0x1):
-                fragments.append(payload)
-                if fin:
-                    return b"".join(fragments).decode("utf-8")
-
-    def close(self):
-        try:
-            self._send_frame(0x8, b"")
-        except OSError:
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+def _connect_websocket(url):
+    return websocket.create_connection(url, timeout=15)
 
 
 def _esc(text):
@@ -180,7 +60,7 @@ class SlackBot:
         self.public = public_url.rstrip("/")
         self.api = api.rstrip("/")
         self.client = client or httpx.Client(timeout=15)
-        self.socket_factory = socket_factory or Socket
+        self.socket_factory = socket_factory or _connect_websocket
         self._bot_user_id = ""
         self._bot_id = ""
         self._channel_id = self.channel if re.fullmatch(r"[CG][A-Z0-9]{8,}", self.channel) else ""
@@ -349,10 +229,17 @@ class SlackBot:
         self.resolve_channel()
         ws = self.socket_factory(self.open_socket())
         try:
+            ws.settimeout(timeout)
             while not (stop and stop.is_set()):
                 try:
-                    raw = ws.recv(timeout=timeout)
-                except socket.timeout:
+                    opcode, raw = ws.recv_data()
+                except WebSocketTimeoutException:
+                    continue
+                except (WebSocketConnectionClosedException, OSError):
+                    break
+                if opcode == ABNF.OPCODE_CLOSE:
+                    break
+                if opcode != ABNF.OPCODE_TEXT:
                     continue
                 if raw is None or (stop and stop.is_set()):
                     break
@@ -377,4 +264,7 @@ class SlackBot:
                 if env_id:
                     ws.send(json.dumps({"envelope_id": env_id}))
         finally:
-            ws.close()
+            try:
+                ws.close()
+            except (OSError, websocket.WebSocketException):
+                pass

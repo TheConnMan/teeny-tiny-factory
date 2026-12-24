@@ -5,6 +5,7 @@ import json
 import socket
 import struct
 from threading import Event, Thread
+from time import sleep
 from types import SimpleNamespace
 
 import httpx
@@ -16,9 +17,95 @@ from psycopg_pool import ConnectionPool
 from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
-from factory.slack import SlackBot, WS_GUID
+from factory.slack import SlackBot
 from factory.store import Store
 from test_engine import Jobs, Repo, race
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _ws_recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def _ws_send_frame(conn, opcode, payload=b""):
+    head = bytearray([0x80 | opcode])
+    length = len(payload)
+    if length < 126:
+        head.append(length)
+    elif length < 65536:
+        head.append(126)
+        head.extend(struct.pack("!H", length))
+    else:
+        head.append(127)
+        head.extend(struct.pack("!Q", length))
+    conn.sendall(bytes(head) + payload)
+
+
+def _ws_read_frame(conn):
+    head = _ws_recv_exact(conn, 2)
+    if not head:
+        return None, None
+    b1, b2 = head
+    opcode = b1 & 0x0F
+    masked, length = bool(b2 & 0x80), b2 & 0x7F
+    if length == 126:
+        ext = _ws_recv_exact(conn, 2)
+        if ext is None:
+            return None, None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = _ws_recv_exact(conn, 8)
+        if ext is None:
+            return None, None
+        length = struct.unpack("!Q", ext)[0]
+    mask = _ws_recv_exact(conn, 4) if masked else b""
+    if masked and mask is None:
+        return None, None
+    payload = _ws_recv_exact(conn, length) if length else b""
+    if payload is None:
+        return None, None
+    if masked:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_handshake(conn):
+    req = b""
+    while b"\r\n\r\n" not in req:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return False
+        req += chunk
+    headers = {
+        key.lower(): value.strip()
+        for line in req.decode("latin1").split("\r\n")[1:]
+        if ":" in line
+        for key, value in [line.split(":", 1)]
+    }
+    accept = base64.b64encode(
+        hashlib.sha1((headers["sec-websocket-key"] + WS_GUID).encode()).digest()
+    ).decode()
+    conn.sendall(
+        (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        ).encode()
+    )
+    return True
+
+
+def _ws_close(conn):
+    _ws_send_frame(conn, 0x8, b"")
+    _ws_read_frame(conn)
 
 
 class FakeSocketServer:
@@ -38,47 +125,6 @@ class FakeSocketServer:
         self._thread = Thread(target=self._serve, daemon=True)
         self._thread.start()
 
-    def _recv_exact(self, conn, n):
-        buf = b""
-        while len(buf) < n:
-            chunk = conn.recv(n - len(buf))
-            if not chunk:
-                return None
-            buf += chunk
-        return buf
-
-    def _send_text(self, conn, text):
-        data = text.encode("utf-8")
-        head = bytearray([0x81])
-        if len(data) < 126:
-            head.append(len(data))
-        elif len(data) < 65536:
-            head.append(126)
-            head.extend(struct.pack("!H", len(data)))
-        else:
-            head.append(127)
-            head.extend(struct.pack("!Q", len(data)))
-        conn.sendall(bytes(head) + data)
-
-    def _read_text(self, conn):
-        head = self._recv_exact(conn, 2)
-        if not head:
-            return None
-        b1, b2 = head
-        opcode = b1 & 0x0F
-        masked, length = bool(b2 & 0x80), b2 & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self._recv_exact(conn, 2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self._recv_exact(conn, 8))[0]
-        mask = self._recv_exact(conn, 4) if masked else b""
-        payload = self._recv_exact(conn, length) if length else b""
-        if masked:
-            payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        if opcode == 0x8:
-            return None
-        return payload.decode("utf-8")
-
     def _serve(self):
         self.sock.settimeout(0.2)
         while not self._stop.is_set() and self.connections < len(self.sessions):
@@ -90,32 +136,60 @@ class FakeSocketServer:
             self.connections += 1
             with conn:
                 conn.settimeout(5)
-                req = b""
-                while b"\r\n\r\n" not in req:
-                    req += conn.recv(4096)
-                headers = {
-                    k.lower(): v.strip()
-                    for line in req.decode("latin1").split("\r\n")[1:]
-                    if ":" in line
-                    for k, v in [line.split(":", 1)]
-                }
-                accept = base64.b64encode(
-                    hashlib.sha1((headers["sec-websocket-key"] + WS_GUID).encode()).digest()
-                ).decode()
-                conn.sendall(
-                    (
-                        "HTTP/1.1 101 Switching Protocols\r\n"
-                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                    ).encode()
-                )
+                if not _ws_handshake(conn):
+                    continue
                 for envelope in batch:
-                    self._send_text(conn, json.dumps(envelope))
+                    _ws_send_frame(conn, 0x1, json.dumps(envelope).encode("utf-8"))
                     if envelope.get("envelope_id"):
-                        ack = self._read_text(conn)
-                        if ack:
-                            self.acks.append(json.loads(ack))
-                conn.sendall(b"\x88\x00")
+                        opcode, payload = _ws_read_frame(conn)
+                        if opcode == 0x1 and payload:
+                            self.acks.append(json.loads(payload))
+                _ws_send_frame(conn, 0x8, b"")
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self.sock.close()
+
+
+class FocusedSocketServer:
+    """Loopback RFC 6455 server that runs one scripted handler per connection."""
+
+    def __init__(self, handler, max_connections=1):
+        self.handler = handler
+        self.max_connections = max_connections
+        self.connections = 0
+        self.errors = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        self.url = f"ws://127.0.0.1:{self.port}/link"
+        self._stop = Event()
+        self._thread = Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        self.sock.settimeout(0.2)
+        while not self._stop.is_set() and self.connections < self.max_connections:
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            self.connections += 1
+            index = self.connections
+            try:
+                with conn:
+                    conn.settimeout(2)
+                    if not _ws_handshake(conn):
+                        continue
+                    self.handler(conn, index)
+            except Exception as exc:
+                self.errors.append(exc)
+
+    def raise_errors(self):
+        assert not self.errors, self.errors
 
     def close(self):
         self._stop.set()
@@ -527,3 +601,84 @@ def test_limit_card_asks_before_retry():
         _, blocks = bot.render_run(dict(status="failed", failure=reason, ticket=7))
         text = _blocks_text(blocks)
         assert "retry" in text and "limits" in text and reason in text
+
+
+def _bot_for_socket(url):
+    api = FakeSlackAPI(url)
+    return SlackBot(
+        "xoxb-test", "xapp-test", "C0123456789",
+        {"U_ALEX": "alex"},
+        client=api.transport(),
+    )
+
+
+def test_socket_mode_ping_pong_and_ack_continue():
+    pongs = []
+    acks = []
+
+    def handler(conn, index):
+        _ws_send_frame(conn, 0x9, b"keepalive")
+        opcode, payload = _ws_read_frame(conn)
+        pongs.append((opcode, payload))
+        _ws_send_frame(conn, 0x1, json.dumps({"envelope_id": "env-ping", "type": "hello"}).encode())
+        opcode, payload = _ws_read_frame(conn)
+        acks.append((opcode, json.loads(payload)))
+        _ws_close(conn)
+
+    server = FocusedSocketServer(handler)
+    try:
+        bot = _bot_for_socket(server.url)
+        bot.listen(lambda event: None, timeout=2)
+        server.raise_errors()
+        assert pongs == [(0xA, b"keepalive")]
+        assert acks == [(0x1, {"envelope_id": "env-ping"})]
+        assert server.connections == 1
+    finally:
+        server.close()
+
+
+def test_socket_mode_idle_timeout_then_valid_envelope_and_ack():
+    acks = []
+
+    def handler(conn, index):
+        sleep(0.35)
+        _ws_send_frame(conn, 0x1, json.dumps({"envelope_id": "env-idle", "type": "hello"}).encode())
+        opcode, payload = _ws_read_frame(conn)
+        acks.append((opcode, json.loads(payload)))
+        _ws_close(conn)
+
+    server = FocusedSocketServer(handler)
+    try:
+        bot = _bot_for_socket(server.url)
+        bot.listen(lambda event: None, timeout=0.1)
+        server.raise_errors()
+        assert acks == [(0x1, {"envelope_id": "env-idle"})]
+        assert server.connections == 1
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("ending", ["close", "eof"])
+def test_socket_mode_exits_cleanly_and_reconnects_after(ending):
+    acks = []
+
+    def handler(conn, index):
+        if index == 1:
+            if ending == "close":
+                _ws_close(conn)
+            return
+        _ws_send_frame(conn, 0x1, json.dumps({"envelope_id": "env-reconnect", "type": "hello"}).encode())
+        opcode, payload = _ws_read_frame(conn)
+        acks.append((opcode, json.loads(payload)))
+        _ws_close(conn)
+
+    server = FocusedSocketServer(handler, max_connections=2)
+    try:
+        bot = _bot_for_socket(server.url)
+        bot.listen(lambda event: None, timeout=1)
+        bot.listen(lambda event: None, timeout=1)
+        server.raise_errors()
+        assert server.connections == 2
+        assert acks == [(0x1, {"envelope_id": "env-reconnect"})]
+    finally:
+        server.close()
