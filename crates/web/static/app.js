@@ -2633,7 +2633,7 @@ function renderInbox(opts = {}) {
     })));
   }
 
-  const selectedRow = $('.shelf-list .row[aria-current="true"]');
+  const selectedRow = $('.shelf-list .row.is-selected');
   if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding')))
     selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') return updateNav();
