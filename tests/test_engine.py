@@ -535,7 +535,8 @@ def test_git_prepare_timeout_isolated_per_ticket(system, monkeypatch):
     gh.issues = lambda label: [issue7, issue8]
     a.sync()
     a.tick()
-    assert {t["status"] for t in a.state()["tickets"]} == {"running"}
+    with pool.connection() as c:
+        assert {a.store.ticket(c, n)["status"] for n in (7, 8)} == {"running"}
     real_run = subprocess.run
     calls = []
 
@@ -547,10 +548,10 @@ def test_git_prepare_timeout_isolated_per_ticket(system, monkeypatch):
 
     monkeypatch.setattr("factory.publish.subprocess.run", timeout_once)
     a.tick()
-    tickets = {t["number"]: t for t in a.state()["tickets"]}
-    assert tickets[7]["status"] == "running" and tickets[7]["errors"] == 1
-    assert not tickets[8].get("errors")
     with pool.connection() as c:
+        ticket7 = a.store.ticket(c, 7)
+        assert ticket7["status"] == "running" and ticket7["errors"] == 1
+        assert not a.store.ticket(c, 8).get("errors")
         assert a.store.job(c, 8)["prepared"]
     assert calls and all(value is not None and 0 < value <= 120 for value in calls)
 
@@ -580,16 +581,16 @@ def test_git_publish_timeout_isolated_per_ticket(system, monkeypatch):
 
     monkeypatch.setattr("factory.publish.subprocess.run", timeout_once)
     a.tick()
-    tickets = {t["number"]: t for t in a.state()["tickets"]}
-    assert tickets[7]["status"] == "running" and tickets[7]["errors"] == 1
-    assert tickets[8]["status"] == "running"
     assert calls and calls[0] <= 120
     with pool.connection() as c:
+        ticket7 = a.store.ticket(c, 7)
+        assert ticket7["status"] == "running" and ticket7["errors"] == 1
+        assert a.store.ticket(c, 8)["status"] == "running"
         assert a.store.job(c, 7)["result"] is not None
 
 
 def test_git_timeout_retries_reach_terminal_failure(system, monkeypatch):
-    (a, _), _, _, _ = system
+    (a, _), _, _, pool = system
     a.sync()
     a.tick()
 
@@ -599,10 +600,12 @@ def test_git_timeout_retries_reach_terminal_failure(system, monkeypatch):
     monkeypatch.setattr("factory.publish.subprocess.run", always_timeout)
     for errors in range(1, 5):
         a.tick()
-        ticket = a.state()["tickets"][0]
+        with pool.connection() as c:
+            ticket = a.store.ticket(c, 7)
         assert ticket["status"] == "running" and ticket["errors"] == errors
     a.tick()
-    ticket = a.state()["tickets"][0]
+    with pool.connection() as c:
+        ticket = a.store.ticket(c, 7)
     assert ticket["status"] == "failed"
     assert ticket["failure"] == "Agent service unavailable."
 
@@ -627,8 +630,8 @@ def test_expired_unprepared_job_skips_git_and_advances_next(system, monkeypatch)
     a.tick()
     tickets = {t["number"]: t for t in a.state()["tickets"]}
     assert tickets[7]["status"] == "failed" and "limit" in tickets[7]["failure"]
-    assert tickets[8]["status"] == "running"
     with pool.connection() as c:
+        assert a.store.ticket(c, 8)["status"] == "running"
         assert a.store.job(c, 7) is None
         assert a.store.job(c, 8) is not None
 
