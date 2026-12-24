@@ -1,0 +1,521 @@
+"""Tests for factory/worker.py."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
+GRANT = "secret-grant-token-987654321"
+
+
+def make_tar_gz(entries: list[tuple[str, bytes | str, str]]) -> bytes:
+    """Build a .tar.gz archive. Each entry is (name, content_or_linktarget, kind)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data, kind in entries:
+            info = tarfile.TarInfo(name=name)
+            if kind == "file":
+                raw = data.encode("utf-8") if isinstance(data, str) else data
+                info.size = len(raw)
+                info.mode = 0o644
+                tf.addfile(info, io.BytesIO(raw))
+            elif kind == "dir":
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tf.addfile(info)
+            elif kind == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = str(data)
+                tf.addfile(info)
+            elif kind == "hardlink":
+                info.type = tarfile.LNKTYPE
+                info.linkname = str(data)
+                tf.addfile(info)
+    return buf.getvalue()
+
+
+class FakeServer:
+    def __init__(self, task: dict, archive: bytes, grant: str = GRANT) -> None:
+        self.task = task
+        self.archive = archive
+        self.grant = grant
+        self.logs: list[dict] = []
+        self.checkpoints: list[dict] = []
+        self.results: list[dict] = []
+        self.auth_errors: list[str] = []
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def _check_auth(self) -> bool:
+                if self.headers.get("Authorization") != f"Bearer {parent.grant}":
+                    parent.auth_errors.append(f"{self.command} {self.path}")
+                    self.send_response(401)
+                    self.end_headers()
+                    return False
+                return True
+
+            def _read_json(self) -> dict:
+                n = int(self.headers.get("Content-Length", "0"))
+                return json.loads(self.rfile.read(n).decode("utf-8"))
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                if self.path == "/task":
+                    data = json.dumps(parent.task).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif self.path == "/source":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.send_header("Content-Length", str(len(parent.archive)))
+                    self.end_headers()
+                    self.wfile.write(parent.archive)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if not self._check_auth():
+                    return
+                payload = self._read_json()
+                if self.path == "/log":
+                    parent.logs.append(payload)
+                elif self.path == "/checkpoint":
+                    parent.checkpoints.append(payload)
+                elif self.path == "/result":
+                    parent.results.append(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                resp = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def base_task(**overrides) -> dict:
+    task = {
+        "title": "Fix greeting",
+        "body": "Update greeting in repo.",
+        "request": "",
+        "number": 42,
+        "kind": "",
+        "steps": [
+            {"name": "Plan", "do": "Read repo and plan.", "read_only": True},
+            {"name": "Implement", "do": "Apply the plan.", "read_only": False},
+            {"name": "Check", "do": "", "read_only": False},
+        ],
+        "setup": "",
+        "check": "",
+        "planner_model": "cpa/fw-deepseek-v4.1-flash-ultrafast",
+        "implementer_model": "cpa/fw-deepseek-v4.1-flash-ultrafast",
+        "checkpoint": None,
+        "scripted": False,
+        "conflict_files": [],
+    }
+    task.update(overrides)
+    return task
+
+
+def write_fake_opencode(path: Path, body: str) -> Path:
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def run_worker(server: FakeServer, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "TF_INTERNAL": server.url,
+        "TF_GRANT": server.grant,
+        "TF_WORK_DIR": str(tmp_path / "work"),
+    }
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run([sys.executable, str(WORKER_PATH)], env=env, capture_output=True, text=True, timeout=30)
+
+
+def test_safe_tar_unpack_excludes_unsafe_paths(tmp_path):
+    archive = make_tar_gz([
+        ("./README.md", "# Demo\n", "file"),
+        (".github/ci.yml", "name: ci\n", "file"),
+        ("sub/app.py", "print('hi')\n", "file"),
+        ("../escape.txt", "evil", "file"),
+        ("/etc/evil.txt", "evil", "file"),
+        (".git/config", "[core]\n", "file"),
+        ("badlink", "/etc/passwd", "symlink"),
+        ("badhard", "README.md", "hardlink"),
+    ])
+    srv = FakeServer(base_task(scripted=True), archive)
+    try:
+        proc = run_worker(srv, tmp_path)
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert not srv.auth_errors
+    repo = tmp_path / "work" / "repo"
+    assert (repo / "README.md").is_file()
+    assert (repo / ".github" / "ci.yml").read_text() == "name: ci\n"
+    assert (repo / "sub" / "app.py").read_text() == "print('hi')\n"
+    assert not (tmp_path / "work" / "escape.txt").exists()
+    assert not (repo / ".git").exists()
+    assert not (repo / "badlink").exists()
+    assert not (repo / "badhard").exists()
+
+
+def test_scripted_offline_pr_checkpoints_question_no_pr_and_conflict(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    srv = FakeServer(base_task(scripted=True), archive)
+    try:
+        proc = run_worker(srv, tmp_path / "pr")
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert [c["index"] for c in srv.checkpoints] == [1, 2, 3]
+    assert len(srv.results) == 1
+    res = srv.results[0]
+    assert res["status"] == "pr"
+    assert "README.md" in res["files"]
+    assert "Scripted agent run: ticket #42" in base64.b64decode(res["files"]["README.md"]).decode()
+
+    for marker, expected in [("scripted: question", "question"), ("scripted: no_pr", "no_pr")]:
+        srv2 = FakeServer(base_task(scripted=True, body=marker), archive)
+        try:
+            proc2 = run_worker(srv2, tmp_path / expected)
+        finally:
+            srv2.close()
+        assert proc2.returncode == 0
+        assert srv2.results[-1]["status"] == expected
+        if expected == "question":
+            assert srv2.results[-1]["question"]
+
+    conflict_archive = make_tar_gz([
+        ("a.txt", "top\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\nbottom\n", "file"),
+    ])
+    srv3 = FakeServer(base_task(scripted=True, kind="conflict", conflict_files=["a.txt"], check="grep -q right a.txt"), conflict_archive)
+    try:
+        proc3 = run_worker(srv3, tmp_path / "conflict")
+    finally:
+        srv3.close()
+    assert proc3.returncode == 0
+    assert srv3.results[-1]["status"] == "pr"
+    resolved = base64.b64decode(srv3.results[-1]["files"]["a.txt"]).decode()
+    assert "<<<<<<<" not in resolved and "left" in resolved and "right" in resolved
+
+
+def test_real_mode_opencode_exclusions_deletions_setup_and_grant_isolation(tmp_path):
+    archive = make_tar_gz([
+        ("README.md", "# Demo\n", "file"),
+        ("old.txt", "delete me\n", "file"),
+        ("cfg.txt", "orig\n", "file"),
+    ])
+    env_dump = tmp_path / "env_dump.txt"
+    cfg_dump = tmp_path / "cfg_dump.json"
+    state_file = tmp_path / "step_count.txt"
+    fake_oc = write_fake_opencode(
+        tmp_path / "fake-opencode",
+        f"""
+printf 'OC_GRANT=%s\\nOC_MODEL_TOKEN=%s\\n' "$TF_GRANT" "$MODEL_TOKEN" >> "{env_dump}"
+cp "$HOME/.config/opencode/opencode.json" "{cfg_dump}"
+n=0
+[ -f "{state_file}" ] && n=$(cat "{state_file}")
+n=$((n + 1))
+echo "$n" > "{state_file}"
+if [ "$n" -eq 1 ]; then
+  printf '%s\\n' '{{"type":"tool_use","part":{{"type":"tool","tool":"read","state":{{"input":{{"path":"README.md"}}}}}}}}'
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"build\\",\\"summary\\":\\"plan ready\\",\\"plan\\":\\"- edit files\\",\\"test_command\\":\\"test -f new.txt\\"}}"}}}}'
+  printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+else
+  printf 'updated\\n' > new.txt
+  rm -f old.txt
+  mkdir -p __pycache__ .pytest_cache node_modules .venv .git pkg.egg-info
+  printf 'x' > __pycache__/a.pyc
+  printf 'x' > .pytest_cache/v
+  printf 'x' > node_modules/m.js
+  printf 'x' > .venv/p
+  printf 'x' > .git/HEAD
+  printf 'x' > pkg.egg-info/PKG-INFO
+  printf 'x' > stray.pyc
+  printf 'x' > .coverage
+  printf 'x' > .DS_Store
+  ln -s /etc/passwd link_secret
+  printf '%s\\n' '{{"type":"tool_use","part":{{"type":"tool","tool":"edit","state":{{"input":{{"path":"new.txt"}}}}}}}}'
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"outcome\\":\\"pr\\",\\"summary\\":\\"added new.txt\\",\\"tested\\":[\\"unit\\"]}}"}}}}'
+  printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+fi
+""",
+    )
+    setup_cmd = f'printf "SETUP_GRANT=%s\\n" "$TF_GRANT" >> "{env_dump}"; printf "setup-only\\n" > setup_tmp.txt; printf "temp\\n" > cfg.txt'
+    check_cmd = f'printf "CHECK_GRANT=%s\\n" "$TF_GRANT" >> "{env_dump}"; test -f new.txt'
+    srv = FakeServer(base_task(setup=setup_cmd, check=check_cmd), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert not srv.auth_errors
+    dumped_env = env_dump.read_text()
+    assert GRANT not in dumped_env
+    assert "SETUP_GRANT=\n" in dumped_env
+    assert "CHECK_GRANT=\n" in dumped_env
+    assert "OC_GRANT=\n" in dumped_env
+    assert "OC_MODEL_TOKEN=\n" in dumped_env
+
+    cfg = json.loads(cfg_dump.read_text())
+    assert cfg["provider"]["cpa"]["options"]["baseURL"] == f"{srv.url}/v1"
+    assert cfg["provider"]["cpa"]["options"]["apiKey"] == GRANT
+    assert not (tmp_path / "home" / ".config" / "opencode" / "opencode.json").exists()
+
+    assert [c["index"] for c in srv.checkpoints] == [1, 2, 3]
+    res = srv.results[-1]
+    assert res["status"] == "pr"
+    assert set(res["files"].keys()) == {"new.txt", "old.txt"}
+    assert base64.b64decode(res["files"]["new.txt"]) == b"updated\n"
+    assert res["files"]["old.txt"] is None
+    assert any("ran `" in t for t in res["tested"])
+    assert any(l["kind"] == "read" for l in srv.logs)
+    assert any(l["kind"] == "edit" for l in srv.logs)
+
+
+def test_read_only_step_reverts_mutations_and_symlinks(tmp_path):
+    archive = make_tar_gz([("README.md", "# Original\n", "file")])
+    fake_oc = write_fake_opencode(
+        tmp_path / "fake-opencode",
+        """
+printf 'corrupted' > README.md
+printf 'extra' > extra.txt
+ln -s /etc/hosts bad_link
+printf '%s\\n' '{"type":"text","part":{"type":"text","text":"{\\"decision\\":\\"no_pr\\",\\"reason\\":\\"already done\\"}"}}'
+printf '%s\\n' '{"type":"step_finish","part":{"reason":"stop"}}'
+""",
+    )
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    repo = tmp_path / "work" / "repo"
+    assert (repo / "README.md").read_text() == "# Original\n"
+    assert not (repo / "extra.txt").exists()
+    assert not (repo / "bad_link").exists()
+    assert srv.results[-1]["status"] == "no_pr"
+    assert srv.results[-1]["summary"] == "already done"
+    assert any("reverted" in l["text"].lower() for l in srv.logs)
+
+
+def test_planner_question_stops_immediately(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    calls = tmp_path / "calls.txt"
+    fake_oc = write_fake_opencode(
+        tmp_path / "fake-opencode",
+        f"""
+echo 1 >> "{calls}"
+printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"question\\",\\"summary\\":\\"need clarity\\",\\"question\\":\\"Which port should we use?\\"}}"}}}}'
+printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+""",
+    )
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0
+    assert len(calls.read_text().splitlines()) == 1
+    assert srv.results[-1]["status"] == "question"
+    assert srv.results[-1]["question"] == "Which port should we use?"
+
+
+def test_checkpoint_resume_skips_completed_steps_and_preserves_files(tmp_path):
+    archive = make_tar_gz([("README.md", "# Base\n", "file"), ("drop.txt", "bye\n", "file")])
+    cp = {
+        "index": 2,
+        "summary": "Implemented feature",
+        "files": {
+            "README.md": base64.b64encode(b"# Updated\n").decode("ascii"),
+            "drop.txt": None,
+        },
+    }
+    calls = tmp_path / "calls.txt"
+    fake_oc = write_fake_opencode(tmp_path / "fake-opencode", f'echo 1 >> "{calls}"\nexit 1\n')
+    srv = FakeServer(base_task(checkpoint=cp, check='grep -q Updated README.md && test ! -e drop.txt'), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert not calls.exists()
+    assert [c["index"] for c in srv.checkpoints] == [3]
+    res = srv.results[-1]
+    assert res["status"] == "pr"
+    assert base64.b64decode(res["files"]["README.md"]) == b"# Updated\n"
+    assert res["files"]["drop.txt"] is None
+
+
+def test_test_failure_triggers_repair_and_passes(tmp_path):
+    archive = make_tar_gz([("app.txt", "broken\n", "file")])
+    state_file = tmp_path / "calls.txt"
+    fake_oc = write_fake_opencode(
+        tmp_path / "fake-opencode",
+        f"""
+n=0
+[ -f "{state_file}" ] && n=$(cat "{state_file}")
+n=$((n + 1))
+echo "$n" > "{state_file}"
+if [ "$n" -eq 1 ]; then
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"build\\",\\"summary\\":\\"plan\\",\\"plan\\":\\"fix\\"}}"}}}}'
+elif [ "$n" -eq 2 ]; then
+  printf 'still broken\\n' > app.txt
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"outcome\\":\\"pr\\",\\"summary\\":\\"first try\\"}}"}}}}'
+else
+  printf 'fixed\\n' > app.txt
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"outcome\\":\\"pr\\",\\"summary\\":\\"repaired\\"}}"}}}}'
+fi
+printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+""",
+    )
+    srv = FakeServer(base_task(check="grep -q fixed app.txt"), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert int(state_file.read_text().strip()) == 3
+    assert srv.results[-1]["status"] == "pr"
+    assert base64.b64decode(srv.results[-1]["files"]["app.txt"]) == b"fixed\n"
+
+
+def test_timeout_and_periodic_heartbeat_and_error_redaction(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    srv = FakeServer(base_task(kind="check", check="sleep 10"), archive)
+    try:
+        proc = run_worker(srv, tmp_path / "timeout", {
+            "TF_AGENT_TEST_TIMEOUT_MS": "350",
+            "TF_LOG_INTERVAL_S": "0.1",
+        })
+    finally:
+        srv.close()
+
+    assert proc.returncode == 1
+    assert srv.results[-1]["status"] == "failed"
+    assert "timed out" in srv.results[-1]["summary"].lower()
+    assert any("still running" in l["text"].lower() for l in srv.logs)
+
+    srv2 = FakeServer(base_task(kind="check", check=f'echo "leaked {GRANT}"; exit 1'), archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "redact")
+    finally:
+        srv2.close()
+    assert proc2.returncode == 1
+    assert srv2.results[-1]["status"] == "failed"
+    assert GRANT not in srv2.results[-1]["summary"]
+    assert "[redacted]" in srv2.results[-1]["summary"]
+
+
+def test_malformed_json_repairs_and_opencode_errors_report_failed(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    state_file = tmp_path / "calls.txt"
+    fake_oc = write_fake_opencode(
+        tmp_path / "fake-opencode",
+        f"""
+n=0
+[ -f "{state_file}" ] && n=$(cat "{state_file}")
+n=$((n + 1))
+echo "$n" > "{state_file}"
+if [ "$n" -eq 1 ]; then
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"not json at all"}}}}'
+else
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"no_pr\\",\\"reason\\":\\"repaired json\\"}}"}}}}'
+fi
+printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+""",
+    )
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path / "repair", {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert srv.results[-1]["status"] == "no_pr"
+    assert srv.results[-1]["summary"] == "repaired json"
+
+    bad_oc = write_fake_opencode(
+        tmp_path / "bad-opencode",
+        'printf \'%s\\n\' \'{"type":"error","error":{"message":"provider auth failed"}}\'\n',
+    )
+    srv2 = FakeServer(base_task(), archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "err", {"OPENCODE_BIN": str(bad_oc)})
+    finally:
+        srv2.close()
+    assert proc2.returncode == 1
+    assert srv2.results[-1]["status"] == "failed"
+    assert "provider auth failed" in srv2.results[-1]["summary"]
+
+
+def test_missing_env_exits_nonzero_and_system_python3_works(tmp_path):
+    proc = subprocess.run([sys.executable, str(WORKER_PATH)], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+    assert proc.returncode == 1
+
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    srv = FakeServer(base_task(scripted=True), archive)
+    try:
+        home = tmp_path / "sys_home"
+        home.mkdir(parents=True, exist_ok=True)
+        proc2 = subprocess.run(
+            ["/usr/bin/python3", str(WORKER_PATH)],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home),
+                "TF_INTERNAL": srv.url,
+                "TF_GRANT": srv.grant,
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        srv.close()
+    assert proc2.returncode == 0, proc2.stderr
+    assert srv.results[-1]["status"] == "pr"

@@ -1,0 +1,231 @@
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import subprocess
+import sys
+from threading import Thread
+
+import pgserver
+import pytest
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+from werkzeug.serving import make_server
+
+from factory.cluster import Cluster
+from factory.engine import Engine
+from factory.gate import create_gate
+from factory.publish import Publisher
+from factory.store import Store
+from test_publish import Fake
+
+
+class Repo(Fake):
+    merged = 0
+    branch = None
+    entries = []
+
+    def issues(self, label):
+        return [dict(number=7, title="Change", body="A small change.", html_url="https://test/7",
+                     label_id=1, label_actor="alex", comments=len(self.entries), user=dict(login="alex"),
+                     created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")]
+
+    def workflow(self):
+        return 'check: test -f README.md'
+
+    def pr(self, number):
+        return dict(self.pull(), ci="passed", mergeable=True)
+
+    def pull(self):
+        return dict(number=9, state="closed" if self.merged else "open", merged=bool(self.merged),
+                    head=dict(ref=self.branch, sha=self.git("rev-parse", self.branch)),
+                    html_url="https://example.test/9", base=dict(ref="main"))
+
+    def pulls(self):
+        return [self.pull()] if self.created else []
+
+    def _pages(self, path, **params):
+        return self.pulls()
+
+    def _request(self, method, path, **kwargs):
+        if method == "GET":
+            return super()._request(method, path, **kwargs)
+        assert path.endswith("/pulls") and not self.created
+        self.branch = kwargs["json"]["head"]
+        self.created = True
+        return SimpleNamespace(json=self.pull)
+
+    def comments(self, number):
+        return self.entries.copy() if number == 7 else []
+
+    def merge(self, number, sha):
+        assert self.pr(number)["head"]["sha"] == sha
+        self.merged += 1
+
+
+class Jobs(Cluster):
+    def __init__(self):
+        self.key = os.urandom(32)
+        self.started = {}
+
+    def start(self, job, attempt, deadline):
+        assert (job, attempt) not in self.started
+        self.started[job, attempt] = "running"
+
+    def status(self, job, attempt):
+        return self.started.get((job, attempt), "missing")
+
+    def delete(self, job, attempt):
+        self.started.pop((job, attempt), None)
+
+
+@pytest.fixture
+def system(tmp_path):
+    gh = Repo(tmp_path)
+    gh.git("init", "-b", "main")
+    gh.main(**{"README.md": "original\n"})
+    publisher = Publisher(gh)
+    publisher._url = str(tmp_path)
+    jobs = Jobs()
+    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true")
+    with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
+        with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
+            nodes = [Engine(Store(pool), gh, gh, publisher, jobs, cfg) for _ in range(2)]
+            yield nodes, gh, jobs, pool
+
+
+def race(nodes, func):
+    with concurrent.futures.ThreadPoolExecutor(2) as workers:
+        return list(workers.map(func, nodes))
+
+
+def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
+    nodes, gh, jobs, pool = system
+    a, b = nodes
+    a.sync()
+    for _ in range(4):
+        race(nodes, lambda e: e.tick())
+    assert len(jobs.started) == 1
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {})
+    old = gate.test_client()
+    old.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    assert old.post("/checkpoint", json=dict(index=1, summary="Plan", files={})).status_code == 200
+    jobs.started[key] = "ended"
+    b.tick()
+    b.tick()
+    assert old.post("/result", json=dict(status="no_pr", summary="Late")).status_code == 401
+    assert len(jobs.started) == 2
+    server = make_server("127.0.0.1", 0, gate, threaded=True)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
+                   TF_GRANT=jobs.token(key[0], 2), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+        subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
+    finally:
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+    race(nodes, lambda e: e.tick())
+    assert gh.created
+    assert gh.git("show", gh.branch + ":README.md").count("Scripted agent run") == 1
+    assert any("Resumed" in row["text"] for row in a.output(7, 0))
+    with pool.connection() as c:
+        c.execute("TRUNCATE inbox, jobs, meta, logs")
+    b.sync()
+    a.tick()
+    assert len(jobs.started) == 2
+    ticket = a.state()["tickets"][0]
+    assert ticket["can_merge"]
+    with pytest.raises(ValueError):
+        a.action("merge", 7, {"sha": "wrong"}, "alex")
+    assert gh.merged == 0
+
+    def click(node):
+        try:
+            node.action("merge", 7, {"sha": ticket["head_sha"]}, "alex")
+            return True
+        except (BlockingIOError, ValueError):
+            return False
+
+    assert sum(race(nodes, click)) == gh.merged == 1
+    assert b.state()["tickets"][0]["status"] == "merged"
+
+
+def test_lease_and_stop(system):
+    nodes, gh, jobs, pool = system
+    a, b = nodes
+    a.sync()
+    for _ in range(4):
+        a.tick()
+    key = next(iter(jobs.started))
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET heartbeat=heartbeat-181")
+    b.tick()
+    a.tick()
+    assert key not in jobs.started and (key[0], 2) in jobs.started
+    b.action("stop", 7, {}, "alex")
+    assert not jobs.started
+    assert a.state()["tickets"][0]["status"] == "stopped"
+
+
+def test_merge_waits_for_matching_checks_and_can_cancel(system):
+    (a, b), gh, jobs, pool = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    checks = ["running"]
+    gh.pr = lambda n: dict(gh.pull(), ci=checks[0], mergeable=True)
+    a.sync()
+    fields = {"sha": gh.pull()["head"]["sha"]}
+    assert a.action("merge", 7, fields, "alex")["ticket"]["status"] == "merging"
+    b.action("cancel_merge", 7, fields, "alex")
+    a.sync()
+    assert not gh.merged
+    a.action("merge", 7, fields, "alex")
+    checks[0] = "passed"
+    b.sync()
+    assert gh.merged == 1
+
+
+def test_import_and_followup_are_idempotent(system):
+    (a, b), gh, _, pool = system
+    a.import_existing = True
+    a.sync()
+    assert b.state()["tickets"][0]["status"] == "stopped"
+    called = []
+    gh.comment = lambda *args: called.append(args) or {"id": 77}
+    fields = dict(id="request-1", text="Keep the second test too.")
+    for node in [a, b]:
+        node.action("message", 7, fields, "alex")
+    assert len(called) == 1
+    assert b.state()["tickets"][0]["status"] == "queued"
+    assert "sent" not in b.state()["tickets"][0]
+
+
+def test_cache_across_nodes(system):
+    from factory.web import create_app
+    (a, b), gh, _, pool = system
+    a.sync()
+    app = create_app(a, pool, dict(TF_ADMIN_USER="alex", TF_ADMIN_PASSWORD="local"))
+    client = app.test_client()
+    assert client.post("/login", data=dict(username="alex", password="local")).status_code == 303
+    first = client.get("/api/state")
+    headers = {"If-None-Match": first.headers["ETag"]}
+    state = a.state
+    a.state = lambda: pytest.fail("Unchanged projection rebuilt")
+    assert client.get("/api/state", headers=headers).status_code == 304
+    a.state = state
+    b.action("stop", 7, {}, "alex")
+    changed = client.get("/api/state", headers=headers)
+    assert changed.status_code == 200 and changed.json["tickets"][0]["status"] == "stopped"
+
+
+def test_declined_work_is_done_and_retryable():
+    from factory.domain import view
+    declined = view({"number": 96, "status": "no_pr"})
+    assert declined["group"] == "done"
+    assert declined["can_retry"] and not declined["can_dismiss"]

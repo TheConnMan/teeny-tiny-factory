@@ -1,37 +1,21 @@
 apiVersion: v1
-kind: Namespace
-metadata:
-  name: __NAMESPACE__
----
-apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: factory
-  namespace: __NAMESPACE__
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: factory
-  namespace: __NAMESPACE__
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get", "list", "delete"]
-  - apiGroups:
-      - ""
-    resources: ["pods"]
-    verbs: ["get", "list", "delete"]
-  - apiGroups:
-      - ""
-    resources: ["pods/log"]
-    verbs: ["get"]
+    verbs: ["create", "get", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: factory
-  namespace: __NAMESPACE__
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -42,183 +26,95 @@ subjects:
     namespace: __NAMESPACE__
 ---
 apiVersion: v1
-kind: PersistentVolumeClaim
+kind: Service
 metadata:
-  name: factory-data
-  namespace: __NAMESPACE__
+  name: factory
 spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 2Gi
+  selector: {app: factory}
+  ports:
+    - {name: web, port: 8080}
+    - {name: gate, port: 8081}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: factory
-  namespace: __NAMESPACE__
-  labels:
-    app: factory
 spec:
-  replicas: 1
-  strategy:
-    type: Recreate
+  replicas: 2
   revisionHistoryLimit: 2
   selector:
-    matchLabels:
-      app: factory
+    matchLabels: {app: factory}
   template:
     metadata:
-      labels:
-        app: factory
+      labels: {app: factory}
     spec:
       serviceAccountName: factory
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: factory}
       securityContext:
+        runAsNonRoot: true
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
-        seccompProfile:
-          type: RuntimeDefault
-      initContainers:
-        - name: own-data
-          image: __IMAGE__
-          imagePullPolicy: Never
-          command: ["chown", "1000:1000", "/data"]
-          securityContext:
-            runAsUser: 0
-            capabilities:
-              drop: ["ALL"]
-              add: ["CHOWN"]
-          volumeMounts:
-            - name: data
-              mountPath: /data
+        seccompProfile: {type: RuntimeDefault}
       containers:
         - name: factory
           image: __IMAGE__
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
-            - name: SCRIPTED
-              value: "false"
-            - name: AGENT_IMAGE
-              value: __IMAGE__
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: TF_REPO_OWNER
-              value: __REPO_OWNER__
-            - name: TF_REPO_NAME
-              value: __REPO_NAME__
-            - name: TF_ALLOWED_LOGINS
-              value: __ALLOWED_LOGINS__
-            - name: TF_ORIGINS
-              value: __ORIGINS__
-            - name: TF_MODEL_UPSTREAM
-              value: __MODEL_UPSTREAM__
-          ports:
-            - name: web
-              containerPort: 8080
-            - name: gate
-              containerPort: 8081
-            - name: proxy
-              containerPort: 8082
-          resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
-              cpu: "1"
-              memory: 512Mi
+            - {name: AGENT_IMAGE, value: "__AGENT_IMAGE__"}
+            - {name: TF_PUBLIC_URL, value: "__PUBLIC_URL__"}
+            - {name: TF_GITHUB_CLIENT_ID, value: "__GITHUB_CLIENT_ID__"}
+            - {name: TF_IMPORT_EXISTING, value: "__IMPORT_EXISTING__"}
+            - {name: TF_REPO, value: "__REPO__"}
+            - {name: TF_ALLOWED_LOGINS, value: "__ALLOWED_LOGINS__"}
+            - {name: TF_ORIGINS, value: "__ORIGINS__"}
+            - {name: TF_MODEL_UPSTREAM, value: "__MODEL_UPSTREAM__"}
           securityContext:
-            runAsUser: 1000
-            runAsGroup: 1000
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            capabilities: {drop: ["ALL"]}
           readinessProbe:
-            httpGet:
-              path: /healthz
-              port: web
-            initialDelaySeconds: 2
-            periodSeconds: 5
+            httpGet: {path: /ready, port: 8080}
+            periodSeconds: 2
           livenessProbe:
-            tcpSocket:
-              port: web
-            initialDelaySeconds: 10
-            periodSeconds: 20
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 15
           volumeMounts:
-            - name: data
-              mountPath: /data
-            - name: secrets
-              mountPath: /secrets
-              readOnly: true
+            - {name: secrets, mountPath: /secrets, readOnly: true}
       volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: factory-data
         - name: secrets
           secret:
             secretName: factory
-            defaultMode: 292
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: factory
-  namespace: __NAMESPACE__
-  labels:
-    app: factory
-spec:
-  type: ClusterIP
-  selector:
-    app: factory
-  ports:
-    - name: web
-      port: 8080
-      targetPort: web
-    - name: gate
-      port: 8081
-      targetPort: gate
-    - name: proxy
-      port: 8082
-      targetPort: proxy
+            defaultMode: 288
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: agent-egress
-  namespace: __NAMESPACE__
 spec:
-  podSelector:
-    matchLabels:
-      app: agent
-  policyTypes: ["Ingress", "Egress"]
+  podSelector: {matchLabels: {app: agent}}
+  policyTypes: [Ingress, Egress]
   ingress: []
   egress:
     - to:
-        - podSelector:
-            matchLabels:
-              app: factory
-      ports:
-        - port: 8081
-        - port: 8082
+        - podSelector: {matchLabels: {app: factory}}
+      ports: [{port: 8081}]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: factory-ingress
-  namespace: __NAMESPACE__
 spec:
-  podSelector:
-    matchLabels:
-      app: factory
-  policyTypes: ["Ingress"]
+  podSelector: {matchLabels: {app: factory}}
+  policyTypes: [Ingress]
   ingress:
     - from:
-        - podSelector:
-            matchLabels:
-              app: agent
-      ports:
-        - port: 8081
-        - port: 8082
+        - podSelector: {matchLabels: {app: agent}}
+      ports: [{port: 8081}]
+    - from:
+        - podSelector: {matchLabels: {factory-access: web}}
+      ports: [{port: 8080}]

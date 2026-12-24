@@ -1,0 +1,309 @@
+"""Synchronous GitHub App adapter for one repository."""
+
+import re
+import time
+from datetime import datetime
+from threading import Lock
+
+import httpx
+import jwt
+
+
+def _id(value):
+    if type(value) is not int or value < 1:
+        raise ValueError("Expected a positive GitHub number.")
+    return value
+
+
+def _json(response):
+    try:
+        return response.json()
+    except ValueError:
+        raise RuntimeError("GitHub returned invalid JSON.") from None
+
+
+def _field(obj, key):
+    if not isinstance(obj, dict) or not obj.get(key):
+        raise RuntimeError("GitHub returned incomplete data.")
+    return obj[key]
+
+
+def _label_name(label):
+    if isinstance(label, dict):
+        label = label.get("name")
+    return (label or "").casefold()
+
+
+class GitHub:
+    def __init__(self, repo, app_id, pem, api="https://api.github.com"):
+        if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (
+            ".",
+            "..",
+        ):
+            raise ValueError("Expected an owner/repository name.")
+        self.repo = repo
+        self._root = f"/repos/{repo}"
+        self._app_id = str(app_id)
+        self._pem = pem
+        self._client = httpx.Client(base_url=api, timeout=20, follow_redirects=False)
+        self._auth_lock = Lock()
+        self._comment_lock = Lock()
+        self._login = None
+        self._token = None
+        self._expires = 0
+        self._labels = {}
+
+    def _jwt(self):
+        now = int(time.time())
+        claims = {"iat": now - 60, "exp": now + 540, "iss": self._app_id}
+        try:
+            return jwt.encode(claims, self._pem, algorithm="RS256")
+        except (jwt.PyJWTError, TypeError, ValueError):
+            raise ValueError("Invalid GitHub App signing key.") from None
+
+    @property
+    def login(self):
+        with self._auth_lock:
+            if self._login is None:
+                app = _json(self._request("GET", "/app", token=self._jwt()))
+                self._login = _field(app, "slug") + "[bot]"
+            return self._login
+
+    def _installation_token(self):
+        with self._auth_lock:
+            if time.time() < self._expires:
+                return self._token
+            signed = self._jwt()
+            install = self._request("GET", self._root + "/installation", token=signed)
+            installation = _id(_field(_json(install), "id"))
+            path = f"/app/installations/{installation}/access_tokens"
+            data = _json(self._request("POST", path, token=signed))
+            token = _field(data, "token")
+            try:
+                expires = datetime.fromisoformat(_field(data, "expires_at")).timestamp()
+            except (TypeError, ValueError):
+                raise RuntimeError("Invalid GitHub token expiry.") from None
+            self._token = token
+            self._expires = expires - 60
+            return token
+
+    def _request(self, method, path, *, token=None, raw=False, **kwargs):
+        installed = token is None
+        if installed:
+            token = self._installation_token()
+        if not token:
+            raise ValueError("Missing GitHub token.")
+        accept = (
+            "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
+        )
+        for attempt in range(3):
+            headers = {"Authorization": f"Bearer {token}", "Accept": accept}
+            try:
+                response = self._client.request(method, path, headers=headers, **kwargs)
+            except (httpx.HTTPError, UnicodeError):
+                if method != "GET" or attempt == 2:
+                    raise RuntimeError("GitHub connection failed.") from None
+                time.sleep(0.25 * 2**attempt)
+                continue
+            code = response.status_code
+            if response.is_success or (raw and code == 404):
+                return response
+            if code == 401 and installed:
+                with self._auth_lock:
+                    if token == self._token:
+                        self._expires = 0
+                if method == "GET" and attempt == 0:
+                    token = self._installation_token()
+                    continue
+                raise RuntimeError("GitHub rejected the installation token.")
+            limited = code == 429 or (
+                code == 403
+                and (
+                    response.headers.get("x-ratelimit-remaining") == "0"
+                    or "retry-after" in response.headers
+                    or "rate limit" in response.text.lower()
+                )
+            )
+            if limited:
+                raise RuntimeError("GitHub rate limit reached.")
+            if code >= 500 or code == 408:
+                if (
+                    method == "GET"
+                    and attempt < 2
+                    and "retry-after" not in response.headers
+                ):
+                    time.sleep(0.25 * 2**attempt)
+                    continue
+                raise RuntimeError(f"GitHub unavailable (HTTP {code}).")
+            raise ValueError(f"GitHub refused the request (HTTP {code}).")
+
+    def _pages(self, path, field=None, **params):
+        # Keep the repository and filters fixed. Never send credentials to a Link URL.
+        items = []
+        page = 1
+        while True:
+            query = dict(params, per_page=100, page=page)
+            response = self._request("GET", self._root + path, params=query)
+            data = _json(response)
+            if field and isinstance(data, dict):
+                data = data.get(field)
+            if not isinstance(data, list) or not all(
+                isinstance(row, dict) for row in data
+            ):
+                raise RuntimeError("Invalid GitHub page.")
+            items.extend(data)
+            if "next" not in response.links:
+                return items
+            page += 1
+
+    def issues(self, label):
+        rows = self._pages("/issues", labels=label, state="open")
+        issues = []
+        current = {}
+        for row in rows:
+            if "pull_request" in row or row.get("state") == "closed":
+                continue
+            if "labels" in row and not any(
+                _label_name(item) == label.casefold() for item in row["labels"]
+            ):
+                continue
+            number = _id(row["number"])
+            key = (number, label.casefold(), row.get("updated_at"))
+            event = self._labels.get(key)
+            if event is None:
+                events = self._pages(f"/issues/{number}/events")
+                matches = (
+                    e
+                    for e in events
+                    if e.get("event") == "labeled"
+                    and _label_name(e.get("label")) == label.casefold()
+                )
+                event = max(
+                    matches,
+                    key=lambda e: (e.get("created_at", ""), e["id"]),
+                    default={},
+                )
+            if key[2] and event.get("id"):
+                current[key] = event
+            row["label_actor"] = (event.get("actor") or {}).get("login", "")
+            row["label_id"] = event.get("id", 0)
+            issues.append(row)
+        self._labels = current
+        return issues
+
+    def _owned(self, pull):
+        user = pull.get("user") or {}
+        head = pull.get("head") or {}
+        source = head.get("repo") or {}
+        return (
+            user.get("type") == "Bot"
+            and user.get("login", "").casefold() == self.login.casefold()
+            and source.get("full_name", "").casefold() == self.repo.casefold()
+            and head.get("ref", "").startswith("teeny-tiny/")
+        )
+
+    def pulls(self):
+        return [p for p in self._pages("/pulls", state="all") if self._owned(p)]
+
+    def comments(self, number):
+        return self._pages(f"/issues/{_id(number)}/comments")
+
+    def comment(self, number, body, marker, token=None):
+        if not marker.strip():
+            raise ValueError("Missing comment marker.")
+        if token is None:
+            author = self.login
+        else:
+            author = _field(_json(self._request("GET", "/user", token=token)), "login")
+        with self._comment_lock:
+            for comment in self.comments(number):
+                user = comment.get("user") or {}
+                if user.get("login", "").casefold() != author.casefold():
+                    continue
+                if token is None and user.get("type") != "Bot":
+                    continue
+                if marker in (comment.get("body") or ""):
+                    return comment
+            if marker not in body:
+                body += "\n\n" + marker
+            path = f"{self._root}/issues/{number}/comments"
+            return _json(self._request("POST", path, token=token, json={"body": body}))
+
+    def _pull(self, number):
+        pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}"))
+        if not self._owned(pull):
+            raise ValueError("This pull request does not belong to the factory.")
+        _field(pull["head"], "sha")
+        return pull
+
+    def _current(self, number, sha):
+        pull = self._pull(number)
+        if not sha or pull["head"]["sha"] != sha:
+            raise ValueError("The pull request changed. Refresh before continuing.")
+        return pull
+
+    def _runs(self, head):
+        runs = self._pages(
+            "/actions/runs", "workflow_runs", head_sha=head["sha"], branch=head["ref"]
+        )
+        return [
+            run
+            for run in runs
+            if run.get("head_sha") == head["sha"]
+            and run.get("head_branch") == head["ref"]
+            and (run.get("head_repository") or {}).get("full_name", "").casefold()
+            == self.repo.casefold()
+        ]
+
+    def pr(self, number):
+        pull = self._pull(number)
+        head = pull["head"]
+        checks = self._pages(f"/commits/{head['sha']}/check-runs", "check_runs")
+        checks.extend(self._runs(head))
+        if not checks:
+            ci = "none"
+        elif any(c.get("status") != "completed" for c in checks):
+            ci = "running"
+        elif all(
+            c.get("conclusion") in ("success", "neutral", "skipped") for c in checks
+        ):
+            ci = "passed"
+        else:
+            ci = "failed"
+        pull["ci"] = ci
+        pull["ci_url"] = pull["html_url"].rstrip("/") + "/checks"
+        return pull
+
+    def merge(self, number, sha):
+        self._current(number, sha)
+        path = f"{self._root}/pulls/{number}/merge"
+        result = _json(self._request("PUT", path, json={"sha": sha}))
+        if result.get("merged") is not True:
+            raise ValueError("GitHub did not merge the pull request.")
+        return result
+
+    def close(self, number, sha):
+        self._current(number, sha)
+        path = f"{self._root}/pulls/{number}"
+        return _json(self._request("PATCH", path, json={"state": "closed"}))
+
+    def reopen(self, number):
+        self._pull(number)
+        path = f"{self._root}/pulls/{number}"
+        return _json(self._request("PATCH", path, json={"state": "open"}))
+
+    def rerun(self, number, sha):
+        pull = self._current(number, sha)
+        runs = self._runs(pull["head"])
+        if not runs:
+            raise ValueError("No workflow run found for this revision.")
+        latest = max(runs, key=lambda run: run["id"])
+        if latest.get("status") != "completed":
+            raise ValueError("The workflow is still running.")
+        path = f"{self._root}/actions/runs/{_id(latest['id'])}/rerun"
+        self._request("POST", path)
+
+    def workflow(self):
+        path = self._root + "/contents/tiny-factory.yaml"
+        response = self._request("GET", path, raw=True)
+        return "" if response.status_code == 404 else response.text

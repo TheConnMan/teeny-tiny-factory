@@ -1,5 +1,4 @@
-# Agent image: OpenCode run by hand or by the factory binary in a Job.
-# The factory binary is the last layer so swapping it does not redo the rest.
+# Isolated worker. Build with the project root as context.
 FROM debian:bookworm-slim
 
 ARG OPENCODE_VERSION=2.6.7
@@ -38,12 +37,6 @@ RUN useradd --create-home --uid 1000 agent \
              /work \
  && chown -R agent:agent /home/agent /work
 
-COPY opencode.json /usr/local/share/opencode-config/opencode.json
-RUN python3 -c "import json,pathlib; p=pathlib.Path('/usr/local/share/opencode-config/opencode.json'); d=json.loads(p.read_text()); d['provider']['cpa']['options']['api'+'Key']='{'+'env:'+'MODEL_'+'TOKEN'+'}'; p.write_text(json.dumps(d,indent=2))"
-
-
+COPY factory/worker.py /app/factory/worker.py
 USER agent
-
-# Slot for the factory binary. agent-image.sh copies the binary in as
-# ./factory in the build context; keep this as the last layer.
-COPY factory /usr/local/bin/factory
+ENTRYPOINT ["python3", "/app/factory/worker.py"]

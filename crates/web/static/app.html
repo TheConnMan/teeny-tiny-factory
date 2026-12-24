@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="en" data-look="console" data-mode="dark">
+<html lang="en" data-look="dusk" data-mode="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <title>Decision inbox · Teeny Tiny Factory</title>
+<script src="/static/mode.js"></script>
 <link rel="icon" href="/favicon.ico" type="image/svg+xml">
-<link rel="stylesheet" href="/static/fonts.css">
 <link rel="stylesheet" href="/static/themes.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
@@ -28,13 +28,6 @@
     <div class="side-footer" id="side-footer">
       <button class="side-icon-btn" type="button" data-go="admin" data-focus="admin-btn" title="Admin" aria-label="Admin"><span data-icon-admin aria-hidden="true"></span></button>
       <button class="side-icon-btn daynight-btn" type="button" data-theme-mode-toggle data-focus="mode-btn" title="Switch to light" aria-label="Switch to light"></button>
-      <div class="theme-pick">
-        <button class="theme-btn" type="button" data-theme-toggle data-theme-toggle aria-haspopup="menu" aria-expanded="false" aria-label="Theme" title="Theme">
-          <span class="theme-dots" data-theme-btn-dots data-look="console" aria-hidden="true"><span class="td td-bg"></span><span class="td td-accent"></span><span class="td td-fg"></span></span>
-          <span class="theme-name" data-theme-name>Console</span>
-        </button>
-        <div class="theme-menu" data-theme-menu role="menu" aria-label="Theme" hidden></div>
-      </div>
       <button class="side-icon-btn" type="button" data-action="pause" data-focus="pause-btn" disabled title="Pause" aria-label="Pause"><span data-icon-pause aria-hidden="true"></span></button>
       <button class="side-icon-btn" type="button" data-logout title="Sign out" aria-label="Sign out"><span data-icon-logout aria-hidden="true"></span></button>
       <button class="pill" type="button" data-focus="pause-pill" title="Status">Connecting</button>

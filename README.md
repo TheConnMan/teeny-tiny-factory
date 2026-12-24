@@ -1,21 +1,29 @@
 # Teeny Tiny Factory
 
-Label a ticket, get a pull request.
+Label a GitHub issue to get a pull request, a question or a reason why the work stopped. The shared inbox shows comments and worker progress. Merging requires an explicit decision on a particular commit.
 
-## Operations
+## Run it
 
-The factory watches one repository. Set TF_REPO to owner/name and TF_ALLOWED_LOGINS to the comma-separated GitHub logins allowed to request work. Set TF_ORIGINS to the private web origin. Mount application credentials, the model key and admin-login in the secrets directory. The first line of admin-login is username:password. Optional team-logins has one username:role:password per line. Roles are admin, member and viewer. Use unique names and long random passwords. Restart after account changes. GitHub sign-in is optional and grants member access. Only GitHub sign-in posts through the person's GitHub account.
+Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforcement. Build both images from the root with the Dockerfiles in deploy and deploy/agent. Give the factory its own database and namespace. Two engine replicas serve the web app and coordinate work through PostgreSQL. Each agent runs in a separate Job without a Kubernetes service account token.
 
-The action_log table keeps the last 10,000 authenticated operations, including actor, sign-in source, ticket numbers and outcome. It excludes request bodies. A process killed during an operation may leave no completion record. Three consecutive tracker poll failures turn the status indicator red when state refreshes. Check pod logs for failed audit writes. No external alert transport is configured.
+Create a Secret named `factory` with these keys.
 
-A webhook-secret enables signed POST requests at /hooks/github and stretches polling to at least five minutes. Configure delivery on a trusted route before enabling it. Events coalesce and trigger a fresh GitHub read. A cold import still needs label history, so budget at least one request per uncached ticket plus listing pages, comments and PRs. Keep polling enabled.
+1. `app.json` with the GitHub App id and `app.pem` with its signing key. Install the app on the selected repository with access to issues, pull requests, contents, checks and Actions.
+2. `database-url` with the PostgreSQL connection string, `worker-secret` with at least 32 random bytes encoded as text, and `model-key` for the model endpoint. Keep the same worker secret on all replicas.
+3. `admin-login` containing one username and password separated by a colon. Optional `team-logins` has one username, role and password per line separated by colons. Roles are admin, member and viewer. Restart the replicas after changes.
+4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Signed-in GitHub members can post as themselves. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
+5. Optional `webhook-secret` for signed requests at `/hooks/github`. With a webhook the engine reconciles at least every five minutes, otherwise every 90 seconds. A cold import reads label histories and pull request checks, so large repositories need GitHub API headroom.
 
-## Recovery limits
+Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS, TF_ORIGINS and TF_MODEL_UPSTREAM for `deploy/ship.sh`. Use an owner/repository pair, comma-separated login and HTTPS origin lists, and an OpenAI-compatible base URL including the API version. Route HTTPS to port 8080 from pods labeled `factory-access=web` in the same namespace. Keep port 8081 private to the workers. Check `/ready` before routing requests.
 
-Only one process owns the database. A standby on the same local volume returns 503 until the operating system releases the writer lock. Route traffic only to ready pods. The shipped manifest starts one copy. SQLite WAL, the gate ledger, sessions and workspaces require the same node. Do not share WAL across network filesystems. A second local copy cannot survive losing the volume or node.
+## Recovery
 
-For a binary release on existing images, stage the identical executable under releases/<sha256> on the data volume, verify the digest, mount it read-only at /usr/local/bin/factory and set TF_RELEASE to the digest. Agent jobs mount that same file read-only. Retain the previous executable until all jobs finish. Without TF_RELEASE both images must already contain the right binary.
+When migrating, stop the old writer before enabling new work. Set TF_IMPORT_EXISTING to true to import preexisting labels without replaying them. Check the inbox before retrying work. The old SQLite store is a separate archive. Sessions, logs and in-flight jobs require a PostgreSQL backup to survive loss of the database. GitHub can reconstruct open labeled tickets and visible results, but cannot reconstruct unpublished work.
 
-Use SQLite online backup for factory.db and gate.db or stop writes and copy both with their journal files. Protect the copies as credentials. Restore into an isolated directory, check PRAGMA integrity_check and compare run counts before switching over. Preserve sessions, user tokens, git and runs alongside the databases. An empty cache can reconstruct labeled issues from visible PRs and bot comments. It cannot prove the state of a job that left no GitHub evidence.
+Use a durable PostgreSQL endpoint and test backup restoration and primary failover separately. The application manifest does not deploy a database or elect a database primary. A single host, database or ingress can still interrupt service. The worker saves completed steps. Interrupted steps can repeat, so make setup and checks safe to retry. The workflow timeout defaults to 30 minutes and tops out at 24 hours. Heartbeat loss after three minutes triggers replacement, with at most three replacements. The idle limit is 30 minutes. Replacements share the original spending limit and deadline.
 
-Set timeout in tiny-factory.yaml for long work. The overall limit is 24 hours, the idle limit is 30 minutes and at most three replacement jobs may start. A restart reuses the run's original deadline and spending grant. Completed workflow steps survive. An interrupted step may repeat, so setup and checks must tolerate retries.
+The audit table keeps the last 10,000 actions. Finished job logs expire after seven days. Ticket state is shared, but each replica caches its own inbox projection. The first request and reconnections transfer a full snapshot. Normal updates send changed tickets.
+
+## Development
+
+Install requirements.txt plus pytest and pgserver. Run `python3 -m pytest -q`, `python3 deploy/check-boundaries.py` and `python3 deploy/check-size.py`. The permanent ceiling is 10,000 physical production lines, including the UI and deployment code.

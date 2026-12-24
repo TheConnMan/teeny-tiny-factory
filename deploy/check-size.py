@@ -1,36 +1,28 @@
-"""Count physical production lines, including comments and whitespace."""
-import re
-import sys
+"""Count physical production lines. Only tests, tooling and assets are exempt."""
 from collections import Counter
 from pathlib import Path
+import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMIT = 10_000
-TEST_ITEM = re.compile(
-    r"^( *)#\[cfg\(test\)\]\n"
-    r"(?:\1[^\n]+;\n?|\1(?:mod (?:tests|durability)|pub fn tokens\b[^\n]*) \{\n.*?^\1\}\n?)",
-    re.M | re.S,
-)
-TEST_FILES = {
-    "core/src/fakes.rs", "core/src/engine/tests.rs", "core/src/store/tests.rs",
-    "factory/src/tests.rs", "factory/src/restart_tests.rs", "factory/src/talk_tests.rs",
-    "github/src/tests.rs", "github/src/reconstruction.rs",
-    "core/src/engine/tests/reconstruction.rs", "factory/src/restart_tests/reconstruction.rs",
-}
 
 
-def count():
+def count(root=ROOT):
     totals = Counter()
-    for path in (ROOT / "crates").rglob("*"):
-        rel = path.relative_to(ROOT / "crates")
-        if rel.as_posix() in TEST_FILES or rel.parts[1:2] in (("examples",), ("tests",), ("benches",)):
+    paths = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=root
+    ).decode().split("\0")
+    for path in filter(None, paths):
+        file = root / path
+        if not file.is_file() or path.startswith(("tests/", ".github/")):
             continue
-        if path.suffix not in {".rs", ".js", ".css", ".html", ".ts", ".sql", ".py", ".sh", ".mjs", ".tsx", ".jsx", ".vue", ".svelte"}:
+        if path in {"deploy/check-size.py", "deploy/check-boundaries.py", "requirements.txt"}:
             continue
-        source = path.read_text()
-        if path.suffix == ".rs":
-            source = TEST_ITEM.sub("", source)
-        totals["frontend" if "static" in rel.parts else rel.parts[0]] += len(source.splitlines())
+        if file.suffix in {".woff2", ".txt", ".md"} or file.name == ".gitignore":
+            continue
+        group = "frontend" if "/static/" in path else "deploy" if path.startswith("deploy/") else "backend"
+        totals[group] += len(file.read_bytes().splitlines())
     return totals
 
 

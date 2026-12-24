@@ -1,0 +1,97 @@
+"""Pure ticket projection and workflow policy."""
+import re
+from datetime import datetime
+
+import yaml
+
+ACTIVE = {"queued", "running", "publishing"}
+DEFAULT_STEPS = [
+    {"name": "Plan", "do": "Read the ticket and repository. Plan or ask one question.", "read_only": True},
+    {"name": "Implement", "do": "Implement the approved request, test and report the change."},
+]
+
+
+def workflow(text):
+    try:
+        data = yaml.safe_load(text) or {}
+        if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "workflow", "image"}:
+            raise ValueError
+        timeout = re.fullmatch(r"(\d+)\s*([smh])", str(data.get("timeout", "30m")).strip().lower())
+        seconds = int(timeout[1]) * {"s": 1, "m": 60, "h": 3600}[timeout[2]]
+        items = data.get("workflow", DEFAULT_STEPS)
+        if not 0 < seconds <= 86400 or not isinstance(items, list) or not 1 <= len(items) <= 8:
+            raise ValueError
+        steps = []
+        for i, item in enumerate(items):
+            if isinstance(item, str):
+                item = {"do": item}
+            if not isinstance(item, dict) or set(item) - {"do", "name", "read_only"}:
+                raise ValueError
+            name = item.get("name") or item["do"][:40]
+            if not isinstance(item.get("read_only", False), bool) or not item["do"].strip():
+                raise ValueError
+            steps.append({**item, "name": name.strip(), "key": f"s{i}", "state": "pending"})
+        steps.append(dict(key="check", name="Check", state="pending", do="", read_only=False))
+        return dict(steps=steps, timeout=seconds, setup=data.get("setup", "").strip(),
+                    check=data.get("check", "").strip())
+    except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise ValueError("Check tiny-factory.yaml step names, commands and timeout (1s to 24h).") from None
+
+
+def epoch(text):
+    return int(datetime.fromisoformat(text).timestamp()) if text else 0
+
+
+def thread(issue, comments, bot):
+    def message(row):
+        text = row.get("body") or ""
+        author = row["user"]["login"]
+        own = author == bot and row["user"].get("type") == "Bot"
+        who = "agent" if own else "person"
+        if own and re.search(r"<!-- tf:local:", text):
+            who = "person"
+            author, _, text = text.partition("\n")
+        return dict(at=epoch(row["created_at"]), name=author, who=who,
+                    text=re.sub(r"<!-- tf:[^>]*-->", "", text).strip())
+    return [dict(message(issue), who="ticket")] + [message(c) for c in comments]
+
+
+def restore(comments, bot):
+    for comment in reversed(comments):
+        if comment["user"].get("type") != "Bot" or comment["user"]["login"] != bot:
+            continue
+        marker, _, text = (comment.get("body") or "").partition("\n")
+        match = re.fullmatch(r"<!-- tf:run:(\d+):(question|no_pr|failed|stopped) -->", marker)
+        if match:
+            return dict(status=match[2], summary=text, question=text if match[2] == "question" else "")
+    return {}
+
+
+def project_pr(t, pr):
+    state = "merged" if pr.get("merged_at") or pr.get("merged") else pr["state"]
+    ci = pr.get("ci", "none")
+    dirty = pr.get("mergeable_state") in ("dirty", "conflict")
+    status = ("waiting_ci" if ci == "running" else "pr_open") if state == "open" else state
+    t.update(pr_number=pr["number"], pr_url=pr["html_url"], branch=pr["head"]["ref"],
+             head_sha=pr["head"]["sha"], conflict=dirty, ci=ci, ci_url=pr.get("ci_url", ""),
+             merged_by=(pr.get("merged_by") or {}).get("login", ""), additions=pr.get("additions"),
+             deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
+             mergeable=pr.get("mergeable") is True, status=status)
+
+
+def view(t):
+    status = t["status"]
+    active = status in ACTIVE
+    opened = status in ("pr_open", "waiting_ci")
+    done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
+    group = "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
+    dirty = bool(t.get("conflict"))
+    public = {k: v for k, v in t.items() if k not in ("task", "approval", "sent", "last_comment")}
+    return dict(public, group=group, status="running" if status == "publishing" else status,
+                can_answer=status == "question", can_stop=active, can_close=opened,
+                can_reopen=status == "closed", can_dismiss=group == "needs",
+                can_message=not active and status not in ("merged", "closed", "merging"),
+                can_retry=status in ("failed", "stopped", "no_pr"),
+                can_run_ci=opened and t.get("ci") in ("failed", "none"),
+                can_merge=opened and not dirty and bool(t.get("mergeable")) and t.get("ci") in ("passed", "none", "running"),
+                can_fix_conflict=opened and dirty, ci_expected=t.get("ci", "none") != "none")

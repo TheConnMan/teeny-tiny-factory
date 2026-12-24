@@ -1,0 +1,325 @@
+import json
+import time
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from factory.github import GitHub
+
+BOT = {"type": "Bot", "login": "factory[bot]"}
+HEAD = {
+    "sha": "a" * 40,
+    "repo": {"full_name": "Owner/Project"},
+    "ref": "teeny-tiny/3-17",
+}
+PULL = {
+    "number": 4,
+    "head": HEAD,
+    "user": BOT,
+    "html_url": "https://github.com/owner/project/pull/4",
+}
+ROOT = "/repos/owner/project"
+RUN = {
+    "id": 9,
+    "head_sha": HEAD["sha"],
+    "head_branch": HEAD["ref"],
+    "head_repository": HEAD["repo"],
+    "status": "completed",
+    "conclusion": "success",
+}
+
+
+@pytest.fixture(scope="module")
+def key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture
+def github(monkeypatch, key):
+    calls = []
+    pending = []
+    tokens = []
+
+    def respond(request):
+        path = request.url.path
+        assert request.url.host == "api.github.com"
+        assert request.extensions["timeout"]["read"] == 20
+        auth = request.headers["Authorization"]
+        if path in (
+            "/app",
+            ROOT + "/installation",
+            "/app/installations/23/access_tokens",
+        ):
+            claims = jwt.decode(
+                auth.removeprefix("Bearer "), key.public_key(), algorithms=["RS256"]
+            )
+            assert claims["iss"] == "42"
+            assert claims["iat"] < time.time() < claims["exp"] <= time.time() + 600
+            if path == "/app":
+                return httpx.Response(200, json={"slug": "factory"})
+            if path.endswith("/installation"):
+                return httpx.Response(200, json={"id": 23})
+            assert request.method == "POST"
+            tokens.append(f"installation-{len(tokens)}")
+            return httpx.Response(
+                201, json={"token": tokens[-1], "expires_at": "2099-01-01T00:00:00Z"}
+            )
+        calls.append(request)
+        if path == "/user":
+            assert auth == "Bearer human"
+        else:
+            assert path.startswith(ROOT + "/")
+            assert auth == "Bearer " + tokens[-1] or (
+                auth == "Bearer human"
+                and request.method == "POST"
+                and path.endswith("/comments")
+            )
+        outcome = pending.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, httpx.Response):
+            return outcome
+        return httpx.Response(200, json=outcome)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    monkeypatch.setattr(time, "sleep", lambda delay: None)
+    gh = GitHub("owner/project", 42, key)
+    yield gh, pending, calls
+    gh._client.close()
+    assert not pending
+
+
+def more(data):
+    return httpx.Response(
+        200, json=data, headers={"Link": '<https://elsewhere.invalid/page>; rel="next"'}
+    )
+
+
+def test_issue_event_identity_and_cache(github):
+    gh, pending, calls = github
+    issue = {
+        "number": 3,
+        "labels": [{"name": "Ship it"}],
+        "updated_at": "today",
+        "title": "Keep",
+    }
+    old = {
+        "id": 2,
+        "event": "labeled",
+        "label": {"name": "ship it"},
+        "actor": {"login": "first"},
+    }
+    pending.extend(
+        [
+            more([{"pull_request": {}}, {"state": "closed"}, {"labels": []}]),
+            [issue],
+            more([old]),
+            [
+                dict(old, id=5, actor={"login": "last"}),
+                dict(old, id=6, label="other"),
+                dict(old, id=9, event="assigned"),
+            ],
+            [issue],
+            [dict(issue, updated_at="tomorrow")],
+            [],
+        ]
+    )
+    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5)]
+    assert gh.issues("ship it")[0]["label_id"] == 5
+    assert gh.issues("ship it")[0]["label_id"] == 0
+    assert calls[1].url.params["labels"] == "Ship it"
+    assert calls[3].url.path == ROOT + "/issues/3/events"
+    assert calls[3].url.params["page"] == "2"
+    assert len(calls) == 7
+
+
+def test_all_factory_pulls(github):
+    gh, pending, calls = github
+    closed = dict(PULL, state="closed")
+    pending.extend(
+        [
+            more(
+                [
+                    dict(PULL, user=dict(BOT, type="User")),
+                    dict(PULL, user=dict(BOT, login="other[bot]")),
+                    dict(PULL, head=dict(HEAD, repo={"full_name": "fork/project"})),
+                    dict(PULL, head=dict(HEAD, repo=None)),
+                    dict(PULL, head=dict(HEAD, ref="other")),
+                ]
+            ),
+            [closed],
+        ]
+    )
+    assert gh.pulls() == [closed]
+    assert all(r.url.params["state"] == "all" for r in calls)
+    assert gh.login == BOT["login"]
+
+
+@pytest.mark.parametrize("token", [None, "human"])
+def test_marker_requires_authentic_author(github, token):
+    gh, pending, calls = github
+    author = {"login": "person", "type": "User"} if token else BOT
+    marker = "<!-- factory:42 -->"
+    saved = {"user": author, "body": "done\n\n" + marker, "id": 25}
+    spoof = dict(saved, user={"login": "someone"})
+    for _ in range(2):
+        if token:
+            pending.append(author)
+        pending.extend([more([spoof]), [] if not calls else [saved]])
+        if not calls:
+            pending.append(saved)
+        assert gh.comment(3, "done", marker, token) == saved
+    (post,) = [r for r in calls if r.method == "POST"]
+    assert json.loads(post.content) == {"body": saved["body"]}
+    assert post.url.path == ROOT + "/issues/3/comments"
+    assert post.headers["Authorization"] == (
+        "Bearer human" if token else "Bearer installation-0"
+    )
+
+
+@pytest.mark.parametrize(
+    ("checks", "runs", "state"),
+    [
+        ([], [], "none"),
+        ([{"status": "completed", "conclusion": "neutral"}], [RUN], "passed"),
+        ([{"status": "in_progress"}], [RUN], "running"),
+        ([], [dict(RUN, conclusion="failure")], "failed"),
+        ([{"status": "completed", "conclusion": "cancelled"}], [RUN], "failed"),
+    ],
+)
+def test_pr(github, checks, runs, state):
+    gh, pending, calls = github
+    pending.extend(
+        [
+            PULL,
+            more({"check_runs": []}),
+            {"check_runs": checks},
+            {"workflow_runs": runs},
+        ]
+    )
+    assert gh.pr(4) == dict(PULL, ci=state, ci_url=PULL["html_url"] + "/checks")
+    assert calls[1].url.path == ROOT + "/commits/" + HEAD["sha"] + "/check-runs"
+    assert calls[-1].url.params["head_sha"] == HEAD["sha"]
+
+
+@pytest.mark.parametrize("action", ["merge", "close", "rerun"])
+def test_stale_head_never_written(github, action):
+    gh, pending, calls = github
+    pending.append(PULL)
+    with pytest.raises(ValueError, match="changed"):
+        getattr(gh, action)(4, "b" * 40)
+    assert [r.method for r in calls] == ["GET"]
+
+
+def test_refuse_unowned_pull(github):
+    gh, pending, calls = github
+    pending.append(dict(PULL, user=None))
+    with pytest.raises(ValueError, match="belong"):
+        gh.reopen(4)
+    assert len(calls) == 1
+
+
+def test_merge_close_reopen(github):
+    gh, pending, calls = github
+    pending.extend(
+        [PULL, {"merged": True}, PULL, {}, PULL, {}, PULL, {"merged": False}]
+    )
+    gh.merge(4, HEAD["sha"])
+    gh.close(4, HEAD["sha"])
+    gh.reopen(4)
+    with pytest.raises(ValueError, match="did not merge"):
+        gh.merge(4, HEAD["sha"])
+    assert calls[1].url.path == ROOT + "/pulls/4/merge"
+    assert calls[1].method == "PUT"
+    assert json.loads(calls[1].content) == {"sha": HEAD["sha"]}
+    for request, state in [(calls[3], "closed"), (calls[5], "open")]:
+        assert request.method == "PATCH"
+        assert request.url.path == ROOT + "/pulls/4"
+        assert json.loads(request.content) == {"state": state}
+
+
+def test_rerun_exact_revision(github):
+    gh, pending, calls = github
+    others = [
+        dict(RUN, id=10, head_sha="other"),
+        dict(RUN, id=11, head_branch="other"),
+        dict(RUN, id=12, head_repository={"full_name": "fork/project"}),
+    ]
+    pending.extend(
+        [
+            PULL,
+            more({"workflow_runs": others}),
+            {"workflow_runs": [RUN]},
+            httpx.Response(201),
+            PULL,
+            {"workflow_runs": others},
+        ]
+    )
+    gh.rerun(4, HEAD["sha"])
+    assert calls[3].method == "POST"
+    assert calls[3].url.path == ROOT + "/actions/runs/9/rerun"
+    with pytest.raises(ValueError, match="No workflow"):
+        gh.rerun(4, HEAD["sha"])
+
+
+def test_raw_workflow_and_token_refresh(github):
+    gh, pending, calls = github
+    pending.extend(
+        [
+            httpx.Response(401),
+            httpx.Response(200, text="key: value\n"),
+            httpx.Response(404),
+        ]
+    )
+    assert gh.workflow() == "key: value\n"
+    assert gh.workflow() == ""
+    assert calls[0].headers["Authorization"] != calls[1].headers["Authorization"]
+    assert calls[2].headers["Authorization"] == calls[1].headers["Authorization"]
+    assert calls[0].url.path == ROOT + "/contents/tiny-factory.yaml"
+    assert calls[0].headers["Accept"] == "application/vnd.github.raw+json"
+
+
+def test_retry_reads_only(github):
+    gh, pending, calls = github
+    pending.extend(
+        [
+            httpx.ReadTimeout("private"),
+            httpx.Response(502),
+            [],
+            PULL,
+            httpx.ReadTimeout("private"),
+        ]
+    )
+    assert gh.comments(3) == []
+    with pytest.raises(RuntimeError) as error:
+        gh.close(4, HEAD["sha"])
+    assert "private" not in str(error.value)
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [(422, ValueError), (403, ValueError), (429, RuntimeError), (503, RuntimeError)],
+)
+def test_safe_write_failure(github, code, kind):
+    gh, pending, calls = github
+    pending.extend([PULL, httpx.Response(code, text="private")])
+    with pytest.raises(kind) as error:
+        gh.merge(4, HEAD["sha"])
+    assert "private" not in str(error.value)
+    assert len(calls) == 2
+
+
+def test_invalid_pem():
+    gh = GitHub("owner/project", 42, "private")
+    with pytest.raises(ValueError) as error:
+        _ = gh.login
+    assert "private" not in str(error.value)
+    gh._client.close()

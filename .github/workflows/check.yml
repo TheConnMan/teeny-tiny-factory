@@ -3,20 +3,18 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  size:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: python3 deploy/check-size.py
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 deploy/check-size.py
       - run: python3 deploy/check-boundaries.py
-      - run: node --check crates/web/static/app.js
-      - run: cargo test --locked --workspace
+      - run: node --check crates/web/static/app.js && node --check crates/web/static/mode.js
+      - run: python3 -m pip install -r requirements.txt pytest pgserver
+      - run: python3 -m pytest -q

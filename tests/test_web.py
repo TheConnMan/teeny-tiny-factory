@@ -1,0 +1,179 @@
+import base64
+import hashlib
+import secrets
+from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+from factory.web import COOKIE, OAUTH, STATIC, create_app
+
+ORIGIN = {"Origin": "https://factory.test"}
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    pgserver = pytest.importorskip("pgserver")
+    with pgserver.get_server(tmp_path_factory.mktemp("pg"), cleanup_mode="delete") as postgres:
+        yield postgres.get_uri()
+
+
+@pytest.fixture
+def web(tmp_path, server):
+    (tmp_path / "admin-login").write_text("root:pass\n")
+    (tmp_path / "team-logins").write_text("read:viewer:pass\nwrite:member:pass\n")
+    config = dict(TF_SECRETS_DIR=str(tmp_path), TF_ORIGINS=ORIGIN["Origin"], TF_REPO="org/project")
+    engine = Mock()
+    engine.state.return_value = {"tickets": [{"number": 8}]}
+    engine.settings.return_value = {"repo": "org/project"}
+    engine.action.return_value = {"queued": True}
+    with ConnectionPool(server, kwargs={"row_factory": dict_row}) as pool:
+        def node():
+            return create_app(engine, pool, config).test_client()
+        first = node()
+        with pool.connection() as conn:
+            conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit")
+        yield first, node, engine, pool, config
+
+
+def login(client, name="root"):
+    response = client.post("/login", data=dict(username=name, password="pass"), headers=ORIGIN)
+    assert response.status_code == 303
+    cookie = response.headers["Set-Cookie"]
+    assert all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=Lax"))
+    return client.get("/api/state").json["csrf"]
+
+
+def test_pages_sessions_and_logout(web):
+    client, node, engine, pool, _ = web
+    assert client.get("/healthz").data == b"ok\n"
+    assert client.get("/").location == "/login"
+    assert client.get("/api/state").status_code == 401
+    assert client.get("/auth/github").status_code == 404
+    assert b"{{" not in client.get("/login").data
+    assert client.get("/static/app.html").status_code == 404
+    for path in STATIC.iterdir():
+        if path.suffix != ".html":
+            assert client.get("/static/" + path.name).data == path.read_bytes()
+    csrf = login(client, "read")
+    other = node()
+    other.set_cookie(COOKIE, client.get_cookie(COOKIE).value)
+    for path in ("/", "/admin", "/t/8"):
+        assert other.get(path).data == (STATIC / "app.html").read_bytes()
+    state = other.get("/api/state")
+    assert state.json["role"] == "viewer" and state.json["comment_author"] == "local:read"
+    assert state.headers["Cache-Control"] == "no-store"
+    engine.state.return_value["now"] = 123
+    assert other.get("/api/state", headers={"If-None-Match": state.headers["ETag"]}).status_code == 304
+    assert other.post("/api/retry?t=8", data=dict(csrf=csrf), headers=ORIGIN).status_code == 403
+    assert other.post("/logout", data=dict(csrf=csrf)).status_code == 403
+    assert other.post("/logout", data=dict(csrf=csrf), headers=ORIGIN).status_code == 303
+    assert client.get("/api/state").status_code == 401
+    login(client)
+    with pool.connection() as conn:
+        conn.execute("UPDATE web_sessions SET expires=now()")
+    assert client.get("/api/state").status_code == 401
+
+
+def test_shared_throttle(web):
+    first, node, *_ = web
+    second = node()
+    data = dict(username="root", password="wrong")
+    assert first.post("/login", data=data, headers={"Origin": "null"}).status_code == 403
+    for client in (first, second, first, second, first):
+        assert client.post("/login", data=data).status_code == 401
+    assert second.post("/login", data=dict(username="root", password="pass")).status_code == 429
+    login(first, "write")
+
+
+def test_actions_and_audit(web):
+    client, _, engine, pool, _ = web
+    fields = dict(csrf=login(client, "write"), sha="head", text="private text", id="a")
+    assert client.get("/api/settings").status_code == 403
+    for route in ("pause", "resume", "settings"):
+        assert client.post("/api/" + route, headers=ORIGIN, data=fields).status_code == 403
+    assert client.post("/api/retry?t=8", headers=ORIGIN).status_code == 403
+    assert client.post("/api/retry?t=8", data=fields, headers={"Origin": "null"}).status_code == 403
+    assert client.post("/api/close?t=8", headers=ORIGIN, data={"csrf": fields["csrf"]}).status_code == 400
+    engine.action.assert_not_called()
+    for cmd in ("stop", "merge", "merge/cancel", "close", "reopen", "answer", "fix-conflict", "retry"):
+        response = client.post("/api/" + cmd + "?t=8", headers=ORIGIN, data=fields)
+        assert response.json == {"ok": True, "queued": True}
+        assert engine.action.call_args.args[:2] == (cmd.replace("merge/cancel", "cancel_merge").replace("-", "_"), 8)
+    assert client.post("/api/message", headers=ORIGIN, data=dict(fields, number=8)).json["ok"]
+    assert engine.action.call_args.args[3] == "write" and engine.action.call_args.kwargs["token"] is None
+    assert client.post("/tickets/8/run-ci", headers=ORIGIN, data=fields).json["ok"]
+    assert engine.action.call_args.args[:2] == ("run_ci", 8)
+    for path in ("/tickets/8/dismiss", "/api/dismiss", "/api/undismiss"):
+        assert client.post(path, headers=ORIGIN, data=dict(fields, t="8,8,9")).json["ok"]
+        assert engine.action.call_args.args[2]["tickets"] == ([8] if path.startswith("/tickets") else [8, 9])
+    assert engine.action.call_args.args[0] == "undo"
+    assert client.post("/api/dismiss", headers=ORIGIN, data=dict(fields, t="-3")).status_code == 400
+    engine.action.side_effect = [BlockingIOError(), ValueError("safe"), RuntimeError("private text")]
+    def post():
+        return client.post("/api/retry?t=8", headers=ORIGIN, data=fields)
+    assert post().status_code == 409
+    assert post().json["error"] == "safe"
+    failure = post()
+    assert failure.status_code == 500 and b"private text" not in failure.data
+    with pool.connection() as conn:
+        audit = conn.execute("SELECT * FROM web_audit").fetchall()
+    assert {r["outcome"] for r in audit} == {"ok", "error", "conflict"}
+    assert "private text" not in str(audit) and fields["csrf"] not in str(audit)
+
+
+def test_settings_and_stream(web):
+    client, node, engine, *_ = web
+    csrf = login(client)
+    assert client.get("/api/settings").json == engine.settings.return_value
+    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("spend_limit_usd", "inf")):
+        result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, key: value})
+        assert key in result.json["fields"]
+    for route in ("settings", "pause", "resume"):
+        assert client.post("/api/" + route, headers=ORIGIN, data=dict(csrf=csrf)).json["ok"]
+        engine.action.assert_called_with(route, None, {}, "root", token=None)
+    engine.output.return_value = [{"seq": 4, "text": "line"}]
+    assert client.get("/api/output?ticket=8&after=3").json["next"] == 4
+    assert client.get("/api/stream", headers={"Origin": "null"}).status_code == 403
+    other = node()
+    login(other, "read")
+    with client.get("/api/stream?ticket=8", headers={"Last-Event-ID": "3"}) as response:
+        assert b"event: output\nid: 4" in next(response.response)
+        engine.output.assert_called_with(8, 3)
+        assert b"event: tickets" in next(response.response)
+        assert b"event: online" in next(response.response)
+        assert other.get("/api/state").json["online"] == ["root"]
+    assert other.get("/api/state").json["online"] == []
+
+
+def test_oauth(web, tmp_path, monkeypatch):
+    _, node, engine, pool, config = web
+    config.update(TF_GITHUB_CLIENT_ID="client", TF_PUBLIC_URL=ORIGIN["Origin"], TF_ALLOWED_LOGINS="alice")
+    (tmp_path / "github-client-secret").write_text("synthetic")
+    client, other = node(), node()
+    query = parse_qs(urlsplit(client.get("/auth/github").location).query)
+    path = "/auth/github/callback?code=c&state=" + query["state"][0]
+    assert other.get(path).status_code == 400
+    browser = client.get_cookie(OAUTH, path="/auth/github").value
+    other.set_cookie(OAUTH, browser, path="/auth/github")
+    fixture_token = secrets.token_hex(16)
+
+    def exchange(url, data, headers):
+        challenge = hashlib.sha256(data["code_verifier"].encode()).digest()
+        assert base64.urlsafe_b64encode(challenge).decode().rstrip("=") == query["code_challenge"][0]
+        return httpx.Response(200, json={"access_token": fixture_token}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", exchange)
+    monkeypatch.setattr(httpx, "get", lambda url, headers: httpx.Response(
+        200, json={"login": "Alice"}, request=httpx.Request("GET", url)))
+    assert other.get(path).status_code == 303
+    assert client.get(path).status_code == 400
+    state = other.get("/api/state")
+    assert state.json["comment_author"] == "Alice" and state.json["role"] == "member"
+    assert fixture_token.encode() not in state.data
+    with pool.connection() as conn:
+        assert fixture_token.encode() not in conn.execute("SELECT github FROM web_sessions").fetchone()["github"]
+    assert other.post("/api/message", headers=ORIGIN, data=dict(csrf=state.json["csrf"], number=8)).json["ok"]
+    assert engine.action.call_args.kwargs["token"] == fixture_token
