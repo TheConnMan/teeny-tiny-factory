@@ -109,6 +109,72 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             browser.close()
 
 
+def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 60, "title": "Tabbed ticket", "status": "stopped", "updated_at": now},
+    ])
+    save_ticket(node, 60, plan="1. Inspect tabs\n2. Share helpers", evidence="Tabs covered.")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/60")
+            chat = page.get_by_role("tab", name="Chat")
+            plan = page.get_by_role("tab", name="Plan")
+            evidence = page.get_by_role("tab", name="Evidence")
+            expect(chat).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-chat")).to_be_visible()
+            expect(page.locator("#panel-plan")).to_be_hidden()
+            expect(page.locator("#panel-evidence")).to_be_hidden()
+
+            chat.focus()
+            page.keyboard.press("ArrowLeft")
+            expect(evidence).to_be_focused()
+            expect(evidence).to_have_attribute("aria-selected", "true")
+            expect(evidence).to_have_attribute("tabindex", "0")
+            expect(chat).to_have_attribute("tabindex", "-1")
+            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(page.locator("#panel-chat")).to_be_hidden()
+
+            page.keyboard.press("Home")
+            expect(chat).to_be_focused()
+            expect(chat).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-chat")).to_be_visible()
+
+            page.keyboard.press("End")
+            expect(evidence).to_be_focused()
+            expect(evidence).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-evidence")).to_be_visible()
+
+            page.keyboard.press("ArrowRight")
+            expect(chat).to_be_focused()
+            expect(page.locator("#panel-chat")).to_be_visible()
+            page.keyboard.press("ArrowRight")
+            expect(plan).to_be_focused()
+            expect(plan).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-plan")).to_be_visible()
+            expect(page.locator("#panel-chat")).to_be_hidden()
+            page.keyboard.press("ArrowDown")
+            expect(evidence).to_be_focused()
+            expect(page.locator("#panel-evidence")).to_be_visible()
+            page.keyboard.press("ArrowUp")
+            expect(plan).to_be_focused()
+            expect(page.locator("#panel-plan")).to_be_visible()
+
+            save_ticket(node, 60, plan="")
+            expect(plan).to_have_count(0, timeout=10000)
+            expect(chat).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-chat")).to_be_visible()
+            expect(page.locator("#panel-plan")).to_have_count(0)
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_mobile_merge_rejects_new_head(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -602,6 +668,58 @@ def test_admin_evals_catalog_and_draft_state(system, tmp_path):
             page.get_by_role("tab", name="Evals").click()
             fits(page)
             expect(page.locator("[data-evals-panel]")).to_be_visible()
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            settings = page.get_by_role("tab", name="Settings")
+            analytics = page.get_by_role("tab", name="Analytics")
+            evals = page.get_by_role("tab", name="Evals")
+            expect(settings).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#admin-panel-settings")).to_be_visible()
+            expect(page.locator("#admin-panel-analytics")).to_be_hidden()
+            expect(page.locator("#admin-panel-evals")).to_be_hidden()
+
+            page.locator("#f-spend_limit_usd").fill("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            settings.focus()
+            page.keyboard.press("ArrowLeft")
+            expect(evals).to_be_focused()
+            expect(evals).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#admin-panel-evals")).to_be_visible()
+            expect(page.locator("#admin-panel-settings")).to_be_hidden()
+
+            page.keyboard.press("Home")
+            expect(settings).to_be_focused()
+            expect(page.locator("#admin-panel-settings")).to_be_visible()
+            expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+
+            page.keyboard.press("End")
+            expect(evals).to_be_focused()
+            expect(page.locator("#admin-panel-evals")).to_be_visible()
+            page.keyboard.press("ArrowRight")
+            expect(settings).to_be_focused()
+            expect(page.locator("#admin-panel-settings")).to_be_visible()
+            page.keyboard.press("ArrowDown")
+            expect(analytics).to_be_focused()
+            expect(analytics).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#admin-panel-analytics")).to_be_visible()
+            expect(page.locator("#admin-panel-settings")).to_be_hidden()
+            page.keyboard.press("ArrowUp")
+            expect(settings).to_be_focused()
+            expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
             assert not errors
         finally:
             browser.close()

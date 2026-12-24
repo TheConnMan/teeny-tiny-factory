@@ -2054,20 +2054,50 @@ function buildDetailTabs(t) {
   return tabs;
 }
 
+const TICKET_TABS = { tab: 'data-tab', panel: 'data-tab-panel', tabId: 'tab-', panelId: 'panel-', keyed: true };
+const ADMIN_TABS = { tab: 'data-admin-tab', panel: 'data-admin-panel', tabId: 'admin-tab-', panelId: 'admin-panel-', keyed: false };
+const TAB_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+
+function tabButton(tab, active, cfg) {
+  const id = cfg.tabId + tab.key, on = tab.key === active;
+  return btn('button.tab-btn', { role: 'tab', id, 'aria-controls': cfg.panelId + tab.key, 'aria-selected': String(on),
+    tabindex: on ? '0' : '-1', [cfg.tab]: tab.key, 'data-key': cfg.keyed ? id : null, 'data-focus': id },
+  h('span', { text: tab.label }), tab.mark, tab.count !== undefined && h('span.tab-count', { text: String(tab.count) }));
+}
+
+function tabPanel(key, active, cfg, cls, body) {
+  return h('div', { class: cls, role: 'tabpanel', id: cfg.panelId + key, 'aria-labelledby': cfg.tabId + key,
+    [cfg.panel]: key, 'data-key': cfg.keyed ? cfg.panelId + key : null, hidden: key !== active }, ...body);
+}
+
+function syncTabSet(tabs, panels, key, cfg, focus) {
+  for (const tab of tabs) {
+    const on = tab.getAttribute(cfg.tab) === key;
+    tab.setAttribute('aria-selected', String(on)); tab.tabIndex = on ? 0 : -1;
+    if (on && focus) tab.focus({ preventScroll: true });
+  }
+  for (const panel of panels) panel.hidden = panel.getAttribute(cfg.panel) !== key;
+}
+
+function handleTabKeys(e) {
+  const tab = e.target?.closest?.('.tab-bar [role="tab"]');
+  if (!tab || !TAB_KEYS.includes(e.key)) return false;
+  const all = $$('[role="tab"]', tab.closest('[role="tablist"]'));
+  const next = all[cycleIndex(all.length, all.indexOf(tab), e.key)];
+  if (next) { e.preventDefault(); next.dataset.tab ? selectThreadTab(next.dataset.tab, true)
+    : next.dataset.adminTab && selectAdminTab(next.dataset.adminTab, true); }
+  return true;
+}
+
 function selectThreadTab(key, focus) {
   const root = $('.main-pane');
   const b = root && $(`[data-tab="${key}"]`, root);
   if (!b) return;
   S.tabSelected = key;
   storeSet(KEYS.tab, key);
-  $$('[role="tab"]', root).forEach((el) => {
-    const on = el.dataset.tab === key;
-    el.setAttribute('aria-selected', String(on));
-    el.tabIndex = on ? 0 : -1;
-  });
+  syncTabSet($$('[role="tab"]', root), $$('[role="tabpanel"]', root), key, TICKET_TABS, focus);
   const det = $('.detail-pane');
   if (det && S.currentTab) S.tabScroll[`${S.tabTicket || ''}:${S.currentTab}`] = det.scrollTop;
-  $$('[role="tabpanel"]', root).forEach((p) => { p.hidden = p.dataset.tabPanel !== key; });
   S.currentTab = key;
   if (det) {
     const saved = S.tabScroll[`${S.tabTicket || ''}:${key}`];
@@ -2075,7 +2105,6 @@ function selectThreadTab(key, focus) {
     const lat = $('.chat-latest', det);
     if (lat) lat.hidden = key !== 'chat' || chatAtBottom(det);
   }
-  if (focus) b.focus({ preventScroll: true });
 }
 
 function buildThread(t) {
@@ -2621,19 +2650,9 @@ function renderInbox(opts = {}) {
     view.append(buildThreadHeader(sel), buildTracker(sel),
       h('div.thread-tabbar-wrap', { 'data-key': 'tabbar' },
         h('div.tab-bar', { role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' },
-          ...tabs.map((tab) => btn('button.tab-btn', {
-            role: 'tab', id: 'tab-' + tab.key, 'aria-controls': 'panel-' + tab.key,
-            'aria-selected': String(tab.key === activeKey), tabindex: tab.key === activeKey ? '0' : '-1',
-            'data-tab': tab.key, 'data-key': 'tab-' + tab.key, 'data-focus': 'tab-' + tab.key
-          }, h('span', { text: tab.label }), tab.mark,
-            tab.count !== undefined && h('span.tab-count', { text: String(tab.count) }))))));
-    for (const tab of tabs) {
-      detPane.appendChild(h('div.tab-panel', {
-        class: tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body',
-        role: 'tabpanel', id: 'panel-' + tab.key, 'aria-labelledby': 'tab-' + tab.key,
-        'data-tab-panel': tab.key, 'data-key': 'panel-' + tab.key, hidden: tab.key !== activeKey
-      }, ...tab.body()));
-    }
+          ...tabs.map((tab) => tabButton(tab, activeKey, TICKET_TABS)))));
+    detPane.append(...tabs.map((tab) => tabPanel(tab.key, activeKey, TICKET_TABS,
+      tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body', tab.body())));
     view.appendChild(detPane);
     const comp = buildComposer(sel);
     if (comp) view.appendChild(comp);
@@ -3781,13 +3800,7 @@ function selectAdminTab(name, focus) {
   if (!['settings', 'analytics', 'evals'].includes(name)) return;
   if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
   S.adminTab = name;
-  $$('[data-admin-tab]').forEach((b) => {
-    const on = b.dataset.adminTab === name;
-    b.setAttribute('aria-selected', String(on));
-    b.tabIndex = on ? 0 : -1;
-    if (on && focus) b.focus({ preventScroll: true });
-  });
-  $$('[data-admin-panel]').forEach((p) => { p.hidden = p.dataset.adminPanel !== name; });
+  syncTabSet($$('[data-admin-tab]'), $$('[data-admin-panel]'), name, ADMIN_TABS, focus);
   if (name === 'analytics') updateAnalytics();
   if (name === 'evals' && !S.evals.data && !S.evals.loading) loadEvals();
 }
@@ -3858,10 +3871,7 @@ function renderAdmin() {
   $('#app')?.classList.remove('detail-open');
   $('#app')?.classList.add('view-admin');
   const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics'], ['evals', 'Evals']];
-  const panel = (key, ...body) => h('div.admin-panel', {
-    id: 'admin-panel-' + key, role: 'tabpanel', 'aria-labelledby': 'admin-tab-' + key,
-    'data-admin-panel': key, hidden: S.adminTab !== key
-  }, ...body);
+  const panel = (key, ...body) => tabPanel(key, S.adminTab === key, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
@@ -3874,11 +3884,7 @@ function renderAdmin() {
         h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
           icon('check'), h('span.js-save-label', { text: 'Save changes' }))))),
     h('div.admin-tabs-wrap', h('div.tab-bar.admin-tabbar', { role: 'tablist', 'aria-label': 'Admin sections' },
-      ...tabDefs.map(([key, label]) => btn('button.tab-btn', {
-        role: 'tab', id: 'admin-tab-' + key, 'aria-controls': 'admin-panel-' + key,
-        'aria-selected': String(S.adminTab === key), tabindex: S.adminTab === key ? '0' : '-1',
-        'data-admin-tab': key, 'data-focus': 'admin-tab-' + key
-      }, h('span', { text: label }))))),
+      ...tabDefs.map(([key, label]) => tabButton({ key, label }, S.adminTab, ADMIN_TABS)))),
     h('div.discard-bar', { role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
       h('span.discard-text', { text: 'Discard changes?' }),
       btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
@@ -4039,9 +4045,9 @@ const CLICK_ROUTES = [
     storeSetJson(KEYS.workOpen, S.workOpen);
     applyWorkOpen(n, run, open);
   }],
-  ['[data-admin-tab]', (e, el) => { e.preventDefault(); selectAdminTab(el.dataset.adminTab, false); }],
   ['[data-evals-retry]', (e) => { e.preventDefault(); loadEvals(true); }],
-  ['.tab-bar [data-tab]', (e, el) => { e.preventDefault(); selectThreadTab(el.dataset.tab, false); }],
+  ['.tab-bar [role="tab"]', (e, el) => { e.preventDefault();
+    el.dataset.tab ? selectThreadTab(el.dataset.tab, false) : selectAdminTab(el.dataset.adminTab, false); }],
   ['[data-mine]', (e, el) => {
     e.preventDefault();
     S.mineOnly = el.dataset.mine === 'mine';
@@ -4098,20 +4104,7 @@ function bindEvents() {
     const t = e.target;
     const mod = e.ctrlKey || e.metaKey;
     const inField = !!t?.closest?.('input, textarea, select, [contenteditable="true"]');
-    const tabEl = t?.closest?.('.tab-bar [data-tab]');
-    if (tabEl && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
-      const all = $$('.tab-bar [data-tab]');
-      const idx = cycleIndex(all.length, all.indexOf(tabEl), e.key);
-      if (all[idx]) { e.preventDefault(); selectThreadTab(all[idx].dataset.tab, true); }
-      return;
-    }
-    const adminTabEl = t?.closest?.('[data-admin-tab]');
-    if (adminTabEl && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
-      const all = $$('[data-admin-tab]');
-      const idx = cycleIndex(all.length, all.indexOf(adminTabEl), e.key);
-      if (all[idx]) { e.preventDefault(); selectAdminTab(all[idx].dataset.adminTab, true); }
-      return;
-    }
+    if (handleTabKeys(e)) return;
     if (mod && !e.altKey && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
       return S.route === 'admin' ? requestLeaveAdmin() : quickDialog.open ? quickDialog.close() : openQuick();
