@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import subprocess
 import sys
+import time
 from threading import Event, Thread
 
 import pgserver
@@ -316,6 +317,29 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
     assert b.state()["tickets"][0]["status"] == "merged"
 
 
+def test_custom_timeout_first_contact_after_idle_window_stays_running(system, monkeypatch):
+    (a, b), repo, jobs, pool = system
+    started = int(time.time()) - 1900
+    clock = [started]
+    monkeypatch.setattr("factory.engine.now", lambda: clock[0])
+    repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
+    a.sync()
+    for _ in range(4):
+        a.tick()
+    assert len(jobs.started) == 1
+    key = next(iter(jobs.started))
+    clock[0] = int(time.time())
+    gate = create_gate(pool, {}).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    assert gate.get("/task").status_code == 200
+    b.tick()
+    assert a.state()["tickets"][0]["status"] == "running"
+    assert set(jobs.started) == {key}
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        assert job["contacted"] and job["heartbeat"] is None
+
+
 def test_lease_and_stop(system):
     nodes, gh, jobs, pool = system
     a, b = nodes
@@ -374,7 +398,7 @@ def test_uncontacted_claims_stay_queued_past_heartbeat_window_and_expire(system,
         assert tickets[number]["can_stop"]
         assert not any(s["state"] == "live" for s in tickets[number]["steps"])
         with pool.connection() as c:
-            assert c.execute("SELECT data->>'status' FROM inbox WHERE number=%s", (number,)).fetchone()["status"] == "running"
+            assert c.execute("SELECT data->>'status' AS status FROM inbox WHERE number=%s", (number,)).fetchone()["status"] == "running"
     b.action("stop", 8, {}, "alex")
     assert next(t for t in b.state()["tickets"] if t["number"] == 8)["status"] == "stopped"
     assert len(jobs.started) == 2
@@ -538,7 +562,7 @@ def test_run_limits_are_terminal_across_replicas(system, limit):
             assert gate.get("/task").status_code == 200
         with pool.connection() as c:
             if limit == "idle":
-                c.execute("UPDATE jobs SET touched=touched-1801")
+                c.execute("UPDATE jobs SET touched=touched-1801, contacted=contacted-1801")
             else:
                 c.execute("UPDATE jobs SET deadline=0")
         b.tick()

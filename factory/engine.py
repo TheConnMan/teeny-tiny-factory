@@ -540,7 +540,7 @@ class Engine:
             return
         t["cost_usd"] = job["spent"]
         contacted = job["contacted"]
-        if now() >= job["deadline"] or contacted and now() - job["touched"] > 1800:
+        if now() >= job["deadline"] or contacted and now() - max(job["touched"], contacted) > 1800:
             self.cluster.delete(job["id"], job["attempt"])
             return self.fail(c, t, "The agent reached its time or idle limit.")
         index = job["progress"] or 0

@@ -99,9 +99,10 @@ def test_contact_is_first_only_for_live_grant_and_clears_on_rotation(gate, pool)
         c.execute("UPDATE jobs SET contacted=contacted-50")
         first = c.execute("SELECT contacted FROM jobs").fetchone()["contacted"]
     assert gate.get("/task").status_code == 200
+    store = Store(pool)
     with pool.connection() as c:
         assert c.execute("SELECT contacted FROM jobs").fetchone()["contacted"] == first
-        Store(pool).attempt(c, 7, hashlib.sha256(b"rotated-grant").hexdigest(), int(time.time()))
+        store.attempt(c, 7, hashlib.sha256(b"rotated-grant").hexdigest(), int(time.time()))
         job = c.execute("SELECT attempt,contacted,heartbeat FROM jobs").fetchone()
         assert job == dict(attempt=1, contacted=None, heartbeat=None)
     assert gate.get("/task").status_code == 401
