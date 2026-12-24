@@ -1,4 +1,6 @@
 use super::*;
+
+mod reconstruction;
 use crate::fakes::{FakeCluster, FakeForge, FakeGate, FakeWorkspace};
 use crate::ports::{AgentResult, Comment, ConflictPrep, Issue, JobStatus, LabelEvent, PrState, PublishOutcome, PullRequest};
 use std::path::Path;
@@ -24,7 +26,7 @@ fn make_engine(
         "tf-core-test-{}",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
     ));
-    Engine::new(store, forge, cluster, gate, workspace)
+    Engine::new(store, forge.clone(), forge, cluster, gate, workspace)
         .with_data_dir(dir)
         .with_agent_urls("http://gate:8081/v1", "http://proxy:8082", false)
 }
@@ -600,8 +602,8 @@ impl HangForge {
 }
 
 #[async_trait::async_trait]
-impl Forge for HangForge {
-    async fn list_labelled_issues(&self, label: &str) -> Result<Vec<Issue>, String> {
+impl TicketTracker for HangForge {
+    async fn list_labelled_issues(&self, label: &str) -> Result<Vec<crate::ListedIssue>, String> {
         self.inner.list_labelled_issues(label).await
     }
     async fn comments(&self, number: u64) -> Result<Vec<Comment>, String> {
@@ -613,6 +615,10 @@ impl Forge for HangForge {
     async fn post_comment(&self, number: u64, body: &str) -> Result<Comment, String> {
         self.inner.post_comment(number, body).await
     }
+}
+
+#[async_trait::async_trait]
+impl CodeHost for HangForge {
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> Result<String, String> {
         if self.hang_checkout {
             self.entered_checkout.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -635,6 +641,9 @@ impl Forge for HangForge {
         let out = self.inner.publish(repo_dir, git_dir, branch, base, message).await?;
         self.publish_completed.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
+    }
+    async fn factory_prs(&self) -> Result<Vec<(String, PullRequest)>, String> {
+        self.inner.factory_prs().await
     }
     async fn find_pr(&self, branch: &str) -> Result<Option<PullRequest>, String> {
         self.inner.find_pr(branch).await
@@ -675,7 +684,7 @@ fn hang_engine(hang_checkout: bool, hang_publish: bool) -> (Engine, Arc<HangForg
         "tf-core-hang-{}",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
     ));
-    let engine = Engine::new(store.clone(), forge.clone(), cluster.clone(), gate, workspace.clone())
+    let engine = Engine::new(store.clone(), forge.clone(), forge.clone(), cluster.clone(), gate, workspace.clone())
         .with_data_dir(dir)
         .with_agent_urls("http://gate:8081/v1", "http://proxy:8082", false)
         .with_bg_wait(5000);
@@ -899,6 +908,7 @@ async fn stopped_run_records_pr_found_later_and_survives_restart() {
     assert!(t.timeline.iter().any(|e| e.text.contains("Stop came too late")), "{:?}", t.timeline);
     let engine2 = Engine::new(
         store.clone(),
+        inner.clone(),
         inner.clone(),
         cluster.clone(),
         Arc::new(FakeGate::new()),
@@ -3021,7 +3031,7 @@ async fn ended_run_steps_backfill_from_stored_logs_and_unrun_stays_not_reported(
 }
 
 #[tokio::test]
-async fn merge_on_conflict_starts_one_agent_run_and_returns_to_needs() {
+async fn only_fix_conflict_starts_one_agent_run_and_returns_to_needs() {
     let f = setup();
     let (run, sha) = open_pr_ticket(&f, 41).await;
     let branch = f.store.run(run).unwrap().unwrap().branch;
@@ -3033,16 +3043,16 @@ async fn merge_on_conflict_starts_one_agent_run_and_returns_to_needs() {
     assert!(t.conflict);
     assert!(t.can_merge);
     let runs_before = f.store.runs_for_ticket(41).unwrap().len();
-    let res = f.engine.merge(41, &sha, "alice").await.unwrap();
-    assert_eq!(res["queued"], false);
-    assert_eq!(res["conflict"], true);
+    assert!(f.engine.merge(41, &sha, "alice").await.is_err());
+    assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs_before);
+    f.engine.fix_conflict(41, &sha).await.unwrap();
     assert!(f.forge.merge_requests.lock().unwrap().is_empty(), "no merge call on a conflict");
     assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs_before + 1);
     let crun = f.store.latest_run(41).unwrap().unwrap();
     assert!(crun.trigger.starts_with("conflict:"));
     assert_eq!(crun.state, "running");
     // One click starts one conflict run even if the click is repeated.
-    let _ = f.engine.merge(41, &sha, "alice").await;
+    assert!(f.engine.fix_conflict(41, &sha).await.is_err());
     assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs_before + 1);
     f.engine.tick().await.unwrap();
     f.workspace.set_result(crun.id, pr_result());
@@ -3056,7 +3066,7 @@ async fn merge_on_conflict_starts_one_agent_run_and_returns_to_needs() {
 }
 
 #[tokio::test]
-async fn failed_github_merge_conflict_starts_conflict_agent() {
+async fn failed_github_merge_conflict_waits_for_explicit_fix() {
     let f = setup();
     let (run, sha) = open_pr_ticket(&f, 42).await;
     let branch = f.store.run(run).unwrap().unwrap().branch;
@@ -3065,13 +3075,10 @@ async fn failed_github_merge_conflict_starts_conflict_agent() {
     *f.forge.fail_merge.lock().unwrap() =
         Some("Pull Request is not mergeable: merge conflict".into());
     let runs_before = f.store.runs_for_ticket(42).unwrap().len();
-    let res = f.engine.merge(42, &sha, "alice").await.unwrap();
-    assert_eq!(res["conflict"], true);
+    assert!(f.engine.merge(42, &sha, "alice").await.is_err());
     assert!(f.forge.merge_requests.lock().unwrap().is_empty());
-    assert_eq!(f.store.runs_for_ticket(42).unwrap().len(), runs_before + 1);
-    let latest = f.store.latest_run(42).unwrap().unwrap();
-    assert!(latest.trigger.starts_with("conflict:"));
-    assert_eq!(latest.state, "running");
+    assert_eq!(f.store.runs_for_ticket(42).unwrap().len(), runs_before);
+    assert!(f.store.merge_queue_for(42).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -3327,7 +3334,7 @@ async fn usage_limit_ends_plainly_and_does_not_use_up_an_attempt() {
     *g.forge.mergeable.lock().unwrap() = Some(false);
     *g.forge.merge_state.lock().unwrap() = "dirty".into();
     g.engine.tick().await.unwrap();
-    g.engine.merge(42, &sha, "alice").await.unwrap();
+    g.engine.fix_conflict(42, &sha).await.unwrap();
     g.engine.tick().await.unwrap();
     let conflict_run = g.store.latest_run(42).unwrap().unwrap();
     assert!(conflict_run.trigger.starts_with("conflict:"));

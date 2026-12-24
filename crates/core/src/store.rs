@@ -1,9 +1,14 @@
 use crate::ports::{AgentResult, WorkflowStep};
 use crate::view::{OutputLine, Settings, TimelineEntry};
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashSet;
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone)]
 pub struct TicketRow {
@@ -122,6 +127,31 @@ pub struct SavedAnswer {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+}
+
+/// One scheduler per local SQLite database. Closing the file, including on
+/// process death, releases the lock. The lock file itself must stay in place.
+#[derive(Debug)]
+#[must_use = "hold the claim for the service lifetime"]
+pub struct WriterClaim {
+    _file: File,
+}
+
+// Keep the projection in the same order as map_run, including on upgraded databases.
+macro_rules! select_runs {
+    ($filter:literal) => {
+        concat!(
+            "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
+                    pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
+                    planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
+                    plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,
+                    prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,
+                    ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,
+                    followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
+             FROM runs WHERE ",
+            $filter
+        )
+    };
 }
 
 fn json_vec(v: &[String]) -> String {
@@ -359,13 +389,41 @@ pub fn apply_step_event(
 }
 
 impl Store {
+    /// Claim before opening the database, since startup also repairs rows.
+    /// This requires a local filesystem, just like SQLite's WAL.
+    pub fn try_claim_writer(path: &Path) -> io::Result<Option<WriterClaim>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut lock = match path.canonicalize() {
+            Ok(path) => path.into_os_string(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+                path.as_os_str().to_owned()
+            }
+            Err(e) => return Err(e),
+        };
+        lock.push(".writer");
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(WriterClaim { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // WAL retains committed writes across process crashes. NORMAL can
+        // lose recent commits if the machine itself loses power.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Self::init(conn)
     }
 
@@ -374,8 +432,22 @@ impl Store {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> rusqlite::Result<Self> {
+    fn init(mut conn: Connection) -> rusqlite::Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Take the write lock before reading a value we will update. A
+        // deferred transaction can fail to upgrade a stale WAL snapshot.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        let tx = conn.transaction()?;
+        Self::init_schema(&tx)?;
+        tx.commit()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.clear_legacy_meta()?;
+        Ok(store)
+    }
+
+    fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS tickets (
@@ -442,9 +514,26 @@ impl Store {
                queued_at INTEGER NOT NULL, step TEXT NOT NULL DEFAULT 'waiting_ci',
                ci_started_at INTEGER NOT NULL DEFAULT 0, merge_sent INTEGER NOT NULL DEFAULT 0,
                login TEXT NOT NULL DEFAULT '');
+             CREATE INDEX IF NOT EXISTS runs_ticket ON runs(ticket);
+             CREATE INDEX IF NOT EXISTS runs_state ON runs(state);
+             CREATE INDEX IF NOT EXISTS timeline_ticket ON timeline(ticket);
+             CREATE INDEX IF NOT EXISTS messages_ticket ON messages(ticket);
+             CREATE INDEX IF NOT EXISTS answers_ticket ON answers(ticket);
              ",
         )?;
-        for col in [
+        let add_missing = |table: &str, columns: &[&str]| -> rusqlite::Result<()> {
+            let existing = conn
+                .prepare("SELECT name FROM pragma_table_info(?1)")?
+                .query_map([table], |r| r.get(0))?
+                .collect::<rusqlite::Result<HashSet<String>>>()?;
+            for col in columns {
+                if !existing.contains(col.split_once(' ').unwrap().0) {
+                    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col}"), [])?;
+                }
+            }
+            Ok(())
+        };
+        add_missing("runs", &[
             "head_sha TEXT NOT NULL DEFAULT ''",
             "prev_head_sha TEXT NOT NULL DEFAULT ''",
             "mergeable INTEGER",
@@ -468,14 +557,9 @@ impl Store {
             "additions INTEGER",
             "deletions INTEGER",
             "steps TEXT NOT NULL DEFAULT '[]'",
-        ] {
-            let _ = conn.execute(&format!("ALTER TABLE runs ADD COLUMN {col}"), []);
-        }
-        let _ = conn.execute(
-            "ALTER TABLE tickets ADD COLUMN started_by TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        ])?;
+        add_missing("tickets", &["started_by TEXT NOT NULL DEFAULT ''"])?;
+        conn.execute(
             "UPDATE tickets SET started_by = COALESCE((
                SELECT substr(text, 13, length(text) - 22)
                FROM timeline
@@ -490,43 +574,33 @@ impl Store {
                    AND text LIKE 'Label from @% accepted.'
                )",
             [],
-        );
-        for col in [
+        )?;
+        add_missing("messages", &[
             "status TEXT NOT NULL DEFAULT 'sent'",
             "client_id TEXT NOT NULL DEFAULT ''",
             "comment_pending INTEGER NOT NULL DEFAULT 0",
             "comment_id INTEGER NOT NULL DEFAULT 0",
             "comment_marker TEXT NOT NULL DEFAULT ''",
-        ] {
-            let _ = conn.execute(&format!("ALTER TABLE messages ADD COLUMN {col}"), []);
-        }
-        for col in [
+        ])?;
+        add_missing("answers", &[
             "comment_id INTEGER NOT NULL DEFAULT 0",
             "comment_marker TEXT NOT NULL DEFAULT ''",
-        ] {
-            let _ = conn.execute(&format!("ALTER TABLE answers ADD COLUMN {col}"), []);
-        }
-        let _ = conn.execute(
+        ])?;
+        conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS messages_client_id ON messages(client_id) WHERE client_id <> ''",
             [],
-        );
-        let _ = conn.execute_batch(
-            "UPDATE tickets SET updated_at = MAX(
+        )?;
+        conn.execute_batch(
+            "WITH activity AS MATERIALIZED (
+             SELECT number, MAX(
                COALESCE((SELECT MAX(at) FROM timeline WHERE timeline.ticket = tickets.number), 0),
                COALESCE((SELECT ended_at FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1), 0),
                COALESCE((SELECT MAX(started_at) FROM stages WHERE stages.run = (SELECT id FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1)), 0)
-             )
-             WHERE MAX(
-               COALESCE((SELECT MAX(at) FROM timeline WHERE timeline.ticket = tickets.number), 0),
-               COALESCE((SELECT ended_at FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1), 0),
-               COALESCE((SELECT MAX(started_at) FROM stages WHERE stages.run = (SELECT id FROM runs WHERE runs.ticket = tickets.number ORDER BY id DESC LIMIT 1)), 0)
-             ) > 0",
-        );
-        let store = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        let _ = store.clear_legacy_meta();
-        Ok(store)
+             ) AS last_at FROM tickets)
+             UPDATE tickets SET updated_at = activity.last_at FROM activity
+             WHERE activity.number = tickets.number AND activity.last_at > 0
+               AND activity.last_at <> tickets.updated_at",
+        )
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
@@ -535,18 +609,7 @@ impl Store {
     }
 
     pub fn get_settings(&self) -> Settings {
-        self.with(|c| {
-            c.query_row(
-                "SELECT value FROM settings WHERE key='settings'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        })
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        serde_json::from_str(&self.get_meta("settings")).unwrap_or_default()
     }
 
     pub fn save_settings(&self, s: &Settings) -> rusqlite::Result<()> {
@@ -562,18 +625,7 @@ impl Store {
     }
 
     pub fn paused(&self) -> bool {
-        self.with(|c| {
-            c.query_row(
-                "SELECT value FROM settings WHERE key='paused'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        })
-        .ok()
-        .flatten()
-        .map(|v| v == "1")
-        .unwrap_or(false)
+        self.get_meta("paused") == "1"
     }
 
     pub fn set_paused(&self, p: bool) -> rusqlite::Result<()> {
@@ -603,85 +655,76 @@ impl Store {
 
     pub fn get_meta(&self, key: &str) -> String {
         self.with(|c| {
-            c.query_row(
-                "SELECT value FROM settings WHERE key=?1",
-                params![key],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
+            c.prepare_cached("SELECT value FROM settings WHERE key=?1")?
+                .query_row(params![key], |r| r.get(0))
         })
-        .ok()
-        .flatten()
         .unwrap_or_default()
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         self.with(|c| {
-            c.execute(
+            c.prepare_cached(
                 "INSERT INTO settings(key,value) VALUES(?1,?2)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, value],
-            )?;
+            )?
+            .execute(params![key, value])?;
             Ok(())
         })
     }
 
     pub fn upsert_issue(&self, i: &crate::ports::Issue, now: i64) -> rusqlite::Result<()> {
         self.with(|c| {
-            c.execute(
+            c.prepare_cached(
                 "INSERT INTO tickets(number,title,body,url,author,created_at,updated_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(number) DO UPDATE SET title=excluded.title, body=excluded.body,
                    url=excluded.url, author=excluded.author",
-                params![i.number, i.title, i.body, i.url, i.author, i.created_at, now],
-            )?;
+            )?
+            .execute(params![i.number, i.title, i.body, i.url, i.author, i.created_at, now])?;
             Ok(())
+        })
+    }
+
+    fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<TicketRow> {
+        Ok(TicketRow {
+            number: r.get(0)?,
+            title: r.get(1)?,
+            body: r.get(2)?,
+            url: r.get(3)?,
+            author: r.get(4)?,
+            created_at: r.get(5)?,
+            dismissed: r.get(6)?,
+            ci_requested: r.get(7)?,
+            ci_allowed: r.get(8)?,
+            error_count: r.get(9)?,
+            next_retry_at: r.get(10)?,
+            last_error: r.get(11)?,
+            updated_at: r.get(12)?,
+            started_by: r.get(13)?,
         })
     }
 
     pub fn ticket(&self, number: u64) -> rusqlite::Result<Option<TicketRow>> {
         self.with(|c| {
-            c.query_row(
+            c.prepare_cached(
                 "SELECT number,title,body,url,author,created_at,dismissed,ci_requested,ci_allowed,
                         error_count,next_retry_at,last_error,updated_at,started_by
                  FROM tickets WHERE number=?1",
-                params![number],
-                |r| {
-                    Ok(TicketRow {
-                        number: r.get(0)?,
-                        title: r.get(1)?,
-                        body: r.get(2)?,
-                        url: r.get(3)?,
-                        author: r.get(4)?,
-                        created_at: r.get(5)?,
-                        dismissed: r.get::<_, i64>(6)? != 0,
-                        ci_requested: r.get::<_, i64>(7)? != 0,
-                        ci_allowed: r.get::<_, i64>(8)? != 0,
-                        error_count: r.get(9)?,
-                        next_retry_at: r.get(10)?,
-                        last_error: r.get(11)?,
-                        updated_at: r.get(12)?,
-                        started_by: r.get(13)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![number], Self::map_ticket)
             .optional()
         })
     }
 
     pub fn all_tickets(&self) -> rusqlite::Result<Vec<TicketRow>> {
-        let nums: Vec<u64> = self.with(|c| {
-            let mut st = c.prepare("SELECT number FROM tickets ORDER BY number")?;
-            let rows = st.query_map([], |r| r.get(0))?;
-            rows.collect()
-        })?;
-        let mut out = Vec::new();
-        for n in nums {
-            if let Some(t) = self.ticket(n)? {
-                out.push(t);
-            }
-        }
-        Ok(out)
+        self.with(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT number,title,body,url,author,created_at,dismissed,ci_requested,ci_allowed,
+                        error_count,next_retry_at,last_error,updated_at,started_by
+                 FROM tickets ORDER BY number",
+            )?;
+            st.query_map([], Self::map_ticket)?.collect()
+        })
     }
 
     pub fn touch_ticket(&self, number: u64, now: i64) -> rusqlite::Result<()> {
@@ -880,7 +923,7 @@ impl Store {
 
     pub fn stored_messages(&self, ticket: u64) -> rusqlite::Result<Vec<StoredMessage>> {
         self.with(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare_cached(
                 "SELECT at,who,name,text,run,status FROM messages WHERE ticket=?1 ORDER BY id",
             )?;
             let rows = st.query_map(params![ticket], |r| {
@@ -1082,12 +1125,11 @@ impl Store {
 
     pub fn merge_queue_for(&self, ticket: u64) -> rusqlite::Result<Option<MergeQueueRow>> {
         self.with(|c| {
-            c.query_row(
+            c.prepare_cached(
                 "SELECT id,ticket,approved_sha,current_sha,queued_at,step,ci_started_at,merge_sent,login
                  FROM merge_queue WHERE ticket=?1",
-                params![ticket],
-                Self::map_merge_queue,
-            )
+            )?
+            .query_row(params![ticket], Self::map_merge_queue)
             .optional()
         })
     }
@@ -1100,22 +1142,19 @@ impl Store {
         now: i64,
     ) -> rusqlite::Result<u64> {
         self.with(|c| {
-            if let Some(id) = c
-                .query_row(
-                    "SELECT id FROM merge_queue WHERE ticket=?1",
-                    params![ticket],
-                    |r| r.get::<_, u64>(0),
-                )
-                .optional()?
-            {
-                return Ok(id);
-            }
-            c.execute(
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO merge_queue(ticket,approved_sha,current_sha,queued_at,step,ci_started_at,merge_sent,login)
-                 VALUES(?1,?2,?2,?3,'waiting_ci',0,0,?4)",
+                 VALUES(?1,?2,?2,?3,'waiting_ci',0,0,?4) ON CONFLICT(ticket) DO NOTHING",
                 params![ticket, approved_sha, now, login],
             )?;
-            Ok(c.last_insert_rowid() as u64)
+            let id = tx.query_row(
+                "SELECT id FROM merge_queue WHERE ticket=?1",
+                params![ticket],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(id)
         })
     }
 
@@ -1281,16 +1320,9 @@ impl Store {
 
     pub fn run_by_trigger(&self, trigger: &str) -> rusqlite::Result<Option<RunRow>> {
         self.with(|c| {
-            c.query_row(
-                "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
-                        pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
-                        planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
-                 FROM runs WHERE trigger=?1",
-                params![trigger],
-                Self::map_run,
-            )
-            .optional()
+            c.prepare_cached(select_runs!("trigger=?1"))?
+                .query_row(params![trigger], Self::map_run)
+                .optional()
         })
     }
 
@@ -1488,6 +1520,36 @@ impl Store {
         })
     }
 
+    /// Install a completed GitHub outcome without ever exposing a queued run.
+    /// An ID already in use by another trigger must fail, never replace it.
+    pub fn restore_run(&self, r: &RunRow) -> rusqlite::Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let inserted = tx.execute(
+                "INSERT INTO runs(id,ticket,trigger,state,created_at,ended_at,updated_at,
+                    branch,pr_number,pr_url,question,question_comment_id,question_at,
+                    result_reason,failure,recommendation,evidence)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                 ON CONFLICT(trigger) DO NOTHING",
+                params![r.id, r.ticket, r.trigger, r.state, r.created_at, r.ended_at, r.updated_at,
+                    r.branch, r.pr_number, r.pr_url, r.question, r.question_comment_id, r.question_at,
+                    r.result_reason, r.failure, r.recommendation, r.evidence],
+            )?;
+            let reply = match r.state.as_str() {
+                "failed" => &r.failure,
+                "no_pr" => &r.result_reason,
+                _ => &r.question,
+            };
+            if inserted == 1 && !reply.is_empty() {
+                tx.execute(
+                    "INSERT INTO messages(ticket,run,at,who,name,text) VALUES(?1,?2,?3,'agent','',?4)",
+                    params![r.ticket, r.id, r.ended_at, reply],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
     pub fn create_run(
         &self,
         ticket: u64,
@@ -1498,37 +1560,25 @@ impl Store {
         implementer_model: &str,
     ) -> rusqlite::Result<Option<u64>> {
         self.with(|c| {
-            let exists: Option<i64> = c
-                .query_row(
-                    "SELECT id FROM runs WHERE trigger=?1",
-                    params![trigger],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_some() {
-                return Ok(None);
-            }
-            c.execute(
+            c.prepare_cached(
                 "INSERT INTO runs(ticket,trigger,state,created_at,updated_at,planner_model,implementer_model)
-                 VALUES(?1,?2,?3,?4,?4,?5,?6)",
+                 SELECT ?1,?2,?3,?4,?4,?5,?6
+                 WHERE NOT EXISTS (SELECT 1 FROM runs WHERE trigger=?2)
+                 RETURNING id",
+            )?
+            .query_row(
                 params![ticket, trigger, state, now, planner_model, implementer_model],
-            )?;
-            Ok(Some(c.last_insert_rowid() as u64))
+                |r| r.get(0),
+            )
+            .optional()
         })
     }
 
     pub fn run(&self, id: u64) -> rusqlite::Result<Option<RunRow>> {
         self.with(|c| {
-            c.query_row(
-                "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
-                        pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
-                        planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
-                 FROM runs WHERE id=?1",
-                params![id],
-                Self::map_run,
-            )
-            .optional()
+            c.prepare_cached(select_runs!("id=?1"))?
+                .query_row(params![id], Self::map_run)
+                .optional()
         })
     }
 
@@ -1594,31 +1644,23 @@ impl Store {
 
     pub fn runs_for_ticket(&self, ticket: u64) -> rusqlite::Result<Vec<RunRow>> {
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
-                        pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
-                        planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
-                 FROM runs WHERE ticket=?1 ORDER BY id",
-            )?;
+            let mut st = c.prepare_cached(select_runs!("ticket=?1 ORDER BY id"))?;
             let rows = st.query_map(params![ticket], Self::map_run)?;
             rows.collect()
         })
     }
 
     pub fn latest_run(&self, ticket: u64) -> rusqlite::Result<Option<RunRow>> {
-        Ok(self.runs_for_ticket(ticket)?.pop())
+        self.with(|c| {
+            c.prepare_cached(select_runs!("ticket=?1 ORDER BY id DESC LIMIT 1"))?
+                .query_row(params![ticket], Self::map_run)
+                .optional()
+        })
     }
 
     pub fn runs_in_state(&self, state: &str) -> rusqlite::Result<Vec<RunRow>> {
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
-                        pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
-                        planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
-                 FROM runs WHERE state=?1 ORDER BY id",
-            )?;
+            let mut st = c.prepare_cached(select_runs!("state=?1 ORDER BY id"))?;
             let rows = st.query_map(params![state], Self::map_run)?;
             rows.collect()
         })
@@ -1626,13 +1668,9 @@ impl Store {
 
     pub fn active_runs(&self) -> rusqlite::Result<Vec<RunRow>> {
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
-                        pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
-                        planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
-                 FROM runs WHERE state IN ('queued','running','publishing') ORDER BY id",
-            )?;
+            let mut st = c.prepare_cached(select_runs!(
+                "state IN ('queued','running','publishing') ORDER BY id"
+            ))?;
             let rows = st.query_map([], Self::map_run)?;
             rows.collect()
         })
@@ -1791,7 +1829,7 @@ impl Store {
 
     pub fn stages_for_run(&self, run: u64) -> rusqlite::Result<Vec<crate::view::StageEntry>> {
         self.with(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare_cached(
                 "SELECT stage,started_at FROM stages WHERE run=?1 ORDER BY started_at,rowid",
             )?;
             let rows = st.query_map(params![run], |r| {
@@ -1833,15 +1871,16 @@ impl Store {
 
     pub fn add_timeline(&self, ticket: u64, run: u64, at: i64, text: &str) -> rusqlite::Result<()> {
         self.with(|c| {
-            c.execute(
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO timeline(ticket,run,at,text) VALUES(?1,?2,?3,?4)",
                 params![ticket, run, at, text],
             )?;
-            c.execute(
+            tx.execute(
                 "UPDATE tickets SET updated_at = CASE WHEN updated_at > ?2 THEN updated_at ELSE ?2 END WHERE number=?1",
                 params![ticket, at],
             )?;
-            Ok(())
+            tx.commit()
         })
     }
 
@@ -1856,33 +1895,21 @@ impl Store {
     }
 
     pub fn timeline_for_ticket(&self, ticket: u64) -> rusqlite::Result<Vec<TimelineEntry>> {
-        let rows: Vec<(u64, i64, String)> = self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT run,at,text FROM timeline WHERE ticket=?1 ORDER BY id",
+        self.with(|c| {
+            // Older entries contain the global run id. Only those entries
+            // need a ticket-local ordinal, without loading every run again.
+            let mut st = c.prepare_cached(
+                "SELECT at, CASE WHEN text = 'Run ' || run || ' started.'
+                    AND EXISTS (SELECT 1 FROM runs WHERE ticket=?1 AND id=timeline.run)
+                  THEN 'Run ' || (SELECT COUNT(*) FROM runs WHERE ticket=?1 AND id<=timeline.run) || ' started.'
+                  ELSE text END
+                 FROM timeline WHERE ticket=?1 ORDER BY id",
             )?;
-            let rows = st.query_map(params![ticket], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
-            rows.collect()
-        })?;
-        let ordinals: HashMap<u64, u64> = self
-            .runs_for_ticket(ticket)?
-            .into_iter()
-            .enumerate()
-            .map(|(i, r)| (r.id, (i + 1) as u64))
-            .collect();
-        Ok(rows
-            .into_iter()
-            .map(|(run, at, text)| {
-                let text = match ordinals.get(&run) {
-                    Some(ordinal) if text == format!("Run {} started.", run) => {
-                        format!("Run {} started.", ordinal)
-                    }
-                    _ => text,
-                };
-                TimelineEntry { at, text }
-            })
-            .collect())
+            st.query_map(params![ticket], |r| {
+                Ok(TimelineEntry { at: r.get(0)?, text: r.get(1)? })
+            })?
+            .collect()
+        })
     }
 
     pub fn add_output(
@@ -1894,18 +1921,16 @@ impl Store {
         text: &str,
     ) -> rusqlite::Result<OutputLine> {
         self.with(|c| {
-            let seq: i64 = c.query_row(
-                "SELECT COALESCE(MAX(seq),0)+1 FROM outputs WHERE ticket=?1",
-                params![ticket],
+            let seq: u64 = c.query_row(
+                "INSERT INTO outputs(ticket,run,seq,at,kind,text)
+                 SELECT ?1,?2,COALESCE(MAX(seq),0)+1,?3,?4,?5 FROM outputs WHERE ticket=?1
+                 RETURNING seq",
+                params![ticket, run, at, kind, text],
                 |r| r.get(0),
-            )?;
-            c.execute(
-                "INSERT INTO outputs(ticket,run,seq,at,kind,text) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![ticket, run, seq, at, kind, text],
             )?;
             Ok(OutputLine {
                 run: run_number(c, ticket, run)?,
-                seq: seq as u64,
+                seq,
                 at,
                 kind: kind.to_string(),
                 text: text.to_string(),
@@ -2013,13 +2038,9 @@ impl Store {
 
     pub fn ended_runs_with_steps(&self) -> rusqlite::Result<Vec<RunRow>> {
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT id,ticket,trigger,state,created_at,started_at,ended_at,updated_at,branch,base_sha,
-                        pr_number,pr_url,gate_token,question,question_comment_id,question_at,cost_usd,
-                        planner_model,implementer_model,unfinished,summary,recommendation,evidence,failure,
-                        plan,tested,untested,decisions,result_title,result_reason,job_started_at,head_sha,prev_head_sha,mergeable,merge_state,merge_note,merged_by,ci_state,ci_url,ci_note,ci_has_workflows,check_command,check_passed,update_agent,head_by,merged_default_sha,followup,ci_attempt,ci_started_at,ci_waiting,ci_working,additions,deletions,steps
-                 FROM runs WHERE state NOT IN ('queued','running','publishing') AND steps <> '[]' ORDER BY id",
-            )?;
+            let mut st = c.prepare_cached(select_runs!(
+                "state NOT IN ('queued','running','publishing') AND steps <> '[]' ORDER BY id"
+            ))?;
             let rows = st.query_map([], Self::map_run)?;
             rows.collect()
         })

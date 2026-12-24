@@ -27,6 +27,10 @@ IMAGE=$IMAGE_REPO:$SHORT-$HASH
 CTX="kubectl --context $KUBECTL_CONTEXT"
 $CTX create namespace "$NAMESPACE" --dry-run=client -o yaml | $CTX apply -f -
 if [ -n "${SECRET_DIR:-}" ]; then
+  TEAM_ARG=
+  if [ -f "$SECRET_DIR/team-logins" ]; then
+    TEAM_ARG="--from-file=team-logins=$SECRET_DIR/team-logins"
+  fi
   OAUTH_ARG=
   if [ -f "$SECRET_DIR/github-client-secret" ]; then
     OAUTH_ARG="--from-file=github-client-secret=$SECRET_DIR/github-client-secret"
@@ -35,7 +39,7 @@ if [ -n "${SECRET_DIR:-}" ]; then
     --from-file=app.json="$SECRET_DIR/app.json" \
     --from-file=app.pem="$SECRET_DIR/app.pem" \
     --from-file=model-key="$SECRET_DIR/model-key" \
-    --from-file=admin-login="$SECRET_DIR/admin-login" $OAUTH_ARG \
+    --from-file=admin-login="$SECRET_DIR/admin-login" $OAUTH_ARG $TEAM_ARG \
   | $CTX apply -f -
 fi
 BUILD_DIR=$(mktemp -d)

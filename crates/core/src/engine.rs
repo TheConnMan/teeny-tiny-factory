@@ -8,7 +8,7 @@ mod actions;
 mod merges;
 
 use crate::ports::{
-    Cluster, Comment, Forge, Gate, Issue, JobStatus, PrState, PublishOutcome, Task, TaskComment,
+    Cluster, Comment, CodeHost, TicketTracker, Gate, Issue, JobStatus, PrState, PublishOutcome, Task, TaskComment,
     Workspace,
 };
 use crate::store::{MergeQueueRow, RunRow, Store};
@@ -515,7 +515,8 @@ pub fn plain_reason(raw: &str) -> String {
 #[derive(Clone)]
 pub struct Engine {
     store: Store,
-    forge: Arc<dyn Forge>,
+    tracker: Arc<dyn TicketTracker>,
+    forge: Arc<dyn CodeHost>,
     cluster: Arc<dyn Cluster>,
     gate: Arc<dyn Gate>,
     workspace: Arc<dyn Workspace>,
@@ -540,7 +541,8 @@ pub struct Engine {
 impl Engine {
     pub fn new(
         store: Store,
-        forge: Arc<dyn Forge>,
+        tracker: Arc<dyn TicketTracker>,
+        forge: Arc<dyn CodeHost>,
         cluster: Arc<dyn Cluster>,
         gate: Arc<dyn Gate>,
         workspace: Arc<dyn Workspace>,
@@ -549,6 +551,7 @@ impl Engine {
         let (output_tx, _) = broadcast::channel(1024);
         let engine = Self {
             store,
+            tracker,
             forge,
             cluster,
             gate,

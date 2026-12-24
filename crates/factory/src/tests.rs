@@ -666,7 +666,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         })
         .unwrap();
     let engine = Arc::new(
-        Engine::new(store, forge.clone(), cluster, gate.clone(), workspace)
+        Engine::new(store, forge.clone(), forge.clone(), cluster, gate.clone(), workspace)
             .with_data_dir(data_dir.clone())
             .with_agent_urls("http://gate:8081/v1", "http://proxy:8082", false)
             .with_retry_base(0),
@@ -752,7 +752,7 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
     let run2 = engine.store().latest_run(2).unwrap().unwrap().id;
     kube_st.set_pod(
         &run2.to_string(),
-        json!({"phase": "Failed", "containerStatuses": [{"state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]}),
+        json!({"phase": "Failed", "containerStatuses": [{"state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}]}),
     );
     engine.tick().await.unwrap();
     let st = get_state(&c, &base_for_spawn, &cookie).await;

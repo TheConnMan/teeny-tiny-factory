@@ -117,6 +117,7 @@ pub struct Issue {
     pub author: String,
     pub created_at: i64,
     pub labeled: LabelEvent,
+    pub has_comments: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,6 +239,7 @@ pub struct GitHub {
     bot: Mutex<Option<BotIdentity>>,
     default_branch: Mutex<Option<String>>,
     etags: StdMutex<HashMap<String, CachedGet>>,
+    label_events: StdMutex<HashMap<u64, (String, LabelEvent)>>,
     workflows_cache: StdMutex<HashMap<String, (i64, bool, String)>>,
     ci_denials: StdMutex<HashMap<String, (i64, String)>>,
     default_head_kind: StdMutex<u8>,
@@ -271,6 +273,7 @@ impl GitHub {
             bot: Mutex::new(None),
             default_branch: Mutex::new(None),
             etags: StdMutex::new(HashMap::new()),
+            label_events: StdMutex::new(HashMap::new()),
             workflows_cache: StdMutex::new(HashMap::new()),
             ci_denials: StdMutex::new(HashMap::new()),
             default_head_kind: StdMutex::new(0),
@@ -679,10 +682,12 @@ impl GitHub {
         let jwt = self.app_jwt()?;
         let slug = self
             .get_with_bearer(&self.api_url("app"), &jwt)
-            .await
-            .ok()
-            .and_then(|v| v.get("slug").and_then(as_str).map(String::from))
-            .unwrap_or_else(|| "tiny-factory".to_string());
+            .await?
+            .get("slug")
+            .and_then(as_str)
+            .filter(|slug| !slug.is_empty())
+            .ok_or_else(|| Error::Invalid("GitHub did not return the App identity.".into()))?
+            .to_owned();
         let login = format!("{}[bot]", slug);
         let bot = BotIdentity {
             email: format!("{}+{}@users.noreply.github.com", self.app_id, login),
@@ -702,6 +707,7 @@ impl GitHub {
         ));
         let values = self.get_paged(&url, &token).await?;
         let mut issues = Vec::new();
+        let mut current = HashMap::new();
         for value in values {
             if value.get("pull_request").is_some() {
                 continue;
@@ -724,51 +730,17 @@ impl GitHub {
                 Some(n) => n,
                 None => continue,
             };
-            let events_url = self.api_url(&format!(
-                "repos/{}/{}/issues/{}/events?per_page=100&page=1",
-                enc(&self.owner),
-                enc(&self.name),
-                number
-            ));
-            let events = self.get_paged(&events_url, &token).await?;
-            let mut newest: Option<(i64, u64, String)> = None;
-            for event in events {
-                if event.get("event").and_then(as_str) != Some("labeled") {
-                    continue;
-                }
-                let label_name = event
-                    .get("label")
-                    .and_then(|l| l.get("name").and_then(as_str).or_else(|| l.as_str()));
-                if !label_name
-                    .map(|n| n.eq_ignore_ascii_case(&self.label))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let id = event.get("id").and_then(as_u64).unwrap_or(0);
-                let created = event
-                    .get("created_at")
-                    .and_then(as_str)
-                    .map(parse_rfc3339)
-                    .unwrap_or(0);
-                let actor = event
-                    .get("actor")
-                    .and_then(|a| a.get("login"))
-                    .and_then(as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let better = match &newest {
-                    None => true,
-                    Some((t, i, _)) => (created, id) > (*t, *i),
-                };
-                if better {
-                    newest = Some((created, id, actor));
-                }
-            }
-            let labeled = match newest {
-                Some((_, id, actor)) => LabelEvent { id, actor },
-                None => LabelEvent { id: 0, actor: String::new() },
+            let updated = value.get("updated_at").and_then(as_str).unwrap_or("");
+            let cached = self.label_events.lock().unwrap().get(&number)
+                .filter(|(stamp, _)| !updated.is_empty() && stamp == updated)
+                .map(|(_, event)| event.clone());
+            let labeled = match cached {
+                Some(event) => event,
+                None => self.latest_label(number, &token).await?,
             };
+            if !updated.is_empty() && labeled.id != 0 {
+                current.insert(number, (updated.to_owned(), labeled.clone()));
+            }
             issues.push(Issue {
                 number,
                 title: value.get("title").and_then(as_str).unwrap_or("").to_string(),
@@ -791,9 +763,59 @@ impl GitHub {
                     .map(parse_rfc3339)
                     .unwrap_or(0),
                 labeled,
+                has_comments: value.get("comments").and_then(as_u64) != Some(0),
             });
         }
+        *self.label_events.lock().unwrap() = current;
         Ok(issues)
+    }
+
+    async fn latest_label(&self, number: u64, token: &str) -> Result<LabelEvent, Error> {
+        let events_url = self.api_url(&format!(
+            "repos/{}/{}/issues/{}/events?per_page=100&page=1",
+            enc(&self.owner),
+            enc(&self.name),
+            number
+        ));
+        let events = self.get_paged(&events_url, token).await?;
+        let mut newest: Option<(i64, u64, String)> = None;
+        for event in events {
+            if event.get("event").and_then(as_str) != Some("labeled") {
+                continue;
+            }
+            let label_name = event
+                .get("label")
+                .and_then(|l| l.get("name").and_then(as_str).or_else(|| l.as_str()));
+            if !label_name
+                .map(|n| n.eq_ignore_ascii_case(&self.label))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let id = event.get("id").and_then(as_u64).unwrap_or(0);
+            let created = event
+                .get("created_at")
+                .and_then(as_str)
+                .map(parse_rfc3339)
+                .unwrap_or(0);
+            let actor = event
+                .get("actor")
+                .and_then(|a| a.get("login"))
+                .and_then(as_str)
+                .unwrap_or("")
+                .to_string();
+            let better = match &newest {
+                None => true,
+                Some((t, i, _)) => (created, id) > (*t, *i),
+            };
+            if better {
+                newest = Some((created, id, actor));
+            }
+        }
+        Ok(match newest {
+            Some((_, id, actor)) => LabelEvent { id, actor },
+            None => LabelEvent { id: 0, actor: String::new() },
+        })
     }
 
     pub async fn comments(&self, number: u64) -> Result<Vec<Comment>, Error> {
@@ -1002,6 +1024,25 @@ impl GitHub {
             .post_json(&url, token, &json!({ "body": body }))
             .await?;
         Ok(parse_comment(&value))
+    }
+
+    pub async fn factory_prs(&self, login: &str) -> Result<Vec<Pr>, Error> {
+        if login.is_empty() {
+            return Err(Error::Invalid("Missing GitHub App login.".into()));
+        }
+        let token = self.installation_token().await?;
+        let url = self.api_url(&format!(
+            "repos/{}/{}/pulls?state=all&per_page=100&page=1",
+            enc(&self.owner), enc(&self.name)
+        ));
+        let repo = format!("{}/{}", self.owner, self.name);
+        let values = self.get_paged(&url, &token).await?;
+        Ok(values.iter().filter(|v| {
+            v.pointer("/user/type").and_then(as_str) == Some("Bot")
+                && v.pointer("/user/login").and_then(as_str).is_some_and(|u| u.eq_ignore_ascii_case(login))
+                && v.pointer("/head/repo/full_name").and_then(as_str).is_some_and(|r| r.eq_ignore_ascii_case(&repo))
+                && v.pointer("/head/ref").and_then(as_str).is_some_and(|b| b.starts_with("teeny-tiny/"))
+        }).map(parse_pr).collect())
     }
 
     pub async fn find_pr(&self, branch: &str) -> Result<Option<Pr>, Error> {
@@ -1933,3 +1974,6 @@ fn with_page(url: &str, page: u64) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reconstruction;

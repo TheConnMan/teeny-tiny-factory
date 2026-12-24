@@ -1,3 +1,5 @@
+mod reconstruction;
+
     use super::*;
     use axum::extract::{Path as AxPath, Query, State};
     use axum::http::StatusCode;
@@ -396,7 +398,8 @@
         fail_pr_after: AtomicBool,
         fail_comment_before: AtomicBool,
         fail_comment_after: AtomicBool,
-        slow_comments: Mutex<HashMap<u64, u64>>,
+        slow_comments: Mutex<HashMap<u64, Arc<tokio::sync::Notify>>>,
+        comments_started: tokio::sync::Notify,
     }
 
     impl GhState {
@@ -414,6 +417,7 @@
                 fail_comment_before: AtomicBool::new(false),
                 fail_comment_after: AtomicBool::new(false),
                 slow_comments: Mutex::new(HashMap::new()),
+                comments_started: tokio::sync::Notify::new(),
             }
         }
         fn add_issue(&self, number: u64, event_id: u64) {
@@ -451,7 +455,8 @@
             "merged": p.merged,
             "title": p.title,
             "body": p.body,
-            "head": {"ref": p.branch},
+            "user": {"login": "tf-bot[bot]", "type": "Bot"},
+            "head": {"ref": p.branch, "repo": {"full_name": "o/r"}},
             "draft": false
         })
     }
@@ -478,6 +483,7 @@
                 json!({
                     "number": i.number,
                     "title": i.title,
+                    "comments": st.comments_for(i.number).len(),
                     "body": i.body,
                     "html_url": format!("https://example.test/issues/{}", i.number),
                     "user": {"login": "reporter", "type": "User"},
@@ -508,9 +514,10 @@
         State(st): State<Arc<GhState>>,
         AxPath((_o, _r, number)): AxPath<(String, String, u64)>,
     ) -> Json<Value> {
-        let delay = st.slow_comments.lock().unwrap().get(&number).copied();
-        if let Some(ms) = delay {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
+        let delay = st.slow_comments.lock().unwrap().remove(&number);
+        if let Some(release) = delay {
+            st.comments_started.notify_one();
+            release.notified().await;
         }
         let list: Vec<Value> = st.comments_for(number).iter().map(comment_json).collect();
         Json(Value::Array(list))
@@ -549,7 +556,7 @@
             .lock()
             .unwrap()
             .iter()
-            .filter(|p| p.branch == branch)
+            .filter(|p| head.is_empty() || p.branch == branch)
             .map(pr_json)
             .collect();
         Json(Value::Array(list))
@@ -717,7 +724,7 @@
                 data_dir: self.data_dir.clone(),
             });
             let workspace = Arc::new(WorkspaceAdapter { data_dir: self.data_dir.clone() });
-            Engine::new(store, forge, cluster, gate, workspace)
+            Engine::new(store, forge.clone(), forge, cluster, gate, workspace)
                 .with_data_dir(self.data_dir.clone())
                 .with_cleanup_delay(retention)
                 .with_retry_base(0)
@@ -731,8 +738,9 @@
         }
     }
 
-    async fn drive(engine: &Engine, max_ticks: usize, mut done: impl FnMut(&Engine) -> bool) {
-        for _ in 0..max_ticks {
+    async fn drive(engine: &Engine, mut done: impl FnMut(&Engine) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
             engine.tick().await.unwrap();
             if done(engine) {
                 return;
@@ -740,7 +748,7 @@
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         let ts: Vec<_> = engine.tickets().into_iter().map(|t| format!("{}:{}", t.number, t.status)).collect();
-        panic!("condition not reached after {max_ticks} ticks: {ts:?}");
+        panic!("condition not reached within 15 seconds: {ts:?}");
     }
 
     fn ticket_status(engine: &Engine, number: u64) -> String {
@@ -749,7 +757,7 @@
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn five_tickets_two_slots_wait_and_never_duplicate() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let h = Harness::new("five-slots").await;
         h.seed_settings(2);
         for n in 1..=5 {
@@ -757,7 +765,7 @@
             h.cluster.behavior(n, Behavior::Manual);
         }
         let engine = h.engine(2, 600);
-        engine.tick().await.unwrap();
+        drive(&engine, |_| h.cluster.runs_with_jobs().len() >= 2).await;
         let jobs = h.cluster.runs_with_jobs();
         assert_eq!(jobs.len(), 2, "only two slots may start: {jobs:?}");
         assert_eq!(ticket_status(&engine, 1), "running");
@@ -781,7 +789,7 @@
         // Finish 1; slot frees and 3 starts (not 4 or 5).
         let r1 = store.runs_for_ticket(1).unwrap().pop().unwrap().id;
         h.cluster.complete_pr(r1, 1);
-        drive(&engine, 5, |e| ticket_status(e, 1) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 1) == "pr_open").await;
         engine.tick().await.unwrap();
         let r3 = store.runs_for_ticket(3).unwrap().pop().unwrap().id;
         assert_eq!(h.cluster.attempts(r3), 1, "third run should start");
@@ -792,7 +800,7 @@
         // Finish 2; 4 starts.
         let r2 = store.runs_for_ticket(2).unwrap().pop().unwrap().id;
         h.cluster.complete_pr(r2, 2);
-        drive(&engine, 5, |e| ticket_status(e, 2) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 2) == "pr_open").await;
         engine.tick().await.unwrap();
         let r4 = store.runs_for_ticket(4).unwrap().pop().unwrap().id;
         assert_eq!(h.cluster.attempts(r4), 1);
@@ -800,13 +808,13 @@
 
         // Finish 3 and 4; 5 starts.
         h.cluster.complete_pr(r3, 3);
-        drive(&engine, 5, |e| ticket_status(e, 3) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 3) == "pr_open").await;
         engine.tick().await.unwrap();
         assert_eq!(h.cluster.attempts(r5), 1);
         h.cluster.complete_pr(r4, 4);
-        drive(&engine, 5, |e| ticket_status(e, 4) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 4) == "pr_open").await;
         h.cluster.complete_pr(r5, 5);
-        drive(&engine, 8, |e| (1..=5).all(|n| ticket_status(e, n) == "pr_open")).await;
+        drive(&engine, |e| (1..=5).all(|n| ticket_status(e, n) == "pr_open")).await;
 
         let prs = h.gh.prs();
         assert_eq!(prs.len(), 5);
@@ -842,29 +850,26 @@
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_github_and_hanging_job_do_not_block_others_or_page() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let h = Harness::new("slow-hang").await;
         h.seed_settings(2);
         for n in 1..=5 {
             h.gh.add_issue(n, n * 10);
         }
         // Ticket 1's start is stuck in a slow GitHub comments call; ticket 4 fails.
-        h.gh.slow_comments.lock().unwrap().insert(1, 600);
+        let release = Arc::new(tokio::sync::Notify::new());
+        h.gh.slow_comments.lock().unwrap().insert(1, release.clone());
         h.cluster.behavior(4, Behavior::FailJob);
         let engine = h.engine(2, 600);
         let e2 = engine.clone();
-        let started = std::time::Instant::now();
         let tick = tokio::spawn(async move { e2.tick().await.unwrap() });
-        let deadline = std::time::Instant::now() + Duration::from_millis(200);
-        while engine.ticket(2).is_none() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // Page state is readable while the slow call is outstanding.
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, h.gh.comments_started.notified()).await.expect("no comments request");
         assert!(engine.ticket(2).is_some());
         assert!(engine.tickets().len() >= 2);
-        tick.await.unwrap();
-        assert!(started.elapsed() < Duration::from_millis(450), "tick blocked {:?}", started.elapsed());
-        drive(&engine, 80, |e| {
+        tokio::time::timeout(limit, tick).await.expect("tick waited for GitHub").unwrap();
+        release.notify_one();
+        drive(&engine, |e| {
             (2..=5).all(|n| matches!(ticket_status(e, n).as_str(), "pr_open" | "failed"))
                 && ticket_status(e, 1) == "pr_open"
         })
@@ -883,10 +888,8 @@
         }
         h2.cluster.behavior(1, Behavior::HangStart);
         let engine2 = h2.engine(2, 600);
-        let t0 = std::time::Instant::now();
-        engine2.tick().await.unwrap();
-        assert!(t0.elapsed() < Duration::from_millis(450), "hang blocked tick");
-        drive(&engine2, 40, |e| {
+        tokio::time::timeout(limit, engine2.tick()).await.expect("hang blocked tick").unwrap();
+        drive(&engine2, |e| {
             ticket_status(e, 2) == "pr_open" && ticket_status(e, 3) == "pr_open"
         })
         .await;
@@ -896,7 +899,7 @@
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_boundaries_keep_one_run_one_pr_one_comment() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let h = Harness::new("restart").await;
         h.seed_settings(2);
         h.cluster.behavior(10, Behavior::Manual);
@@ -923,7 +926,7 @@
                 .unwrap();
         }
         let engine = h.engine(2, 600);
-        drive(&engine, 10, |_| h.cluster.attempted_runs().len() == 1).await;
+        drive(&engine, |_| h.cluster.attempted_runs().len() == 1).await;
         let run10 = engine.store().runs_for_ticket(10).unwrap().pop().unwrap().id;
         assert_eq!(h.cluster.attempts(run10), 1);
         drop(engine);
@@ -991,7 +994,7 @@
         // 4) After Job succeeded (result written, engine not yet processed it).
         h.cluster.complete_pr(run10, 10);
         let engine = h.engine(2, 600);
-        drive(&engine, 10, |e| ticket_status(e, 10) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 10) == "pr_open").await;
         assert_eq!(h.gh.prs().len(), 1);
         assert_eq!(engine.output(10, 0).len(), 6);
         let texts: Vec<_> = engine.output(10, 0).into_iter().map(|l| l.text).collect();
@@ -1004,22 +1007,18 @@
         h.cluster.behavior(11, Behavior::Manual);
         h.gh.add_issue(11, 110);
         let engine = h.engine(2, 600);
-        drive(&engine, 10, |_| h.cluster.attempted_runs().len() == 2).await;
+        drive(&engine, |_| h.cluster.attempted_runs().len() == 2).await;
         let run11 = engine.store().runs_for_ticket(11).unwrap().pop().unwrap().id;
         h.cluster.complete_pr(run11, 11);
         let hook = h.bare.join("hooks/pre-receive");
-        std::fs::write(&hook, "#!/bin/sh\necho 'temporary push failure' >&2\nexit 1\n").unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ntouch \"$GIT_DIR/push-rejected\"\necho 'temporary push failure' >&2\nexit 1\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        drive(&engine, 10, |e| ticket_status(e, 11) == "running" && h.gh.prs().len() == 1).await;
-        // Let the push attempt fail; run remains publishing with a local commit.
-        for _ in 0..3 {
-            engine.tick().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        drive(&engine, |e| ticket_status(e, 11) == "running" && h.gh.prs().len() == 1).await;
+        drive(&engine, |_| h.bare.join("push-rejected").exists()).await;
         let branch11 = format!("teeny-tiny/11-{run11}");
         let git_dir11 = h.data_dir.join("git").join(run11.to_string());
         let commit = git_cmd(&["--git-dir", git_dir11.to_str().unwrap(), "rev-parse", &format!("refs/heads/{branch11}")], &h.root);
@@ -1027,7 +1026,7 @@
         std::fs::remove_file(&hook).unwrap();
         drop(engine);
         let engine = h.engine(2, 600);
-        drive(&engine, 15, |e| ticket_status(e, 11) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 11) == "pr_open").await;
         assert_eq!(
             git_cmd(&["--git-dir", h.bare.to_str().unwrap(), "rev-parse", &format!("refs/heads/{branch11}")], &h.root),
             commit,
@@ -1040,21 +1039,19 @@
         h.cluster.behavior(12, Behavior::Manual);
         h.gh.add_issue(12, 120);
         let engine = h.engine(2, 600);
-        drive(&engine, 10, |_| h.cluster.attempted_runs().len() == 3).await;
+        drive(&engine, |_| h.cluster.attempted_runs().len() == 3).await;
         let run12 = engine.store().runs_for_ticket(12).unwrap().pop().unwrap().id;
         h.cluster.complete_pr(run12, 12);
         h.gh.fail_pr_before.store(true, Ordering::SeqCst);
-        for _ in 0..4 {
-            engine.tick().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let before = h.gh.create_calls.load(Ordering::SeqCst);
+        drive(&engine, |_| h.gh.create_calls.load(Ordering::SeqCst) > before).await;
         let branch12 = format!("teeny-tiny/12-{run12}");
         assert!(git_cmd(&["--git-dir", h.bare.to_str().unwrap(), "rev-parse", "--verify", &format!("refs/heads/{branch12}")], &h.root).len() >= 40);
         assert_eq!(h.gh.prs().len(), 2);
         drop(engine);
         h.gh.fail_pr_before.store(false, Ordering::SeqCst);
         let engine = h.engine(2, 600);
-        drive(&engine, 15, |e| ticket_status(e, 12) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 12) == "pr_open").await;
         assert_eq!(h.gh.prs().len(), 3);
         drop(engine);
 
@@ -1062,16 +1059,15 @@
         h.cluster.behavior(13, Behavior::Manual);
         h.gh.add_issue(13, 130);
         let engine = h.engine(2, 600);
-        drive(&engine, 10, |_| h.cluster.attempted_runs().len() == 4).await;
+        drive(&engine, |_| h.cluster.attempted_runs().len() == 4).await;
         let run13 = engine.store().runs_for_ticket(13).unwrap().pop().unwrap().id;
         h.cluster.complete_pr(run13, 13);
         h.gh.fail_pr_after.store(true, Ordering::SeqCst);
-        engine.tick().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        drive(&engine, |_| !h.gh.fail_pr_after.load(Ordering::SeqCst)).await;
         assert_eq!(h.gh.prs().len(), 4);
         drop(engine);
         let engine = h.engine(2, 600);
-        drive(&engine, 15, |e| ticket_status(e, 13) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 13) == "pr_open").await;
         assert_eq!(h.gh.prs().len(), 4, "PR must not be doubled");
         drop(engine);
 
@@ -1079,7 +1075,7 @@
         h.cluster.behavior(14, Behavior::Manual);
         h.gh.add_issue(14, 140);
         let engine = h.engine(2, 600);
-        drive(&engine, 10, |_| h.cluster.attempted_runs().len() == 5).await;
+        drive(&engine, |_| h.cluster.attempted_runs().len() == 5).await;
         let run14 = engine.store().runs_for_ticket(14).unwrap().pop().unwrap().id;
         h.cluster.write_result(
             run14,
@@ -1088,13 +1084,12 @@
         );
         h.cluster.set_status(run14, "succeeded");
         h.gh.fail_comment_after.store(true, Ordering::SeqCst);
-        engine.tick().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        drive(&engine, |_| !h.gh.fail_comment_after.load(Ordering::SeqCst)).await;
         assert_eq!(h.gh.comments_for(14).len(), 1);
         assert_eq!(ticket_status(&engine, 14), "running");
         drop(engine);
         let engine = h.engine(2, 600);
-        drive(&engine, 15, |e| ticket_status(e, 14) == "question").await;
+        drive(&engine, |e| ticket_status(e, 14) == "question").await;
         assert_eq!(h.gh.comments_for(14).len(), 1, "comment must not be doubled");
         drop(engine);
 
@@ -1102,20 +1097,18 @@
         h.cluster.behavior(15, Behavior::Manual);
         h.gh.add_issue(15, 150);
         let engine = h.engine(2, 600);
-        drive(&engine, 10, |_| h.cluster.attempted_runs().len() == 6).await;
+        drive(&engine, |_| h.cluster.attempted_runs().len() == 6).await;
         let run15 = engine.store().runs_for_ticket(15).unwrap().pop().unwrap().id;
         h.cluster.fail(run15, "OOMKilled");
         h.gh.fail_comment_before.store(true, Ordering::SeqCst);
-        for _ in 0..4 {
-            engine.tick().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let before = h.gh.post_comment_calls.load(Ordering::SeqCst);
+        drive(&engine, |_| h.gh.post_comment_calls.load(Ordering::SeqCst) > before).await;
         assert_eq!(ticket_status(&engine, 15), "failed");
         assert_eq_comments(&h.gh.comments_for(15), 0);
         drop(engine);
         h.gh.fail_comment_before.store(false, Ordering::SeqCst);
         let engine = h.engine(2, 600);
-        drive(&engine, 15, |_| h.gh.comments_for(15).iter().any(|c| c.is_bot)).await;
+        drive(&engine, |_| h.gh.comments_for(15).iter().any(|c| c.is_bot)).await;
         assert_eq!(h.gh.comments_for(15).iter().filter(|c| c.is_bot).count(), 1);
         drop(engine);
     }
@@ -1126,7 +1119,7 @@
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn partial_checkout_is_redone_and_old_folders_are_cleaned() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let h = Harness::new("checkout-cleanup").await;
         h.seed_settings(1);
         h.cluster.behavior(20, Behavior::Manual);
@@ -1171,7 +1164,7 @@
             .unwrap();
         }
         let engine = h.engine(1, 60);
-        drive(&engine, 10, |_| h.cluster.runs_with_jobs().contains(&run)).await;
+        drive(&engine, |_| h.cluster.runs_with_jobs().contains(&run)).await;
         let repo = h.data_dir.join("runs").join(run.to_string()).join("repo");
         assert!(repo.join("README.md").is_file(), "checkout must be redone");
         assert!(!repo.join("junk.txt").exists(), "partial tree must be replaced");
@@ -1179,7 +1172,7 @@
 
         // Complete run, then verify delayed cleanup of both run and git dirs.
         h.cluster.complete_pr(run, 20);
-        drive(&engine, 10, |e| ticket_status(e, 20) == "pr_open").await;
+        drive(&engine, |e| ticket_status(e, 20) == "pr_open").await;
         let run_dir = h.data_dir.join("runs").join(run.to_string());
         let git_dir = h.data_dir.join("git").join(run.to_string());
         assert!(run_dir.exists(), "run folder should remain for a while");

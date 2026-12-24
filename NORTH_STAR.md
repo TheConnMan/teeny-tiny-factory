@@ -9,7 +9,7 @@ The number to watch is decisions a person makes per merged pull request. If it i
 GitHub is the backing store. It could equally be Linear, Bitbucket or another tracker or code host.
 
 1. The tracker and code host own tickets, comments, questions, answers, pull requests, code, reviews, CI results, labels, assignees and epics.
-2. We own metadata and telemetry: which worker holds which ticket, run progress, live logs, cost, settings, logins, the merge queue, and the record of how often the agents were right.
+2. We own metadata and telemetry: which worker holds which ticket, run progress, live logs, cost, settings, logins, and the record of how often the agents were right.
 3. Any copy we keep of the first list is a cache. Wipe our database and the inbox must come back from GitHub, with no duplicate pull request and no repeated work.
 
 Every pane shows something from GitHub or shows what an agent did. A pane that does neither gets cut.

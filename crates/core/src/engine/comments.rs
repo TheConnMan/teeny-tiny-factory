@@ -7,14 +7,14 @@ impl Engine {
         marker: &str,
         body: &str,
     ) -> Result<Comment, String> {
-        if let Some(c) = self.forge.find_comment(ticket, marker).await? {
-            let own = self.forge.own_login().await.unwrap_or_default();
+        if let Some(c) = self.tracker.find_comment(ticket, marker).await? {
+            let own = self.tracker.own_login().await.unwrap_or_default();
             if c.is_bot && !own.is_empty() && c.author.eq_ignore_ascii_case(&own) {
                 return Ok(c);
             }
         }
         let full = cap_chars(&format!("{marker}\n{body}"), PR_BODY_MAX);
-        self.forge.post_comment(ticket, &full).await
+        self.tracker.post_comment(ticket, &full).await
     }
 
     pub(super) async fn ensure_comment(
@@ -97,9 +97,9 @@ impl Engine {
         name: &str,
     ) -> Option<Comment> {
         let stored_id = self.store.comment_id_for_marker(marker).unwrap_or(0);
-        let own = self.forge.own_login().await.unwrap_or_default();
+        let own = self.tracker.own_login().await.unwrap_or_default();
         let settings = self.store.get_settings();
-        let comments = self.forge.comments(ticket).await.ok()?;
+        let comments = self.tracker.comments(ticket).await.ok()?;
         comments.into_iter().find(|c| {
             if !c.body.contains(marker) {
                 return false;
@@ -143,7 +143,7 @@ impl Engine {
         }
         let plain = format!("{}\n\n{}", text.trim_end(), marker);
         let mut fallback_notice = false;
-        match self.forge.post_comment_as(ticket, &plain, name).await {
+        match self.tracker.post_comment_as(ticket, &plain, name).await {
             Ok(Some(c)) => {
                 let _ = self.store.record_answer_comment(id, c.id, &marker);
                 return true;
@@ -214,7 +214,7 @@ impl Engine {
         }
         let plain = format!("{}\n\n{}", text.trim_end(), marker);
         let mut fallback_notice = false;
-        match self.forge.post_comment_as(ticket, &plain, name).await {
+        match self.tracker.post_comment_as(ticket, &plain, name).await {
             Ok(Some(c)) => {
                 let _ = self.store.record_message_comment(id, c.id, &marker);
                 return true;
@@ -380,24 +380,28 @@ impl Engine {
         if self.is_cancelled(run.id) {
             return;
         }
+        if self.remaining_time(&run, now) == 0 {
+            let limit = format_timeout(self.workflow_timeout(run.id));
+            self.fail_run(run, &format!("The run hit the {limit} time limit."), now).await;
+            return;
+        }
         if let Ok(Some(t)) = self.store.ticket(run.ticket) {
             if now < t.next_retry_at {
                 return;
             }
         }
-        if let Some(started) = run.started_at {
-            if now - started >= self.time_limit_secs {
-                self.fail_run(run, "The run took too long and was stopped.", now).await;
-                return;
-            }
-        }
-        let since = self.store.max_log_index(run.id).unwrap_or(0);
+        let progress_key = format!("job_progress:{}", run.id);
+        let offset = self.store.get_meta(&format!("job_log_offset:{}", run.id)).parse().ok();
+        let mut idx = self.store.max_log_index(run.id).unwrap_or(0);
+        let since = idx.saturating_sub(offset.unwrap_or(0));
         let Some(logs_res) = self.cancellable(run.id, self.cluster.logs(run.id, since)).await else {
             return;
         };
         match logs_res {
             Ok(lines) => {
-                let mut idx = since;
+                if lines.iter().any(|line| !line.trim().is_empty()) {
+                    let _ = self.store.set_meta(&progress_key, &now.to_string());
+                }
                 for line in lines {
                     idx += 1;
                     self.process_log_line(&run, &line, idx, now);
@@ -427,6 +431,25 @@ impl Engine {
         if self.is_cancelled(run.id) {
             return;
         }
+        // The job may have been collected after atomically writing its final result.
+        if matches!(status, JobStatus::Failed(_))
+            || (status == JobStatus::Missing && is_workflow_trigger(&run.trigger) && !run.followup)
+        {
+            match self.cancellable(run.id, self.workspace.read_result(run.id)).await {
+                Some(Ok(Some(_))) => return self.finish_run(run, now).await,
+                Some(Err(e)) => return self.note_ticket_error(run.ticket, &e, now),
+                None => return,
+                Some(Ok(None)) => {}
+            }
+        }
+        let last_progress = self.store.get_meta(&progress_key).parse()
+            .unwrap_or_else(|_| run.started_at.unwrap_or(now));
+        if matches!(status, JobStatus::Pending | JobStatus::Running | JobStatus::Missing)
+            && now.saturating_sub(last_progress) >= self.time_limit_secs
+        {
+            self.fail_run(run, "The agent stopped making progress.", now).await;
+            return;
+        }
         match status {
             JobStatus::Pending | JobStatus::Running => {
                 self.refresh_cost(&mut run, now).await;
@@ -434,39 +457,39 @@ impl Engine {
                     return;
                 }
                 self.clear_ticket_error(run.ticket, now);
-                if let Some(started) = run.started_at {
-                    if now - started >= self.time_limit_secs {
-                        self.fail_run(run, "The run took too long and was stopped.", now).await;
-                    }
-                }
             }
             JobStatus::Missing => {
-                let cap = self.store.get_settings().spend_limit_usd;
-                self.start_run_job(run.id, cap, now).await;
+                if offset.is_none() || run.gate_token.is_empty() {
+                    let cap = self.store.get_settings().spend_limit_usd;
+                    self.start_run_job(run.id, cap, now).await;
+                    return;
+                }
+                let key = format!("job_losses:{}", run.id);
+                let losses = self.store.get_meta(&key).parse::<u32>().unwrap_or(0);
+                if losses >= 3 {
+                    self.fail_run(run, "The agent was lost repeatedly.", now).await;
+                    return;
+                }
+                if self.store.set_meta(&key, &(losses + 1).to_string()).is_err() {
+                    self.note_ticket_error(run.ticket, "Could not record the agent restart.", now);
+                    return;
+                }
+                self.dispatch_job(run, now).await;
+            }
+            JobStatus::Failed(reason) if matches!(reason.as_str(), "evicted" | "crashed") => {
+                // Wait for deletion to finish before reusing the job name.
+                if let Err(e) = self.cluster.delete_job(run.id).await {
+                    self.note_ticket_error(run.ticket, &e, now);
+                }
             }
             JobStatus::Failed(reason) => {
-                if reason.to_ascii_lowercase().contains("timed out") {
-                    let secs: u64 = self
-                        .store
-                        .get_meta(&format!("workflow_timeout:{}", run.id))
-                        .parse()
-                        .unwrap_or(1800);
-                    let note = format!("The run hit the {} time limit.", format_timeout(secs));
-                    self.fail_run(run, &note, now).await;
-                    return;
-                }
-                let has_result = match self
-                    .cancellable(run.id, self.workspace.read_result(run.id))
-                    .await
-                {
-                    Some(Ok(Some(_))) => true,
-                    Some(Ok(None)) | Some(Err(_)) | None => false,
+                let note = if reason.to_ascii_lowercase().contains("timed out") {
+                    let limit = format_timeout(self.workflow_timeout(run.id));
+                    format!("The run hit the {limit} time limit.")
+                } else {
+                    reason
                 };
-                if has_result {
-                    self.finish_run(run, now).await;
-                    return;
-                }
-                self.fail_run(run, &reason, now).await;
+                self.fail_run(run, &note, now).await;
             }
             JobStatus::Succeeded => self.finish_run(run, now).await,
         }

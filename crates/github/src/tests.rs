@@ -1053,6 +1053,14 @@ async fn real_git_guards_refuse_main_tree_and_lost_conflict_lines() {
         conflict_sha
     );
 
+    // A clean file contributed only by main must survive too.
+    std::fs::write(c_repo.join("README.md"), "branch\nmain\nline\n").unwrap();
+    std::fs::remove_file(c_repo.join("main.txt")).unwrap();
+    let err = gh.finish_conflict("feature/conflict", &conflict_sha, "Resolve conflict", &c_repo, &c_git)
+        .await.unwrap_err();
+    assert!(err.to_string().contains("main.txt"), "{err}");
+    std::fs::write(c_repo.join("main.txt"), "main work\n").unwrap();
+
     // Keeping both sides is accepted.
     std::fs::write(c_repo.join("README.md"), "branch\nmain\nline\n").unwrap();
     let fin = gh

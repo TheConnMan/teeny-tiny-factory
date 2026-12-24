@@ -88,7 +88,7 @@ pub struct Task {
     pub setup_command: String,
 }
 
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct OutcomeStep {
     pub key: String,
     pub name: String,
@@ -98,7 +98,7 @@ pub struct OutcomeStep {
     pub outcome: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Outcome {
     pub outcome: String,
     pub title: String,
@@ -344,25 +344,12 @@ impl Runner {
         self.emit(json!({"type":"out","kind":kind,"text":text}));
     }
     fn write_result(&mut self) -> std::io::Result<()> {
-        if self.written {
+        // A pod terminated during work must leave the checkpoint resumable.
+        if self.written || (signal_received().is_some() && self.out.outcome == "failed") {
             return Ok(());
         }
-        let _ = fs::create_dir_all(&self.work);
         self.finalize_steps();
-        let tmp = self
-            .work
-            .join(format!(".result.json.tmp.{}", std::process::id()));
-        let token = model_token();
-        let data = serde_json::to_vec_pretty(&redact_outcome(&self.out, &token))?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.work.join("result.json"))?;
+        atomic_write_result(&self.work, &self.out)?;
         self.written = true;
         Ok(())
     }
@@ -425,19 +412,20 @@ fn work_dir() -> PathBuf {
 
 fn atomic_write_result(work: &Path, out: &Outcome) -> std::io::Result<()> {
     let _ = fs::create_dir_all(work);
-    let tmp = work.join(format!(".result.json.tmp.{}", std::process::id()));
-    let token = model_token();
-    let data = serde_json::to_vec_pretty(&redact_outcome(out, &token))?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)?;
-    f.write_all(&data)?;
+    let data = serde_json::to_vec_pretty(&redact_outcome(out, &model_token()))?;
+    atomic_write(work, "result.json", &data)
+}
+
+fn atomic_write(work: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    let tmp = work.join(format!(".{name}.tmp.{}", std::process::id()));
+    // A replacement container can reuse the previous agent's PID.
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    f.write_all(data)?;
     f.sync_all()?;
     drop(f);
-    fs::rename(&tmp, work.join("result.json"))?;
-    Ok(())
+    fs::rename(&tmp, work.join(name))?;
+    File::open(work)?.sync_all()
 }
 
 fn run_sync(work: PathBuf) -> i32 {
@@ -940,10 +928,11 @@ fn scripted_edit(repo: &Path, task: &Task) -> Result<String, String> {
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
-    content.push_str(&format!(
-        "\nScripted agent run: ticket #{} ({}).\n",
-        task.number, task.title
-    ));
+    let note = format!("\nScripted agent run: ticket #{} ({}).\n", task.number, task.title);
+    if content.ends_with(&note) {
+        return Ok(name);
+    }
+    content.push_str(&note);
     fs::write(&path, content).map_err(|e| e.to_string())?;
     Ok(name)
 }
@@ -1117,30 +1106,79 @@ fn run_workflow_check(
     CheckResult::Passed("The combined tree passed the check.".into())
 }
 
+type Snapshot = BTreeMap<String, (u64, u64)>;
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    run: i64,
+    before: Snapshot,
+    outcome: Outcome,
+    test_command: String,
+}
+
+fn resume_workflow(r: &mut Runner, task: &Task, before: Snapshot) -> Result<(Snapshot, String), String> {
+    let path = r.work.join("checkpoint.json");
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok((before, String::new()));
+    }
+    let data = read_untrusted(&path, 16 * 1024 * 1024)?;
+    let saved: Checkpoint = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+    if saved.run != task.run || !saved.outcome.steps.iter().map(|s| (&s.key, &s.name))
+        .eq(r.out.steps.iter().map(|s| (&s.key, &s.name))) {
+        return Err("The checkpoint belongs to another workflow.".into());
+    }
+    r.out = saved.outcome;
+    Ok((saved.before, saved.test_command))
+}
+
 fn run_workflow_real(
     r: &mut Runner,
     task: &Task,
     temp_git: bool,
-    before: &std::collections::BTreeMap<String, (u64, u64)>,
+    before: Snapshot,
     setup_guard: &mut Option<SetupGuard>,
 ) -> i32 {
     let steps = effective_steps(task);
     let ticket = ticket_text(task);
-    let mut current_plan = String::new();
+    let (before, mut last_plan_test_cmd) = match resume_workflow(r, task, before) {
+        Ok(state) => state,
+        Err(e) => {
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.fail(&format!("Cannot resume the workflow: {e}"), true);
+            return 1;
+        }
+    };
+    let mut current_plan = r.out.plan.clone();
     let mut summaries: Vec<(String, String)> = Vec::new();
-    let mut test_cmd = task.check_command.trim().to_string();
-    let mut last_plan_test_cmd = String::new();
+    let test_cmd = task.check_command.trim();
     let mut last_impl_json = r.work.join("implement.json");
-    for step in &steps {
+    for (index, step) in steps.iter().enumerate() {
+        if r.out.steps[index].outcome == "done" {
+            summaries.push((step.name.clone(), r.out.steps[index].summary.clone()));
+            if !step.read_only && !task.steps.is_empty() {
+                last_impl_json = r.work.join(format!("step-{}.json", step.key));
+            }
+            continue;
+        }
+        // Only completed steps are durable. Repeat an interrupted step against the retained tree.
+        let checkpoint = Checkpoint {
+            run: task.run,
+            before: before.clone(),
+            outcome: redact_outcome(&r.out, &model_token()),
+            test_command: redact_secret(&last_plan_test_cmd, &model_token()),
+        };
+        let saved = serde_json::to_vec(&checkpoint).map_err(std::io::Error::from)
+            .and_then(|data| atomic_write(&r.work, "checkpoint.json", &data));
+        if let Err(e) = saved {
+            cleanup_temp_git(&r.repo, &temp_git);
+            r.fail(&format!("Cannot save workflow progress: {e}"), true);
+            return 1;
+        }
         r.step_event(&step.key, &step.name, "live", "");
         if step.key == "check" {
             r.stage("checking");
-            let cmd = if !test_cmd.trim().is_empty() {
-                test_cmd.clone()
-            } else {
-                last_plan_test_cmd.clone()
-            };
-            match run_workflow_check(r, task, &ticket, &cmd, &last_impl_json, &temp_git) {
+            let cmd = if test_cmd.is_empty() { &last_plan_test_cmd } else { test_cmd };
+            match run_workflow_check(r, task, &ticket, cmd, &last_impl_json, &temp_git) {
                 CheckResult::Passed(summary) => {
                     r.step_event(&step.key, &step.name, "done", &summary);
                 }
@@ -1345,7 +1383,7 @@ fn run_workflow_real(
         g.restore();
     }
     let after = snapshot(&r.repo);
-    if after == *before {
+    if after == before {
         cleanup_temp_git(&r.repo, &temp_git);
         let e = "Implementer reported a PR but changed no files".to_string();
         r.out_line("say", &e);
@@ -1482,7 +1520,7 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
         }
     };
     if task.kind.is_empty() {
-        return run_workflow_real(r, task, temp_git, &before, &mut setup_guard);
+        return run_workflow_real(r, task, temp_git, before, &mut setup_guard);
     }
 
     let mut ticket = ticket_text(task);
@@ -2086,12 +2124,11 @@ struct SetupGuard {
 impl SetupGuard {
     fn restore(&self) {
         let current = snapshot(&self.repo);
-        for path in current.keys() {
-            if !self.before.contains_key(path) {
-                let _ = fs::remove_file(self.repo.join(path));
-            }
-        }
         for (path, h) in &self.after {
+            if !self.before.contains_key(path) && current.get(path) == Some(h) {
+                let _ = fs::remove_file(self.repo.join(path));
+                continue;
+            }
             if self.before.get(path) == Some(h) {
                 continue;
             }
@@ -2163,17 +2200,11 @@ fn test_timeout_ms() -> u64 {
         .unwrap_or(600_000)
 }
 
-struct ModelRun {
-    texts: Vec<String>,
-    last_output: String,
-    timed_out: bool,
-}
-
 fn run_opencode(
     r: &Runner,
     model: &str,
     prompt: &str,
-) -> Result<ModelRun, String> {
+) -> Result<Vec<String>, String> {
     let bin = opencode_bin();
     let mut cmd = Command::new(&bin);
     cmd.arg("run")
@@ -2206,24 +2237,22 @@ fn run_opencode(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let texts = Arc::new(Mutex::new(Vec::<String>::new()));
-    let raw_lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let track = Arc::new(Mutex::new(EventTrack::default()));
     let texts_t = texts.clone();
-    let raw_t = raw_lines.clone();
     let track_t = track.clone();
     let out_thread = std::thread::spawn(move || {
+        let mut last_line = String::new();
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                raw_t.lock().unwrap().push(line.clone());
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
                     inspect_event(&v, &track_t);
                 }
-                if let Some(t) = emit_event_line(&line, &texts_t) {
-                    let _ = t;
-                }
+                emit_event_line(&line, &texts_t);
+                last_line = line;
             }
         }
+        last_line
     });
     let err_thread = std::thread::spawn(move || {
         let mut s = String::new();
@@ -2257,7 +2286,7 @@ fn run_opencode(
             Err(_) => break None,
         }
     };
-    let _ = out_thread.join();
+    let last_line = out_thread.join().unwrap_or_default();
     let err = err_thread.join().unwrap_or_default();
     if let Some(sig) = terminated {
         return Err(format!("terminated by signal {sig}"));
@@ -2268,13 +2297,12 @@ fn run_opencode(
     let status = status.ok_or_else(|| "opencode failed to exit".to_string())?;
     let tr = track.lock().unwrap().clone();
     if !status.success() {
-        let raw = raw_lines.lock().unwrap().join("\n");
         let detail = if let Some(e) = tr.error {
             e
         } else if !err.trim().is_empty() {
             err
         } else {
-            raw
+            last_line
         };
         if is_usage_limit_error(&detail) {
             return Err(usage_limit_sentence(&detail));
@@ -2294,13 +2322,7 @@ fn run_opencode(
     if !tr.saw_stop {
         return Err("opencode ended without a final stop step".into());
     }
-    let texts = texts.lock().unwrap().clone();
-    let last_output = raw_lines.lock().unwrap().join("\n");
-    Ok(ModelRun {
-        texts,
-        last_output,
-        timed_out,
-    })
+    Ok(std::mem::take(&mut *texts.lock().unwrap()))
 }
 
 #[derive(Default, Clone)]
@@ -2388,7 +2410,12 @@ fn map_event(v: &Value, texts: &Arc<Mutex<Vec<String>>>) -> Option<(&'static str
             .and_then(|x| x.as_str())
             .unwrap_or("");
         if !t.trim().is_empty() {
-            texts.lock().unwrap().push(t.to_string());
+            // Only recent text is used to recover a missing final JSON answer.
+            let mut recent = texts.lock().unwrap();
+            if recent.len() >= 32 {
+                recent.remove(0);
+            }
+            recent.push(t.chars().take(262_144).collect());
             return Some(("say", t.to_string()));
         }
         return None;
@@ -2468,7 +2495,12 @@ fn map_event(v: &Value, texts: &Arc<Mutex<Vec<String>>>) -> Option<(&'static str
             .and_then(|x| x.as_str())
             .unwrap_or("");
         if !t.trim().is_empty() {
-            texts.lock().unwrap().push(t.to_string());
+            // Only recent text is used to recover a missing final JSON answer.
+            let mut recent = texts.lock().unwrap();
+            if recent.len() >= 32 {
+                recent.remove(0);
+            }
+            recent.push(t.chars().take(262_144).collect());
             return Some(("say", t.to_string()));
         }
         None
@@ -2629,7 +2661,7 @@ fn is_transient_gate_error(err: &str) -> bool {
     .any(|needle| l.contains(needle))
 }
 
-fn run_opencode_with_retry(r: &Runner, model: &str, prompt: &str) -> Result<ModelRun, String> {
+fn run_opencode_with_retry(r: &Runner, model: &str, prompt: &str) -> Result<Vec<String>, String> {
     let budget = Duration::from_millis(gate_retry_ms());
     let start = Instant::now();
     let mut backoff = gate_backoff_ms();
@@ -2675,7 +2707,7 @@ fn call_model_json(
         let _ = fs::remove_file(file);
         let run = run_opencode_with_retry(r, model, &current_prompt)?;
         let file_content = read_untrusted(file, 262_144).ok();
-        let joined = run.texts.join("\n");
+        let joined = run.join("\n");
         let mut candidates: Vec<String> = Vec::new();
         if let Some(fc) = file_content.clone() {
             if !fc.trim().is_empty() {
@@ -2779,6 +2811,24 @@ fn extract_json(s: &str) -> Result<Value, String> {
 
 // ---------- test command / git / snapshot ----------
 
+fn capture_command_output(mut pipe: impl Read) -> String {
+    let mut output = Vec::new();
+    let mut buf = [0; 8192];
+    let mut reported = Instant::now();
+    while let Ok(n) = pipe.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        // Drain the pipe after the diagnostic cap, without exposing command output.
+        output.extend_from_slice(&buf[..n.min(262_144 - output.len())]);
+        if reported.elapsed() >= Duration::from_secs(60) {
+            print_out("run", "The command produced more output.");
+            reported = Instant::now();
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
 fn run_shell_timeout(
     cmd: &str,
     cwd: &Path,
@@ -2797,20 +2847,8 @@ fn run_shell_timeout(
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let o_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut o) = stdout {
-            let _ = o.by_ref().take(262_144).read_to_string(&mut s);
-        }
-        s
-    });
-    let e_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut e) = stderr {
-            let _ = e.by_ref().take(262_144).read_to_string(&mut s);
-        }
-        s
-    });
+    let o_t = std::thread::spawn(move || stdout.map(capture_command_output).unwrap_or_default());
+    let e_t = std::thread::spawn(move || stderr.map(capture_command_output).unwrap_or_default());
     let timeout = Duration::from_millis(timeout_ms);
     let start = Instant::now();
     let mut timed_out = false;
@@ -3202,6 +3240,16 @@ fi
         let res = read_result(&work);
         assert_eq!(res["outcome"], "pr");
         assert_eq!(res["summary"], "changed it");
+        // Simulate loss after the implementation checkpoint, before result publication.
+        fs::remove_file(work.join("result.json")).unwrap();
+        fs::remove_file(&bin).unwrap();
+        assert_eq!(block_on(run()), 0, "{:?}", read_result(&work));
+        let resumed = read_result(&work);
+        assert_eq!(resumed["outcome"], "pr");
+        assert_eq!(resumed["plan"], "- change readme");
+        assert!(resumed["tested"].as_array().unwrap().iter()
+            .any(|v| v.as_str().unwrap().contains("test -f changed.txt")));
+        assert_eq!(fs::read_to_string(repo.join("changed.txt")).unwrap(), "changed\n");
         assert!(!repo.join(".git").exists(), "temp git must be removed");
         let _ = fs::remove_dir_all(&work);
     }
@@ -3389,7 +3437,7 @@ printf '%s\n' '{"type":"step_finish","part":{"reason":"stop"}}'
             env_proxy: Vec::new(),
         };
         let run = run_opencode_with_retry(&r, "", "hello").expect("third attempt should succeed");
-        assert!(run.texts.is_empty());
+        assert!(run.is_empty());
         assert_eq!(fs::read_to_string(work.join("count")).unwrap().trim(), "3");
         setenv("TF_AGENT_GATE_RETRY_MS", "120000");
         setenv("TF_AGENT_GATE_BACKOFF_MS", "1000");
@@ -3662,6 +3710,56 @@ printf '%s\n' '{"type":"step_finish","timestamp":1798068456365,"sessionID":"ses_
         let order = fs::read_to_string(work.join("order")).unwrap();
         assert_eq!(order.lines().collect::<Vec<_>>(), vec!["plan", "review"]);
         assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# Demo\n");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn interrupted_agent_preserves_checkpoint_without_a_terminal_failure() {
+        let _g = LOCK.lock().unwrap();
+        let work = temp_dir("interrupted");
+        let mut runner = Runner {
+            repo: work.join("repo"),
+            work: work.clone(),
+            out: Outcome::default(),
+            written: false,
+            gate_url: String::new(),
+            proxy_url: String::new(),
+            env_proxy: Vec::new(),
+        };
+        let checkpoint = Checkpoint {
+            run: 7,
+            outcome: Outcome::default(),
+            before: Snapshot::new(),
+            test_command: String::new(),
+        };
+        atomic_write(&work, "checkpoint.json", &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        SIGNAL.store(15, Ordering::SeqCst);
+        runner.fail("terminated by signal 15", true);
+        drop(runner);
+        SIGNAL.store(0, Ordering::SeqCst);
+        assert!(!work.join("result.json").exists());
+        assert!(work.join("checkpoint.json").exists());
+        let _ = fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn long_command_drains_output_and_setup_keeps_new_work() {
+        let _g = LOCK.lock().unwrap();
+        let work = temp_dir("long-command");
+        let (ok, output) = run_shell_timeout("head -c 600000 /dev/zero", &work, &[], 5000);
+        assert!(ok);
+        assert_eq!(output.len(), 262_144);
+        let repo = work.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut task = base_task();
+        task["setup_command"] = json!("echo scratch > setup.txt");
+        write_task(&work, task);
+        disable_network_check();
+        assert_eq!(block_on(run_in(&work)), 0);
+        assert_eq!(block_on(run_in(&work)), 0);
+        assert!(!repo.join("setup.txt").exists());
+        let note = fs::read_to_string(repo.join("NOTE.md")).unwrap();
+        assert_eq!(note.matches("Scripted agent run").count(), 1);
         let _ = fs::remove_dir_all(&work);
     }
 

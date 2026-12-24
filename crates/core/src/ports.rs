@@ -259,10 +259,15 @@ pub struct AgentResult {
     pub steps: Vec<AgentStep>,
 }
 
+pub struct ListedIssue {
+    pub issue: Issue,
+    pub has_comments: bool,
+}
+
 #[async_trait]
-pub trait Forge: Send + Sync {
+pub trait TicketTracker: Send + Sync {
     /// Open issues carrying the label, each with the newest `labeled` event for it.
-    async fn list_labelled_issues(&self, label: &str) -> PortResult<Vec<Issue>>;
+    async fn list_labelled_issues(&self, label: &str) -> PortResult<Vec<ListedIssue>>;
     async fn comments(&self, number: u64) -> PortResult<Vec<Comment>>;
     /// The login of our own app bot, if known.
     async fn own_login(&self) -> PortResult<String> {
@@ -281,6 +286,10 @@ pub trait Forge: Send + Sync {
     ) -> PortResult<Option<Comment>> {
         Ok(None)
     }
+}
+
+#[async_trait]
+pub trait CodeHost: Send + Sync {
     /// Clone the repo into repo_dir using the private git_dir; returns base sha.
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> PortResult<String>;
     async fn publish(
@@ -291,6 +300,8 @@ pub trait Forge: Send + Sync {
         base: &str,
         message: &str,
     ) -> PortResult<PublishOutcome>;
+    /// Same-repository pull requests by the factory bot, including closed ones.
+    async fn factory_prs(&self) -> PortResult<Vec<(String, PullRequest)>>;
     async fn find_pr(&self, branch: &str) -> PortResult<Option<PullRequest>>;
     async fn open_pr(&self, branch: &str, title: &str, body: &str) -> PortResult<PullRequest>;
     async fn pr_state(&self, number: u64) -> PortResult<PrState>;

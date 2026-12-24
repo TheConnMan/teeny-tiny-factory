@@ -1,7 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -222,11 +221,11 @@ impl PasswordLogin {
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let n = a.len().max(b.len());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = a.len() ^ b.len();
     for i in 0..n {
         let x = *a.get(i).unwrap_or(&0);
         let y = *b.get(i).unwrap_or(&0);
-        diff |= x ^ y;
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }
@@ -235,35 +234,26 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 impl Login for PasswordLogin {
     async fn authenticate(&self, username: &str, password: &str) -> LoginResult {
         let now = now();
-        {
-            let mut map = self.attempts.lock().unwrap();
-            let entry = map.entry(username.to_string()).or_insert(Attempts {
-                failures: 0,
-                first_at: now,
-                locked_until: 0,
-            });
-            if entry.locked_until > now {
-                return LoginResult::Throttled;
-            }
-            if now - entry.first_at > self.window_secs {
-                entry.failures = 0;
-                entry.first_at = now;
-            }
-        }
-        let expected = self.users.get(username).map(String::as_str).unwrap_or("");
-        let user_ok = self.users.contains_key(username);
-        let pass_ok = ct_eq(expected.as_bytes(), password.as_bytes());
-        let ok = user_ok && pass_ok && !expected.is_empty();
+        let expected = self.users.get(username);
+        // Share one throttle bucket across unknown names, bounding memory by account count.
+        let key = expected.map(|_| username).unwrap_or("");
         let mut map = self.attempts.lock().unwrap();
-        if ok {
-            map.remove(username);
-            return LoginResult::Ok;
-        }
-        let entry = map.entry(username.to_string()).or_insert(Attempts {
+        let entry = map.entry(key.to_owned()).or_insert(Attempts {
             failures: 0,
             first_at: now,
             locked_until: 0,
         });
+        if entry.locked_until > now {
+            return LoginResult::Throttled;
+        }
+        if now - entry.first_at > self.window_secs {
+            entry.failures = 0;
+            entry.first_at = now;
+        }
+        if expected.is_some_and(|p| !p.is_empty() && ct_eq(p.as_bytes(), password.as_bytes())) {
+            map.remove(key);
+            return LoginResult::Ok;
+        }
         entry.failures += 1;
         if entry.failures >= self.max_failures {
             entry.locked_until = now + self.lock_secs;
@@ -288,12 +278,39 @@ fn random_hex(bytes: usize) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Member,
+    Viewer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum SignIn {
+    Installation,
+    Team,
+    Github,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Session {
+    source: SignIn,
     token: String,
     username: String,
     csrf: String,
     expires_at: i64,
+}
+
+impl Session {
+    // Persist the source with pending posts, including retries after a restart.
+    // A local account must never borrow a matching GitHub account's token.
+    fn comment_author(&self) -> String {
+        match self.source {
+            SignIn::Github => self.username.clone(),
+            SignIn::Team | SignIn::Installation => format!("local:{}", self.username),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -326,10 +343,22 @@ impl SessionStore {
             }
             let list: Vec<&Session> = self.sessions.values().collect();
             if let Ok(text) = serde_json::to_string(&list) {
-                let tmp = path.with_extension("tmp");
-                if std::fs::write(&tmp, text).is_ok() {
-                    let _ = std::fs::rename(&tmp, path);
+                use std::io::Write;
+                let tmp = path.with_extension(random_hex(12));
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
                 }
+                if let Ok(mut file) = options.open(&tmp) {
+                    if file.write_all(text.as_bytes()).and_then(|_| std::fs::rename(&tmp, path)).is_ok() {
+                        return;
+                    }
+                    let _ = std::fs::remove_file(tmp);
+                }
+                eprintln!("Could not persist web sessions.");
             }
         }
     }
@@ -341,9 +370,10 @@ impl SessionStore {
             self.persist();
         }
     }
-    fn create(&mut self, username: &str) -> Session {
+    fn create(&mut self, username: &str, source: SignIn) -> Session {
         self.prune();
         let s = Session {
+            source,
             token: random_hex(32),
             username: username.to_string(),
             csrf: random_hex(16),
@@ -369,6 +399,7 @@ pub struct Web {
     login: Arc<dyn Login>,
     origins: Vec<String>,
     session_file: Option<PathBuf>,
+    password_roles: Option<HashMap<String, Role>>,
     max_streams: usize,
     keepalive_secs: u64,
     github_rate_max: usize,
@@ -383,12 +414,19 @@ impl Web {
             login,
             origins: Vec::new(),
             session_file: None,
-            max_streams: 20,
+            password_roles: None,
+            max_streams: 256,
             keepalive_secs: 15,
             github_rate_max: 20,
             github_rate_window: 60,
             github_state_ttl: OAUTH_TTL,
         }
+    }
+    /// The installation password is administrative. For team logins this map
+    /// is authoritative, including for sessions restored after a restart.
+    pub fn password_roles(mut self, roles: HashMap<String, Role>) -> Self {
+        self.password_roles = Some(roles);
+        self
     }
     pub fn origins(mut self, origins: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.origins = origins.into_iter().map(|o| normalize_origin(&o.into())).collect();
@@ -422,7 +460,9 @@ impl Web {
             login: self.login,
             sessions: Arc::new(Mutex::new(store)),
             origins: Arc::new(self.origins),
-            streams: Arc::new(AtomicUsize::new(0)),
+            streams: Default::default(),
+            busy: Default::default(),
+            password_roles: Arc::new(self.password_roles),
             max_streams: self.max_streams,
             keepalive_secs: self.keepalive_secs,
             oauth_states: Arc::new(Mutex::new(HashMap::new())),
@@ -481,7 +521,9 @@ struct AppState {
     login: Arc<dyn Login>,
     sessions: Arc<Mutex<SessionStore>>,
     origins: Arc<Vec<String>>,
-    streams: Arc<AtomicUsize>,
+    streams: Arc<Mutex<BTreeMap<String, usize>>>,
+    busy: Arc<Mutex<HashSet<u64>>>,
+    password_roles: Arc<Option<HashMap<String, Role>>>,
     max_streams: usize,
     keepalive_secs: u64,
     oauth_states: Arc<Mutex<HashMap<String, OAuthState>>>,
@@ -591,9 +633,20 @@ fn pkce_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
+impl AppState {
+    fn role(&self, sess: &Session) -> Option<Role> {
+        match (sess.source, &*self.password_roles) {
+            (SignIn::Github, _) => self.login.github_enabled().then_some(Role::Member),
+            (SignIn::Team, Some(roles)) => roles.get(&sess.username).copied(),
+            (SignIn::Installation, None) => Some(Role::Admin),
+            _ => None,
+        }
+    }
+}
+
 fn auth(st: &AppState, headers: &HeaderMap) -> Option<Session> {
     let token = cookie_token(headers)?;
-    st.sessions.lock().unwrap().get(&token)
+    st.sessions.lock().unwrap().get(&token).filter(|s| st.role(s).is_some())
 }
 
 fn session_valid(sessions: &Arc<Mutex<SessionStore>>, token: &str) -> bool {
@@ -640,6 +693,9 @@ fn check_post(st: &AppState, headers: &HeaderMap, fields: &HashMap<String, Strin
     let csrf = fields.get("csrf").map(String::as_str).unwrap_or("");
     if !ct_eq(csrf.as_bytes(), sess.csrf.as_bytes()) {
         return Err(json_error(StatusCode::FORBIDDEN, "Invalid form token."));
+    }
+    if st.role(&sess) == Some(Role::Viewer) {
+        return Err(json_error(StatusCode::FORBIDDEN, "Your account has read-only access."));
     }
     Ok(sess)
 }
@@ -756,7 +812,12 @@ async fn login_post(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     let password = fields.get("password").map(String::as_str).unwrap_or("");
     match st.login.authenticate(username, password).await {
         LoginResult::Ok => {
-            let sess = st.sessions.lock().unwrap().create(username);
+            let source = match &*st.password_roles {
+                None => SignIn::Installation,
+                Some(roles) if roles.contains_key(username) => SignIn::Team,
+                Some(_) => return html_resp(StatusCode::FORBIDDEN, login_page(&st, Some("This account has no assigned role."))),
+            };
+            let sess = st.sessions.lock().unwrap().create(username, source);
             let cookie = session_cookie(&headers, &sess.token);
             let mut res = redirect("/");
             res.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
@@ -779,8 +840,10 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
     if !ct_eq(csrf.as_bytes(), sess.csrf.as_bytes()) {
         return json_error(StatusCode::FORBIDDEN, "Invalid form token.");
     }
-    st.login.github_sign_out(&sess.username).await;
     st.sessions.lock().unwrap().remove(&sess.token);
+    if sess.source == SignIn::Github {
+        st.login.github_sign_out(&sess.username).await;
+    }
     let mut res = redirect("/login");
     let cookie = format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0", SESSION_COOKIE);
     res.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
@@ -872,35 +935,26 @@ async fn github_callback(
             "GitHub sign-in expired or was already used. Try again.",
         );
     }
-    let found = {
-        let map = st.oauth_states.lock().unwrap();
-        map.get(state)
-            .map(|e| (e.cookie.clone(), e.verifier.clone(), e.expires_at))
-    };
-    let Some((expected_cookie, verifier, expires_at)) = found else {
-        return github_callback_error(
-            &st,
-            StatusCode::BAD_REQUEST,
-            "GitHub sign-in expired or was already used. Try again.",
-        );
-    };
-    if expires_at <= now {
-        st.oauth_states.lock().unwrap().remove(state);
-        return github_callback_error(
-            &st,
-            StatusCode::BAD_REQUEST,
-            "GitHub sign-in expired or was already used. Try again.",
-        );
-    }
     let cookie = cookie_value(&headers, OAUTH_COOKIE).unwrap_or_default();
-    if cookie.is_empty() || !ct_eq(cookie.as_bytes(), expected_cookie.as_bytes()) {
-        return github_callback_error(
-            &st,
-            StatusCode::BAD_REQUEST,
-            "GitHub sign-in did not match this browser. Try again.",
-        );
-    }
-    st.oauth_states.lock().unwrap().remove(state);
+    let verifier = {
+        let mut states = st.oauth_states.lock().unwrap();
+        states.retain(|_, entry| entry.expires_at > now);
+        let Some(entry) = states.get(state) else {
+            return github_callback_error(
+                &st,
+                StatusCode::BAD_REQUEST,
+                "GitHub sign-in expired or was already used. Try again.",
+            );
+        };
+        if cookie.is_empty() || !ct_eq(cookie.as_bytes(), entry.cookie.as_bytes()) {
+            return github_callback_error(
+                &st,
+                StatusCode::BAD_REQUEST,
+                "GitHub sign-in did not match this browser. Try again.",
+            );
+        }
+        states.remove(state).unwrap().verifier
+    };
     if let Some(err) = q.get("error").filter(|e| !e.is_empty()) {
         let msg = if err == "access_denied" {
             "GitHub sign-in was cancelled."
@@ -919,7 +973,7 @@ async fn github_callback(
     }
     match st.login.github_exchange(&code, &verifier).await {
         Ok(login) => {
-            let sess = st.sessions.lock().unwrap().create(&login);
+            let sess = st.sessions.lock().unwrap().create(&login, SignIn::Github);
             let mut res = redirect("/");
             let cookie = session_cookie(&headers, &sess.token);
             res.headers_mut()
@@ -955,42 +1009,107 @@ async fn api_state(State(st): State<AppState>, headers: HeaderMap) -> Response {
         v = json!({});
     }
     if let Some(obj) = v.as_object_mut() {
+        obj.insert("role".into(), json!(st.role(&sess)));
+        let online = st.streams.lock().unwrap();
+        obj.insert("online".into(), json!(online.keys().collect::<Vec<_>>()));
         obj.insert("me".into(), json!(sess.username));
         obj.insert("csrf".into(), json!(sess.csrf));
         if !obj.contains_key("now") || obj.get("now").and_then(Value::as_i64).unwrap_or(0) == 0 {
             obj.insert("now".into(), json!(now()));
         }
     }
-    let body = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
-    let mut hashed = v.clone();
-    if let Some(obj) = hashed.as_object_mut() {
-        obj.remove("now");
-    }
-    let stable = serde_json::to_vec(&hashed).unwrap_or_else(|_| b"{}".to_vec());
-    let etag = format!("\"{}\"", hash_hex(&stable));
+    // Hash the stable object once, then append the clock only for a full response.
+    let clock = v.as_object_mut().unwrap().remove("now").unwrap();
+    let mut body = serde_json::to_vec(&v).unwrap();
+    let etag = format!("\"{}\"", hash_hex(&body));
     if etag_matches(&headers, &etag) {
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::NOT_MODIFIED;
         res.headers_mut().insert(ETAG, HeaderValue::from_str(&etag).unwrap());
         return res;
     }
+    body.pop(); // Closing brace. Session fields guarantee a nonempty object.
+    body.extend_from_slice(br#","now":"#);
+    body.extend_from_slice(clock.to_string().as_bytes());
+    body.push(b'}');
     let mut res = Response::new(Body::from(body));
     res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
     res.headers_mut().insert(ETAG, HeaderValue::from_str(&etag).unwrap());
     res
 }
 
+// Ticket numbers are positive. Zero serializes factory-wide changes.
+// Drop releases the entire batch even if the client disconnects mid-request.
+struct Action<'a> {
+    busy: &'a Mutex<HashSet<u64>>,
+    tickets: Vec<u64>,
+    actor: String,
+    github: bool,
+    name: &'a str,
+    outcome: &'static str,
+}
+
+impl<'a> Action<'a> {
+    fn begin(st: &'a AppState, sess: &Session, name: &'a str, tickets: &[u64]) -> Result<Self, Response> {
+        if tickets.is_empty() && st.role(sess) != Some(Role::Admin) {
+            return Err(json_error(StatusCode::FORBIDDEN, "Administrator access is required."));
+        }
+        let keys = if tickets.is_empty() { &[0][..] } else { tickets };
+        let mut busy = st.busy.lock().unwrap();
+        if keys.iter().any(|key| busy.contains(key)) {
+            return Err(json_error(StatusCode::CONFLICT, "Someone is already acting on this. Refresh before trying again."));
+        }
+        busy.extend(keys);
+        Ok(Self {
+            busy: &st.busy,
+            tickets: keys.to_vec(),
+            actor: sess.username.clone(),
+            github: sess.source == SignIn::Github,
+            name,
+            outcome: "interrupted",
+        })
+    }
+
+    fn finish<T>(mut self, result: Result<T, UserError>) -> Result<T, UserError> {
+        self.outcome = if result.is_ok() { "ok" } else { "error" };
+        result
+    }
+}
+
+impl Drop for Action<'_> {
+    fn drop(&mut self) {
+        {
+            let mut busy = self.busy.lock().unwrap();
+            for ticket in &self.tickets {
+                busy.remove(ticket);
+            }
+        }
+        // Do not log request fields, response text, cookies or provider errors.
+        eprintln!("{}", json!({
+            "at": now(), "actor": self.actor, "github": self.github,
+            "action": self.name, "tickets": self.tickets, "outcome": self.outcome
+        }));
+    }
+}
+
 async fn api_settings_get(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if auth(&st, &headers).is_none() {
+    let Some(sess) = auth(&st, &headers) else {
         return json_error(StatusCode::UNAUTHORIZED, "Sign in required.");
+    };
+    if st.role(&sess) != Some(Role::Admin) {
+        return json_error(StatusCode::FORBIDDEN, "Administrator access is required.");
     }
     json_resp(StatusCode::OK, st.backend.settings().await)
 }
 
 async fn api_settings_post(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let mut fields = parse_form(&body);
-    if let Err(res) = check_post(&st, &headers, &fields) {
-        return res;
+    let sess = match check_post(&st, &headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
+    if st.role(&sess) != Some(Role::Admin) {
+        return json_error(StatusCode::FORBIDDEN, "Administrator access is required.");
     }
     fields.remove("csrf");
     let current = st.backend.settings().await;
@@ -1018,7 +1137,11 @@ async fn api_settings_post(State(st): State<AppState>, headers: HeaderMap, body:
             return settings_error(err);
         }
     }
-    match st.backend.save_settings(fields).await {
+    let action = match Action::begin(&st, &sess, "settings", &[]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    match action.finish(st.backend.save_settings(fields).await) {
         Ok(()) => json_resp(StatusCode::OK, json!({"ok": true})),
         Err(err) => settings_error(err),
     }
@@ -1042,10 +1165,15 @@ fn parse_ticket(s: &str) -> Option<i64> {
 
 async fn run_command(st: &AppState, headers: &HeaderMap, body: &Bytes, cmd: &str, ticket: Option<i64>) -> Response {
     let fields = parse_form(body);
-    if let Err(res) = check_post(st, headers, &fields) {
-        return res;
-    }
-    user_result(st.backend.command(cmd, ticket).await)
+    let sess = match check_post(st, headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
+    let action = match Action::begin(st, &sess, cmd, ticket.map(|t| t as u64).as_slice()) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.command(cmd, ticket).await))
 }
 
 async fn cmd_stop(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -1080,7 +1208,11 @@ async fn cmd_merge(
     if sha.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
     }
-    match st.backend.merge(t as u64, sha, sess.username).await {
+    let action = match Action::begin(&st, &sess, "merge", &[t as u64]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    match action.finish(st.backend.merge(t as u64, sha, sess.username).await) {
         Ok(v) => {
             let mut obj = match v {
                 Value::Object(o) => o,
@@ -1111,7 +1243,11 @@ async fn cmd_close(
     if sha.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
     }
-    user_result(st.backend.close_pr(t as u64, sha, sess.username).await)
+    let action = match Action::begin(&st, &sess, "close", &[t as u64]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.close_pr(t as u64, sha, sess.username).await))
 }
 
 async fn cmd_reopen(
@@ -1128,7 +1264,11 @@ async fn cmd_reopen(
         Ok(s) => s,
         Err(res) => return res,
     };
-    user_result(st.backend.reopen_pr(t as u64, sess.username).await)
+    let action = match Action::begin(&st, &sess, "reopen", &[t as u64]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.reopen_pr(t as u64, sess.username).await))
 }
 
 async fn cmd_merge_cancel(
@@ -1141,10 +1281,15 @@ async fn cmd_merge_cancel(
         return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
     };
     let fields = parse_form(&body);
-    if let Err(res) = check_post(&st, &headers, &fields) {
-        return res;
-    }
-    user_result(st.backend.cancel_merge(t as u64).await)
+    let sess = match check_post(&st, &headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
+    let action = match Action::begin(&st, &sess, "cancel_merge", &[t as u64]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.cancel_merge(t as u64).await))
 }
 
 async fn cmd_answer(
@@ -1163,7 +1308,11 @@ async fn cmd_answer(
     };
     let text = fields.get("text").cloned().unwrap_or_default();
     let id = fields.get("id").cloned().unwrap_or_default();
-    user_result(st.backend.answer(t as u64, text, id, sess.username).await)
+    let action = match Action::begin(&st, &sess, "answer", &[t as u64]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.answer(t as u64, text, id, sess.comment_author()).await))
 }
 
 async fn cmd_message(
@@ -1187,7 +1336,11 @@ async fn cmd_message(
     };
     let text = fields.get("text").cloned().unwrap_or_default();
     let id = fields.get("id").cloned().unwrap_or_default();
-    user_result(st.backend.message(t as u64, text, id, sess.username).await)
+    let action = match Action::begin(&st, &sess, "message", &[t as u64]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.message(t as u64, text, id, sess.comment_author()).await))
 }
 
 async fn cmd_fix_conflict(
@@ -1200,14 +1353,19 @@ async fn cmd_fix_conflict(
         return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
     };
     let fields = parse_form(&body);
-    if let Err(res) = check_post(&st, &headers, &fields) {
-        return res;
-    }
+    let sess = match check_post(&st, &headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
     let sha = fields.get("sha").map(|s| s.trim().to_string()).unwrap_or_default();
     if sha.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
     }
-    user_result(st.backend.fix_conflict(t as u64, sha).await)
+    let action = match Action::begin(&st, &sess, "fix_conflict", &[t as u64]) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.fix_conflict(t as u64, sha).await))
 }
 
 async fn cmd_pause(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -1227,9 +1385,10 @@ async fn cmd_dismiss(State(st): State<AppState>, AxPath(n): AxPath<String>, head
 
 async fn batch_dismiss(st: &AppState, headers: &HeaderMap, body: &Bytes, undo: bool) -> Response {
     let fields = parse_form(body);
-    if let Err(res) = check_post(st, headers, &fields) {
-        return res;
-    }
+    let sess = match check_post(st, headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
     let raw = fields.get("t").map(String::as_str).unwrap_or("");
     let mut tickets = Vec::new();
     for part in raw.split(',') {
@@ -1242,16 +1401,20 @@ async fn batch_dismiss(st: &AppState, headers: &HeaderMap, body: &Bytes, undo: b
         };
         let n = n as u64;
         if !tickets.contains(&n) {
+            if tickets.len() == 500 {
+                return json_error(StatusCode::BAD_REQUEST, "At most 500 tickets can be dismissed at once.");
+            }
             tickets.push(n);
         }
     }
     if tickets.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
     }
-    if tickets.len() > 500 {
-        return json_error(StatusCode::BAD_REQUEST, "At most 500 tickets can be dismissed at once.");
-    }
-    user_result(st.backend.dismiss(tickets, undo).await)
+    let action = match Action::begin(st, &sess, if undo { "undismiss" } else { "dismiss" }, &tickets) {
+        Ok(action) => action,
+        Err(res) => return res,
+    };
+    user_result(action.finish(st.backend.dismiss(tickets, undo).await))
 }
 
 async fn api_dismiss(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -1286,22 +1449,15 @@ async fn api_output(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
     json_resp(StatusCode::OK, json!({"lines": lines, "next": next}))
 }
 
-struct StreamGuard(Arc<AtomicUsize>);
+struct StreamGuard(Arc<Mutex<BTreeMap<String, usize>>>, String);
+
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn try_acquire(counter: &AtomicUsize, max: usize) -> bool {
-    let mut cur = counter.load(Ordering::SeqCst);
-    loop {
-        if cur >= max {
-            return false;
-        }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
-            Err(c) => cur = c,
+        let mut online = self.0.lock().unwrap();
+        let count = online.get_mut(&self.1).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            online.remove(&self.1);
         }
     }
 }
@@ -1317,7 +1473,8 @@ struct StreamState {
     keepalive: Duration,
     last_comment: Instant,
     last_auth: Instant,
-    _guard: StreamGuard,
+    guard: StreamGuard,
+    online: Vec<String>,
 }
 
 fn output_event(line: &Value) -> SseEvent {
@@ -1345,10 +1502,14 @@ async fn api_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
         },
         None => None,
     };
-    if !try_acquire(&st.streams, st.max_streams) {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Too many open streams. Try again shortly.");
-    }
-    let guard = StreamGuard(st.streams.clone());
+    let guard = {
+        let mut online = st.streams.lock().unwrap();
+        if online.values().sum::<usize>() >= st.max_streams {
+            return json_error(StatusCode::SERVICE_UNAVAILABLE, "Too many open streams. Try again shortly.");
+        }
+        *online.entry(sess.username.clone()).or_default() += 1;
+        StreamGuard(st.streams.clone(), sess.username)
+    };
     let rx = st.backend.subscribe();
     let mut pending = VecDeque::new();
     let mut last_seq = 0i64;
@@ -1369,8 +1530,8 @@ async fn api_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
             }
         }
     } else {
-        let state = st.backend.state().await;
-        let tickets = state.get("tickets").cloned().unwrap_or_else(|| json!([]));
+        let mut state = st.backend.state().await;
+        let tickets = state.get_mut("tickets").map(Value::take).unwrap_or_else(|| json!([]));
         pending.push_back(tickets_event(tickets));
     }
     let keepalive = Duration::from_secs(st.keepalive_secs.max(1));
@@ -1385,18 +1546,24 @@ async fn api_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
         keepalive,
         last_comment: Instant::now(),
         last_auth: Instant::now(),
-        _guard: guard,
+        online: vec![guard.1.clone()],
+        guard,
     };
     let stream = unfold(initial, |mut s| async move {
         loop {
-            if let Some(ev) = s.pending.pop_front() {
-                return Some((Ok::<SseEvent, Infallible>(ev), s));
-            }
             if s.last_auth.elapsed() >= Duration::from_secs(1) {
                 s.last_auth = Instant::now();
                 if !session_valid(&s.sessions, &s.token) {
                     return None;
                 }
+                let online: Vec<_> = s.guard.0.lock().unwrap().keys().cloned().collect();
+                if online != s.online {
+                    s.online = online;
+                    s.pending.push_back(SseEvent::default().event("online").data(json!(s.online).to_string()));
+                }
+            }
+            if let Some(ev) = s.pending.pop_front() {
+                return Some((Ok::<SseEvent, Infallible>(ev), s));
             }
             if s.last_comment.elapsed() >= s.keepalive {
                 s.last_comment = Instant::now();
@@ -1447,8 +1614,8 @@ async fn api_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
                             }
                         }
                     } else {
-                        let state = s.backend.state().await;
-                        let tickets = state.get("tickets").cloned().unwrap_or_else(|| json!([]));
+                        let mut state = s.backend.state().await;
+                        let tickets = state.get_mut("tickets").map(Value::take).unwrap_or_else(|| json!([]));
                         s.pending.push_back(tickets_event(tickets));
                     }
                 }
@@ -1762,6 +1929,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state_body["me"], "Alice");
+        assert_eq!(state_body["role"], "member");
 
         // Reusing the same state fails even with the same cookie.
         let reused = client

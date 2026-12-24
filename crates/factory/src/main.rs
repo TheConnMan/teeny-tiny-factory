@@ -11,12 +11,12 @@ use tokio::sync::{broadcast, Notify};
 use tokio::time::sleep;
 
 use tf_core::{
-    AgentResult, Cluster, Engine, Forge, Gate, Issue as CoreIssue, JobStatus, LabelEvent,
+    AgentResult, Cluster, Engine, CodeHost, TicketTracker, Gate, Issue as CoreIssue, JobStatus, LabelEvent,
     Person, PortResult, PrState as CorePrState, PublishOutcome as CorePublish, PullRequest,
     Settings, SettingsInput, Task, Workspace,
 };
 use tf_gate::Ledger;
-use tf_web::{Backend, Event, Login, PasswordLogin, UserError, Web};
+use tf_web::{Backend, Event, Login, PasswordLogin, Role, UserError, Web};
 
 #[cfg(target_os = "linux")]
 const O_NOFOLLOW: i32 = 0o400000;
@@ -277,20 +277,23 @@ fn git_head_sha(git_dir: &Path) -> Option<String> {
 }
 
 #[async_trait]
-impl Forge for ForgeAdapter {
-    async fn list_labelled_issues(&self, label: &str) -> PortResult<Vec<CoreIssue>> {
+impl TicketTracker for ForgeAdapter {
+    async fn list_labelled_issues(&self, label: &str) -> PortResult<Vec<tf_core::ListedIssue>> {
         let gh = self.gh(label)?;
         let issues = gh.labelled_issues().await.map_err(|e| e.to_string())?;
         Ok(issues
             .into_iter()
-            .map(|i| CoreIssue {
-                number: i.number,
-                title: i.title,
-                body: i.body,
-                url: i.url,
-                author: i.author,
-                created_at: i.created_at,
-                label_event: Some(LabelEvent { id: i.labeled.id, actor: i.labeled.actor }),
+            .map(|i| tf_core::ListedIssue {
+                has_comments: i.has_comments,
+                issue: CoreIssue {
+                    number: i.number,
+                    title: i.title,
+                    body: i.body,
+                    url: i.url,
+                    author: i.author,
+                    created_at: i.created_at,
+                    label_event: Some(LabelEvent { id: i.labeled.id, actor: i.labeled.actor }),
+                },
             })
             .collect())
     }
@@ -357,6 +360,9 @@ impl Forge for ForgeAdapter {
         body: &str,
         login: &str,
     ) -> PortResult<Option<tf_core::Comment>> {
+        if login.starts_with("local:") {
+            return Ok(None);
+        }
         let Some(oauth) = self.oauth.as_ref() else {
             return Ok(None);
         };
@@ -372,7 +378,19 @@ impl Forge for ForgeAdapter {
             })),
         }
     }
+    async fn own_login(&self) -> PortResult<String> {
+        if let Some(login) = self.cfg.as_ref().and_then(|c| c.bot_login.clone()) {
+            if !login.is_empty() {
+                return Ok(login);
+            }
+        }
+        let gh = self.gh(&self.configured_label())?;
+        gh.own_login().await.map_err(|e| e.to_string())
+    }
+}
 
+#[async_trait]
+impl CodeHost for ForgeAdapter {
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> PortResult<String> {
         let done = repo_dir
             .parent()
@@ -404,6 +422,17 @@ impl Forge for ForgeAdapter {
             tf_github::PublishOutcome::Pushed { .. } => CorePublish::Pushed,
             tf_github::PublishOutcome::NoChanges => CorePublish::NoChanges,
         })
+    }
+
+    async fn factory_prs(&self) -> PortResult<Vec<(String, PullRequest)>> {
+        let gh = self.gh(&self.configured_label())?;
+        let login = self.own_login().await?;
+        let prs = gh.factory_prs(&login).await.map_err(|e| e.to_string())?;
+        Ok(prs.into_iter().map(|p| (p.head_ref, PullRequest {
+            number: p.number,
+            url: p.url,
+            state: map_pr_state(p.state),
+        })).collect())
     }
 
     async fn find_pr(&self, branch: &str) -> PortResult<Option<PullRequest>> {
@@ -693,15 +722,7 @@ impl Forge for ForgeAdapter {
     }
 
 
-    async fn own_login(&self) -> PortResult<String> {
-        if let Some(login) = self.cfg.as_ref().and_then(|c| c.bot_login.clone()) {
-            if !login.is_empty() {
-                return Ok(login);
-            }
-        }
-        let gh = self.gh(&self.configured_label())?;
-        gh.own_login().await.map_err(|e| e.to_string())
-    }
+
 
 
     async fn finish_conflict(
@@ -1231,28 +1252,54 @@ impl Backend for BackendAdapter {
     }
 }
 
+fn password_accounts(
+    admin: Option<(String, String)>,
+    team: &str,
+) -> Result<(PasswordLogin, HashMap<String, Role>), &'static str> {
+    let mut users = HashMap::new();
+    let mut roles = HashMap::new();
+    if let Some((name, pass)) = admin {
+        roles.insert(name.clone(), Role::Admin);
+        users.insert(name, pass);
+    }
+    for line in team.lines().filter(|l| !l.trim().is_empty()) {
+        let mut fields = line.splitn(3, ':');
+        let name = fields.next().unwrap().trim();
+        let role = match fields.next() {
+            Some("admin") => Role::Admin,
+            Some("member") => Role::Member,
+            Some("viewer") => Role::Viewer,
+            _ => return Err("invalid team role"),
+        };
+        let pass = fields.next().unwrap_or_default();
+        if name.is_empty() || pass.trim().is_empty() || roles.keys().any(|u| u.eq_ignore_ascii_case(name)) {
+            return Err("missing or duplicate team credentials");
+        }
+        roles.insert(name.to_owned(), role);
+        users.insert(name.to_owned(), pass.to_owned());
+    }
+    Ok((PasswordLogin::new(users), roles))
+}
+
 fn login_from_config(
     cfg: &Config,
     oauth: Option<Arc<github_auth::OAuthRuntime>>,
-) -> Arc<dyn Login> {
-    let mut password = PasswordLogin::new(Vec::<(String, String)>::new());
-    if let Some(raw) = read_secret(&cfg.secrets_dir, "admin-login") {
-        if let Some((user, pass)) = raw.lines().next().and_then(|l| l.split_once(':')) {
-            let user = user.trim();
-            let pass = pass.trim();
-            if !user.is_empty() && !pass.is_empty() {
-                password = PasswordLogin::new([(user.to_string(), pass.to_string())]);
-            }
-        }
+) -> (Arc<dyn Login>, HashMap<String, Role>) {
+    let admin = env(&["TF_ADMIN_USER"]).zip(env(&["TF_ADMIN_PASSWORD"])).or_else(|| {
+        let raw = read_secret(&cfg.secrets_dir, "admin-login")?;
+        let (user, pass) = raw.lines().next()?.split_once(':')?;
+        (!user.trim().is_empty() && !pass.trim().is_empty())
+            .then(|| (user.trim().to_owned(), pass.trim().to_owned()))
+    });
+    let team = read_secret(&cfg.secrets_dir, "team-logins").unwrap_or_default();
+    let (password, roles) = password_accounts(admin, &team).unwrap_or_else(|reason| {
+        eprintln!("factory: {reason}");
+        std::process::exit(1)
+    });
+    if oauth.is_none() && password.is_empty() {
+        eprintln!("factory: no login configured");
     }
-    if let (Some(u), Some(p)) = (env(&["TF_ADMIN_USER"]), env(&["TF_ADMIN_PASSWORD"])) {
-        password = PasswordLogin::new([(u, p)]);
-    }
-    let has_password = !password.is_empty();
-    if oauth.is_none() && !has_password {
-        eprintln!("factory: no admin login secret found; page login is disabled");
-    }
-    Arc::new(github_auth::GitHubLogin::new(password, oauth))
+    (Arc::new(github_auth::GitHubLogin::new(password, oauth)), roles)
 }
 
 fn stripped_model(m: &str) -> String {
@@ -1303,6 +1350,34 @@ fn check_git_version() -> Result<(), String> {
     Ok(())
 }
 
+// All copies must see the same local filesystem and kernel locks. A standby
+// never opens SQLite, handles traffic or starts an agent before taking the lock.
+async fn claim_writer(path: &Path, port: u16) -> std::io::Result<tf_core::store::WriterClaim> {
+    if let Some(claim) = tf_core::Store::try_claim_writer(path)? {
+        return Ok(claim);
+    }
+    eprintln!("factory: standing by for the current writer");
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    let standby = axum::Router::new().fallback(|| async {
+        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "Standby")
+    });
+    let server = axum::serve(listener, standby).into_future();
+    tokio::pin!(server);
+    loop {
+        tokio::select! {
+            result = &mut server => {
+                result?;
+                return Err(std::io::Error::other("standby listener stopped"));
+            }
+            _ = sleep(Duration::from_millis(500)) => {
+                if let Some(claim) = tf_core::Store::try_claim_writer(path)? {
+                    return Ok(claim);
+                }
+            }
+        }
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -1346,7 +1421,18 @@ async fn main() {
     };
     let _ = std::fs::create_dir_all(&cfg.data_dir);
 
-    let store = match tf_core::Store::open(&cfg.data_dir.join("factory.db")) {
+    let db_path = cfg.data_dir.join("factory.db");
+    let claim = match claim_writer(&db_path, cfg.web_port).await {
+        Ok(claim) => claim,
+        Err(e) => {
+            eprintln!("factory: cannot claim database ownership: {e}");
+            std::process::exit(1);
+        }
+    };
+    // Background tasks can outlive main during runtime shutdown. Release only at process exit.
+    static WRITER: std::sync::OnceLock<tf_core::store::WriterClaim> = std::sync::OnceLock::new();
+    WRITER.set(claim).expect("writer already initialized");
+    let store = match tf_core::Store::open(&db_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("factory: could not open store: {e}");
@@ -1364,8 +1450,8 @@ async fn main() {
     ) {
         Ok(l) => Arc::new(l),
         Err(e) => {
-            eprintln!("factory: gate ledger fell back to memory: {e}");
-            Arc::new(tf_gate::MemoryLedger::new())
+            eprintln!("factory: cannot open the spend ledger: {e}");
+            std::process::exit(1);
         }
     };
     let gate = Arc::new(GateAdapter { ledger: ledger.clone(), tokens: Mutex::new(HashMap::new()) });
@@ -1397,7 +1483,7 @@ async fn main() {
     let workspace = Arc::new(WorkspaceAdapter { data_dir: cfg.data_dir.clone() });
 
     let engine = Arc::new(
-        Engine::new(store, forge.clone(), cluster, gate, workspace)
+        Engine::new(store, forge.clone(), forge.clone(), cluster, gate, workspace)
             .with_data_dir(cfg.data_dir.clone())
             .with_cleanup_delay(cfg.run_retention_secs)
             .with_agent_urls(cfg.gate_url(), cfg.proxy_url(), cfg.scripted),
@@ -1448,7 +1534,9 @@ async fn main() {
                 .filter(|s| !s.is_empty() && !s.contains('_')),
         );
     }
-    let web = Web::new(backend, login_from_config(&cfg, oauth))
+    let (login, roles) = login_from_config(&cfg, oauth);
+    let web = Web::new(backend, login)
+        .password_roles(roles)
         .origins(origins)
         .session_file(cfg.data_dir.join("sessions.json"));
     let stop_web = stop.clone();
@@ -1717,6 +1805,7 @@ mod talk_tests {
             .route("/user", get(user))
             .route("/repos/{o}/{r}", get(repo))
             .route("/repos/{o}/{r}/issues", get(issues))
+            .route("/repos/{o}/{r}/pulls", get(|| async { Json(json!([])) }))
             .route("/repos/{o}/{r}/issues/{number}/events", get(events))
             .route(
                 "/repos/{o}/{r}/issues/{number}/comments",
@@ -1813,7 +1902,7 @@ mod talk_tests {
             ledger: Arc::new(MemoryLedger::new()) as Arc<dyn Ledger>,
             tokens: Mutex::new(HashMap::new()),
         });
-        Engine::new(store, forge, cluster, gate, workspace)
+        Engine::new(store, forge.clone(), forge, cluster, gate, workspace)
             .with_data_dir(cfg.data_dir.clone())
             .with_agent_urls(cfg.gate_url(), cfg.proxy_url(), cfg.scripted)
     }

@@ -150,8 +150,6 @@ const S = {
   tabScroll: {},
   chatAtBottom: true,
   mineOnly: false,
-  myLogin: '',
-  whoMenuOpen: false,
   listScroll: 0,
   clockOffset: 0,
   output: { ticket: null, lines: [], lastSeq: 0, rawOpen: false, autoFollow: true, scrollTop: 0, capped: false, finished: true, finishedFetched: false, streamState: 'idle', newSincePause: false },
@@ -505,19 +503,14 @@ function quickCommandsList() {
   cmds.push({ id: 'cmd-ci', label: 'Waiting on CI', icon: 'prOpen', run: () => setFilter('ci') });
   cmds.push({ id: 'cmd-working', label: 'Working', icon: 'play', run: () => setFilter('working') });
   cmds.push({ id: 'cmd-done', label: 'Done', icon: 'check', run: () => setFilter('done') });
-  cmds.push({ id: 'cmd-admin', label: 'Admin', icon: 'sliders', run: () => navigateAdmin() });
+  if (S.data && S.data.role === 'admin') cmds.push({ id: 'cmd-admin', label: 'Admin', icon: 'sliders', run: () => navigateAdmin() });
   cmds.push({ id: 'cmd-clear-finished', label: 'Clear finished', icon: 'checkAll', run: () => clearFinished() });
   const paused = !!(S.data && S.data.paused);
-  cmds.push({ id: 'cmd-pause', label: paused ? 'Resume' : 'Pause', icon: paused ? 'play' : 'pause', run: () => doPauseToggle() });
+  if (S.data && S.data.role === 'admin') cmds.push({ id: 'cmd-pause', label: paused ? 'Resume' : 'Pause', icon: paused ? 'play' : 'pause', run: () => doPauseToggle() });
   if (hasStartedBy()) {
     cmds.push({ id: 'cmd-mine', label: S.mineOnly ? 'Show all' : 'Show mine', icon: 'ticket', run: () => {
-      if (S.mineOnly) { S.mineOnly = false; S.whoMenuOpen = false; themeStorageSet(MINE_KEY, '0'); }
-      else {
-        const logins = peopleLogins();
-        if (!S.myLogin && logins.length === 1) S.myLogin = logins[0];
-        if (!S.myLogin) { S.whoMenuOpen = true; S.mineOnly = true; S.detailOpen = false; history.pushState({}, '', '/'); S.route = 'inbox'; renderInbox({ preserve: true }); return; }
-        S.mineOnly = true; S.whoMenuOpen = false; themeStorageSet(LOGIN_KEY, S.myLogin); themeStorageSet(MINE_KEY, '1');
-      }
+      S.mineOnly = !S.mineOnly;
+      themeStorageSet(MINE_KEY, S.mineOnly ? '1' : '0');
       renderInbox({ preserve: true });
     } });
   }
@@ -947,7 +940,6 @@ function initShellUI() {
 const FOLD_KEY = 'ttf.folds.v1';
 const TAB_KEY = 'ttf.tab.v2';
 const MINE_KEY = 'ttf.mine.v1';
-const LOGIN_KEY = 'ttf.login.v1';
 function normText(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
 function sameText(a, b) { const x = normText(a), y = normText(b); return !!x && x === y; }
 function loadFolds() {
@@ -1704,15 +1696,17 @@ function handleTicketsEvent(data) {
   else if (parsed && parsed.number) changed = [parsed];
   if (!changed.length || !S.data) return;
   let selectedChanged = null;
+  const positions = new Map(S.data.tickets.map((t, i) => [t.number, i]));
   for (const nt of changed) {
     if (!nt || nt.number === undefined) continue;
     if (S.mergeMoment && S.mergeMoment.ticket === nt.number) continue;
 
-    const idx = S.data.tickets.findIndex((x) => x.number === nt.number);
-    if (idx >= 0) {
+    const idx = positions.get(nt.number);
+    if (idx !== undefined) {
       if (nt.number === S.selected) selectedChanged = { before: S.data.tickets[idx].status, after: nt.status, number: nt.number, summary: nt.summary, can_answer: nt.can_answer };
       S.data.tickets[idx] = nt;
     } else {
+      positions.set(nt.number, S.data.tickets.length);
       S.data.tickets.push(nt);
     }
   }
@@ -1753,6 +1747,11 @@ function openStream(n, reconnect = false) {
   };
   es.addEventListener('output', ev => {
     if (n && S.stream.es === es) handleOutputEvent(ev.data);
+  });
+  es.addEventListener('online', ev => {
+    if (S.stream.es !== es || !S.data) return;
+    S.data.online = JSON.parse(ev.data);
+    updateChrome();
   });
   es.addEventListener('tickets', ev => {
     if (S.stream.es === es) handleTicketsEvent(ev.data);
@@ -2501,18 +2500,12 @@ function hasStartedBy() {
   return !!(S.data && S.data.tickets.some((t) => !!t.started_by));
 }
 
-function peopleLogins() {
-  const fromSettings = ((S.settings && S.settings.people) || []).map((p) => p.github).filter(Boolean);
-  const list = fromSettings.length ? fromSettings : (S.data ? S.data.tickets.map((t) => t.started_by).filter(Boolean) : []);
-  return [...new Set(list)];
-}
-
 function mineActive() {
-  return S.mineOnly && !!S.myLogin && hasStartedBy();
+  return S.mineOnly && !!(S.data && S.data.me) && hasStartedBy();
 }
 
 function matchesMine(t) {
-  return !mineActive() || String(t.started_by || '').toLowerCase() === S.myLogin.toLowerCase();
+  return !mineActive() || String(t.started_by || '').toLowerCase() === S.data.me.toLowerCase();
 }
 
 function assigneeBadge(t) {
@@ -2573,11 +2566,14 @@ function updateChrome() {
   const disconnected = !!(S.stream && S.stream.disconnected);
   const pillText = d.paused ? 'Paused' : disconnected ? 'reconnecting' : live ? 'Live' : 'Idle';
   if (pill.textContent !== pillText) pill.textContent = pillText;
-  const pillTitle = d.paused ? 'New work waits until you resume' : pillText;
+  const others = (d.online || []).filter(name => name !== d.me);
+  const pillTitle = (d.paused ? 'New work waits until you resume' : pillText)
+    + (others.length ? ' · Online: ' + others.join(', ') : '');
   if (pill.title !== pillTitle) pill.title = pillTitle;
   if (pill.getAttribute('aria-label') !== pillTitle) pill.setAttribute('aria-label', pillTitle);
   const pillCls = 'pill' + (d.paused ? ' hold' : disconnected ? ' bad' : live ? ' live' : '');
   if (pill.className !== pillCls) pill.className = pillCls;
+  document.querySelectorAll('[data-go="admin"], [data-action="pause"]').forEach(el => { el.hidden = d.role !== 'admin'; });
   const pause = document.querySelector('[data-action="pause"]');
   if (pause) {
     if (pause.disabled !== S.pausePending) pause.disabled = S.pausePending;
@@ -2754,13 +2750,6 @@ function buildNeedsHeading(rows) {
       h('button', { class: 'mine-btn' + (S.mineOnly ? ' is-on' : ''), type: 'button', 'data-mine': 'mine', 'aria-pressed': String(S.mineOnly) }, h('span', { text: 'Mine' }))
     );
     kids.push(sw);
-    if (S.whoMenuOpen) {
-      const logins = peopleLogins();
-      kids.push(h('div', { class: 'who-menu', role: 'menu', 'aria-label': 'Who are you?' },
-        h('div', { class: 'who-menu-k', text: 'Who are you?' }),
-        ...logins.map((l) => h('button', { class: 'who-item' + (l === S.myLogin ? ' is-on' : ''), type: 'button', role: 'menuitem', 'data-who': l }, h('span', { text: l })))
-      ));
-    }
   }
   return h('div', { class: 'grp grp-needs' }, ...kids);
 }
@@ -3032,7 +3021,7 @@ function armMerge(t) {
   if (!mergeCanArm(t)) return;
   S.mergeErrors.delete(t.number);
   if (S.mergeTimer) clearTimeout(S.mergeTimer);
-  S.mergeConfirm = { ticket: t.number, sha: t.head_sha, at: Date.now() };
+  S.mergeConfirm = { ticket: t.number, sha: t.head_sha, conflict: hasMergeConflict(t), at: Date.now() };
   S.mergeFadeFor = t.number;
   S.mergeTimer = setTimeout(() => {
     if (S.mergeConfirm && S.mergeConfirm.ticket === t.number) {
@@ -3047,7 +3036,7 @@ function armMerge(t) {
 async function confirmMerge(t) {
   if (!t || !S.mergeConfirm || S.mergeConfirm.ticket !== t.number) return;
   if (Date.now() - S.mergeConfirm.at < 400) return;
-  if (!mergeShaReady(t) || t.head_sha !== S.mergeConfirm.sha) {
+  if (!mergeShaReady(t) || t.head_sha !== S.mergeConfirm.sha || hasMergeConflict(t) !== S.mergeConfirm.conflict) {
     cancelMergeConfirm(false);
     S.mergeErrors.set(t.number, 'The branch changed. Review it again.');
     if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true });
@@ -3063,7 +3052,7 @@ async function confirmMerge(t) {
   const params = new URLSearchParams();
   params.set('csrf', (S.data && S.data.csrf) || '');
   params.set('sha', sha);
-  const res = await postAction('/api/merge?t=' + t.number, params);
+  const res = await postAction((wasConflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number, params);
   S.mergePending.delete(t.number);
   if (res && res.ok) {
     if (t && res.merged_by) t.merged_by = res.merged_by;
@@ -4250,6 +4239,31 @@ function buildMissingDetail(n) {
   );
 }
 
+// The sidebar uses a 50px link and a 1px gap. Keep extra rows on both
+// sides so scrolling and tabbing can advance before the window moves.
+const rowPitch = 51;
+function needsWindow(side, rows, top) {
+  const start = Math.min(Math.floor(top / rowPitch), Math.max(0, rows.length - 1));
+  const first = Math.max(0, start - 12);
+  const end = Math.min(rows.length, start + Math.ceil(window.innerHeight / rowPitch) + 12);
+  const spacer = (edge, count) => {
+    // Replace resized spacers. Patching a style attribute is blocked by CSP.
+    const el = h('div', { 'aria-hidden': 'true', 'data-key': edge + count });
+    el.style.height = count * rowPitch + 'px';
+    return el;
+  };
+  const nodes = rows.slice(first, end).map(buildRow);
+  if (first) nodes.unshift(spacer('above', first));
+  if (end < rows.length) nodes.push(spacer('below', rows.length - end));
+  const height = window.innerHeight;
+  side.onscroll = () => {
+    if (height === window.innerHeight && Math.abs(Math.floor(side.scrollTop / rowPitch) - start) < 6) return;
+    const next = needsWindow(side, rows, side.scrollTop);
+    patchChildren(side, h('div', null, buildNeedsHeading(rows), ...next));
+  };
+  return nodes;
+}
+
 function renderInbox(opts = {}) {
   if (!S.data) return;
   if (S.route !== 'inbox' && S.route !== 'admin') return;
@@ -4280,15 +4294,20 @@ function renderInbox(opts = {}) {
   const sideMain = document.getElementById('side-main');
   if (sideMain) {
     const nodes = [buildNeedsHeading(needsRows)];
+    let target = opts.preserve && !opts.resetList ? listTop : 0;
+    sideMain.onscroll = null;
     if (!visible.length) {
       nodes.push(buildEmptyList());
     } else if (!needsRows.length) {
       nodes.push(h('div', { class: 'side-empty', text: 'Nothing needs you right now.' }));
     } else {
-      for (const t of needsRows) nodes.push(buildRow(t));
+      if (opts.reveal) {
+        const index = needsRows.findIndex(t => t.number === opts.reveal);
+        if (index >= 0 && Math.abs(index - Math.floor(target / rowPitch)) > 10) target = index * rowPitch;
+      }
+      nodes.push(...needsWindow(sideMain, needsRows, target));
     }
     patchChildren(sideMain, h('div', null, ...nodes));
-    const target = opts.preserve ? (opts.resetList ? 0 : listTop) : 0;
     sideMain.scrollTop = target;
     if (sideMain.offsetParent !== null) S.listScroll = target;
   }
@@ -4681,7 +4700,7 @@ function moveSelection(delta) {
     setSr('Ticket #' + t.number + '. ' + (STATUS_WORD[t.status] || t.status) + '. ' + (t.title || ''));
     return;
   }
-  renderInbox({ preserve: true, resetDetail: true });
+  renderInbox({ preserve: true, resetDetail: true, reveal: t.number });
   const row = document.querySelector('[data-focus="row-' + t.number + '"]');
   if (row) {
     row.focus({ preventScroll: true });
@@ -5688,26 +5707,8 @@ function bindEvents() {
     const mineBtn = e.target.closest('[data-mine]');
     if (mineBtn) {
       e.preventDefault();
-      const mode = mineBtn.dataset.mine;
-      if (mode === 'all') { S.mineOnly = false; S.whoMenuOpen = false; themeStorageSet(MINE_KEY, '0'); }
-      else {
-        const logins = peopleLogins();
-        if (!S.myLogin) {
-          if (logins.length === 1) S.myLogin = logins[0];
-          else { S.whoMenuOpen = !S.whoMenuOpen; S.mineOnly = true; themeStorageSet(MINE_KEY, '1'); renderInbox({ preserve: true }); return; }
-        } else if (S.mineOnly) { S.whoMenuOpen = !S.whoMenuOpen; renderInbox({ preserve: true }); return; }
-        S.mineOnly = true; S.whoMenuOpen = false;
-        if (S.myLogin) themeStorageSet(LOGIN_KEY, S.myLogin);
-        themeStorageSet(MINE_KEY, '1');
-      }
-      renderInbox({ preserve: true });
-      return;
-    }
-    const whoBtn = e.target.closest('[data-who]');
-    if (whoBtn) {
-      e.preventDefault();
-      S.myLogin = whoBtn.dataset.who; S.mineOnly = true; S.whoMenuOpen = false;
-      themeStorageSet(LOGIN_KEY, S.myLogin); themeStorageSet(MINE_KEY, '1');
+      S.mineOnly = mineBtn.dataset.mine === 'mine';
+      themeStorageSet(MINE_KEY, S.mineOnly ? '1' : '0');
       renderInbox({ preserve: true });
       return;
     }
@@ -5843,6 +5844,8 @@ function bindEvents() {
   window.addEventListener('pagehide', flushClearOnPageHide);
 
   window.addEventListener('resize', () => {
+    const side = document.getElementById('side-main');
+    if (side && side.onscroll) side.onscroll();
     S.trackers.forEach((el) => layoutTracker(el));
   });
   window.matchMedia('(max-width: 859px)').addEventListener('change', () => {
@@ -5864,7 +5867,6 @@ async function init() {
   loadWorkOpen();
   S.tabSelected = themeStorageGet(TAB_KEY) || 'chat';
   S.mineOnly = themeStorageGet(MINE_KEY) === '1';
-  S.myLogin = themeStorageGet(LOGIN_KEY) || '';
   bindEvents();
   const r = parsePath();
   S.route = r.route;
@@ -5877,7 +5879,8 @@ async function init() {
     }
     renderAdmin();
   } else {
-    const [ok] = await Promise.all([loadState({ initial: true }), loadSettings()]);
+    const ok = await loadState({ initial: true });
+    if (ok && S.data.role === 'admin') await loadSettings();
     if (ok && S.data) {
       S.detailOpen = !!r.detail;
       if (r.ticket !== null) {

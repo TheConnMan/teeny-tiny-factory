@@ -7,7 +7,7 @@ REMOTE_PORT=${REMOTE_PORT:-8080}
 SELECTOR=${SELECTOR:-app=factory}
 while true; do
   POD=$(kubectl --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" get pods -l "$SELECTOR" \
-    --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null | awk '$2 == "True" {print $1; exit}')
   if [ -z "$POD" ]; then
     sleep 3
     continue

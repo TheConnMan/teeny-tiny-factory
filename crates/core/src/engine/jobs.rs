@@ -5,11 +5,20 @@ impl Engine {
         let Ok(active) = self.store.active_runs() else {
             return;
         };
+        let mut config = None;
         for run in active {
             if run.state == "queued"
                 && self.store.get_meta(&format!("workflow_ready:{}", run.id)) != "1"
             {
-                self.prepare_run_config(run.id, now).await;
+                if config.is_none() {
+                    config = Some(self.batch_config().await);
+                }
+                // Re-read after the network call so a cancelled run stays cancelled.
+                if let Ok(Some(current)) = self.store.run(run.id) {
+                    if current.state == "queued" {
+                        self.apply_config(current, now, config.as_ref().unwrap()).await;
+                    }
+                }
             }
         }
     }
@@ -200,9 +209,7 @@ impl Engine {
             }
         }
         let since = run.created_at;
-        let token = if !run.gate_token.is_empty() {
-            run.gate_token.clone()
-        } else {
+        if run.gate_token.is_empty() {
             let models = run_allowed_models(&run);
             let Some(token_res) = self
                 .cancellable(run_id, self.gate.issue_with_models(run_id, cap_usd, &models))
@@ -212,22 +219,21 @@ impl Engine {
             };
             match token_res {
                 Ok(t) => {
-                    run.gate_token = t.clone();
+                    run.gate_token = t;
                     run.updated_at = now;
                     let _ = self.store.save_run(&run);
-                    t
                 }
                 Err(e) => {
                     self.handle_state_error(run, &e, now, since).await;
                     return;
                 }
             }
-        };
+        }
         if self.is_cancelled(run_id) {
             let _ = self.gate.revoke(run_id).await;
             return;
         }
-        let Some(comments_res) = self.cancellable(run_id, self.forge.comments(run.ticket)).await else {
+        let Some(comments_res) = self.cancellable(run_id, self.tracker.comments(run.ticket)).await else {
             let _ = self.gate.revoke(run_id).await;
             return;
         };
@@ -246,7 +252,7 @@ impl Engine {
             return;
         };
         let settings = self.store.get_settings();
-        let own_login = self.forge.own_login().await.unwrap_or_default();
+        let own_login = self.tracker.own_login().await.unwrap_or_default();
         let is_ours = |c: &Comment| -> bool {
             !own_login.is_empty() && c.author.eq_ignore_ascii_case(&own_login)
         };
@@ -434,13 +440,24 @@ impl Engine {
             let _ = self.workspace.remove(run_id).await;
             return;
         }
-        let timeout_secs: u64 = self
-            .store
-            .get_meta(&format!("workflow_timeout:{}", run.id))
-            .parse()
-            .unwrap_or(1800);
+        self.dispatch_job(run, now).await;
+    }
+
+    pub(super) async fn dispatch_job(&self, run: RunRow, now: i64) {
+        let run_id = run.id;
+        let timeout_secs = self.remaining_time(&run, now);
+        if timeout_secs == 0 {
+            self.fail_run(run, "The run took too long and was stopped.", now).await;
+            return;
+        }
+        // A new pod starts its logs at zero. Keep the original run's output and grant.
+        let offset = self.store.max_log_index(run_id).unwrap_or(0);
+        if self.store.set_meta(&format!("job_log_offset:{run_id}"), &offset.to_string()).is_err() {
+            self.note_ticket_error(run.ticket, "Could not save the job log position.", now);
+            return;
+        }
         let start_res = self
-            .cancellable(run_id, self.cluster.start_job(run.id, &token, timeout_secs))
+            .cancellable(run_id, self.cluster.start_job(run.id, &run.gate_token, timeout_secs))
             .await;
         match start_res {
             None => {
@@ -457,6 +474,18 @@ impl Engine {
                 self.clear_ticket_error(run.ticket, now);
             }
         }
+    }
+
+    pub(super) fn workflow_timeout(&self, id: u64) -> u64 {
+        self.store
+            .get_meta(&format!("workflow_timeout:{id}"))
+            .parse()
+            .unwrap_or_else(|_| crate::workflow::default_timeout_secs())
+    }
+
+    pub(super) fn remaining_time(&self, run: &RunRow, now: i64) -> u64 {
+        let elapsed = now.saturating_sub(run.started_at.unwrap_or(now)).max(0) as u64;
+        self.workflow_timeout(run.id).saturating_sub(elapsed)
     }
 
     pub(super) fn process_log_line(&self, run: &RunRow, line: &str, idx: u64, now: i64) {
@@ -594,5 +623,78 @@ impl Engine {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod durability {
+    use super::*;
+    use crate::{FakeCluster, FakeForge, FakeGate, FakeWorkspace, LabelEvent, Person};
+
+    #[tokio::test]
+    async fn long_workflow_resumes_with_one_grant_and_expires_on_silence_or_deadline() {
+        let store = Store::open_memory().unwrap();
+        store.save_settings(&Settings {
+            repo: "owner/repo".into(),
+            people: vec![Person { github: "alice".into(), chat: "alice".into() }],
+            ..Settings::default()
+        }).unwrap();
+        let forge = Arc::new(FakeForge::new());
+        forge.set_workflow_text("timeout: 5h");
+        for number in 1..=3 {
+            forge.push_issue(Issue {
+                number,
+                title: "Long work".into(),
+                body: String::new(),
+                url: String::new(),
+                author: "alice".into(),
+                created_at: 1,
+                label_event: Some(LabelEvent { id: number, actor: "alice".into() }),
+            });
+        }
+        let cluster = Arc::new(FakeCluster::new());
+        let gate = Arc::new(FakeGate::new());
+        let workspace = Arc::new(FakeWorkspace::new());
+        let engine = || Engine::new(store.clone(), forge.clone(), forge.clone(), cluster.clone(),
+            gate.clone(), workspace.clone());
+        let first = engine();
+        first.tick().await.unwrap();
+        let row = |n| store.latest_run(n).unwrap().unwrap();
+        let run = row(1);
+        let id = run.id;
+        let start = run.started_at.unwrap();
+        assert_eq!(cluster.timeout_for(id), Some(18000));
+        let grant = gate.token(id).unwrap();
+        gate.set_spent(id, 3.5);
+        cluster.push_log(id, "first");
+        first.advance_running_run(run, start + 1700).await;
+        drop(first);
+
+        let resumed = engine();
+        cluster.set_status(id, JobStatus::Failed("evicted".into()));
+        resumed.advance_running_run(row(1), start + 1900).await;
+        assert_eq!(cluster.status(id), None);
+        resumed.advance_running_run(row(1), start + 1901).await;
+        assert_eq!(cluster.timeout_for(id), Some(16099));
+        assert!(cluster.token(id).is_some_and(|t| t == grant));
+        assert_eq!(row(1).cost_usd, Some(3.5));
+        cluster.push_log(id, "second");
+        resumed.advance_running_run(row(1), start + 2000).await;
+        assert_eq!(store.logs_for_run(id).unwrap(), ["first", "second"]);
+        assert_eq!(row(1).state, "running");
+        resumed.advance_running_run(row(1), start + 3800).await;
+        assert!(row(1).failure.contains("progress"));
+        assert!(gate.revoked.lock().unwrap().contains(&id));
+
+        let timed = row(2);
+        cluster.push_log(timed.id, "still active");
+        resumed.advance_running_run(timed, start + 18000).await;
+        assert!(row(2).failure.contains("5h"));
+        for attempt in 1..=4 {
+            cluster.delete_job(row(3).id).await.unwrap();
+            resumed.advance_running_run(row(3), start + attempt).await;
+        }
+        assert!(row(3).failure.contains("repeatedly"));
+        assert_eq!(store.runs_for_ticket(3).unwrap().len(), 1);
     }
 }

@@ -1,5 +1,37 @@
 use super::*;
 
+fn factory_branch(branch: &str) -> Option<(u64, u64)> {
+    let (ticket, id) = branch.strip_prefix("teeny-tiny/")?.split_once('-')?;
+    let ticket = ticket.parse::<u64>().ok()?;
+    let id = id.parse::<u64>().ok()?;
+    (ticket > 0 && id > 0 && branch == format!("teeny-tiny/{ticket}-{id}")).then_some((ticket, id))
+}
+
+fn factory_reply(c: &Comment, login: &str) -> Option<RunRow> {
+    if !c.is_bot || !c.author.eq_ignore_ascii_case(login) {
+        return None;
+    }
+    let (marker, body) = c.body.split_once('\n')?;
+    let (id, kind) = marker.strip_prefix("<!-- tf:run:")?.strip_suffix(" -->")?.split_once(':')?;
+    let id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
+    let mut row = RunRow { id, state: kind.into(), ended_at: c.created_at, ..Default::default() };
+    let (body, evidence) = body.split_once("\n\nEvidence: ").unwrap_or((body, ""));
+    row.evidence = evidence.into();
+    match kind {
+        "question" => {
+            let (question, recommendation) = body.split_once("\n\nRecommendation: ").unwrap_or((body, ""));
+            row.question = question.into();
+            row.recommendation = recommendation.into();
+            row.question_comment_id = c.id;
+            row.question_at = c.created_at;
+        }
+        "no_pr" => row.result_reason = body.into(),
+        "failed" => row.failure = body.into(),
+        _ => return None,
+    }
+    Some(row)
+}
+
 impl Engine {
     pub async fn tick(&self) -> Result<(), String> {
         let now = {
@@ -52,12 +84,11 @@ impl Engine {
     /// job status about once a second, without the GitHub polls in tick().
     pub async fn tick_fast(&self) -> Result<(), String> {
         let _guard = self.lock.lock().await;
-        let before = self.tickets();
+        // Running, publishing and message tasks announce their own ticket changes.
         let now = now_unix();
         self.advance_running(now);
         self.advance_publishing(now);
         self.maybe_start_waiting_message_runs(now).await;
-        self.emit_diff(before);
         Ok(())
     }
 
@@ -397,62 +428,135 @@ impl Engine {
         }
         let settings = settings.clone();
         self.spawn_keyed("poll".into(), move |e| async move {
-            match e.forge.list_labelled_issues(&settings.label).await {
-                Ok(issues) => {
-                    e.clear_global_error();
-                    let present: HashSet<u64> = issues.iter().map(|i| i.number).collect();
-                    for issue in issues {
-                        if e.store.ticket(issue.number).ok().flatten().is_some() {
-                            let _ = e.store.upsert_issue(&issue, now);
-                        }
-                        if accept_new {
-                            e.accept_issue(&settings, issue, now).await;
-                        }
-                    }
-                    if let Ok(active) = e.store.active_runs() {
-                        for run in active {
-                            if !present.contains(&run.ticket) {
-                                let _ = e.stop_ticket(run.ticket, "Label removed or ticket closed.").await;
-                            }
-                        }
+            let issues = match e.tracker.list_labelled_issues(&settings.label).await {
+                Ok(issues) => issues,
+                Err(err) => return e.note_global_error(&err, now),
+            };
+            let present: HashSet<u64> = issues.iter().map(|i| i.issue.number).collect();
+            if let Ok(active) = e.store.active_runs() {
+                for run in active {
+                    if !present.contains(&run.ticket) {
+                        let _ = e.stop_ticket(run.ticket, "Label removed or ticket closed.").await;
                     }
                 }
+            }
+            match e.accept_issues(&settings, issues, now, accept_new).await {
+                Ok(()) => e.clear_global_error(),
                 Err(err) => e.note_global_error(&err, now),
             }
         });
     }
 
-    pub(super) async fn accept_issue(&self, settings: &Settings, issue: Issue, now: i64) {
-        let Some(ev) = issue.label_event.as_ref() else {
-            return;
-        };
-        if !is_allowed(settings, &ev.actor) {
-            return;
+    async fn factory_outcomes(&self) -> Result<HashMap<u64, RunRow>, String> {
+        let mut index = HashMap::new();
+        for (branch, pr) in self.forge.factory_prs().await? {
+            let Some((ticket, id)) = factory_branch(&branch) else { continue };
+            let row = index.entry(ticket).or_insert_with(RunRow::default);
+            if (id, pr.number) > (row.id, row.pr_number) {
+                row.id = id;
+                row.branch = branch;
+                row.pr_number = pr.number;
+                row.pr_url = pr.url;
+                row.state = match pr.state {
+                    PrState::Open => "pr_open",
+                    PrState::Closed => "closed",
+                    PrState::Merged => "merged",
+                }.into();
+            }
         }
-        let trigger = format!("label:{}", ev.id);
-        let _ = self.store.upsert_issue(&issue, now);
-        let _ = self.store.set_started_by(issue.number, &ev.actor);
-        match self.store.create_run(
-            issue.number,
-            &trigger,
+        Ok(index)
+    }
+
+    async fn accept_issues(
+        &self,
+        settings: &Settings,
+        issues: Vec<crate::ListedIssue>,
+        now: i64,
+        accept_new: bool,
+    ) -> Result<(), String> {
+        let mut prs = None;
+        let mut fresh = Vec::new();
+        for listed in issues {
+            let issue: Issue = listed.issue;
+            let number = issue.number;
+            let event = issue.label_event.as_ref()
+                .filter(|ev| accept_new && ev.id != 0 && is_allowed(settings, &ev.actor));
+            let known = self.store.ticket(number).map_err(|e| e.to_string())?;
+            let changed = match &known {
+                Some(t) => t.title != issue.title || t.body != issue.body || t.url != issue.url
+                    || t.author != issue.author,
+                None => event.is_some(),
+            };
+            if changed {
+                self.store.upsert_issue(&issue, now).map_err(|e| e.to_string())?;
+            }
+            let Some(ev) = event else { continue };
+            let trigger = format!("label:{}", ev.id);
+            if let Some(run) = self.store.run_by_trigger(&trigger).map_err(|e| e.to_string())? {
+                if run.ticket != number {
+                    return Err(format!("Label event already belongs to ticket #{}.", run.ticket));
+                }
+                continue;
+            }
+            self.store.set_started_by(number, &ev.actor).map_err(|e| e.to_string())?;
+            if self.store.latest_run(number).map_err(|e| e.to_string())?.is_none() {
+                // Read PR history once per batch of previously unseen tickets.
+                let index = match &mut prs {
+                    Some(index) => index,
+                    None => prs.insert(self.factory_outcomes().await?),
+                };
+                let mut outcome = index.remove(&number);
+                if listed.has_comments {
+                    let comments = self.tracker.comments(number).await?;
+                    let login = self.tracker.own_login().await?;
+                    if login.is_empty() {
+                        return Err("Cannot verify the factory bot.".into());
+                    }
+                    for c in comments {
+                        if let Some(row) = factory_reply(&c, &login) {
+                            if outcome.as_ref().is_none_or(|old| old.id < row.id) {
+                                outcome = Some(row);
+                            }
+                        }
+                    }
+                }
+                if let Some(mut row) = outcome {
+                    row.ticket = number;
+                    row.trigger = trigger;
+                    if row.ended_at == 0 {
+                        row.ended_at = now;
+                    }
+                    row.created_at = row.ended_at;
+                    row.updated_at = now;
+                    self.store.restore_run(&row).map_err(|e| format!("Cannot restore ticket #{number}: {e}"))?;
+                    continue;
+                }
+            }
+            fresh.push((number, trigger, ev.actor.clone()));
+        }
+        // Reserve historical IDs before SQLite assigns any new branch or marker IDs.
+        for (number, trigger, actor) in fresh {
+            self.accept_issue(settings, number, &trigger, &actor, now)?;
+        }
+        Ok(())
+    }
+
+    fn accept_issue(&self, settings: &Settings, number: u64, trigger: &str, actor: &str, now: i64) -> Result<(), String> {
+        if let Some(run_id) = self.store.create_run(
+            number,
+            trigger,
             "queued",
             now,
             &settings.planner_model,
             &settings.implementer_model,
-        ) {
-            Ok(Some(run_id)) => {
-                let _ = self.store.delete_queued_updates(issue.number);
-                let _ = self.store.add_timeline(
-                    issue.number,
-                    run_id,
-                    now,
-                    &format!("Label from @{} accepted.", ev.actor),
-                );
-                let _ = self.store.touch_ticket(issue.number, now);
-            }
-            Ok(None) => {}
-            Err(_) => {}
+        ).map_err(|e| e.to_string())? {
+            let _ = self.store.delete_queued_updates(number);
+            let _ = self.store.add_timeline(
+                number, run_id, now, &format!("Label from @{actor} accepted."),
+            );
+            let _ = self.store.touch_ticket(number, now);
         }
+        Ok(())
     }
 
     pub(super) fn trusted_tf_marker(
@@ -495,9 +599,9 @@ impl Engine {
             let settings = settings.clone();
             let ticket = t.number;
             self.spawn_keyed(format!("answer:{ticket}"), move |e| async move {
-                let outcome = match e.forge.comments(ticket).await {
+                let outcome = match e.tracker.comments(ticket).await {
                     Ok(comments) => {
-                        let own_login = e.forge.own_login().await.unwrap_or_default();
+                        let own_login = e.tracker.own_login().await.unwrap_or_default();
                         let no_pr_marker = format!("<!-- tf:run:{}:no_pr -->", latest.id);
                         let no_pr_floor = comments
                             .iter()
@@ -599,29 +703,33 @@ impl Engine {
         if self.store.get_meta(&format!("workflow_ready:{}", run_id)) == "1" {
             return false;
         }
-        let default_sha = match self.forge.default_head().await {
+        let config = self.batch_config().await;
+        self.apply_config(run, now, &config).await
+    }
+
+    pub(super) async fn batch_config(&self) -> Result<(crate::workflow::ParsedWorkflow, bool), String> {
+        let sha = match self.forge.default_head().await {
             Ok(h) if !h.is_empty() => h,
             _ => self.store.get_meta("default_head"),
         };
-        let text = match self.forge.workflow_text_at(&default_sha).await {
-            Ok(t) => t,
-            Err(e) => {
-                let sentence = format!(
-                    "tiny-factory.yaml could not be read: {}.",
-                    plain_reason(&e).trim_end_matches('.')
-                );
-                return self.fail_run_config(run, sentence, now).await;
-            }
-        };
-        let parsed = match crate::workflow::parse_tiny_factory(&text) {
-            Ok(p) => p,
-            Err(sentence) => {
-                return self.fail_run_config(run, sentence, now).await;
-            }
+        let text = self.forge.workflow_text_at(&sha).await.map_err(|e| {
+            format!("tiny-factory.yaml could not be read: {}.", plain_reason(&e).trim_end_matches('.'))
+        })?;
+        let parsed = crate::workflow::parse_tiny_factory(&text)?;
+        Ok((parsed, self.forge.repo_has_ci().await.unwrap_or(false)))
+    }
+
+    pub(super) async fn apply_config(
+        &self, run: RunRow, now: i64,
+        config: &Result<(crate::workflow::ParsedWorkflow, bool), String>,
+    ) -> bool {
+        let (parsed, has) = match config {
+            Ok(pair) => pair,
+            Err(reason) => return self.fail_run_config(run, reason.clone(), now).await,
         };
         let mut run = run;
         if is_workflow_trigger(&run.trigger) && !run.followup {
-            run.steps = parsed.steps;
+            run.steps = parsed.steps.clone();
         } else {
             run.steps = Vec::new();
         }
@@ -644,8 +752,7 @@ impl Engine {
             .set_meta(&format!("workflow_ready:{}", run.id), "1");
         let ci_key = format!("ci_expected:{}", run.ticket);
         if self.store.get_meta(&ci_key).is_empty() {
-            let has = self.forge.repo_has_ci().await.unwrap_or(false);
-            let _ = self.store.set_meta(&ci_key, if has { "1" } else { "0" });
+            let _ = self.store.set_meta(&ci_key, if *has { "1" } else { "0" });
         }
         false
     }

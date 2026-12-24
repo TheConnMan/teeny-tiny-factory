@@ -188,21 +188,29 @@ impl Kube {
             "/apis/batch/v1/namespaces/{}/jobs",
             self.config.namespace
         );
-        let (code, text) = self
+        let (code, _) = self
             .request(reqwest::Method::POST, &path, Some(&job))
             .await?;
         if code == 200 || code == 201 || code == 202 || code == 409 {
             Ok(())
         } else {
-            Err(Error::new(format!("start_job failed: HTTP {code}: {text}")))
+            Err(Error::new(format!("start_job failed: HTTP {code}")))
         }
     }
 
     fn job_spec(&self, run_id: &str, token: &str, scripted: bool, timeout_secs: u64) -> Value {
         let name = Self::job_name(run_id);
         let labels = json!({"app": "agent", "run": run_id});
-        let ns = &self.config.namespace;
-        let _ = ns;
+        let mut env = vec![
+            json!({"name": "MODEL_TOKEN", "value": token}),
+            json!({"name": "HOME", "value": "/home/agent"}),
+            json!({"name": "TF_SCRIPTED", "value": if scripted { "true" } else { "false" }}),
+        ];
+        if timeout_secs > 1800 {
+            for name in ["TF_AGENT_OPENCODE_TIMEOUT_MS", "TF_AGENT_TEST_TIMEOUT_MS"] {
+                env.push(json!({"name": name, "value": timeout_secs.saturating_mul(1000).to_string()}));
+            }
+        }
         json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -234,11 +242,7 @@ impl Kube {
                             "image": self.config.agent_image,
                             "imagePullPolicy": "IfNotPresent",
                             "command": ["/usr/local/bin/factory", "agent"],
-                            "env": [
-                                {"name": "MODEL_TOKEN", "value": token},
-                                {"name": "HOME", "value": "/home/agent"},
-                                {"name": "TF_SCRIPTED", "value": if scripted { "true" } else { "false" }},
-                            ],
+                            "env": env,
                             "resources": {
                                 "requests": {"cpu": "250m", "memory": "512Mi"},
                                 "limits": {
@@ -322,6 +326,9 @@ impl Kube {
         if code != 200 {
             return Err(Error::new(format!("get job failed: HTTP {code}")));
         }
+        if job.pointer("/metadata/deletionTimestamp").and_then(Value::as_str).is_some() {
+            return Ok(Status::Pending);
+        }
         let pod = self.pod(run_id).await?;
         let pod_st = pod.as_ref().map(pod_status);
         if let Some(st) = &pod_st {
@@ -350,14 +357,6 @@ impl Kube {
             if cond.get("type").and_then(|v| v.as_str()) == Some("Complete") {
                 return Ok(Status::Succeeded);
             }
-        }
-        let active = job
-            .pointer("/status/active")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let _ = active;
-        if pod.is_some() {
-            return Ok(pod.map(|p| pod_status(&p)).unwrap_or(Status::Pending));
         }
         Ok(Status::Pending)
     }
@@ -467,7 +466,7 @@ fn pod_status(pod: &Value) -> Status {
         return Status::Succeeded;
     }
     if let Some(reason) = pod.pointer("/status/reason").and_then(|v| v.as_str()) {
-        if reason == "Evicted" {
+        if matches!(reason, "Evicted" | "NodeLost") {
             return Status::Failed("evicted".into());
         }
         if reason == "DeadlineExceeded" {
@@ -771,6 +770,17 @@ mod tests {
         assert!(vols.iter().any(|v| v["name"] == "work" && v["persistentVolumeClaim"]["claimName"] == "data-pvc"));
     }
 
+    #[test]
+    fn long_jobs_allow_active_steps_until_the_remaining_deadline() {
+        let kube = Kube::with_base_url("http://127.0.0.1:1", cfg()).unwrap();
+        let job = kube.job_spec("42", "test", false, 14401);
+        assert_eq!(job["spec"]["activeDeadlineSeconds"], 14401);
+        let env = job["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
+        for name in ["TF_AGENT_OPENCODE_TIMEOUT_MS", "TF_AGENT_TEST_TIMEOUT_MS"] {
+            assert!(env.iter().any(|e| e["name"] == name && e["value"] == "14401000"));
+        }
+    }
+
     async fn status_with(job: Option<Value>, pod: Option<Value>) -> Status {
         let srv = Server::start(move |r| {
             if r.target.contains("/jobs/") {
@@ -809,6 +819,8 @@ mod tests {
         assert_eq!(status_with(Some(job_ok()), Some(img)).await, Status::Failed("image could not start".into()));
         let evicted = pod_json("agent-r1-x", json!({"phase": "Failed", "reason": "Evicted", "message": "low memory"}));
         assert_eq!(status_with(Some(job_ok()), Some(evicted)).await, Status::Failed("evicted".into()));
+        let lost = pod_json("agent-r1-x", json!({"phase": "Unknown", "reason": "NodeLost"}));
+        assert_eq!(status_with(Some(job_ok()), Some(lost)).await, Status::Failed("evicted".into()));
         let crashed = pod_json("agent-r1-x", json!({"phase": "Failed", "containerStatuses": [{"state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]}));
         assert_eq!(status_with(Some(job_ok()), Some(crashed)).await, Status::Failed("crashed".into()));
         let deadline_job = json!({"metadata": {}, "status": {"conditions": [{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}]}});

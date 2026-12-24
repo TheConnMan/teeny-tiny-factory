@@ -1,6 +1,6 @@
 use crate::engine::now_unix;
 use crate::ports::{
-    AgentResult, Cluster, Comment, Forge, Gate, Issue, JobStatus, PrState, PublishOutcome,
+    AgentResult, Cluster, Comment, CodeHost, TicketTracker, Gate, Issue, JobStatus, PrState, PublishOutcome,
     CiInfo, ConflictFinish, ConflictPrep, MergeOutcome, PullRequest, PullRequestDetails, Task,
     Workspace,
 };
@@ -21,6 +21,8 @@ pub struct FakeForge {
     pub publish_outcome: Mutex<Option<PublishOutcome>>,
     pub ci_branches: Mutex<Vec<String>>,
     pub fail_list: AtomicBool,
+    pub factory_pr_calls: AtomicU64,
+    pub fail_factory_prs: AtomicBool,
     pub fail_comments: AtomicBool,
     pub fail_post_comment: AtomicBool,
     pub fail_user_comment: AtomicBool,
@@ -258,13 +260,17 @@ impl FakeForge {
 }
 
 #[async_trait]
-impl Forge for FakeForge {
-    async fn list_labelled_issues(&self, label: &str) -> Result<Vec<Issue>, String> {
+impl TicketTracker for FakeForge {
+    async fn list_labelled_issues(&self, label: &str) -> Result<Vec<crate::ListedIssue>, String> {
         if self.fail_list.load(Ordering::SeqCst) {
             return Err("GitHub is unavailable right now.".into());
         }
         let _ = label;
-        Ok(self.issues.lock().unwrap().clone())
+        let comments = self.comments.lock().unwrap();
+        Ok(self.issues.lock().unwrap().iter().map(|issue| crate::ListedIssue {
+            has_comments: comments.get(&issue.number).is_some_and(|cs| !cs.is_empty()),
+            issue: issue.clone(),
+        }).collect())
     }
 
     async fn comments(&self, number: u64) -> Result<Vec<Comment>, String> {
@@ -316,7 +322,13 @@ impl Forge for FakeForge {
         let c = self.add_comment(number, login, body, false);
         Ok(Some(c))
     }
+    async fn own_login(&self) -> Result<String, String> {
+        Ok("factory-bot".into())
+    }
+}
 
+#[async_trait]
+impl CodeHost for FakeForge {
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> Result<String, String> {
         let _ = std::fs::create_dir_all(repo_dir);
         let _ = std::fs::create_dir_all(git_dir);
@@ -345,6 +357,14 @@ impl Forge for FakeForge {
             .lock()
             .unwrap()
             .unwrap_or(PublishOutcome::Pushed))
+    }
+
+    async fn factory_prs(&self) -> Result<Vec<(String, PullRequest)>, String> {
+        self.factory_pr_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_factory_prs.load(Ordering::SeqCst) {
+            return Err("Could not list factory pull requests.".into());
+        }
+        Ok(self.prs.lock().unwrap().clone())
     }
 
     async fn find_pr(&self, branch: &str) -> Result<Option<PullRequest>, String> {
@@ -564,9 +584,7 @@ impl Forge for FakeForge {
         Ok(self.head_by.lock().unwrap().clone())
     }
 
-    async fn own_login(&self) -> Result<String, String> {
-        Ok("factory-bot".into())
-    }
+
 
 
     async fn finish_conflict(

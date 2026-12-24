@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
-use tf_web::{Backend, Event, Login, PasswordLogin, UserError, Web};
+use tf_web::{Backend, Event, Login, PasswordLogin, Role, UserError, Web};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
@@ -16,6 +16,9 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font
 
 struct Fake {
     tx: broadcast::Sender<Event>,
+    messages: Mutex<Vec<(u64, String)>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
     settings: Mutex<Value>,
     outputs: Mutex<HashMap<i64, Vec<Value>>>,
     commands: Mutex<Vec<(String, Option<i64>)>>,
@@ -27,6 +30,9 @@ impl Fake {
         let (tx, _) = broadcast::channel(64);
         Arc::new(Self {
             tx,
+            messages: Mutex::default(),
+            entered: Default::default(),
+            release: Default::default(),
             settings: Mutex::new(json!({
                 "repo": "acme/widgets",
                 "label": "tiny",
@@ -118,6 +124,12 @@ impl Backend for Fake {
             return Err(UserError::new("That ticket cannot do this.").field("ticket", "Nothing to retry."));
         }
         self.commands.lock().unwrap().push((command.to_string(), ticket));
+        Ok(())
+    }
+    async fn message(&self, ticket: u64, _: String, _: String, login: String) -> Result<(), UserError> {
+        self.messages.lock().unwrap().push((ticket, login));
+        self.entered.notify_one();
+        self.release.notified().await;
         Ok(())
     }
     async fn output(&self, ticket: i64, after: i64) -> Vec<Value> {
@@ -734,6 +746,7 @@ async fn sse_replay_resume_keepalive_limit_and_logout() {
         let fake = fake.clone();
         move |base| {
             Web::new(fake.clone(), Arc::new(PasswordLogin::new([("alice", "secret")])))
+                .max_streams(20)
                 .origins([base.clone(), "https://public.example".to_string()])
         }
     })
@@ -795,4 +808,96 @@ async fn github_button_renders_only_when_enabled() {
     assert_eq!(res.status(), 303);
     let loc = res.headers().get("location").unwrap().to_str().unwrap();
     assert!(loc.contains("code_challenge_method=S256"), "{loc}");
+}
+
+#[tokio::test]
+async fn team_roles_attribution_and_overlapping_actions() {
+    let fake = Fake::new();
+    let srv = spawn(|base| {
+        let passwords = PasswordLogin::new([
+            ("alice", "a"), ("bob", "b"), ("eve", "e"), ("removed", "r"),
+        ]);
+        Web::new(fake.clone(), Arc::new(passwords))
+            .origins([base])
+            .password_roles(HashMap::from([
+                ("alice".into(), Role::Admin),
+                ("bob".into(), Role::Member),
+                ("eve".into(), Role::Viewer),
+            ]))
+    }).await;
+    let base = &srv.base;
+    let c = client();
+    let (alice, a) = login_at(base, "alice", "a").await;
+    let (bob, b) = login_at(base, "bob", "b").await;
+    let (eve, e) = login_at(base, "eve", "e").await;
+    let removed = c.post(format!("{base}/login")).header("origin", base)
+        .form(&[("username", "removed"), ("password", "r")]).send().await.unwrap();
+    assert_eq!(removed.status(), 403);
+
+    let post = |cookie: &str, csrf: &str, path: &str| {
+        c.post(format!("{base}{path}"))
+            .header("cookie", cookie)
+            .header("origin", base)
+            .form(&[("csrf", csrf), ("login", "alice"), ("role", "admin"), ("t", "42,41")])
+            .send()
+    };
+    for path in ["/api/pause", "/api/resume", "/api/settings"] {
+        assert_eq!(post(&bob, &b, path).await.unwrap().status(), 403);
+    }
+    assert_eq!(c.get(format!("{base}/api/settings")).header("cookie", &bob)
+        .send().await.unwrap().status(), 403);
+    for path in ["/api/retry?t=41", "/api/dismiss", "/api/answer?t=41", "/tickets/41/run-ci"] {
+        assert_eq!(post(&eve, &e, path).await.unwrap().status(), 403);
+    }
+    assert!(fake.commands.lock().unwrap().is_empty());
+    assert!(fake.saved.lock().unwrap().is_empty());
+
+    let first = tokio::spawn(post(&bob, &b, "/api/message?t=41"));
+    tokio::time::timeout(Duration::from_secs(3), fake.entered.notified()).await.unwrap();
+    assert_eq!(post(&alice, &a, "/api/stop?t=41").await.unwrap().status(), 409);
+    assert_eq!(post(&alice, &a, "/api/dismiss").await.unwrap().status(), 409);
+    assert_eq!(post(&alice, &a, "/api/retry?t=42").await.unwrap().status(), 200);
+    fake.release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap().status(), 200);
+    assert_eq!(post(&alice, &a, "/api/stop?t=41").await.unwrap().status(), 200);
+    assert_eq!(*fake.messages.lock().unwrap(), vec![(41, "local:bob".into())]);
+    assert_eq!(*fake.commands.lock().unwrap(), vec![("retry".into(), Some(42)), ("stop".into(), Some(41))]);
+
+    let stream = |cookie: &str| c.get(format!("{base}/api/stream")).header("cookie", cookie).send();
+    let mut reader = SseReader::new(stream(&alice).await.unwrap());
+    let _second_tab = stream(&alice).await.unwrap();
+    let _other = stream(&bob).await.unwrap();
+    assert_eq!(reader.next_event(Duration::from_secs(3)).await.unwrap().unwrap().event, "tickets");
+    let online = reader.next_event(Duration::from_secs(3)).await.unwrap().unwrap();
+    assert_eq!(online.event, "online");
+    assert_eq!(serde_json::from_str::<Value>(&online.data).unwrap(), json!(["alice", "bob"]));
+    assert_eq!(post(&eve, &e, "/logout").await.unwrap().status(), 303);
+}
+
+#[tokio::test]
+async fn restored_team_sessions_require_current_roles() {
+    let file = std::env::temp_dir().join(format!("tf-team-{}.json", rand::random::<u64>()));
+    let web = |base: String| {
+        Web::new(Fake::new(), Arc::new(PasswordLogin::new([("team", "t")])))
+            .origins([base])
+            .session_file(&file)
+    };
+    let srv = spawn(|base| web(base).password_roles(HashMap::from([("team".into(), Role::Viewer)]))).await;
+    let (cookie, _) = login_at(&srv.base, "team", "t").await;
+    drop(srv);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    for roles in [Some(HashMap::new()), None] {
+        let srv = spawn(|base| match roles {
+            Some(roles) => web(base).password_roles(roles),
+            None => web(base),
+        }).await;
+        let res = client().get(format!("{}/api/state", srv.base)).header("cookie", &cookie)
+            .send().await.unwrap();
+        assert_eq!(res.status(), 401);
+    }
+    std::fs::remove_file(file).unwrap();
 }

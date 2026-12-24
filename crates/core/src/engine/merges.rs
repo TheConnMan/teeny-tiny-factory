@@ -289,10 +289,9 @@ impl Engine {
                             q.ticket,
                             run.id,
                             now,
-                            "Merge queue: conflict; asking the agent to fix it.",
+                            "Merge stopped. Choose Fix conflict to start an agent.",
                         );
                         let _ = self.store.touch_ticket(q.ticket, now);
-                        self.start_conflict_fix(&run, &q.approved_sha, now).await;
                         continue;
                     }
                     if low.contains("not allowed")
@@ -504,7 +503,7 @@ impl Engine {
                 }
                 self.emit_diff(before);
             }
-            return Ok(serde_json::json!({"merged_by": login, "queued": false}));
+            return Ok(serde_json::json!({"merged_by": run.merged_by, "queued": false}));
         }
         if run.state != "pr_open" || run.pr_number == 0 {
             return Err(EngineError::plain("This ticket has no open pull request to merge."));
@@ -520,10 +519,7 @@ impl Engine {
             ));
         }
         if is_conflict_state(run.mergeable, &run.merge_state) {
-            let _ = self.store.remove_merge_queue(ticket);
-            let _ = self.start_conflict_fix(&run, sha, now).await;
-            self.emit_diff(before);
-            return Ok(serde_json::json!({"queued": false, "conflict": true}));
+            return Err(EngineError::plain("Choose Fix conflict before merging."));
         }
         if run.mergeable == Some(false) {
             let note = if run.merge_note.is_empty() {
@@ -557,13 +553,6 @@ impl Engine {
         let latest = self.store.latest_run(ticket).ok().flatten();
         let latest_state = latest.as_ref().map(|r| r.state.clone()).unwrap_or_default();
         if latest_state != "merged" {
-            if latest
-                .as_ref()
-                .is_some_and(|r| r.trigger.starts_with("conflict:"))
-            {
-                self.emit_diff(before);
-                return Ok(serde_json::json!({"queued": false, "conflict": true}));
-            }
             let note = self.store.get_meta(&format!("queue_last_error:{ticket}"));
             let msg = if note.trim().is_empty() {
                 "The merge could not be completed.".to_string()

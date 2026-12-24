@@ -40,8 +40,8 @@ fn parse_timeout(value: &Value) -> Result<u64, String> {
         return Err("tiny-factory.yaml timeout must be at least 1s.".into());
     }
     let secs = n.saturating_mul(mult);
-    if secs > 3600 {
-        return Err("tiny-factory.yaml timeout cannot be longer than 1h.".into());
+    if secs > 24 * 3600 {
+        return Err("tiny-factory.yaml timeout cannot be longer than 24h.".into());
     }
     Ok(secs)
 }
@@ -340,8 +340,9 @@ mod tests {
         assert!(err.contains("more than 8"), "{err}");
         let err = parse_tiny_factory("mystery: 1\n").unwrap_err();
         assert!(err.contains("unknown key 'mystery'"), "{err}");
-        let err = parse_tiny_factory("timeout: 2h\n").unwrap_err();
-        assert!(err.contains("longer than 1h"), "{err}");
+        assert_eq!(parse_tiny_factory("timeout: 24h").unwrap().timeout_secs, 86400);
+        let err = parse_tiny_factory("timeout: 86401s\n").unwrap_err();
+        assert!(err.contains("longer than 24h"), "{err}");
         let err = parse_tiny_factory("timeout: soon\n").unwrap_err();
         assert!(err.contains("30m"), "{err}");
         let err = parse_tiny_factory("setup: [1]\n").unwrap_err();
