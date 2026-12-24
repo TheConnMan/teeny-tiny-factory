@@ -17,7 +17,6 @@ const ICONS = {
   stop: 'M4.5 4.5h7v7h-7z',
   retry: 'M12.8 8a4.8 4.8 0 1 1-1.5-3.5M12.8 2.9v2.8H10',
   check: 'M3 8.5l3.1 3L13 4.5',
-  dash: 'M4 8h8',
   x: 'M3.5 3.5l9 9M12.5 3.5l-9 9',
   plus: 'M8 3.5v9M3.5 8h9',
   sliders: 'M2.5 4.5h5.5M10.5 4.5h3M2.5 8h2M7 8h6.5M2.5 11.5h7M12 11.5h1.5M8 3.2v2.6M5 6.7v2.6M9.5 10.2v2.6',
@@ -40,7 +39,6 @@ const ICONS = {
   steps: 'M3 4.5h10M3 8h10M3 11.5h6',
   read: ['M4 2.5h5l3 3v8H4z', 'M9 2.5v3h3'],
   run: ['M3 4l4 4-4 4M8.5 12h4.5'],
-  edit: ['M3.5 12.5l.7-3 6.8-6.8 2.3 2.3-6.8 6.8z', 'M9.8 3.9l2.3 2.3'],
   ticket: ['M2.5 4.5h11v2a1.5 1.5 0 0 0 0 3v2h-11v-2a1.5 1.5 0 0 0 0-3z', 'M6.5 4.5v1M6.5 7.5v1M6.5 10.5v1'],
   cost: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M9.4 6.1c-.4-.4-1-.6-1.6-.6-1 0-1.7.5-1.7 1.3 0 .7.5 1 1.7 1.3 1.2.3 1.7.6 1.7 1.3 0 .8-.7 1.3-1.7 1.3-.7 0-1.3-.2-1.8-.7'],
   inbox: ['M2.5 9.5 4 4h8l1.5 5.5v3h-11z', 'M2.5 9.5h3.2l.8 1.5h3l.8-1.5h3.2'],
@@ -61,9 +59,7 @@ const ROW_FALLBACK = {
   merged: 'Merged', closed: 'Closed', running: 'Working', queued: 'Queued', pr_open: 'PR open'
 };
 const CI_LABELS = {
-  none: 'No CI in this repo', no_ci: 'No CI in this repo', not_run: 'CI has not run',
-  requested: 'CI requested', running: 'CI running', passed: 'CI passed',
-  failed: 'CI failed', unknown: 'CI status unknown'
+  none: 'No CI in this repo', running: 'CI running', passed: 'CI passed', failed: 'CI failed'
 };
 const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
 const ROW_PITCH = 51;
@@ -83,8 +79,8 @@ const S = {
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(),
-  mergeFadeFor: null, mergePending: new Set(), mergeCancelPending: new Set(),
-  closePending: new Set(), mergeMoment: null, trackerPrev: {}
+  mergePending: new Set(), mergeCancelPending: new Set(),
+  closePending: new Set(), trackerPrev: {}
 };
 
 /* ---------- core helpers ---------- */
@@ -123,10 +119,6 @@ const syncChatLatest = (pane) => {
 const setIf = (el, prop, val) => { if (el && el[prop] !== val) el[prop] = val; };
 const setAttrIf = (el, attr, val) => {
   if (el && el.getAttribute(attr) !== val) el.setAttribute(attr, val);
-};
-const ordinal = (n) => {
-  const v = Math.max(1, Number(n) || 1);
-  return v + (['th', 'st', 'nd', 'rd'][(v % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][v % 100] || 'th');
 };
 const cycleIndex = (len, cur, key) => {
   if (!len) return -1;
@@ -183,7 +175,7 @@ const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
 
-const KEY_ATTRS = ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-timeline-key', 'data-ticket'];
+const KEY_ATTRS = ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-ticket'];
 const nodeKey = (n) => (n?.nodeType === 1 ? KEY_ATTRS.map((a) => n.getAttribute(a)).find(Boolean) || null : null);
 
 function patchChildren(existing, desired) {
@@ -270,7 +262,8 @@ function icon(name, size = 14) {
 const BRANDS = {
   github: 'M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.77-.01 3.15 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z',
   linear: 'M2.886 14.9a10.06 10.06 0 0 0 6.214 6.214L2.886 14.9Zm-.663-1.773 10.65 10.65c.6.018 1.205.018 1.802 0L2.235 11.325c-.02.597-.02 1.202-.013 1.802ZM2.9 9.3l11.8 11.8c.65-.235 1.274-.545 1.85-.912L3.812 7.45A9.9 9.9 0 0 0 2.9 9.3Zm1.75-3.45 13.5 13.5c.5-.4.96-.84 1.37-1.33L5.98 4.48c-.49.41-.93.87-1.33 1.37Zm2.5-2.7 13.7 13.7c.43-.55.8-1.13 1.1-1.74L8.9 2.06c-.62.31-1.2.68-1.75 1.1Z',
-  slack: 'M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z'
+  slack: 'M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z',
+  model: 'M12 2 3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.8 8 12 11.8 5.2 8 12 4.3zM5 10.1l6 3.4v6.4l-6-3.3v-6.5zm14 0v6.5l-6 3.3v-6.4l6-3.4z'
 };
 function brandIcon(name, size = 16) {
   const svg = svgEl('svg', { class: 'ico brand-ico', viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true', focusable: 'false' });
@@ -537,16 +530,11 @@ const isMergeStatus = (t) => !!t && (t.status === 'pr_open' || t.status === 'wai
 const mergeShaReady = (t) => !!(t && typeof t.head_sha === 'string' && t.head_sha.trim());
 const hasOpenPr = (t) => !!t && (Number(t.pr_number || 0) > 0 || !!t.pr_url
   || ['pr_open', 'waiting_ci', 'merging'].includes(t.status));
-const isMergingQueue = (t) => !!t && (t.status === 'merging' || t.group === 'merging' || Number(t.queue_position || 0) > 0);
-const queueStepLabel = (t) => (t?.queue_step === 'waiting_ci' ? 'Waiting for CI' : 'Merging');
-const isFixingCi = (t) => !!t && isActiveTicket(t) && (Number(t.ci_attempt || 0) > 0 || t.ci === 'failed');
+const isMergingQueue = (t) => !!t && t.status === 'merging';
+const isFixingCi = (t) => !!t && isActiveTicket(t) && t.ci === 'failed';
 const isWaitingCi = (t) => !!t && !isFixingCi(t)
   && (t.status === 'waiting_ci' || t.group === 'ci'
-    || (t.status === 'pr_open' && (t.ci === 'running' || t.ci === 'requested')));
-const ciSince = (t) => {
-  const k = ['ci_started_at', 'ci_since', 'ci_at', 'ci_updated_at'].find((x) => Number(t?.[x]) > 0);
-  return k ? Number(t[k]) : 0;
-};
+    || (t.status === 'pr_open' && t.ci === 'running'));
 
 const hasMergeConflict = t => !!t?.conflict;
 const mergeChecking = t => t?.status === 'pr_open' && !t.can_merge && !t.conflict && t.ci !== 'failed';
@@ -554,13 +542,10 @@ const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_m
 
 function ciEffective(t) {
   const raw = t?.ci ? String(t.ci) : 'none';
-  const checkPending = !!t?.check?.pending;
   const waiting = t?.status === 'waiting_ci';
-  const state = (waiting || checkPending || raw === 'running' || raw === 'requested') ? 'running'
-    : (['passed', 'failed', 'not_run'].includes(raw) ? raw : 'none');
-  const label = state === 'running' ? (raw === 'requested' && !waiting && !checkPending ? 'CI requested' : 'CI running')
-    : (CI_LABELS[state] || CI_LABELS[raw] || '');
-  return { raw, state, checkPending, waiting, label };
+  const state = (waiting || raw === 'running') ? 'running'
+    : (['passed', 'failed'].includes(raw) ? raw : 'none');
+  return { raw, state, waiting, label: CI_LABELS[state] || CI_LABELS[raw] || '' };
 }
 
 const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'ci' : t?.status === 'queued' ? 'queued'
@@ -569,9 +554,7 @@ const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'c
 function groupRows(tickets, key) {
   const list = tickets.filter((t) => displayGroup(t) === key);
   if (key === 'merging') {
-    return list.sort((a, b) =>
-      (Number(a.queue_position || 9999) - Number(b.queue_position || 9999))
-      || ((a.queued_at || 0) - (b.queued_at || 0)));
+    return list.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
   }
   if (key === 'working') {
     const rank = (s) => (s === 'running' ? 0 : s === 'queued' ? 1 : 2);
@@ -621,58 +604,34 @@ const statusIconName = (status) => ({
 
 function liveStatus(t) {
   const branch = baseBranch();
-  const updating = t.updating === true;
-  const conflict = hasMergeConflict(t) && !updating;
+  const conflict = hasMergeConflict(t);
   const merging = isMergingQueue(t);
-  const fixing = isFixingCi(t) && !updating && !conflict;
+  const fixing = isFixingCi(t) && !conflict;
   const ci = ciEffective(t);
-  const attempt = Number(t.ci_attempt || 0);
-  const pos = Math.max(1, Number(t.queue_position) || 1);
-  return { branch, updating, conflict, merging, fixing, ci, attempt, pos };
+  return { branch, conflict, merging, fixing, ci };
 }
 
 function statusIcon(t, withHidden) {
   const st = liveStatus(t);
-  const showCi = !st.updating && !st.conflict && !st.fixing
+  const showCi = !st.conflict && !st.fixing
     && isMergeStatus(t) && ['running', 'passed', 'failed'].includes(st.ci.state);
-  const word = st.updating ? 'Updating with ' + st.branch : st.conflict ? 'Conflicts with ' + st.branch
-    : st.merging ? 'Merging · ' + ordinal(t.queue_position) + ' in line'
-    : st.fixing ? 'Fixing CI' + (st.attempt > 1 ? ', try ' + st.attempt : '') : t.status === 'waiting_ci' ? 'Waiting for CI'
-    : t.status === 'pr_open' ? 'PR open' + (t.unfinished ? ', unfinished' : '')
+  const word = st.conflict ? 'Conflicts with ' + st.branch
+    : st.merging ? 'Merging'
+    : st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
+    : t.status === 'pr_open' ? 'PR open'
         + (showCi && st.ci.label ? ', ' + st.ci.label : '') + (t.behind === true ? ', Behind ' + st.branch : '')
     : STATUS_WORD[t.status] || t.status || 'unknown';
   const svg = icon(st.conflict ? 'prOpen' : statusIconName(t.status), 16);
   svg.classList.add('status-svg');
   if (t.status === 'running' && !st.conflict) svg.classList.add('is-spinning');
-  const cls = [st.conflict && 'is-conflict', st.updating && 'is-updating', showCi && st.ci.state === 'failed' && 'is-ci-failed'];
+  const cls = [st.conflict && 'is-conflict', showCi && st.ci.state === 'failed' && 'is-ci-failed'];
   return h('span.status-ico', {
     class: cls, 'data-state': st.conflict ? 'conflict' : t.status,
     'data-key': 'status-ico', title: word
   }, svg,
     st.conflict && h('span.status-mark', { 'aria-hidden': 'true' }),
-    st.updating && h('span.status-ring', { 'aria-hidden': 'true' }), showCi && buildCiMark(st.ci.state),
+    showCi && buildCiMark(st.ci.state),
     withHidden && h('span.sr-only', { text: word }));
-}
-
-const visibleTimelineItems = (t) => (!Array.isArray(t?.timeline) ? [] : t.timeline
-  .map((ev, i) => ({ ...ev, _i: i, text: stripStaleConflict(ev.text || '') })) .filter((ev) => ev.text)
-  .sort((a, b) => (Number(b.at || 0) - Number(a.at || 0)) || (b._i - a._i)));
-
-function mergeQueueFailure(t) {
-  if (!t || t.status !== 'pr_open') return '';
-  const text = String(visibleTimelineItems(t)[0]?.text || '');
-  return text.startsWith('Merge queue: ') ? text.slice(13).trim() : '';
-}
-
-function mergeFailureWords(raw) {
-  const s = String(raw || '');
-  if (/fatal:|MERGE_HEAD/i.test(s)) {
-    return { text: "the factory couldn't update this branch with main. Click Merge PR to try again.", raw: s };
-  }
-  if (/The branch changed since you looked/i.test(s)) {
-    return { text: 'this PR changed after you clicked. Look again, then click Merge PR.', raw: s };
-  }
-  return { text: s, raw: s };
 }
 
 /* ---------- quick switcher ---------- */
@@ -725,7 +684,7 @@ function parseGithubRef(input) {
 function quickCommandsList() {
   const admin = S.data?.role === 'admin';
   const t = S.selected != null ? findTicket(S.selected) : null;
-  const prUrl = t && (safeUrl(t.pr_url) || safeUrl(t.next?.url));
+  const prUrl = t && safeUrl(t.pr_url);
   const openPr = () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} };
   const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && t.can_merge !== false && !S.mergePending.has(t.number));
   return [
@@ -1178,13 +1137,12 @@ function handleOutputEvent(data) {
 function handleTicketsEvent(data) {
   let parsed;
   try { parsed = JSON.parse(data); } catch { return; }
-  const changed = Array.isArray(parsed) ? parsed
-    : Array.isArray(parsed?.tickets) ? parsed.tickets : parsed?.number ? [parsed] : [];
+  const changed = Array.isArray(parsed) ? parsed : [];
   if (!changed.length || !S.data) return;
   let selChanged = null;
   const pos = new Map(S.data.tickets.map((t, i) => [t.number, i]));
   for (const nt of changed) {
-    if (!nt || nt.number === undefined || S.mergeMoment?.ticket === nt.number) continue;
+    if (!nt || nt.number === undefined) continue;
     const idx = pos.get(nt.number);
     if (idx !== undefined) {
       if (nt.number === S.selected) {
@@ -1249,8 +1207,7 @@ async function fetchOutput(n, isFallback, full) {
     const output = S.output;
     const { status, data } = await fetchJson(`/api/output?ticket=${n}&after=${full ? 0 : output.lastSeq}`);
     if (status === 401 || status === 304) return;
-    const raw = Array.isArray(data) ? data
-      : Array.isArray(data?.lines) ? data.lines : Array.isArray(data?.output) ? data.output : [];
+    const raw = Array.isArray(data?.lines) ? data.lines : [];
     if (S.output !== output || S.output.ticket !== n) return;
     const firstLoad = !output.lastSeq;
     if (!mergeOutputLines(raw)) return;
@@ -1264,31 +1221,7 @@ async function fetchOutput(n, isFallback, full) {
 const stripRepoPrefix = (s) => String(s || '').replace(/\/work\/repo\//g, '').replace(/\/work\/repo$/g, '');
 
 function sayStepText(raw) {
-  const source = String(raw || '');
-  const trimmed = source.trim();
-  const tryJson = (txt) => {
-    try {
-      const o = JSON.parse(txt);
-      return (o && typeof o === 'object' && !Array.isArray(o) && ('decision' in o || 'outcome' in o)) ? o : null;
-    } catch { return null; }
-  };
-  const cands = [trimmed, ...Array.from(trimmed.matchAll(/```[^\n]*\n?([\s\S]*?)```/g), (m) => m[1].trim())];
-  const a = trimmed.indexOf('{'), b = trimmed.lastIndexOf('}');
-  if (a >= 0 && b > a && /"(decision|outcome)"\s*:/.test(trimmed.slice(a, b + 1))) { cands.push(trimmed.slice(a, b + 1)); }
-  const picked = cands.map(tryJson).find(Boolean);
-  const fields = ['summary', 'title', 'question', 'recommendation', 'decision', 'outcome'];
-  let out = picked ? (fields.map((k) => (typeof picked[k] === 'string' ? picked[k].trim() : '')).find(Boolean) || '') : '';
-  if (!out) {
-    for (const f of fields.slice(0, 4)) {
-      const m = trimmed.match(new RegExp(`"${f}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`, 'm'));
-      if (m) {
-        try { out = JSON.parse('"' + m[1] + '"').trim(); }
-        catch { out = m[1].replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\').trim(); }
-        if (out) break;
-      }
-    }
-  }
-  out = String(out || source).trim();
+  const out = String(raw || '').trim();
   return out && !/[.!?…]$/.test(out) ? out + '.' : out;
 }
 
@@ -1310,15 +1243,9 @@ function stepActionText(ln) {
   return { kind, label: s, full: s, icon: meta ? kind : 'steps' };
 }
 
-function buildStepItems(t, run, lines, live) {
+function buildStepItems(lines, live) {
   const out = [];
   const nonraw = (Array.isArray(lines) ? lines : []).filter((l) => l && l.kind !== 'raw');
-  const st = runStats(t).get(Number(run));
-  const wfSteps = (Array.isArray(t.steps) ? t.steps : [])
-    .map((s, i) => ({ key: s?.key || 'wf-' + i, name: String(s?.name || s?.key || ''), started_at: Number(s?.started_at || 0), i }))
-    .filter((s) => s.started_at > 0 && (!st?.start || !st?.end || (s.started_at >= st.start - 2 && s.started_at <= st.end + 2)))
-    .sort((a, b) => (a.started_at - b.started_at) || (a.i - b.i));
-  let wfIdx = 0;
   let group = null;
   const flush = () => {
     if (!group) return;
@@ -1332,11 +1259,6 @@ function buildStepItems(t, run, lines, live) {
     }
   };
   for (const ln of nonraw) {
-    while (wfIdx < wfSteps.length && wfSteps[wfIdx].started_at <= (Number(ln.at) || 0)) {
-      flush();
-      const s = wfSteps[wfIdx++];
-      out.push({ type: 'heading', key: 'wf-head-' + s.key, text: s.name });
-    }
     const kind = String(ln.kind || '');
     if (kind === 'say' || kind === 'plan') {
       flush();
@@ -1359,7 +1281,7 @@ const stepActionEl = (a, key, extra = '') => h('div.live-step.live-action', { cl
 
 function renderStepList(box, t, run, lines, live) {
   if (!box) return;
-  const items = buildStepItems(t, run, lines, live);
+  const items = buildStepItems(lines, live);
   if (!items.length) {
     const text = lines.length ? 'No readable steps yet. Raw output is behind the toggle.' : 'Waiting for the first step…';
     return patchChildren(box, h('div', h('div.live-empty', { text })));
@@ -1367,9 +1289,7 @@ function renderStepList(box, t, run, lines, live) {
   const frag = document.createDocumentFragment();
   for (const it of items) {
     const newest = it.newest ? 'is-newest' : '';
-    if (it.type === 'heading') {
-      frag.appendChild(h('div.live-wf-head', { 'data-key': it.key, text: it.text }));
-    } else if (it.type === 'say') {
+    if (it.type === 'say') {
       const paras = String(it.text || '').split(/\n{2,}/).map((x) => x.trim()).filter(Boolean);
       frag.appendChild(h('div.live-step.live-say', { class: newest || null, 'data-key': it.key, 'data-kind': it.kind },
         h('div.step-text', ...(paras.length ? paras : ['']).map((p) => h('p.step-p', { text: p })))));
@@ -1495,106 +1415,28 @@ function updateLivePanelDom() {
 
 function runStats(t) {
   const stats = new Map();
-  const events = visibleTimelineItems(t).slice().sort((a, b) => a.at - b.at);
-  const msgs = Array.isArray(t.messages) ? t.messages : [];
-  let maxRun = Number(t.run) || 0;
-  const starts = [];
-  for (const ev of events) {
-    const mm = ev.text.match(/^Run (\d+) started\.?$/);
-    if (!mm) continue;
-    const r = Number(mm[1]);
-    maxRun = Math.max(maxRun, r);
-    starts.push([r, Number(ev.at) || 0]);
-  }
-  for (const m of msgs) maxRun = Math.max(maxRun, Number(m.run) || 0);
-  if (maxRun < 1) return stats;
-
-  const ks = new Array(maxRun + 1).fill(0);
-  const knownEnd = new Array(maxRun + 1).fill(0);
-  for (const [r, at] of starts) if (r <= maxRun && !ks[r]) ks[r] = at;
-  for (const m of msgs) {
-    const r = Number(m.run) || 0;
-    if (r < 1 || r > maxRun) continue;
-    if (m.who === 'person' && !ks[r]) ks[r] = Number(m.at) || 0;
-    if (m.who === 'agent' && Number(m.at)) knownEnd[r] = Math.max(knownEnd[r], Number(m.at));
-  }
   const curRun = Number(t.run) || 0;
-  if (curRun >= 1 && curRun <= maxRun && !ks[curRun]) ks[curRun] = Number(t.started_at || 0);
-
-  const tagged = new Map();
-  const sessions = [];
   if (S.output?.ticket === t.number && Array.isArray(S.output.lines)) {
-    const untagged = [];
     for (const l of S.output.lines) {
       if (!l || l.kind === 'raw') continue;
       const r = Number(l.run) || 0;
       const at = Number(l.at) || 0;
-      if (r > 0) {
-        const c = tagged.get(r) || { start: at, end: at, steps: 0 };
-        c.steps++;
-        if (at && (!c.start || at < c.start)) c.start = at;
-        if (at > c.end) c.end = at;
-        tagged.set(r, c);
-      } else if (at) untagged.push(l);
-    }
-    untagged.sort((a, b) => (Number(a.at) - Number(b.at)) || ((Number(a.seq) || 0) - (Number(b.seq) || 0)));
-    for (const l of untagged) {
-      const at = Number(l.at);
-      const cur = sessions.at(-1);
-      if (!cur || (at - cur.end > 30 && events.some((ev) => ev.at >= cur.end && ev.at <= at))) {
-        sessions.push({ start: at, end: at, steps: 1 });
-      } else {
-        cur.end = at;
-        cur.steps++;
-      }
+      if (r < 1) continue;
+      const c = stats.get(r) || { start: at, end: at, steps: 0 };
+      c.steps++;
+      if (at && (!c.start || at < c.start)) c.start = at;
+      if (at > c.end) c.end = at;
+      stats.set(r, c);
     }
   }
-  while (sessions.length > maxRun) {
-    let bi = 1, bg = Infinity;
-    for (let i = 1; i < sessions.length; i++) {
-      const gap = sessions[i].start - sessions[i - 1].end;
-      if (gap < bg) { bg = gap; bi = i; }
-    }
-    const a = sessions[bi - 1], b = sessions[bi];
-    sessions.splice(bi - 1, 2, {
-      start: a.start, end: Math.max(a.end, b.end), steps: a.steps + b.steps
-    });
-  }
-  const byRun = new Map();
-  if (sessions.length === maxRun) {
-    sessions.forEach((s, i) => byRun.set(i + 1, s));
-  } else {
-    let si = 0;
-    for (let r = 1; r <= maxRun && si < sessions.length; r++) {
-      const nextStart = r < maxRun ? ks[r + 1] : 0;
-      if (ks[r] && sessions[si].start >= ks[r] - 2 && (!nextStart || sessions[si].start < nextStart)) {
-        byRun.set(r, sessions[si++]);
-      }
-    }
-    for (let r = 1; r <= maxRun && si < sessions.length; r++) if (!byRun.has(r)) byRun.set(r, sessions[si++]);
-  }
-
-  const completionRe = /^(Run failed|Agent replied|Agent finished|Pull request|Fixed a conflict|Update failed|Question asked|Updated with main)/;
-  for (let r = 1; r <= maxRun; r++) {
-    const s = byRun.get(r);
-    const tg = tagged.get(r);
-    let start = tg ? tg.start : (s?.start || 0);
-    let end = tg ? tg.end : (s?.end || 0);
-    const steps = (tg?.steps || 0) + (s?.steps || 0);
-    if (s?.start && (!start || s.start < start)) start = s.start;
-    if (s && s.end > end) end = s.end;
-    if (ks[r] && (!start || ks[r] < start)) start = ks[r];
-    const near = end && events.find((ev) => ev.at >= end && ev.at <= end + 10 && completionRe.test(ev.text));
-    if (near) end = Math.max(end, Number(near.at) || 0);
-    if (knownEnd[r] > end) end = knownEnd[r];
-    if (r === curRun) end = Math.max(end, Number(t.ended_at || 0) || nowSec());
-    if (!start && end) start = end;
-    if (end < start) end = start;
-    const runEvs = events.filter((ev) => ev.at >= start && ev.at <= end);
-    stats.set(r, {
-      start, end, steps, sessionEnd: (tg ? tg.end : s?.end) || start,
-      branchOnly: runEvs.length > 0 && runEvs.every((ev) => /^(Updated with |Restored )/i.test(ev.text))
-    });
+  if (curRun > 0) {
+    const c = stats.get(curRun) || { start: 0, end: 0, steps: 0 };
+    const started = Number(t.started_at || 0);
+    const ended = Number(t.ended_at || 0);
+    if (started && (!c.start || started < c.start)) c.start = started;
+    if (ended && ended > c.end) c.end = ended;
+    if (!c.start && c.end) c.start = c.end;
+    stats.set(curRun, c);
   }
   return stats;
 }
@@ -1602,18 +1444,15 @@ function runStats(t) {
 function runOutputLines(t, run) {
   const r = Number(run) || 0;
   if (S.output?.ticket !== t.number || !Array.isArray(S.output.lines) || !r) return [];
-  const st = runStats(t).get(r);
-  return S.output.lines.filter((l) => l && ((Number(l.run) || 0) > 0
-    ? Number(l.run) === r
-    : (!!st?.start && Number(l.at) >= st.start && Number(l.at) <= st.end)));
+  return S.output.lines.filter((l) => l && Number(l.run) === r);
 }
 
 function workLineLabel(t, run, isCur, steps, bounds) {
   const b = bounds || runStats(t).get(Number(run)) || { start: 0, end: Infinity };
   const running = isCur && t.status === 'running';
   const queued = isCur && t.status === 'queued';
-  const secs = (!b.branchOnly && b.start && b.end && Number.isFinite(b.end))
-    ? Math.max(0, (running ? nowSec() : b.end) - b.start) : 0;
+  const end = running ? nowSec() : b.end;
+  const secs = (b.start && end && Number.isFinite(end)) ? Math.max(0, end - b.start) : 0;
   const dur = secs > 0 ? fmtDuration(secs) : '';
   const tail = steps ? ` · ${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
   if (running) return 'Working' + (dur ? ' for ' + dur : '') + tail;
@@ -1647,91 +1486,48 @@ const TRACKER_ENDS = {
 };
 
 function computeTracker(t) {
-  const map = {};
-  const stages = (Array.isArray(t.stages) ? t.stages : []).filter((s) => s?.started_at > 0)
-    .sort((a, b) => a.started_at - b.started_at);
-  for (const st of stages) if (st.stage && map[st.stage] === undefined) map[st.stage] = Number(st.started_at);
-  const status = t.status, running = status === 'running', queued = status === 'queued', active = running || queued;
-  const updating = t.updating === true, hasPr = Number(t.pr_number || 0) > 0;
+  const status = t.status, running = status === 'running', queued = status === 'queued';
+  const hasPr = Number(t.pr_number || 0) > 0;
   const created = Number(t.created_at || 0), startedAt = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
-  const pick = (...names) => names.map((n) => map[n]).find((v) => v !== undefined);
-  const starts = { planning: updating ? pick('merging', 'merge', 'updating', 'planning') : map.planning,
-    working: pick('working', 'coding'), checking: map.checking };
-  const order = ['planning', 'working', 'checking'];
-  const started = order.map((key) => ({ key, at: starts[key] })).filter((x) => Number.isFinite(x.at))
-    .sort((a, b) => a.at - b.at);
-  const lastStarted = started.at(-1)?.key || null;
   const step = (key, label, state, tone, extra = {}) => ({ key, label, state, tone, sub: '', liveSince: null, end: '', ...extra });
-  const qEnd = startedAt || (started[0]?.at || 0);
   const steps = [step('queued', 'Queued', queued ? 'live' : created ? 'done' : 'pending', queued ? 'accent' : created ? 'ok' : 'muted', {
     liveSince: queued ? (created || null) : null,
-    sub: !queued && created && qEnd > created ? fmtDuration(qEnd - created) : ''
+    sub: !queued && created && startedAt > created ? fmtDuration(startedAt - created) : ''
   })];
   const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
   const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
   if (wfSteps.length) {
     wfSteps.forEach((wf, i) => {
-      const state = String(wf.state || 'pending'), rs = state === 'live' && !running ? 'done' : state,
-        st = Number(wf.started_at || 0), en = Number(wf.ended_at || 0);
-      steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''),
-        ['live', 'done', 'failed', 'not_reported'].includes(rs) ? rs : 'pending',
-        { live: 'accent', done: 'ok', failed: 'bad' }[rs] || 'muted',
-        { liveSince: rs === 'live' ? (st || null) : null,
-          sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd)
-            : (rs === 'done' || rs === 'failed') && st && en > st ? fmtDuration(en - st) : '' }));
+      const state = String(wf.state || 'pending'), rs = state === 'live' && !running ? 'done' : state;
+      const valid = ['live', 'done', 'failed'].includes(rs) ? rs : 'pending';
+      steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), valid,
+        { live: 'accent', done: 'ok', failed: 'bad' }[valid] || 'muted',
+        { sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
     });
-  } else {
-    const labels = { planning: updating ? 'Merging main' : 'Planning', working: 'Coding', checking: 'Checking' };
-    const runSt = runStats(t).get(Number(t.run));
-    const keys = order.filter((k, idx) => starts[k] !== undefined || (active && !started.some((x) => order.indexOf(x.key) > idx)));
-    for (const key of keys) {
-      const start = starts[key];
-      if (start === undefined) { steps.push(step(key, labels[key], 'pending', 'muted')); continue; }
-      if (running && key === lastStarted && !fixingCi) {
-        steps.push(step(key, labels[key], 'live', 'accent', { liveSince: start })); continue;
-      }
-      const later = started.filter((x) => order.indexOf(x.key) > order.indexOf(key) && x.at >= start);
-      let end = later.length ? Math.min(...later.map((x) => x.at)) : (ended || 0);
-      if (runSt?.branchOnly && start >= runSt.start && end > runSt.sessionEnd) end = Math.max(start, runSt.sessionEnd || start);
-      steps.push(step(key, labels[key], 'done', 'ok', { sub: end > start ? fmtDuration(end - start) : '' }));
-    }
   }
-  const mergingQueue = isMergingQueue(t);
   const noPrEnd = status === 'question' || status === 'no_pr' || ((status === 'failed' || status === 'stopped') && !hasPr);
-  const prDone = hasPr || ['pr_open', 'waiting_ci', 'merged', 'closed'].includes(status) || mergingQueue || updating || fixingCi;
+  const prDone = hasPr || ['pr_open', 'waiting_ci', 'merged', 'closed'].includes(status) || fixingCi;
   if (!noPrEnd) steps.push(status === 'pr_open' && hasMergeConflict(t)
     ? step('pr', 'Conflicts', 'conflict', 'warn', { end: 'conflict' })
-    : step('pr', 'PR open', prDone ? 'done' : 'pending', prDone ? (t.unfinished ? 'warn' : 'ok') : 'muted', {
-      title: prDone && ended ? 'PR open ' + fmtTime(ended) : null, end: prDone ? (t.unfinished ? 'warn' : 'ok') : ''
+    : step('pr', 'PR open', prDone ? 'done' : 'pending', prDone ? 'ok' : 'muted', {
+      title: prDone && ended ? 'PR open ' + fmtTime(ended) : null, end: prDone ? 'ok' : ''
     }));
-  if (mergingQueue) {
-    const qIdx = Math.max(0, ['waiting_ci', 'merging'].indexOf(t.queue_step || 'waiting_ci'));
-    const queuedAt = Number(t.queued_at || t.updated_at || 0) || null;
-    [['queue_ci', 'CI'], ['ending', 'Merged']].forEach(([k, lab], i) => {
-      const state = i < qIdx ? 'done' : i === qIdx ? 'live' : 'pending';
-      steps.push(step(k, lab, state, state === 'done' ? 'ok' : state === 'live' ? 'accent' : 'muted', {
-        liveSince: state === 'live' ? (i === 0 ? (ciSince(t) || queuedAt) : queuedAt) : null,
-        end: i === 1 && state === 'done' ? 'ok' : ''
-      }));
-    });
+  const ciSpec = noCi ? ['No CI', 'off', 'muted'] : noPrEnd ? ['CI', 'not_reached', 'muted']
+    : fixingCi ? ['Fixing CI', 'live', 'accent', { liveSince: startedAt || null }]
+    : (status === 'waiting_ci' || status === 'merging' || ci.state === 'running') ? ['Waiting on CI', 'live', 'accent']
+    : ci.state === 'passed' ? ['CI passed', 'done', 'ok'] : ci.state === 'failed' ? ['CI failed', 'failed', 'bad']
+    : ['CI', 'pending', 'muted'];
+  if (!noPrEnd && !noCi) steps.push(step('ci', ...ciSpec));
+  if (noPrEnd) {
+    const [lab, st, tone, end] = TRACKER_ENDS[status] || ['Result', 'done', 'muted', ''];
+    steps.push(step('ending', lab, st, tone, { sub: ended ? fmtTime(ended) : '', end }));
   } else {
-    const ciSpec = noCi ? ['No CI', 'off', 'muted'] : noPrEnd ? ['CI', 'not_reached', 'muted']
-      : fixingCi ? ['Fixing CI', 'live', 'accent', { liveSince: ciSince(t) || startedAt || null }]
-      : (status === 'waiting_ci' || ci.state === 'running') ? ['Waiting on CI', 'live', 'accent', { liveSince: ciSince(t) || null }]
-      : ci.state === 'passed' ? ['CI passed', 'done', 'ok'] : ci.state === 'failed' ? ['CI failed', 'failed', 'bad']
-      : ['CI', 'pending', 'muted'];
-    if (!noPrEnd && !noCi) steps.push(step('ci', ...ciSpec));
-    if (noPrEnd) {
-      const [lab, st, tone, end] = TRACKER_ENDS[status] || ['Result', 'done', 'muted', ''];
-      steps.push(step('ending', lab, st, tone, { sub: ended ? fmtTime(ended) : '', end }));
-    } else {
-      const closed = status === 'closed', merged = status === 'merged';
-      steps.push(step('ending', closed ? 'Closed' : 'Merged', closed || merged ? 'done' : 'pending', merged ? 'ok' : 'muted', {
-        sub: (closed || merged) && ended ? fmtTime(ended) : '', end: closed ? 'closed' : merged ? 'ok' : ''
-      }));
-    }
+    const closed = status === 'closed', merged = status === 'merged';
+    steps.push(step('ending', closed ? 'Closed' : 'Merged', closed || merged ? 'done' : 'pending', merged ? 'ok' : 'muted', {
+      sub: (closed || merged) && ended ? fmtTime(ended) : '', end: closed ? 'closed' : merged ? 'ok' : ''
+    }));
   }
-  const workDone = !mergingQueue && !noPrEnd && !updating && !fixingCi && !t.unfinished
+  const workDone = !noPrEnd && !fixingCi
     && (status === 'pr_open' || status === 'merged') && !hasMergeConflict(t)
     && !(Array.isArray(t.steps) && t.steps.some((s) => s?.state === 'failed'))
     && ci.state !== 'failed' && (noCi || ci.state === 'passed');
@@ -1809,10 +1605,6 @@ const tickLive = () => {
 
 /* ---------- detail, thread, tabs and composer ---------- */
 
-const planText = (t) => {
-  const raw = Array.isArray(t.plan) ? t.plan.join('\n') : String(t.plan || '');
-  return raw.trim() ? raw.replace(/^\s*#\s+Plan\s*\n/i, '') : '';
-};
 const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
 const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
 const removeAnswerErrorNode = () => $('.answer-error')?.remove();
@@ -1827,31 +1619,15 @@ function countsNode(t, cls, key) {
 
 function buildChecksLine(t) {
   const items = [];
-  const check = t.check && typeof t.check === 'object' ? t.check : null;
-  if (check?.command && !check.pending) {
-    const ok = check.passed !== false;
-    const label = "Agent's check " + (ok ? 'passed' : 'failed');
-    items.push(h('span.checks-item.check-agent', {
-      class: ok ? 'ok' : 'bad', title: `${label}: ${check.command}`
-    }, icon(ok ? 'check' : 'failed', 12), h('span', { text: `${label}: ${check.command}` })));
-  }
   const ci = ciEffective(t);
-  if (isMergeStatus(t) || ci.state !== 'none' || t.ci_note || t.ci_url) {
-    let label = ['running', 'passed', 'failed'].includes(ci.state) ? ci.label : (t.ci_note || ci.label || 'CI ' + ci.raw);
-    let mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
-    if (ci.state === 'not_run') {
-      label = t.ci_needs_ok === true ? 'CI needs your OK' : 'CI runs when you merge';
-      mark = null;
-    }
-    const since = ci.state === 'running' ? ciSince(t) : 0;
+  if (isMergeStatus(t) || ci.state !== 'none' || t.ci_url) {
+    const label = ci.label || 'CI ' + ci.raw;
+    const mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
     const url = safeUrl(t.ci_url);
-    const kids = [
-      h('span', { text: label }),
-      since > 0 && h('span.ci-time', { 'data-live-since': String(since), text: fmtDuration(Math.max(0, nowSec() - since)) })
-    ];
     items.push(h('span.checks-item.check-ci', { 'data-ci': ci.raw }, mark,
-      url ? extLink(url, 'a.text-link', ...kids, icon('external', 12)) : h('span.ci-text', ...kids),
-      !isViewer() && t.ci_needs_ok === true && btn('button.btn.sm.quiet.tests-run-ci', {
+      url ? extLink(url, 'a.text-link', h('span', { text: label }), icon('external', 12))
+        : h('span.ci-text', h('span', { text: label })),
+      !isViewer() && t.can_run_ci === true && btn('button.btn.sm.quiet.tests-run-ci', {
         'data-action': 'run-ci', 'data-ticket': String(t.number),
         'data-focus': 'run-ci-' + t.number, disabled: S.pending.has(t.number), title: 'Allow CI to run'
       }, h('span', { text: S.pending.has(t.number) ? 'Allowing…' : 'Run CI' }))));
@@ -1861,38 +1637,27 @@ function buildChecksLine(t) {
 
 function buildChecks(t) {
   const tested = Array.isArray(t.tested) ? t.tested : [];
-  const untested = Array.isArray(t.untested) ? t.untested : [];
   const detail = buildChecksLine(t);
-  if (!tested.length && !untested.length && !detail) return null;
+  if (!tested.length && !detail) return null;
   const col = (items, cls, tone, label, ico) => items.length && h('div.check-col',
     h('h3.sec-label', { class: tone }, h('span', { text: label }), h('span.count', { text: String(items.length) })),
     h('ul.check-list', { class: cls }, items.map((item) => h('li', icon(ico), h('span', mdInline(item))))));
   return h('section.sec', { 'aria-label': 'Tests' }, detail,
-    h('div.checks',
-      col(tested, 'tested', 'ok', 'Tested', 'check'),
-      col(untested, 'untested', 'warn', 'Not tested', 'dash')));
+    h('div.checks', col(tested, 'tested', 'ok', 'Tested', 'check')));
 }
 
 function buildOutcome(t) {
   let sp = null;
-  if (t.status === 'question' && (t.question || t.recommendation)) {
-    sp = ['question', 'Question', 'warn', [
-      t.question && mdEl('div', 'q-text md', t.question, true),
-      t.recommendation && h('div.sub-block',
-        h('div.outcome-label', { text: 'Recommendation' }),
-        mdEl('div', 'md', t.recommendation, true))
-    ]];
+  if (t.status === 'question' && t.question) {
+    sp = ['question', 'Question', 'warn', [mdEl('div', 'q-text md', t.question, true)]];
   } else if (t.status === 'failed') {
     const body = stripStaleConflict(t.failure || t.summary) || 'The run stopped before it produced a usable result.';
     sp = ['failure', 'What failed', 'bad', [mdEl('div', 'md', body, true)], 'Failure'];
   } else if (t.status === 'stopped' && t.failure) {
     const f = stripStaleConflict(t.failure);
     if (f && !sameText(f, t.summary)) sp = ['stopped', 'Stopped', 'warn', [mdEl('div', 'md', f, true)]];
-  } else if (t.unfinished && t.status === 'pr_open') {
-    const msg = `${t.failure ? t.failure + ' ' : ''}PR${t.pr_number ? ' #' + t.pr_number : ''} is open with the gaps listed below. Read them before merging.`;
-    sp = ['unfinished', 'Unfinished pull request', 'warn', [mdEl('div', 'md', msg, true)]];
   } else if (t.status === 'no_pr') {
-    sp = ['nopr', 'Why no code changed', 'info', [mdEl('div', 'md', t.evidence || t.summary || 'No pull request was needed for this ticket.', true)]];
+    sp = ['nopr', 'Why no code changed', 'info', [mdEl('div', 'md', t.summary || 'No pull request was needed for this ticket.', true)]];
   }
   return sp && h('section.outcome', { class: sp[0], 'aria-label': sp[4] || sp[1] },
     h('div.outcome-label', { class: sp[2], text: sp[1] }), ...sp[3]);
@@ -1924,7 +1689,6 @@ function buildThreadMessage(m) {
   return h('div.thread-msg', { class: `is-${who}${m.pending ? ' is-sending' : ''}` },
     h('div.msg-meta',
       h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) }),
-      Number(m.run) > 1 && h('span.msg-run', { text: 'run ' + m.run }),
       m.pending && h('span.msg-sending', { text: 'Sending' })),
     mdEl('div', 'msg-text md', text, true));
 }
@@ -1933,33 +1697,11 @@ function buildDetailTabs(t) {
   const tabs = [{ key: 'chat', label: 'Chat', body: () => [
     buildThread(t), btn('button.chat-latest', { 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))
   ] }];
-  const plan = planText(t);
-  if (plan) tabs.push({ key: 'plan', label: 'Plan', body: () => [mdEl('div', 'md plan-body', plan, true)] });
   const checks = buildChecks(t);
   if (checks) {
-    const ci = ciEffective(t), chk = t.check && typeof t.check === 'object' ? t.check : null;
-    let mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : chk?.pending ? buildCiMark('running') : null;
-    if (!mark && chk?.command) {
-      mark = icon(chk.passed !== false ? 'check' : 'failed', 12);
-      mark.classList.add('tab-mark-ico', chk.passed !== false ? 'ok' : 'bad');
-    }
+    const ci = ciEffective(t);
+    const mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
     tabs.push({ key: 'tests', label: 'Tests', mark, body: () => [checks] });
-  }
-  const decisions = Array.isArray(t.decisions) ? t.decisions : [];
-  if (decisions.length) tabs.push({ key: 'decisions', label: 'Decisions', count: decisions.length,
-    body: () => [h('section.sec', { 'aria-label': 'Decisions made' },
-      h('ul.decisions', ...decisions.map((it) => h('li', h('span', mdInline(it))))))] });
-  const timeline = visibleTimelineItems(t);
-  if (timeline.length) tabs.push({ key: 'history', label: 'History', count: timeline.length,
-    body: () => [h('section.sec', { 'aria-label': 'History' },
-      h('ol.timeline', ...timeline.map((ev) => h('li', { 'data-timeline-key': `${ev.at || 0}|${ev.text}` },
-        h('time', { datetime: ev.at ? new Date(ev.at * 1000).toISOString() : null, title: fmtFull(ev.at), text: fmtTime(ev.at) }),
-        h('span.tl-mark', { 'aria-hidden': 'true' }), h('span.tl-text', mdInline(ev.text))))))] });
-  let ev = t.evidence || '';
-  if (t.status === 'question' && t.summary && !sameText(t.summary, t.question)
-    && !sameText(t.summary, t.recommendation) && !sameText(t.summary, ev)) ev = ev ? ev + '\n\n' + t.summary : t.summary;
-  if (ev && t.status !== 'no_pr' && !sameText(ev, t.recommendation) && !sameText(ev, t.question)) {
-    tabs.push({ key: 'evidence', label: 'Evidence', body: () => [mdEl('div', 'md', ev, true)] });
   }
   return tabs;
 }
@@ -1972,7 +1714,7 @@ function tabButton(tab, active, cfg) {
   const id = cfg.tabId + tab.key, on = tab.key === active;
   return btn('button.tab-btn', { role: 'tab', id, 'aria-controls': cfg.panelId + tab.key, 'aria-selected': String(on),
     tabindex: on ? '0' : '-1', [cfg.tab]: tab.key, 'data-key': cfg.keyed ? id : null, 'data-focus': id },
-  h('span', { text: tab.label }), tab.mark, tab.count !== undefined && h('span.tab-count', { text: String(tab.count) }));
+  h('span', { text: tab.label }), tab.mark);
 }
 
 function tabPanel(key, active, cfg, cls, body) {
@@ -2029,39 +1771,12 @@ function buildThread(t) {
   }
   const stats = runStats(t);
   for (const r of Array.from(stats.keys()).sort((a, b) => a - b)) add(stats.get(r).start, 1, buildWorkLine(t, r));
-  const autoEvs = [];
-  for (const ev of visibleTimelineItems(t).slice().sort((a, b) => a.at - b.at)) {
-    const s = ev.text.replace(/\.$/, '');
-    const m = s.match(/^Fixed a conflict (?:with .*? )?in (.+)$/);
-    const norm = /^Updated with /.test(s) ? s : m ? 'Fixed a conflict in ' + m[1]
-      : /^(Pull request #?\d+|PR) opened$/i.test(s) ? 'PR opened' : /^CI passed$/i.test(s) ? 'CI passed'
-      : /^Merged(?: by .*)?$/i.test(s) ? 'Merged' : '';
-    if (!norm) continue;
-    const last = autoEvs.at(-1);
-    last?.text === norm ? last.count++ : autoEvs.push({ at: Number(ev.at) || 0, text: norm, count: 1 });
-  }
-  for (const ev of autoEvs) {
-    const text = ev.count > 1 ? `${ev.text} ×${ev.count}` : ev.text;
-    add(ev.at, 2, h('div.chat-auto', { 'data-key': `auto-${ev.at}-${text}`, text }));
-  }
-  const mf = mergeQueueFailure(t);
-  if (mf) {
-    const words = mergeFailureWords(mf), at = Number(visibleTimelineItems(t)[0]?.at) || nowSec();
-    add(at, 2, h('div.chat-auto.chat-merge-fail', { 'data-key': 'merge-fail', title: words.raw, text: 'Not merged: ' + words.text }));
-  }
-  (Array.isArray(t.steps) ? t.steps : []).forEach((wf, i) => {
-    const sum = String(wf?.summary || '').trim(), st = String(wf?.state || '');
-    if (!sum || (st !== 'done' && st !== 'failed')) return;
-    const name = String(wf.name || wf.key || 'Step');
-    add(Number(wf.ended_at || wf.started_at || t.ended_at || 0) || nowSec(), 2,
-      h('div.chat-auto.chat-step-summary', { 'data-key': `wf-sum-${i}-${name}`, text: `${name}: ${sum}` }));
-  });
   if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
-    const reason = t.status === 'no_pr' ? (t.evidence || t.summary || 'No pull request was needed for this ticket.') : '';
+    const reason = t.status === 'no_pr' ? (t.summary || 'No pull request was needed for this ticket.') : '';
     const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure
       : (t.status === 'queued' ? '' : ((STATUS_WORD[t.status] || t.status) + '.'))));
     const parts = [];
-    const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question) && !sameText(sumTxt, t.recommendation)
+    const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));
     if (showSum) parts.push(mdEl('div', 'md', sumTxt, true));
     const out = buildOutcome(t);
@@ -2077,19 +1792,15 @@ function mergeButtonState(t, pending) {
   const n = t.number;
   const branch = baseBranch();
   if (isMergingQueue(t)) {
-    const pos = Math.max(1, Number(t.queue_position) || 1);
     const cancelling = S.mergeCancelPending.has(n);
     return {
-      cls: 'btn merge-btn merging-btn', label: cancelling ? 'Merging' : ordinal(pos) + ' in line', icon: 'merged',
-      disabled: cancelling, title: cancelling ? 'Cancelling merge' : `Merging · ${ordinal(pos)} in line`,
+      cls: 'btn merge-btn merging-btn', label: cancelling ? 'Merging' : 'Cancel merge', icon: 'merged',
+      disabled: cancelling, title: cancelling ? 'Cancelling merge' : 'Cancel merge',
       action: cancelling ? '' : 'merge-cancel', cancelX: !cancelling
     };
   }
   if (S.mergePending.has(n)) {
     return { cls: 'btn primary merge-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: 'Merging pull request', action: '' };
-  }
-  if (t.updating === true) {
-    return { cls: 'btn merge-btn updating-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: `Updating with ${branch}…`, action: '' };
   }
   if (mergeChecking(t)) {
     return { cls: 'btn merge-btn checking-btn', label: 'Checking…', icon: 'prOpen', disabled: true, title: 'Checking for conflicts…', action: '' };
@@ -2106,10 +1817,8 @@ function mergeButtonState(t, pending) {
 
 function buildMergeButton(t, pending) {
   const st = mergeButtonState(t, pending);
-  const fade = S.mergeFadeFor === t.number;
-  if (fade) { S.mergeFadeFor = null; setTimeout(() => $('[data-key="merge-btn"]')?.classList.remove('is-label-fade'), 200); }
   return btn({
-    class: st.cls + (fade ? ' is-label-fade' : ''),
+    class: st.cls,
     'data-key': 'merge-btn', 'data-action': st.action || null,
     'data-ticket': String(t.number), 'data-focus': 'merge-' + t.number,
     disabled: st.disabled, title: st.title || null, 'aria-label': st.aria || null
@@ -2145,16 +1854,16 @@ function buildThreadHeader(t) {
   const branch = baseBranch();
   const notes = [];
   if (isMergeStatus(t)) {
-    if (hasMergeConflict(t) && t.updating !== true) {
+    if (hasMergeConflict(t)) {
       notes.push(h('span.merge-message.merge-note.conflict-line', { text: `Conflicts with ${branch}. Fix it to merge.` }));
-    } else if (t.updating !== true) {
+    } else {
       const err = S.mergeErrors.get(t.number);
       if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err }));
     }
   }
   const rowErr = S.rowErrors.get(t.number);
   if (rowErr) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: 'Not cleared: ' + rowErr }));
-  if (t.status === 'question' && t.can_answer !== true && !(safeUrl(t.thread_url) || safeUrl(t.ticket_url))) {
+  if (t.status === 'question' && t.can_answer !== true && !safeUrl(t.ticket_url)) {
     notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
   }
   const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
@@ -2197,15 +1906,12 @@ function autosizeAnswer(el) {
 }
 
 function composerStatusText(t) {
-  const mf = mergeQueueFailure(t);
-  if (mf) return 'Not merged: ' + mergeFailureWords(mf).text;
   const st = liveStatus(t);
-  const out = st.fixing ? 'Fixing CI' + (st.attempt > 1 ? ', try ' + st.attempt : '') : isMergeStatus(t)
-      ? (st.updating ? 'Updating with ' + st.branch
-        : st.conflict ? `Conflicts with ${st.branch}. Fix it to merge.` : mergeChecking(t) ? 'Checking for conflicts'
+  const out = st.fixing ? 'Fixing CI' : isMergeStatus(t)
+      ? (st.conflict ? `Conflicts with ${st.branch}. Fix it to merge.` : mergeChecking(t) ? 'Checking for conflicts'
         : t.status === 'waiting_ci' ? 'Waiting for CI'
         : ['running', 'passed', 'failed'].includes(st.ci.state) ? st.ci.label : 'Pull request open')
-    : st.merging ? queueStepLabel(t)
+    : st.merging ? 'Merging'
     : ({ question: 'Waiting for you', running: 'Working', queued: 'Queued', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined' }[t.status]
       || STATUS_WORD[t.status] || t.status || '');
   return (t.behind === true && out && !/behind/i.test(out)) ? `${out} · Behind ${st.branch}` : out;
@@ -2238,12 +1944,8 @@ function buildComposer(t) {
   ta.value = draft;
   const primary = btn('button.composer-send');
   updateComposerPrimary(primary, t, ta.value);
-  const since = ciSince(t), mf = mergeQueueFailure(t), gh = safeUrl(t.thread_url) || safeUrl(t.ticket_url);
-  const ciLive = t.status === 'waiting_ci' || isFixingCi(t) || (t.status === 'pr_open' && ciEffective(t).state === 'running');
+  const gh = safeUrl(t.ticket_url);
   const acts = [
-    t.status === 'question' && t.can_answer === true && t.recommendation && btn('button.btn.sm.quiet.composer-action.use-rec-btn', {
-      'data-action': 'use-recommendation', 'data-ticket': String(t.number), title: 'Use the recommendation'
-    }, icon('check', 14), actionLabel('Use the recommendation', 'Use')),
     t.status === 'question' && t.can_answer === true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action.answer-gh-link', {
       title: 'Answer on ' + trackerName(t), 'aria-label': 'Answer on ' + trackerName(t)
     }, icon('external', 14), actionLabel('Answer on ' + trackerName(t), trackerName(t))),
@@ -2270,11 +1972,8 @@ function buildComposer(t) {
     err && h('p.answer-error.composer-error', { role: 'alert', text: err }),
     h('div.composer-bar.composer-surface', { 'data-composer': String(t.number) }, ta,
       h('div.composer-row',
-        h('div.composer-status', { class: mf ? 'is-warn' : null, title: mf || null },
-          statusIcon(t, false), h('span.composer-status-text', { text: composerStatusText(t) }),
-          ciLive && since > 0 && h('span.composer-status-time', {
-            'data-live-since': String(since), text: fmtDuration(Math.max(0, nowSec() - since))
-          })),
+        h('div.composer-status',
+          statusIcon(t, false), h('span.composer-status-text', { text: composerStatusText(t) })),
         h('div.composer-actions', ...acts), primary)));
 }
 
@@ -2377,26 +2076,21 @@ function buildRow(t) {
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
   S.rowSections.set(t.number, group);
   const st = liveStatus(t), merging = group === 'merging';
-  const liveState = merging ? (st.pos === 1 ? queueStepLabel(t) : ordinal(st.pos) + ' in line')
-    : st.fixing ? 'Fixing CI' + (st.attempt > 1 ? ' · try ' + st.attempt : '') : t.status === 'waiting_ci' ? 'Waiting for CI'
-    : st.updating ? 'Updating with ' + st.branch : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
-  const mf = mergeQueueFailure(t), c = changeCounts(t);
-  const left = mf ? h('span.row-notmerged', { 'data-key': 'notmerged', title: mf, text: 'Not merged' })
-    : liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
+  const liveState = st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
+    : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
+  const c = changeCounts(t);
+  const left = liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
     : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
     : c ? countsNode(t, 'row-counts', 'counts')
     : ROW_FALLBACK[t.status] ? h('span.row-live-state', { 'data-key': 'state', title: ROW_FALLBACK[t.status], text: ROW_FALLBACK[t.status] })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
-  const since = merging
-    ? (st.pos === 1 ? (t.queue_step === 'waiting_ci' ? ciSince(t) || Number(t.queued_at || 0) : Number(t.queued_at || t.updated_at || 0)) : 0)
-    : t.status === 'waiting_ci' ? ciSince(t) || Number(t.updated_at || 0)
-    : st.fixing ? Number(t.ci_started_at || t.started_at || t.updated_at || 0)
-    : st.updating ? Number(t.queued_at || t.started_at || t.updated_at || 0) : 0;
+  const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0)
+    : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
   const login = String(t.started_by || ''), err = S.rowErrors.get(t.number);
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
   const cls = (!merging && group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
-    + (gliding ? 'is-gliding ' : '') + (S.mergeMoment?.ticket === t.number ? 'is-merged ' : '') + (err ? 'has-error' : '');
+    + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
       'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
@@ -2404,11 +2098,9 @@ function buildRow(t) {
     ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
     : h('span.row-age', { 'data-key': 'age', text: fmtAge(t.updated_at), title: fmtFull(t.updated_at), 'data-age-at': String(t.updated_at) });
   return h('div.row', { class: cls.trim() || null, 'data-ticket': String(t.number), 'data-key': 'row-' + t.number, 'data-group': group },
-    h('a.row-link', { class: merging ? 'merge-row-link' : null, href: '/t/' + t.number,
-      'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null,
-      title: merging ? `${title} · ${ordinal(st.pos)} in line` : title },
-      h('span.row-ico', { class: merging ? 'merge-row-ico' : null, 'data-key': 'ico' },
-        merging ? [icon('merged', 16), st.pos === 1 && h('span.queue-ring', { 'aria-hidden': 'true' })] : statusIcon(t, true)),
+    h('a.row-link', { href: '/t/' + t.number,
+      'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null, title },
+      h('span.row-ico', { 'data-key': 'ico' }, statusIcon(t, true)),
       h('span.row-main', { 'data-key': 'main' },
         h('span.row-t', { 'data-key': 'title', text: title, title }),
         h('span.row-subline', { 'data-key': 'subline' }, left,
@@ -2737,13 +2429,11 @@ function moveSelection(delta) {
 
 /* ---------- actions ---------- */
 
-const appendTimeline = (t, at, text) => { t.timeline = (Array.isArray(t.timeline) ? t.timeline : []).concat([{ at, text }]); };
 const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
-  updated_at: now, summary: text, next: { text, action: 'none', url: '' }, ...extra
+  updated_at: now, summary: text, ...extra
 });
 const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
-  appendTimeline(t, now, 'Cleared by you');
 };
 async function doMerge(t) {
   if (!t || !mergeCanArm(t) || S.mergePending.has(t.number)) return;
@@ -2751,7 +2441,6 @@ async function doMerge(t) {
   const sha = t.head_sha;
   S.mergePending.add(t.number);
   S.mergeErrors.delete(t.number);
-  S.mergeFadeFor = t.number;
   renderInbox({ preserve: true });
   const res = await postAction(
     (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
@@ -2762,42 +2451,17 @@ async function doMerge(t) {
     S.mergeErrors.set(t.number, res?.error || 'The server did not answer.');
     return renderInbox({ preserve: true });
   }
-  if (res.merged_by) t.merged_by = res.merged_by;
   if (res.ticket) Object.assign(t, res.ticket);
-  const queued = !!(res.queued === true || res.status === 'merging' || res.queue_position !== undefined
-    || res.queue_step || res.ticket?.status === 'merging' || res.ticket?.group === 'merging');
+  const queued = res.status === 'merging' || res.ticket?.status === 'merging';
   if (queued) {
-    if (!res.ticket) {
-      Object.assign(t, {
-        status: 'merging', group: 'merging', queue_position: res.queue_position || t.queue_position || 1,
-        ...(res.queue_step && { queue_step: res.queue_step }), ...(res.queued_at && { queued_at: res.queued_at })
-      });
-    }
-    S.mergeMoment = null;
     renderInbox({ preserve: true });
     setSr(`Merge queued for ${ticketRef(t)}.`);
   } else if (conflict) { renderInbox({ preserve: true });
     setSr(`Fixing conflict for ${ticketRef(t)}.`);
     loadState({ force: true });
-  } else { S.mergeMoment = { ticket: t.number };
-    renderInbox({ preserve: true });
-    setTimeout(() => finalizeMerge(t.number), reducedMotion() ? 0 : 600);
+  } else { renderInbox({ preserve: true });
+    setSr(`Merged #${t.number}.`);
   }
-}
-
-function finalizeMerge(n) {
-  S.mergeMoment = null;
-  const t = findTicket(n);
-  if (t && !isMergingQueue(t)) {
-    const now = Math.floor(nowSec());
-    Object.assign(t, {
-      status: 'merged', group: 'done', can_merge: false, can_dismiss: false,
-      can_retry: false, can_stop: false, updated_at: now
-    });
-    appendTimeline(t, now, 'Merged by you');
-    setSr(`Merged #${n}.`);
-  }
-  renderInbox({ preserve: true });
 }
 
 async function cancelMergeQueue(n) {
@@ -2810,6 +2474,7 @@ async function cancelMergeQueue(n) {
     new URLSearchParams({ csrf: S.data?.csrf || '', sha: mergeShaReady(t) ? t.head_sha : '' }));
   S.mergeCancelPending.delete(n);
   if (res?.ok) {
+    if (res.ticket) Object.assign(t, res.ticket);
     setSr(`Merge cancelled for #${n}.`);
     renderInbox({ preserve: true });
     loadState({ force: true });
@@ -2829,9 +2494,7 @@ async function doClose(t) {
     new URLSearchParams({ csrf: S.data?.csrf || '', sha: t.head_sha || '' }));
   S.closePending.delete(t.number);
   if (res?.ok) {
-    Object.assign(t, res.ticket || {
-      status: 'closed', group: 'done', can_close: false, can_reopen: true, updated_at: Math.floor(nowSec())
-    });
+    Object.assign(t, res.ticket);
     renderInbox({ preserve: true });
     setSr(`Closed ${ticketRef(t)}.`);
     loadState({ force: true });
@@ -2869,7 +2532,6 @@ const doStop = (n) => ticketAction(n, {
     setOutcomeSummary(t, text, now, {
       group: 'done', status: 'stopped', can_stop: false, can_retry: true, can_dismiss: false, ended_at: now
     });
-    appendTimeline(t, now, text);
   }
 });
 const doRetry = (n) => ticketAction(n, {
@@ -2878,25 +2540,20 @@ const doRetry = (n) => ticketAction(n, {
     setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
       status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1,
       can_retry: false, can_stop: false, can_dismiss: false,
-      started_at: null, created_at: now, ended_at: 0, stages: []
+      started_at: null, created_at: now, ended_at: 0
     });
-    appendTimeline(t, now, 'Retry queued by you');
   }
 });
 const doRunCi = (n) => ticketAction(n, {
-  can: (t) => t.can_run_ci, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
+  can: (t) => t.can_run_ci === true, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
   okSr: (id) => `CI requested for #${id}.`,
-  mutate: (t, now) => {
-    Object.assign(t, { ci: 'requested', can_run_ci: false, updated_at: now });
-    appendTimeline(t, now, 'CI requested by you');
-  }
+  mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }),
+  applyRes: (t, res) => Object.assign(t, res.ticket)
 });
 const doReopen = (n) => ticketAction(n, {
   can: (t) => t.can_reopen === true, url: '/api/reopen?t=' + n, errVerb: 'reopen',
   okSr: (id) => `Reopened #${id}.`, reload: true,
-  applyRes: (t, res) => Object.assign(t, res.ticket || {
-    status: 'pr_open', group: 'needs', can_reopen: false, can_close: true
-  })
+  applyRes: (t, res) => Object.assign(t, res.ticket)
 });
 
 async function doPauseToggle() {
@@ -2961,17 +2618,6 @@ const ACTIONS = {
   close: (_, t) => t && doClose(t),
   'close-ticket': (n) => dismissRows([n], 'Closed'),
   dismiss: (n) => dismissRows([n]),
-  'use-recommendation': (n, t) => {
-    const ta = t?.recommendation && ($(`.answer-input[data-focus="answer-${n}"]`) || $('.answer-input'));
-    if (ta) {
-      ta.value = t.recommendation;
-      setDraft(n, ta.value);
-      autosizeAnswer(ta);
-      S.answerErrors.delete(n);
-      removeAnswerErrorNode();
-      ta.focus({ preventScroll: true });
-    }
-  },
   'chat-latest': () => {
     const det = $('.detail-pane');
     if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; syncChatLatest(det); }
@@ -3017,7 +2663,7 @@ const ADMIN_SECS = [
   ['Repository', 'Where work starts and where results land.', [], true],
   ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
 ];
-const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users' };
+const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
 const adminSecHead = (title, desc) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
   h('p', { text: desc }));
@@ -3201,9 +2847,9 @@ function providerSetup() {
     display_information: { name: 'Tiny Factory' },
     features: { bot_user: { display_name: 'Factory', always_online: true } },
     oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
-      'channels:history', 'groups:history', 'reactions:read'] } },
+      'channels:history', 'groups:history'] } },
     settings: { socket_mode_enabled: true, event_subscriptions: {
-      bot_events: ['app_mention', 'message.channels', 'message.groups', 'reaction_added'] } }
+      bot_events: ['app_mention', 'message.channels', 'message.groups'] } }
   }, null, 2);
   const github = 'https://github.com/settings/apps/new?' + new URLSearchParams({
     name: 'Tiny Factory ' + repo.split('/').pop(), url: location.origin, webhook_active: 'false',
@@ -3402,7 +3048,7 @@ function providerSetup() {
 }
 
 const preciseCost = (v) => v === 0 ? '$0' : '$' + v.toFixed(v < 0.01 ? 4 : 3);
-const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued','publishing'].includes(t.status);
+const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued'].includes(t.status);
 function analyticsCharts() {
   const tickets = S.data?.tickets || [];
   const runs = tickets.filter((t) => t.run > 0);
@@ -3515,7 +3161,7 @@ function buildAdminView() {
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
           h('p.hint', hint))))),
-    set.watch_alerts && h('div.field', h('strong', 'Dependabot recommendations'),
+    set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
       !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
         : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
         : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
