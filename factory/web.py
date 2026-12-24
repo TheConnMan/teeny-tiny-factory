@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS web_streams (
 CREATE TABLE IF NOT EXISTS web_attempts (
     bucket text PRIMARY KEY, attempts int, expires timestamptz, locked timestamptz);
 CREATE TABLE IF NOT EXISTS web_oauth (
-    state text PRIMARY KEY, browser text, verifier text, expires timestamptz);
+    state text PRIMARY KEY, browser text, verifier text, signin_version bigint NOT NULL DEFAULT 0,
+    expires timestamptz);
 CREATE TABLE IF NOT EXISTS web_audit (
     at timestamptz DEFAULT now(), actor text, github boolean, action text, tickets bigint[], outcome text);
 """
@@ -110,15 +111,31 @@ def create_app(engine, db, config, providers=None):
     origins.update(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8080, 18590))
     allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
     github_admin = config.get("TF_GITHUB_ADMIN", "").strip().lower()
-    client_id = config.get("TF_GITHUB_CLIENT_ID")
+    mounted_id = config.get("TF_GITHUB_CLIENT_ID", "")
     public = config.get("TF_PUBLIC_URL", "").rstrip("/")
     secret_path = directory / "github-client-secret"
-    secret = secret_path.read_text().strip() if secret_path.exists() else ""
-    oauth = bool(client_id and secret and public)
-    callback = public + "/auth/github/callback"
+    mounted_secret = secret_path.read_text().strip() if secret_path.exists() else ""
+
+    def signin(c=None):
+        if providers is not None and hasattr(providers, "signin"):
+            return providers.signin(c)
+        configured = bool(mounted_id and mounted_secret and public)
+        return dict(version=0, configured=configured, mounted=configured, disabled=False,
+                    state="Mounted" if configured else "Not set up", client_id=mounted_id,
+                    secret=mounted_secret, public=public,
+                    callback=public + "/auth/github/callback" if public else "")
+
+    if providers is not None and hasattr(providers, "local_admin"):
+        providers.local_admin = lambda: any(role == "admin" for role, _ in users.values())
+    if providers is not None and hasattr(providers, "defaults"):
+        mounted = providers.defaults.setdefault("signin", {})
+        for key, value in (("client_id", mounted_id), ("secret", mounted_secret), ("public", public)):
+            if not mounted.get(key) and value:
+                mounted[key] = value
     with db.connection() as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(74129001)")
         conn.execute(SCHEMA)
+        conn.execute("ALTER TABLE web_oauth ADD COLUMN IF NOT EXISTS signin_version bigint NOT NULL DEFAULT 0")
 
     @app.after_request
     def headers(response):
@@ -141,7 +158,7 @@ def create_app(engine, db, config, providers=None):
         if row:
             name = row["login"]
             if row["github"] is not None:
-                if not oauth or name.lower() not in allowed:
+                if not signin()["configured"] or name.lower() not in allowed:
                     return None
                 return dict(row, role="admin" if name.lower() == github_admin else "member", author=name)
             if name in users:
@@ -187,15 +204,20 @@ def create_app(engine, db, config, providers=None):
         return Response((STATIC / "app.html").read_bytes(), mimetype="text/html")
 
     def login_page(message="", status=200):
-        link = '<a class="btn" href="/auth/github">Continue with GitHub</a>' if oauth else ""
+        link = '<a class="btn" href="/auth/github">Continue with GitHub</a>' if signin()["configured"] else ""
         return ((STATIC / "login.html").read_text().replace("{{github}}", link)
                 .replace("{{hidden}}", "").replace("{{error}}", message)), status
 
-    def signed_in(name, token=None, ttl=43200):
+    def signed_in(name, token=None, ttl=43200, github=False, version=None):
         # Only the browser holds the random key needed to decrypt this session's GitHub token.
         key = secrets.token_hex(32)
         encrypted = Fernet(base64.urlsafe_b64encode(bytes.fromhex(key))).encrypt(token.encode()) if token else None
-        with db.connection() as conn:
+        with db.connection() as conn, conn.transaction():
+            if github:
+                conn.execute("SELECT pg_advisory_xact_lock(74129005)")
+                current = signin(conn)
+                if current["version"] != version or not current["configured"]:
+                    return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
             conn.execute("DELETE FROM web_sessions WHERE expires<=now() OR sid=%s",
                          (digest(request.cookies.get(COOKIE, "")),))
             conn.execute("INSERT INTO web_sessions VALUES (%s,%s,%s,%s,now()+%s*interval '1 second')",
@@ -244,7 +266,8 @@ def create_app(engine, db, config, providers=None):
 
     @app.get("/auth/github")
     def github_start():
-        if not oauth:
+        sig = signin()
+        if not sig["configured"]:
             abort(404)
         if not permit("start", github=True):
             return login_page("Too many GitHub sign-in attempts.", 429)
@@ -252,9 +275,10 @@ def create_app(engine, db, config, providers=None):
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         with db.connection() as conn:
             conn.execute("DELETE FROM web_oauth WHERE expires<=now()")
-            conn.execute("INSERT INTO web_oauth VALUES (%s,%s,%s,now()+interval '10 minutes')",
-                         (digest(state), digest(browser), verifier))
-        query = urlencode(dict(client_id=client_id, redirect_uri=callback, state=state,
+            conn.execute("""INSERT INTO web_oauth(state,browser,verifier,signin_version,expires)
+                            VALUES (%s,%s,%s,%s,now()+interval '10 minutes')""",
+                         (digest(state), digest(browser), verifier, sig["version"]))
+        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state,
                                code_challenge=challenge, code_challenge_method="S256"))
         response = redirect("https://github.com/login/oauth/authorize?" + query, 303)
         response.set_cookie(OAUTH, browser, path="/auth/github", max_age=600, **FLAGS)
@@ -262,19 +286,21 @@ def create_app(engine, db, config, providers=None):
 
     @app.get("/auth/github/callback")
     def github_callback():
-        if not oauth:
+        sig = signin()
+        if not sig["configured"]:
             abort(404)
         if not permit("callback", github=True):
             return login_page("Too many GitHub sign-in attempts.", 429)
         with db.connection() as conn:
             row = conn.execute("""DELETE FROM web_oauth WHERE state=%s AND browser=%s AND expires>now()
-                                RETURNING verifier""", (digest(request.args.get("state", "")),
-                                                       digest(request.cookies.get(OAUTH, "")))).fetchone()
+                                RETURNING verifier,signin_version""",
+                               (digest(request.args.get("state", "")),
+                                digest(request.cookies.get(OAUTH, "")))).fetchone()
         code = request.args.get("code")
-        if not row or not code or request.args.get("error"):
+        if not row or not code or request.args.get("error") or row["signin_version"] != sig["version"]:
             return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
         try:
-            data = dict(client_id=client_id, client_secret=secret, redirect_uri=callback,
+            data = dict(client_id=sig["client_id"], client_secret=sig["secret"], redirect_uri=sig["callback"],
                         code=code, code_verifier=row["verifier"])
             result = httpx.post("https://github.com/login/oauth/access_token", data=data,
                                 headers={"Accept": "application/json"}).raise_for_status().json()
@@ -288,7 +314,7 @@ def create_app(engine, db, config, providers=None):
             return login_page("GitHub sign-in was refused.", 400)
         if not isinstance(name, str) or name.lower() not in allowed:
             return login_page("This GitHub account is not allowed here.", 403)
-        return signed_in(name, token, ttl)
+        return signed_in(name, token, ttl, github=True, version=row["signin_version"])
 
     def online():
         with db.connection() as conn:
