@@ -72,18 +72,17 @@ const MOBILE_MQ = '(max-width: 859px)';
 const S = {
   data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
   detailOpen: false, pending: new Set(), pausePending: false, saving: false,
-  adminDirty: false, adminTab: 'settings', evals: { loading: false, data: null, error: '' },
+  adminDirty: false, adminTab: 'settings',
   returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
   shelves: { review: true, merging: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
-  liveFlushPending: false, toastTimer: null, clearBatch: null, clearAnimTimer: null,
-  hiddenCleared: new Set(), rowErrors: new Map(), foldState: {}, workOpen: {}, workRawOpen: {},
+  liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {}, workRawOpen: {},
   mode: 'dark', themeToastTimer: null,
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
-  mergeConfirm: null, closeConfirm: null, mergeErrors: new Map(),
+  mergeErrors: new Map(),
   mergeFadeFor: null, mergePending: new Set(), mergeCancelPending: new Set(),
   closePending: new Set(), mergeMoment: null, trackerPrev: {}
 };
@@ -183,7 +182,6 @@ const extLink = (href, spec, ...args) => {
 const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
-const confirmProgress = (on) => on && h('span.merge-progress', { 'aria-hidden': 'true' });
 
 const KEY_ATTRS = ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-timeline-key', 'data-ticket'];
 const nodeKey = (n) => (n?.nodeType === 1 ? KEY_ATTRS.map((a) => n.getAttribute(a)).find(Boolean) || null : null);
@@ -531,7 +529,6 @@ const mdEl = (tag, cls, text, block) => h(tag, { class: cls || null }, block ? m
 
 const baseBranch = () => (S.settings?.base_branch?.trim?.() || S.data?.base_branch || 'main');
 const findTicket = (n) => (S.data && n != null ? S.data.tickets.find((t) => t.number === Number(n)) || null : null);
-const isClearedHidden = (n) => S.hiddenCleared.has(Number(n));
 const hasStartedBy = () => !!S.data?.tickets.some((t) => !!t.started_by);
 const mineActive = () => S.mineOnly && !!S.data?.me && hasStartedBy();
 const matchesMine = (t) => !mineActive() || String(t.started_by || '').toLowerCase() === S.data.me.toLowerCase();
@@ -596,7 +593,7 @@ function counts(tickets) {
 
 const currentSidebarTicket = () => (S.route === 'inbox' && S.missingTicket === null && S.selected != null
   ? findTicket(S.selected) : null);
-const sidebarTicket = (t, cur) => !isClearedHidden(t.number) && (matchesMine(t) || (cur && t.number === cur.number));
+const sidebarTicket = (t, cur) => matchesMine(t) || (cur && t.number === cur.number);
 
 function visibleTickets() {
   if (!S.data) return [];
@@ -608,7 +605,7 @@ function visibleTickets() {
   ];
 }
 function pickDefault() {
-  const all = S.data ? S.data.tickets.filter((t) => !isClearedHidden(t.number)) : [];
+  const all = S.data ? S.data.tickets : [];
   return (all.find((t) => displayGroup(t) === 'needs') || all[0])?.number ?? null;
 }
 function changeCounts(t) {
@@ -743,10 +740,7 @@ function quickCommandsList() {
     ['cmd-mine', S.mineOnly ? 'Show all' : 'Show mine', 'ticket', hasStartedBy(), () => setMineOnly(!S.mineOnly)],
     ['cmd-theme-mode', S.mode === 'light' ? 'Switch to dark' : 'Switch to light', S.mode === 'light' ? 'moon' : 'sun', true, toggleThemeMode],
     ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl), openPr],
-    ['cmd-merge', 'Merge PR', 'prOpen', canMerge, () => {
-      armMerge(t);
-      $(`[data-focus="merge-${t.number}"]`)?.focus({ preventScroll: true });
-    }],
+    ['cmd-merge', 'Merge PR', 'prOpen', canMerge, () => doMerge(t)],
     ['cmd-retry', 'Retry', 'retry', !!t?.can_retry, () => doRetry(t.number)],
     ['cmd-stop', 'Stop', 'stop', !!t?.can_stop, () => doStop(t.number)]
   ].filter((d) => d[3]).map(([id, label, ico, , run]) => ({ kind: 'command', id, label, icon: ico, run }));
@@ -782,7 +776,7 @@ const exactMatch = (t, isPr) => (isPr
 
 function computeQuickItems() {
   const q = S.quick.query.trim();
-  const all = S.data ? S.data.tickets.filter((t) => !isClearedHidden(t.number)) : [];
+  const all = S.data ? S.data.tickets : [];
   const tItem = (ticket, match, exact) => ({
     kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, match, exact
   });
@@ -1083,7 +1077,6 @@ async function loadState(opts = {}) {
     const prev = S.data;
     const prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
     S.data = json;
-    reconcileMergeState();
     const nowSel = S.selected != null ? findTicket(S.selected) : null;
     if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') {
       S.focusAnswerPending = nowSel.number;
@@ -1206,7 +1199,6 @@ function handleTicketsEvent(data) {
     }
   }
   S.data.now = Math.floor(nowSec());
-  reconcileMergeState();
   updateChrome();
   refreshInbox();
   if (selChanged && selChanged.before !== selChanged.after) {
@@ -2096,12 +2088,6 @@ function mergeButtonState(t, pending) {
   if (S.mergePending.has(n)) {
     return { cls: 'btn primary merge-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: 'Merging pull request', action: '' };
   }
-  if (S.mergeConfirm?.ticket === n) {
-    const ci = ciEffective(t);
-    const title = (hasMergeConflict(t) ? `Fixes the conflict with ${branch}. Esc to cancel.` : `Merges into ${branch}. Esc to cancel.`)
-      + (ci.state === 'running' ? ' CI still running.' : ci.state === 'failed' ? ' CI failed.' : '');
-    return { cls: 'btn primary merge-btn is-confirming', label: 'Confirm', icon: 'prOpen', disabled: false, title, aria: title, action: 'confirm-merge', progress: true };
-  }
   if (t.updating === true) {
     return { cls: 'btn merge-btn updating-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: `Updating with ${branch}…`, action: '' };
   }
@@ -2115,7 +2101,7 @@ function mergeButtonState(t, pending) {
     : canMerge ? (conflict ? `Fix the conflict with ${branch}` : 'Merge this pull request')
     : (conflict ? 'Fix conflict not available' : 'Merge not available');
   return { cls: 'btn primary merge-btn', label: conflict ? 'Fix conflict' : 'Merge PR', icon: 'prOpen',
-    disabled: pending || !canMerge, title, action: canMerge ? 'arm-merge' : '' };
+    disabled: pending || !canMerge, title, action: canMerge ? 'merge' : '' };
 }
 
 function buildMergeButton(t, pending) {
@@ -2127,7 +2113,7 @@ function buildMergeButton(t, pending) {
     'data-key': 'merge-btn', 'data-action': st.action || null,
     'data-ticket': String(t.number), 'data-focus': 'merge-' + t.number,
     disabled: st.disabled, title: st.title || null, 'aria-label': st.aria || null
-  }, icon(st.icon), actionLabel(st.label, st.label), confirmProgress(st.progress),
+  }, icon(st.icon), actionLabel(st.label, st.label),
     st.cancelX && h('span.merge-cancel-x', { 'aria-hidden': 'true' }, icon('x', 12)));
 }
 
@@ -2142,16 +2128,15 @@ function buildCloseButton(t) {
   }
   const hasField = Object.hasOwn(t, 'can_close') && t.can_close != null;
   const canClose = t.can_close === true;
-  const confirming = S.closeConfirm?.ticket === n && canClose;
   const title = !hasField ? 'Coming in a few minutes'
-    : canClose ? (confirming ? 'Closes the pull request. Esc to cancel.' : 'Close the pull request')
+    : canClose ? 'Close the pull request'
     : 'Closing not available';
   return btn('button.btn.sm.close-btn', {
-    class: confirming ? 'primary is-confirming' : 'quiet',
-    'data-key': 'close-btn', 'data-action': confirming ? 'confirm-close' : 'arm-close',
+    class: 'quiet',
+    'data-key': 'close-btn', 'data-action': 'close',
     'data-ticket': String(n), 'data-focus': 'close-' + n,
-    disabled: pending || !canClose, title, 'aria-label': confirming ? title : null
-  }, actionLabel(confirming ? 'Confirm' : 'Close', confirming ? 'Confirm' : 'Close'), confirmProgress(confirming));
+    disabled: pending || !canClose, title
+  }, actionLabel('Close', 'Close'));
 }
 
 function buildThreadHeader(t) {
@@ -2378,7 +2363,7 @@ function duskCount(number) {
 function buildNeedsHeading(rows) {
   const started = hasStartedBy();
   const others = started
-    ? S.data.tickets.filter((t) => !isClearedHidden(t.number) && displayGroup(t) === 'needs' && !matchesMine(t)).length : 0;
+    ? S.data.tickets.filter((t) => displayGroup(t) === 'needs' && !matchesMine(t)).length : 0;
   return h('div.grp.grp-needs',
     h('span.grp-label', { text: 'Needs you' }), duskCount(rows.length),
     started && mineActive() && others > 0 && h('span.grp-others', { text: `${others} from others` }),
@@ -2750,7 +2735,7 @@ function moveSelection(delta) {
   setSr(`Ticket ${ticketRef(t)}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
 }
 
-/* ---------- actions, confirms and undo ---------- */
+/* ---------- actions ---------- */
 
 const appendTimeline = (t, at, text) => { t.timeline = (Array.isArray(t.timeline) ? t.timeline : []).concat([{ at, text }]); };
 const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
@@ -2760,62 +2745,17 @@ const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
   appendTimeline(t, now, 'Cleared by you');
 };
-const confirmReady = (kind, t) => {
-  const c = S[kind];
-  return (t && c && c.ticket === t.number && Date.now() - c.at >= 400) ? c : null;
-};
-
-function cancelConfirm(kind, render) {
-  const c = S[kind];
-  if (!c) return;
-  clearTimeout(c.timer);
-  S[kind] = null;
-  if (render && S.route === 'inbox') renderInbox({ preserve: true });
-}
-function armConfirm(kind, t) {
-  cancelConfirm(kind, false);
-  const timer = setTimeout(() => {
-    if (S[kind]?.ticket === t.number) { S[kind] = null; if (S.route === 'inbox' && S.data) renderInbox({ preserve: true }); }
-  }, 5000);
-  S[kind] = { ticket: t.number, sha: t.head_sha, conflict: hasMergeConflict(t), at: Date.now(), timer };
-  if (kind === 'mergeConfirm') { S.mergeErrors.delete(t.number); S.mergeFadeFor = t.number; }
-  renderInbox({ preserve: true });
-}
-const armMerge = (t) => { if (mergeCanArm(t)) armConfirm('mergeConfirm', t); };
-const armClose = (t) => { if (t && hasOpenPr(t) && t.can_close === true) armConfirm('closeConfirm', t); };
-
-function reconcileMergeState() {
-  const c = S.mergeConfirm;
-  if (!c) return false;
-  const t = findTicket(c.ticket);
-  const shaChanged = !!t && t.status === 'pr_open' && mergeShaReady(t) && t.head_sha !== c.sha;
-  if (!t || !isMergeStatus(t) || !mergeShaReady(t) || shaChanged || t.updating === true) {
-    cancelConfirm('mergeConfirm', false);
-    if (shaChanged) {
-      const msg = t.head_by === 'factory' ? `Just updated with ${baseBranch()}. Merge again.` : 'The branch changed. Review it again.';
-      S.mergeErrors.set(t.number, msg);
-    }
-    return true;
-  }
-  return false;
-}
-
-async function confirmMerge(t) {
-  const c = confirmReady('mergeConfirm', t);
-  if (!c) return;
-  if (!mergeShaReady(t) || t.head_sha !== c.sha || hasMergeConflict(t) !== c.conflict) {
-    cancelConfirm('mergeConfirm', false);
-    S.mergeErrors.set(t.number, 'The branch changed. Review it again.');
-    return renderInbox({ preserve: true });
-  }
-  cancelConfirm('mergeConfirm', false);
+async function doMerge(t) {
+  if (!t || !mergeCanArm(t) || S.mergePending.has(t.number)) return;
+  const conflict = hasMergeConflict(t);
+  const sha = t.head_sha;
   S.mergePending.add(t.number);
   S.mergeErrors.delete(t.number);
   S.mergeFadeFor = t.number;
   renderInbox({ preserve: true });
   const res = await postAction(
-    (c.conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: c.sha })
+    (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
+    new URLSearchParams({ csrf: S.data?.csrf || '', sha })
   );
   S.mergePending.delete(t.number);
   if (!res?.ok) {
@@ -2836,7 +2776,7 @@ async function confirmMerge(t) {
     S.mergeMoment = null;
     renderInbox({ preserve: true });
     setSr(`Merge queued for ${ticketRef(t)}.`);
-  } else if (c.conflict) { renderInbox({ preserve: true });
+  } else if (conflict) { renderInbox({ preserve: true });
     setSr(`Fixing conflict for ${ticketRef(t)}.`);
     loadState({ force: true });
   } else { S.mergeMoment = { ticket: t.number };
@@ -2881,14 +2821,12 @@ async function cancelMergeQueue(n) {
   }
 }
 
-async function confirmClose(t) {
-  const c = confirmReady('closeConfirm', t);
-  if (!c) return;
-  cancelConfirm('closeConfirm', false);
+async function doClose(t) {
+  if (!t || !hasOpenPr(t) || t.can_close !== true || S.closePending.has(t.number)) return;
   S.closePending.add(t.number);
   renderInbox({ preserve: true });
   const res = await postAction('/api/close?t=' + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: c.sha || t.head_sha || '' }));
+    new URLSearchParams({ csrf: S.data?.csrf || '', sha: t.head_sha || '' }));
   S.closePending.delete(t.number);
   if (res?.ok) {
     Object.assign(t, res.ticket || {
@@ -2945,10 +2883,6 @@ const doRetry = (n) => ticketAction(n, {
     appendTimeline(t, now, 'Retry queued by you');
   }
 });
-const doDismiss = (n) => ticketAction(n, {
-  can: (t) => t.can_dismiss, url: `/tickets/${n}/dismiss`, errVerb: 'clear',
-  okSr: (id) => `Cleared #${id}.`, mutate: markCleared
-});
 const doRunCi = (n) => ticketAction(n, {
   can: (t) => t.can_run_ci, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
   okSr: (id) => `CI requested for #${id}.`,
@@ -2983,107 +2917,50 @@ async function doPauseToggle() {
   renderInbox({ preserve: true });
 }
 
-function updateUndoBar() {
-  const bar = $('#undo-bar');
-  if (!bar) return;
-  const count = S.clearBatch?.ids.size || 0;
-  bar.hidden = !count;
-  if (count) setIf($('.undo-text', bar), 'textContent', `${S.clearBatch.verb || 'Cleared'} ${count}`);
-}
-function dropClearBatch(batch) {
-  clearTimeout(batch.timer);
-  const ids = Array.from(batch.ids);
-  if (S.clearBatch === batch) S.clearBatch = null;
-  ids.forEach((n) => { S.hiddenCleared.delete(n); S.pending.delete(n); });
-  updateUndoBar();
-  return ids;
-}
-function clearRows(nums, opts = {}) {
+async function dismissRows(nums, verb = 'Cleared') {
   if (isViewer() || !S.data) return;
-  const ids = [...new Set(nums.map(Number))]
-    .filter((n) => Number.isFinite(n) && !isClearedHidden(n) && findTicket(n)?.can_dismiss !== false && findTicket(n));
-  if (!ids.length) return;
-  const verb = opts.verb || 'Cleared';
-  const batch = (S.clearBatch ||= { ids: new Set(), timer: null, verb });
-  batch.verb = verb;
-  ids.forEach((n) => { batch.ids.add(n); S.hiddenCleared.add(n); S.pending.add(n); S.rowErrors.delete(n); });
-  clearTimeout(batch.timer);
-  batch.timer = setTimeout(() => commitClearBatch(batch), 6000);
-  updateUndoBar();
-  setSr(`${verb} ${ids.length} ${ids.length === 1 ? 'ticket' : 'tickets'}. Undo for 6 seconds.`);
-  const rowEls = ids.map((n) => $(`.row[data-ticket="${n}"]`)).filter(Boolean);
-  const finish = () => {
-    S.clearAnimTimer = null;
-    if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
-  };
-  clearTimeout(S.clearAnimTimer);
-  if (!reducedMotion() && rowEls.length) {
-    rowEls.forEach((el, i) => {
-      el.style.overflow = 'hidden';
-      animateEl(el,
-        [{ height: el.getBoundingClientRect().height + 'px', opacity: 1 }, { height: '0px', opacity: 0 }],
-        { duration: 180, delay: Math.min(i * 22, 220), easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'forwards' });
-    });
-    S.clearAnimTimer = setTimeout(finish, 180 + Math.min((rowEls.length - 1) * 22, 220));
-  } else finish();
-}
-function undoClear() {
-  if (!S.clearBatch) return;
-  clearTimeout(S.clearAnimTimer);
-  const ids = dropClearBatch(S.clearBatch);
-  if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
-  setSr(`Restored ${ids.length} ${ids.length === 1 ? 'ticket' : 'tickets'}.`);
-}
-async function commitClearBatch(batch) {
-  if (!batch || S.clearBatch !== batch) return;
-  clearTimeout(batch.timer);
-  S.clearBatch = null;
-  updateUndoBar();
-  const ids = Array.from(batch.ids);
-  const now = Math.floor(Date.now() / 1000);
-  const results = await Promise.all(ids.map(async (n) => ({ n, res: await postAction(`/tickets/${n}/dismiss`) })));
-  let failed = 0;
-  for (const { n, res } of results) {
+  const ids = [...new Set(nums.map(Number))].filter((n) => {
     const t = findTicket(n);
-    if (res?.ok && t) markCleared(t, now);
-    else if (!res?.ok) {
-      failed++;
-      const r = res?.error || 'The server did not answer.';
-      S.rowErrors.set(n, r);
-      showToast(`Could not clear #${n}. ${r}`, 'error');
+    return t && t.can_dismiss !== false && !S.pending.has(n);
+  });
+  if (!ids.length) return;
+  ids.forEach((n) => { S.pending.add(n); S.rowErrors.delete(n); });
+  renderInbox({ preserve: true });
+  const now = Math.floor(Date.now() / 1000);
+  let failed = 0, error = '';
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const res = await postAction('/api/dismiss', new URLSearchParams({ t: chunk.join(',') }));
+    for (const n of chunk) {
+      const t = findTicket(n);
+      if (res?.ok && t) markCleared(t, now);
+      else if (!res?.ok) {
+        failed++;
+        error = res?.error || 'The server did not answer.';
+        S.rowErrors.set(n, error);
+      }
+      S.pending.delete(n);
     }
-    S.hiddenCleared.delete(n);
-    S.pending.delete(n);
   }
   if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
-  failed ? setAlert(`Could not close ${failed} ${failed === 1 ? 'ticket' : 'tickets'}.`)
-    : setSr(`${batch.verb || 'Cleared'} ${ids.length}.`);
-}
-function flushClearOnPageHide() {
-  if (!S.clearBatch?.ids.size) return;
-  for (const n of dropClearBatch(S.clearBatch)) {
-    try {
-      fetch(`/tickets/${n}/dismiss`, {
-        method: 'POST', body: new URLSearchParams({ csrf: S.data?.csrf || '' }),
-        credentials: 'same-origin', keepalive: true, headers: { Accept: 'application/json' }
-      });
-    } catch {}
-  }
+  if (failed) {
+    const msg = `Could not clear ${failed} ${failed === 1 ? 'ticket' : 'tickets'}. ${error}`;
+    setAlert(msg);
+    showToast(msg, 'error');
+  } else setSr(`${verb} ${ids.length}.`);
 }
 const clearFinished = () => {
   const rows = (S.data?.tickets || []).filter((t) =>
-    !isClearedHidden(t.number) && t.can_dismiss !== false
-    && ['failed', 'stopped', 'no_pr'].includes(t.status) && !hasOpenPr(t));
-  if (rows.length) clearRows(rows.map((t) => t.number), { verb: 'Cleared' });
+    t.can_dismiss !== false && ['failed', 'stopped', 'no_pr'].includes(t.status) && !hasOpenPr(t));
+  if (rows.length) dismissRows(rows.map((t) => t.number));
 };
 
 const ACTIONS = {
   stop: doStop, retry: doRetry, 'run-ci': doRunCi, reopen: doReopen, pause: doPauseToggle,
-  'send-answer': sendAnswer, 'arm-merge': (_, t) => t && armMerge(t),
-  'confirm-merge': (_, t) => t && confirmMerge(t), 'merge-cancel': cancelMergeQueue,
-  'arm-close': (_, t) => t && armClose(t), 'confirm-close': (_, t) => t && confirmClose(t),
-  'close-ticket': (n) => clearRows([n], { verb: 'Closed' }),
-  dismiss: (n, t) => (t?.group === 'needs' ? clearRows([n]) : doDismiss(n)),
+  'send-answer': sendAnswer, merge: (_, t) => t && doMerge(t), 'merge-cancel': cancelMergeQueue,
+  close: (_, t) => t && doClose(t),
+  'close-ticket': (n) => dismissRows([n], 'Closed'),
+  dismiss: (n) => dismissRows([n]),
   'use-recommendation': (n, t) => {
     const ta = t?.recommendation && ($(`.answer-input[data-focus="answer-${n}"]`) || $('.answer-input'));
     if (ta) {
@@ -3596,55 +3473,12 @@ function buildAnalyticsSection() {
     h('div.charts', ...analyticsCharts()));
 }
 
-const EVAL_CMD = 'python3 -m pytest -q tests/test_evals.py';
-function evalsBody() {
-  if (S.evals.loading) return [h('p.evals-status', { role: 'status', text: 'Loading eval catalog…' })];
-  if (S.evals.error) return [h('p.evals-error', { role: 'alert', text: 'Could not load the eval catalog. ' + S.evals.error }),
-    btn('button.btn.sm', { 'data-evals-retry': '' }, icon('retry', 14), h('span', { text: 'Try again' }))];
-  const data = S.evals.data;
-  if (!data || !Array.isArray(data.cases)) return [h('p.evals-status', { text: 'No eval cases loaded.' })];
-  const repo = 'curie-eng/tiny-factory';
-  const byCat = new Map();
-  for (const item of data.cases) {
-    const cat = String(item?.category || 'uncategorized');
-    if (!byCat.has(cat)) byCat.set(cat, []);
-    byCat.get(cat).push(item);
-  }
-  const groups = [...byCat.entries()].map(([cat, cases]) => h('section.evals-group', { 'data-evals-group': cat },
-    h('h3.evals-cat', { text: cat }),
-    h('ul.evals-cases', ...cases.map((item) => h('li.evals-case', { 'data-evals-case': String(item?.name || '') },
-      h('div.evals-name', { text: String(item?.name || '') }),
-      h('ul.evals-criteria', ...(Array.isArray(item?.criteria) ? item.criteria : []).map((c) => h('li', { text: String(c) }))))))));
-  return [
-    h('p.evals-help', { text: 'These offline tests check factory behavior using scripted inputs. Each case shows expected behavior, not a pass or fail result. Run the command below from the factory repo or open CI. Model quality is not scored.' }),
-    h('div.evals-run',
-      h('div.code-box', h('pre', h('code', { text: EVAL_CMD }))),
-      h('p', repo ? extLink(`https://github.com/${repo}/actions/workflows/check.yml`, 'a.text-link',
-        icon('external', 14), h('span', { text: 'GitHub Actions · Check' })) : h('span', { text: 'Public GitHub Actions · Check' })),
-      h('p.evals-revision', 'Revision ', h('code', { text: String(data.revision || 'unknown') }))),
-    ...groups
-  ];
-}
-function syncEvalsPanel() { const slot = $('[data-evals-panel]'); if (slot) slot.replaceChildren(...evalsBody()); }
-async function loadEvals(force = false) {
-  if (S.evals.loading || (S.evals.data && !force)) return;
-  S.evals.loading = true; S.evals.error = '';
-  syncEvalsPanel();
-  try {
-    const { status, data } = await fetchJson('/static/evals.json');
-    if (status === 401) return;
-    if (!data || !Array.isArray(data.cases)) throw Error('Unexpected response.');
-    S.evals.data = data;
-  } catch (err) { S.evals.error = err?.message || 'The server did not answer.'; }
-  finally { S.evals.loading = false; syncEvalsPanel(); }
-}
 function selectAdminTab(name, focus) {
-  if (!['settings', 'analytics', 'evals'].includes(name)) return;
+  if (!['settings', 'analytics'].includes(name)) return;
   if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
   S.adminTab = name;
   syncTabSet($$('[data-admin-tab]'), $$('[data-admin-panel]'), name, ADMIN_TABS, focus);
   if (name === 'analytics') updateAnalytics();
-  if (name === 'evals' && !S.evals.data && !S.evals.loading) loadEvals();
 }
 function updateAnalytics() {
   const panel = $('[data-analytics-panel]');
@@ -3712,7 +3546,7 @@ function renderAdmin() {
   $('.main-pane')?.classList.add('is-admin');
   $('#app')?.classList.remove('detail-open');
   $('#app')?.classList.add('view-admin');
-  const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics'], ['evals', 'Evals']];
+  const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics']];
   const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
@@ -3733,8 +3567,7 @@ function renderAdmin() {
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
     h('div.admin-wrap',
       panel('settings', providerSetup(), buildAdminView()),
-      panel('analytics', buildAnalyticsSection()),
-      panel('evals', h('section.form-sec.evals', { 'data-evals-panel': '' }, ...evalsBody()))))
+      panel('analytics', buildAnalyticsSection())))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
   const scroll = $('.admin-wrap', old)?.scrollTop || 0;
@@ -3835,7 +3668,6 @@ async function onSaveSettings(e) {
 }
 
 /* ---------- events and boot ---------- */
-const CONFIRMS = [['closeConfirm', '.close-btn', 'confirm-close', 'close-'], ['mergeConfirm', '.merge-btn', 'confirm-merge', 'merge-']];
 const isModifiedClick = (e) => e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0);
 const CLICK_ROUTES = [
   ['.pill', (e) => { if (!S.data?.paused) return false; e.preventDefault(); doPauseToggle(); }],
@@ -3850,7 +3682,6 @@ const CLICK_ROUTES = [
     S.discardTarget = null;
   }],
   ['[data-discard-confirm]', (e) => { e.preventDefault(); performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }],
-  ['[data-undo-clear]', (e) => { e.preventDefault(); undoClear(); }],
   ['[data-logout]', (e) => { e.preventDefault(); $('.logout-form')?.submit(); }],
   ['[data-shelf-toggle]', (e, el) => {
     e.preventDefault();
@@ -3892,7 +3723,6 @@ const CLICK_ROUTES = [
     storeSetJson(KEYS.workOpen, S.workOpen);
     applyWorkOpen(n, run, open);
   }],
-  ['[data-evals-retry]', (e) => { e.preventDefault(); loadEvals(true); }],
   ['.tab-bar [role="tab"]', (e, el) => { e.preventDefault();
     el.dataset.tab ? selectThreadTab(el.dataset.tab, false) : selectAdminTab(el.dataset.adminTab, false); }],
   ['[data-mine]', (e, el) => { e.preventDefault(); setMineOnly(el.dataset.mine === 'mine'); }],
@@ -3908,13 +3738,6 @@ function bindEvents() {
         el.remove();
         if (line?.classList.contains('thread-head-line') && !line.children.length) line.parentElement?.remove();
       });
-    }
-    for (const [kind, cls, act] of CONFIRMS) {
-      if (!S[kind] || e.target.closest(cls)) continue;
-      cancelConfirm(kind, false);
-      setTimeout(() => {
-        if (S.route === 'inbox' && S.data && !S[kind] && $(`[data-action="${act}"]`)) renderInbox({ preserve: true });
-      }, 0);
     }
     for (const [sel, fn] of CLICK_ROUTES) {
       const el = e.target.closest(sel);
@@ -3944,13 +3767,6 @@ function bindEvents() {
     if (mod && !e.altKey && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); return toggleSidebar(); }
     if (quickDialog.open) return handleQuickKey(e);
     if (e.key === '/' && !inField && !mod && !e.altKey) { e.preventDefault(); return openQuick(); }
-    for (const [kind, , , prefix] of CONFIRMS) if (S[kind] && e.key === 'Escape') {
-      e.preventDefault();
-      const n = S[kind].ticket;
-      cancelConfirm(kind, false);
-      renderInbox({ preserve: true });
-      return $(`[data-focus="${prefix}${n}"]`)?.focus({ preventScroll: true });
-    }
     if ((e.key === '[' || e.key === ']') && !inField && !mod && !e.altKey) { e.preventDefault(); return toggleThemeMode(); }
     if (S.route === 'admin' && e.key === 'Escape') {
       const bar = $('.discard-bar');
@@ -3968,14 +3784,13 @@ function bindEvents() {
     else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
     else if (e.key === 'e') {
       const sel = S.selected != null ? findTicket(S.selected) : null;
-      if (sel && sel.group === 'needs' && sel.can_dismiss !== false && !isClearedHidden(sel.number)) {
+      if (sel && sel.group === 'needs' && sel.can_dismiss !== false) {
         e.preventDefault();
-        clearRows([sel.number]);
+        dismissRows([sel.number]);
       }
     }
   });
   addEventListener('popstate', onPopState);
-  addEventListener('pagehide', flushClearOnPageHide);
   addEventListener('resize', () => { $('#side-main')?.onscroll?.(); $$('[data-tracker]').forEach(layoutTracker); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
     $$('[data-tracker]').forEach(layoutTracker);

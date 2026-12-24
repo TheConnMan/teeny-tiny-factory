@@ -176,7 +176,7 @@ def create_app(engine, db, config, providers=None):
     @app.get("/favicon.ico")
     @app.get("/static/<file>")
     def asset(file="favicon.svg"):
-        if file != "evals.json" and not file.endswith((".css", ".js", ".woff2", ".svg", ".txt")):
+        if not file.endswith((".css", ".js", ".woff2", ".svg", ".txt")):
             abort(404)
         return send_from_directory(STATIC, file)
 

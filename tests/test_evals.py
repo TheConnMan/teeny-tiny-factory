@@ -7,7 +7,6 @@ worker paths. No model provider or paid model is called.
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import uuid
@@ -578,11 +577,3 @@ def test_factory_eval_case(case, pg_server, tmp_path, monkeypatch):
     ]
     assert not failed, f"{case['name']} ({case['category']}) failed pass criteria:\n" + "\n".join(failed)
 
-
-def test_catalog_matches_decision_cases():
-    catalog = json.loads((WORKER_PATH.parents[1] / "web/static/evals.json").read_text())
-    assert catalog["cases"] == [
-        dict(name=c["name"], category=c["category"],
-             criteria=[f"{k.replace('_', ' ')} = {v}" for k, v in c["criteria"].items()])
-        for c in CASES
-    ]
