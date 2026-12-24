@@ -308,6 +308,16 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
+        question = str(t.get("question") or "").strip()
+        summary = str(t.get("summary") or t.get("plan") or "").strip()
+        recent = []
+        for message in (t.get("messages") or [])[-8:]:
+            text = str(message.get("text") or "").strip()
+            if text:
+                recent.append(dict(who=str(message.get("who") or ""), name=str(message.get("name") or ""), text=text[:2000]))
+        while recent and sum(len(m["text"]) + len(m["name"]) + 40 for m in recent) > 12000:
+            recent.pop(0)
+        t["context"] = dict(question=question, summary=summary, messages=recent) if (question or request or kind == "message") else {}
         t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
@@ -522,7 +532,8 @@ class Engine:
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                         **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+                         **{k: t[k] for k in ("number", "title", "body", "kind", "request")},
+                         "context": t.get("context") or {}, "scripted": self.scripted}
             return
         job = self.store.job(c, n)
         if not job:

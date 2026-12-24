@@ -92,7 +92,7 @@ def view(t, waiting=False):
     done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
     group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
-    public = {k: v for k, v in t.items() if k not in ("task", "approval", "sent", "last_comment", "linear_id")}
+    public = {k: v for k, v in t.items() if k not in ("task", "context", "approval", "sent", "last_comment", "linear_id")}
     if waiting:
         public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
     return dict(public, group=group, status="running" if status == "publishing" else status,

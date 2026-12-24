@@ -1083,3 +1083,36 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     ticket = node.state()["tickets"][0]
     assert ticket["cost_usd"] == pytest.approx(0.1841)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
+
+
+@pytest.mark.parametrize("path", ["web", "slack", "github"])
+def test_resumed_context_carries_question_summary_and_bounded_thread(system, path):
+    (a, _), gh, jobs, pool = system
+    a.sync()
+    history = [dict(at=i, who="person", name="alex", text=f"old-{i} " + "x" * 2500) for i in range(12)]
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="question", question="Use A or B?", summary="Plan A is ready.",
+                      messages=[dict(at=0, who="ticket", name="alex", text="A small change.")] + history,
+                      last_comment=0)
+        a.save(c, ticket)
+    gh.comment = lambda *args: {"id": 900}
+    if path == "web":
+        a.action("answer", 7, dict(id="web-1", text="B"), "alex", "token")
+    elif path == "slack":
+        with a.store.lock(7) as c:
+            a.store.bind_slack_thread(c, "C1", "100.1", 7)
+        assert a.handle_slack(dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="B")) == 7
+    else:
+        gh.entries = [dict(id=501, user=dict(login="alex", type="User"), body="@demo B",
+                           created_at="2026-01-01T00:05:00Z")]
+        a.sync()
+
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert task["context"]["question"] == "Use A or B?"
+    assert task["context"]["summary"] == "Plan A is ready."
+    assert any("B" in m["text"] for m in task["context"]["messages"])
+    assert len(task["context"]["messages"]) <= 8
+    assert all(len(m["text"]) <= 2000 for m in task["context"]["messages"])

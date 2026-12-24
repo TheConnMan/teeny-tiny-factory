@@ -114,26 +114,95 @@ def unpack_source(archive_bytes: bytes, repo: Path) -> None:
                 os.chmod(dest, m.mode & 0o777)
 
 
-def scan_repo(repo: Path) -> dict[str, bytes]:
+class RepoSnapshot(dict):
+    def __init__(self, files=None, modes=None, symlinks=None, dirs=None):
+        super().__init__(files or {})
+        self.modes = modes or {}
+        self.symlinks = symlinks or {}
+        self.dirs = set(dirs or ())
+
+    def __eq__(self, other):
+        if isinstance(other, RepoSnapshot):
+            return (dict.__eq__(self, other) and self.modes == other.modes
+                    and self.symlinks == other.symlinks and self.dirs == other.dirs)
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other):
+        return not self == other
+
+
+def scan_repo(repo: Path) -> RepoSnapshot:
     files: dict[str, bytes] = {}
+    modes: dict[str, int] = {}
+    symlinks: dict[str, str] = {}
+    dirs: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
         dp = Path(dirpath)
+        if dp != repo:
+            dirs.add(dp.relative_to(repo).as_posix())
+        for name in sorted(dirnames):
+            full = dp / name
+            rel = full.relative_to(repo).as_posix()
+            if not is_excluded(rel) and full.is_symlink():
+                symlinks[rel] = os.readlink(full)
         dirnames[:] = [d for d in sorted(dirnames) if not (dp / d).is_symlink() and not is_excluded((dp / d).relative_to(repo).as_posix())]
         for name in sorted(filenames):
             full = dp / name
             rel = full.relative_to(repo).as_posix()
-            if not full.is_symlink() and full.is_file() and not is_excluded(rel):
+            if is_excluded(rel):
+                continue
+            if full.is_symlink():
+                symlinks[rel] = os.readlink(full)
+            elif full.is_file():
                 files[rel] = full.read_bytes()
-    return files
+                modes[rel] = os.lstat(full).st_mode & 0o7777
+    return RepoSnapshot(files, modes, symlinks, dirs)
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
 
 
 def restore_repo(repo: Path, snapshot: dict[str, bytes]) -> None:
-    for entry in list(repo.iterdir()):
-        shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
-    for rel, data in snapshot.items():
+    meta = isinstance(snapshot, RepoSnapshot)
+    before = snapshot if meta else RepoSnapshot(snapshot)
+    current = scan_repo(repo)
+    before_paths = set(before) | set(before.symlinks)
+    current_paths = set(current) | set(current.symlinks)
+    for rel in sorted(current_paths - before_paths):
+        _remove_path(repo / rel)
+    for rel in sorted(current.dirs - before.dirs, key=lambda p: p.count("/"), reverse=True):
+        try:
+            (repo / rel).rmdir()
+        except OSError:
+            pass
+    for rel in sorted(before.dirs):
+        path = repo / rel
+        if not path.exists() and not path.is_symlink():
+            path.mkdir(parents=True, exist_ok=True)
+    for rel, target in sorted(before.symlinks.items()):
+        if current.symlinks.get(rel) == target:
+            continue
         path = safe_rel_path(repo, rel)
+        _remove_path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, path)
+    for rel, data in sorted(before.items()):
+        path = safe_rel_path(repo, rel)
+        mode = before.modes.get(rel) if meta else None
+        if current.get(rel) == data and not path.is_symlink():
+            if mode is not None and current.modes.get(rel) != mode:
+                os.chmod(path, mode)
+            continue
+        if path.is_symlink() or path.is_dir():
+            _remove_path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+        if mode is not None:
+            os.chmod(path, mode)
 
 
 def diff_files(baseline: dict[str, bytes], current: dict[str, bytes], setup_before: dict[str, bytes] | None = None, setup_after: dict[str, bytes] | None = None) -> dict[str, str | None]:
@@ -275,17 +344,19 @@ def write_opencode_config(home: Path, internal_url: str, grant: str, models: lis
     return path
 
 
-def extract_json(text: str) -> dict | None:
-    dec, idx = json.JSONDecoder(), 0
+def extract_json(text: str, key: str = "") -> dict | None:
+    dec, idx, found = json.JSONDecoder(), 0, None
     while (pos := text.find("{", idx)) != -1:
         try:
-            val, _ = dec.raw_decode(text, pos)
-            if isinstance(val, dict):
-                return val
+            val, end = dec.raw_decode(text, pos)
+            if isinstance(val, dict) and (not key or key in val):
+                found = val
+                idx = end
+                continue
         except json.JSONDecodeError:
             pass
         idx = pos + 1
-    return None
+    return found
 
 
 def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | None:
@@ -315,10 +386,11 @@ def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | Non
     return ("say", text) if typ in ("reasoning", "thinking") and isinstance(text, str) and text.strip() else None
 
 
-def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: str, role: str) -> dict:
+def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: str, role: str, models: list[str] | None = None) -> dict:
     opencode_bin = os.environ.get("OPENCODE_BIN", "opencode")
     timeout_s = float(os.environ.get("TF_AGENT_OPENCODE_TIMEOUT_MS") or 900_000.0) / 1000.0
     mid = model_id(model)
+    required = "decision" if role == "planner" else "outcome"
     env = clean_env({"HOME": str(home), "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_RIPGREP_PATH": "/usr/bin/rg", "TMPDIR": "/tmp"})
     cur_prompt = (
         "You are working on an isolated source snapshot. The factory handles Git, credentials, "
@@ -343,14 +415,18 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
             if isinstance(ev, dict) and (mapped := _map_event(ev, texts, state)):
                 client.log(*mapped)
 
-        code, _out, err = run_process(cmd, repo, env, timeout_s, client, "opencode", on_line=on_line)
+        cfg_path = write_opencode_config(home, client.base_url, client.grant, models or [model])
+        try:
+            code, _out, err = run_process(cmd, repo, env, timeout_s, client, "opencode", on_line=on_line)
+        finally:
+            cfg_path.unlink(missing_ok=True)
         if state.get("error"):
             raise RuntimeError(f"opencode error: {cut(state['error'], 300, client.grant)}")
         if code != 0:
             raise RuntimeError(f"opencode exited with {code}: {cut(err, 300, client.grant)}")
         if not state["saw_stop"]:
             raise RuntimeError("opencode ended without a final stop step")
-        if parsed := extract_json("\n".join(texts)):
+        if parsed := extract_json("\n".join(texts), required):
             return parsed
         if attempt == 0:
             client.log("say", f"{role} returned malformed JSON, asking for repair.")
@@ -375,12 +451,14 @@ def _resolve_conflict(text: str) -> str:
 
 
 def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str, str] | None:
-    val = str(ans.get(key) or ok_val).strip().lower().replace("-", "_")
+    if key not in ans or not str(ans.get(key) or "").strip():
+        raise RuntimeError(f"{role} returned JSON missing {key}.")
+    val = str(ans[key]).strip().lower().replace("-", "_")
     if val == "question":
         q = str(ans.get("question") or "").strip()
         if not q:
             raise RuntimeError(f"{role} asked a question without a question.")
-        return ("question", str(ans.get("summary") or ""), q)
+        return ("question", str(ans.get("summary") or ans.get("plan") or ""), q)
     if val == "no_pr":
         reason = str(ans.get("reason") or ans.get("summary") or "").strip()
         if not reason:
@@ -417,6 +495,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 path.write_bytes(base64.b64decode(encoded))
         client.log("say", f"Resumed from checkpoint at step {start_index}.")
 
+    models = [task["default_model"], *(s.get("model", "") for s in steps)]
     timeout_s = float(os.environ.get("TF_AGENT_TEST_TIMEOUT_MS") or 600_000.0) / 1000.0
     run_sh = lambda c, lbl: (lambda rc, o, e: (rc == 0, o + (("\n" if o and not o.endswith("\n") else "") + e if e.strip() else "")))(*run_process(["sh", "-c", c], repo, clean_env(), timeout_s, client, lbl))
     setup_cmd = (task.get("setup") or "").strip()
@@ -455,8 +534,10 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 f"Prior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\n"
                 f"Output:\n{output[-4000:]}\n\nTicket:\n{ticket}"
             )
-            ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer")
+            ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", models)
             if early := _check_early(ans, "outcome", "pr", "implementer"):
+                if early[0] == "question" and not early[1]:
+                    early = (early[0], plan, early[2])
                 return early
         return None
 
@@ -501,56 +582,66 @@ def execute_task(client: Client, work_dir: Path) -> int:
             client.checkpoint(i + 1, summary, current_diff(), plan, check_cmd)
         return client.result("pr", summary=f"Scripted change to {edited}.", files=current_diff(), tested=tested)
 
-    cfg_path = write_opencode_config(home, client.base_url, client.grant, [task["default_model"], *(s.get("model", "") for s in steps)])
-    try:
-        ticket = f"#{task.get('number', 0)}: {task.get('title', '')}\n\n{task.get('body') or ''}"
-        if task.get("request"):
-            ticket += f"\n\nRequest:\n{task['request']}"
-        if kind == "conflict" and task.get("conflict_files"):
-            ticket += f"\n\nConflicting files: {', '.join(task['conflict_files'])}"
-        saw_check = any(is_check(s) for s in steps[:start_index])
-        for i in range(start_index, len(steps)):
-            step = steps[i]
-            if is_check(step):
-                saw_check = True
-                cmd = check_cmd or planner_cmd
-                if early := run_check(cmd, ticket, repair=True):
-                    return finish_early(early)
-                summary = "Tests passed." if cmd else "No check command configured."
-            elif step.get("read_only"):
-                before = scan_repo(repo)
-                prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner")
-                if scan_repo(repo) != before or any(p.is_symlink() for p in repo.rglob("*")):
-                    restore_repo(repo, before)
-                    client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
-                if early := _check_early(ans, "decision", "build", "planner"):
-                    return finish_early(early)
-                plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), check_command(str(ans.get("test_command") or planner_cmd))
-            else:
-                later = [s["name"] for s in steps[i+1:] if not is_check(s) and not s.get("read_only")]
-                outcome = "continue" if later else "pr"
-                scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, "
-                         "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
-                prior = f"Prior work in this run: {summary}. Edits already made here count toward this PR, not the base."
-                prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer")
-                if isinstance(ans.get("tested"), list):
-                    tested.extend(str(x) for x in ans["tested"])
-                if early := _check_early(ans, "outcome", outcome, "implementer"):
-                    return finish_early(early)
-                summary = str(ans.get("summary") or summary)
-            client.checkpoint(i + 1, summary, current_diff(), plan, planner_cmd)
-        if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
-            return finish_early(early)
-        final_files = current_diff()
-        if not final_files:
-            if kind == "message":
-                return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
-            raise RuntimeError("Implementer reported a PR but changed no files.")
-        return client.result("pr", summary=summary, files=final_files, tested=tested)
-    finally:
-        cfg_path.unlink(missing_ok=True)
+    ticket = f"#{task.get('number', 0)}: {task.get('title', '')}\n\n{task.get('body') or ''}"
+    if task.get("request"):
+        ticket += f"\n\nRequest:\n{task['request']}"
+    context = task.get("context") if isinstance(task.get("context"), dict) else {}
+    if context.get("question"):
+        ticket += f"\n\nPrior question:\n{context['question']}"
+    if context.get("summary"):
+        ticket += f"\n\nPrior summary:\n{context['summary']}"
+    if context.get("messages"):
+        lines = [f"{m.get('name') or m.get('who') or 'unknown'}: {m.get('text', '')}"
+                 for m in context["messages"] if isinstance(m, dict) and str(m.get("text") or "").strip()]
+        if lines:
+            ticket += "\n\nRecent conversation:\n" + "\n".join(lines)[-12000:]
+    if kind == "conflict" and task.get("conflict_files"):
+        ticket += f"\n\nConflicting files: {', '.join(task['conflict_files'])}"
+    saw_check = any(is_check(s) for s in steps[:start_index])
+    for i in range(start_index, len(steps)):
+        step = steps[i]
+        if is_check(step):
+            saw_check = True
+            cmd = check_cmd or planner_cmd
+            if early := run_check(cmd, ticket, repair=True):
+                return finish_early(early)
+            summary = "Tests passed." if cmd else "No check command configured."
+        elif step.get("read_only"):
+            before = scan_repo(repo)
+            prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
+            ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner", models)
+            if scan_repo(repo) != before:
+                restore_repo(repo, before)
+                client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
+            if early := _check_early(ans, "decision", "build", "planner"):
+                if early[0] == "question" and not early[1]:
+                    early = (early[0], plan, early[2])
+                return finish_early(early)
+            plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), check_command(str(ans.get("test_command") or planner_cmd))
+        else:
+            later = [s["name"] for s in steps[i+1:] if not is_check(s) and not s.get("read_only")]
+            outcome = "continue" if later else "pr"
+            scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, "
+                     "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
+            prior = f"Prior work in this run: {summary}. Edits already made here count toward this PR, not the base."
+            prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
+            ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", models)
+            if isinstance(ans.get("tested"), list):
+                tested.extend(str(x) for x in ans["tested"])
+            if early := _check_early(ans, "outcome", outcome, "implementer"):
+                if early[0] == "question" and not early[1]:
+                    early = (early[0], plan, early[2])
+                return finish_early(early)
+            summary = str(ans.get("summary") or summary)
+        client.checkpoint(i + 1, summary, current_diff(), plan, planner_cmd)
+    if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
+        return finish_early(early)
+    final_files = current_diff()
+    if not final_files:
+        if kind == "message":
+            return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
+        raise RuntimeError("Implementer reported a PR but changed no files.")
+    return client.result("pr", summary=summary, files=final_files, tested=tested)
 
 
 def main() -> int:

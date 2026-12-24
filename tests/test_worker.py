@@ -348,18 +348,28 @@ def test_openrouter_model_ids_are_preserved_with_factory_provider(tmp_path):
 
 
 def test_read_only_step_reverts_mutations_and_symlinks(tmp_path):
-    archive = make_tar_gz([("README.md", "# Original\n", "file")])
+    archive = make_tar_gz([
+        ("README.md", "# Original\n", "file"),
+        ("drop.txt", "keep me\n", "file"),
+        ("script.sh", "#!/bin/sh\necho ok\n", "file"),
+    ])
     fake_oc = write_fake_opencode(
         tmp_path / "fake-opencode",
         """
 printf 'corrupted' > README.md
+chmod 755 README.md
+chmod 600 script.sh
 printf 'extra' > extra.txt
+rm -f drop.txt
 ln -s /etc/hosts bad_link
+mkdir -p .venv node_modules
+printf 'venv' > .venv/keep
+printf 'deps' > node_modules/keep
 printf '%s\\n' '{"type":"text","part":{"type":"text","text":"{\\"decision\\":\\"no_pr\\",\\"reason\\":\\"already done\\"}"}}'
 printf '%s\\n' '{"type":"step_finish","part":{"reason":"stop"}}'
 """,
     )
-    srv = FakeServer(base_task(), archive)
+    srv = FakeServer(base_task(setup="chmod 755 script.sh"), archive)
     try:
         proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
     finally:
@@ -368,11 +378,58 @@ printf '%s\\n' '{"type":"step_finish","part":{"reason":"stop"}}'
     assert proc.returncode == 0, proc.stderr
     repo = tmp_path / "work" / "repo"
     assert (repo / "README.md").read_text() == "# Original\n"
+    assert stat.S_IMODE((repo / "README.md").stat().st_mode) == 0o644
+    assert stat.S_IMODE((repo / "script.sh").stat().st_mode) == 0o755
+    assert (repo / "drop.txt").read_text() == "keep me\n"
     assert not (repo / "extra.txt").exists()
     assert not (repo / "bad_link").exists()
+    assert (repo / ".venv" / "keep").read_text() == "venv"
+    assert (repo / "node_modules" / "keep").read_text() == "deps"
     assert srv.results[-1]["status"] == "no_pr"
     assert srv.results[-1]["summary"] == "already done"
     assert any("reverted" in l["text"].lower() for l in srv.logs)
+
+
+def test_restore_repo_only_reverts_changed_paths_and_preserves_modes(tmp_path):
+    from factory.worker import restore_repo, scan_repo
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "same.txt").write_text("same\n")
+    (repo / "README.md").write_text("original\n")
+    (repo / "drop.txt").write_text("drop\n")
+    (repo / "script.sh").write_text("#!/bin/sh\n")
+    (repo / "script.sh").chmod(0o755)
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "marker").write_text("venv\n")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "marker").write_text("deps\n")
+    before = scan_repo(repo)
+    same_stat = (repo / "same.txt").stat()
+
+    (repo / "README.md").write_text("changed\n")
+    (repo / "drop.txt").unlink()
+    (repo / "script.sh").chmod(0o600)
+    (repo / "added.txt").write_text("added\n")
+    (repo / "newdir").mkdir()
+    (repo / "newdir" / "file.txt").write_text("added\n")
+    (repo / "bad_link").symlink_to("/etc/passwd")
+    (repo / ".venv" / "new").write_text("keep\n")
+    (repo / "node_modules" / "new").write_text("keep\n")
+    restore_repo(repo, before)
+
+    assert (repo / "README.md").read_text() == "original\n"
+    assert (repo / "drop.txt").read_text() == "drop\n"
+    assert stat.S_IMODE((repo / "script.sh").stat().st_mode) == 0o755
+    assert not (repo / "added.txt").exists()
+    assert not (repo / "newdir").exists()
+    assert not (repo / "bad_link").exists()
+    after = (repo / "same.txt").stat()
+    assert (after.st_ino, after.st_mtime_ns) == (same_stat.st_ino, same_stat.st_mtime_ns)
+    assert (repo / ".venv" / "marker").read_text() == "venv\n"
+    assert (repo / ".venv" / "new").read_text() == "keep\n"
+    assert (repo / "node_modules" / "marker").read_text() == "deps\n"
+    assert (repo / "node_modules" / "new").read_text() == "keep\n"
 
 
 def test_planner_question_stops_immediately(tmp_path):
@@ -801,3 +858,177 @@ def test_worker_replacement_after_implementation_keeps_both_edits_and_restores_c
     assert "keep implement edit and repair" in prompt
     assert "Prior summary: Implemented first edit" in prompt
     assert check in prompt
+
+
+def test_json_selection_uses_last_object_with_control_key(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    calls = tmp_path / "calls.txt"
+    fake_oc = write_fake_opencode(
+        tmp_path / "fake-opencode",
+        f"""
+echo 1 >> "{calls}"
+printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"Example config: {{\\"port\\": 8080}}"}}}}'
+printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"build\\",\\"plan\\":\\"wrong plan\\",\\"test_command\\":\\"true\\"}}"}}}}'
+printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"question\\",\\"plan\\":\\"Plan details\\",\\"question\\":\\"Use A or B?\\"}}"}}}}'
+printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+""",
+    )
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert len(calls.read_text().splitlines()) == 1
+    assert srv.results[-1]["status"] == "question"
+    assert srv.results[-1]["question"] == "Use A or B?"
+    assert srv.results[-1]["summary"] == "Plan details"
+
+
+def test_missing_control_keys_repair_or_fail_instead_of_defaulting(tmp_path):
+    from factory.worker import _check_early
+
+    for key in ("decision", "outcome"):
+        with pytest.raises(RuntimeError):
+            _check_early({"summary": "missing key"}, key, "build", "planner")
+
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    calls = tmp_path / "calls.txt"
+    fake_oc = write_fake_opencode(
+        tmp_path / "fake-opencode",
+        f"""
+n=0
+[ -f "{calls}" ] && n=$(cat "{calls}")
+n=$((n + 1))
+echo "$n" > "{calls}"
+if [ "$n" -eq 1 ]; then
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"summary\\":\\"missing decision\\"}}"}}}}'
+else
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"no_pr\\",\\"reason\\":\\"repaired\\"}}"}}}}'
+fi
+printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+""",
+    )
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert int(calls.read_text().strip()) == 2
+    assert srv.results[-1]["status"] == "no_pr"
+    assert srv.results[-1]["summary"] == "repaired"
+
+    bad_calls = tmp_path / "bad_calls.txt"
+    bad_oc = write_fake_opencode(
+        tmp_path / "bad-opencode",
+        f"""
+n=0
+[ -f "{bad_calls}" ] && n=$(cat "{bad_calls}")
+n=$((n + 1))
+echo "$n" > "{bad_calls}"
+if [ "$n" -eq 1 ]; then
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"decision\\":\\"build\\",\\"summary\\":\\"planned\\",\\"plan\\":\\"edit\\"}}"}}}}'
+else
+  printf '%s\\n' '{{"type":"text","part":{{"type":"text","text":"{{\\"summary\\":\\"missing outcome\\"}}"}}}}'
+fi
+printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
+""",
+    )
+    srv2 = FakeServer(base_task(), archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "implementer", {"OPENCODE_BIN": str(bad_oc)})
+    finally:
+        srv2.close()
+    assert proc2.returncode == 1
+    assert int(bad_calls.read_text().strip()) == 3
+    assert srv2.results[-1]["status"] == "failed"
+    assert "malformed" in srv2.results[-1]["summary"].lower()
+
+
+def test_config_absent_during_initial_and_retried_checks(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    presence = tmp_path / "config_presence.txt"
+    check = f'if [ -e "$HOME/.config/opencode/opencode.json" ]; then echo present >> "{presence}"; fi; grep -q fixed app.txt'
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "fix app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'broken\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented broken"})}}),
+        "else",
+        "printf 'fixed\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(check=check), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert int(state.read_text().strip()) == 3
+    assert not presence.exists()
+    assert srv.results[-1]["status"] == "pr"
+    assert not (tmp_path / "home" / ".config" / "opencode" / "opencode.json").exists()
+
+    failing = write_fake_opencode(
+        tmp_path / "failing-opencode",
+        'test -f "$HOME/.config/opencode/opencode.json" || exit 2\nexit 1\n',
+    )
+    srv2 = FakeServer(base_task(), archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "failure", {"OPENCODE_BIN": str(failing)})
+    finally:
+        srv2.close()
+    assert proc2.returncode == 1
+    assert srv2.results[-1]["status"] == "failed"
+    assert not (tmp_path / "failure" / "home" / ".config" / "opencode" / "opencode.json").exists()
+
+
+def test_resumed_context_is_visible_to_all_worker_prompts(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    check = "grep -q fixed app.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        f'printf "%s\\n" "$8" > "{prompts}/$n.txt"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "fix app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'broken\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented broken"})}}),
+        "else",
+        "printf 'fixed\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    context = {
+        "question": "Use A or B?",
+        "summary": "Plan A is ready.",
+        "messages": [{"who": "person", "name": "alex", "text": "B"}],
+    }
+    srv = FakeServer(base_task(check=check, context=context), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    for number in (1, 2, 3):
+        prompt = (prompts / f"{number}.txt").read_text()
+        assert "Use A or B?" in prompt
+        assert "Plan A is ready." in prompt
+        assert "alex: B" in prompt
