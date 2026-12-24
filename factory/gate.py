@@ -64,6 +64,11 @@ def create_gate(db, config):
     if not all(math.isfinite(p) and p >= 0 for p in prices) or ceiling <= 0:
         raise ValueError("Invalid model pricing or token ceiling")
 
+    @app.errorhandler(SpendLimit)
+    def budget_blocked(exc):
+        write(""", task=jsonb_set(task,'{budget_blocked}','true')""")
+        return {"error": "Spending limit reached."}, 402
+
     @app.errorhandler(Exception)
     def error(exc):
         return {"error": "Request rejected"}, exc.code if isinstance(exc, HTTPException) else 500
@@ -161,10 +166,8 @@ def create_gate(db, config):
     def chat():
         data, task = body(), g.job["task"]
         model = data.get("model")
-        allowed = [
-            (task.get(role) or "").rsplit("/", 1)[-1].strip()
-            for role in ("planner_model", "implementer_model")
-        ]
+        allowed = {(step.get("model") or task["default_model"]).rsplit("/", 1)[-1]
+                   for step in [*task["steps"], {}]}
         if not model or model not in allowed:
             abort(403)
         if not key or not base:
@@ -213,7 +216,7 @@ def create_gate(db, config):
         # Reserve conservatively. Ambiguous failures retain the reservation.
         inp, cached, out = prices
         reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
-        write(", spent=spent+%s", (reserve,), "AND spent+%s<=%s", (reserve, cap), 402)
+        write(", task=task-'budget_blocked', spent=spent+%s", (reserve,), "AND spent+%s<=%s", (reserve, cap), 402)
         try:
             raw = upstream(base, key, encoded, g.job["deadline"])
             if stream:

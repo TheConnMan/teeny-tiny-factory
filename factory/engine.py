@@ -2,7 +2,7 @@
 import hashlib
 import re
 import time
-from .domain import ACTIVE, epoch, project_pr, restore, thread, view, workflow
+from .domain import ACTIVE, epoch, project_pr, restore, thread, valid_model, view, workflow
 
 
 def now():
@@ -23,9 +23,10 @@ class Engine:
         self.repo = config["TF_REPO"]
         self.allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
         model = config.get("TF_MODEL", "cpa/fw-deepseek-v4.1-flash-ultrafast")
-        self.defaults = dict(repo=self.repo, label=config.get("TF_LABEL", "teeny-tiny"),
+        self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
+                             repair_ci=False, repair_conflicts=False, watch_alerts=False,
                              max_concurrent=3, spend_limit_usd=5, auto_ci=True,
-                             planner_model=model, implementer_model=model,
+                             default_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
         self.scripted = config.get("TF_SCRIPTED") == "true"
@@ -95,7 +96,9 @@ class Engine:
                 if not t:
                     return None
                 v = view(t)
-                if v["can_answer"] or v["can_message"]:
+                if t["status"] == "failed" and text.casefold() == "retry":
+                    self.change(c, t, "retry", {}, login, None)
+                elif v["can_answer"] or v["can_message"]:
                     cmd = "answer" if v["can_answer"] else "message"
                     self.change(c, t, cmd, {"id": event_key, "text": text}, login, None)
                 elif t["status"] not in ("merged", "closed", "merging"):
@@ -124,7 +127,7 @@ class Engine:
             title = (lines[0] if lines else "Slack request")[:120]
             marker = f"<!-- tf:local:slack:{channel}:{ts} -->"
             body = f"{safe(login)}\n{safe(text)}"
-            issue = self.tracker.create_issue(title, body, [settings["label"]], marker)
+            issue = self.tracker.create_issue(title, body, settings["labels"][:1], marker)
         n = issue["number"]
         with self.store.lock(n) as c:
             if not self.store.delivered(c, event_key):
@@ -140,13 +143,23 @@ class Engine:
             self.save(c, t)
             return n
 
+    def label_options(self):
+        source = "linear" if self.ticket_source == "linear" else "github"
+        tracker = self.linear if source == "linear" else self.tracker
+        if not tracker:
+            raise ValueError("Connect the ticket source first.")
+        return dict(source=source, labels=tracker.labels(), selected=self.settings()["labels"])
+
     def settings(self):
-        settings = self.store.get("settings", self.defaults).copy()
-        settings.pop("update_prs", None)
+        saved = self.store.get("settings", {})
+        settings = {k: saved.get(k, v) for k, v in self.defaults.items()}
+        settings["labels"] = saved.get("start_labels", {}).get(self.ticket_source, self.defaults["labels"])
+        custom = saved.get("custom_steps")
+        settings["workflow_custom"] = custom is not None
         settings["workflow"] = self.store.get("workflow", "")
+        settings["workflow_revision"] = hashlib.sha256(repr((settings["workflow"], custom, settings["default_model"])).encode()).hexdigest()
         try:
-            plan = workflow(settings["workflow"])
-            settings["workflow_models"] = plan["models"]
+            plan = workflow(settings["workflow"], custom)
             settings["workflow_steps"] = plan["steps"][:-1]
         except ValueError as e:
             settings["workflow_error"] = str(e)
@@ -166,16 +179,41 @@ class Engine:
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
                 if not 1 <= maximum <= 3:
                     raise ValueError("Choose one to three concurrent agents.")
-                for key in ("label", "planner_model", "implementer_model", "channel"):
+                custom = self.store.get("settings", {}).get("custom_steps")
+                if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
+                    raise ValueError("Workflow changed. Reload Admin before saving.")
+                if "workflow_edit" in fields:
+                    custom = fields["workflow_edit"]
+                    if custom == "reset":
+                        custom = None
+                    elif not isinstance(custom, list):
+                        raise ValueError("Provide a list of workflow steps.")
+                    workflow(s["workflow"], custom)
+                s["custom_steps"] = custom
+                for key in ("default_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
-                if not s["label"] or "," in s["label"]:
-                    raise ValueError("Choose one label without commas.")
+                if not valid_model(s["default_model"]):
+                    raise ValueError("Enter a default model name.")
+                s["start_labels"] = self.store.get("settings", {}).get("start_labels", {})
+                if "labels" in fields:
+                    options, labels = self.label_options(), fields["labels"]
+                    if (fields.get("label_source") != options["source"] or not isinstance(labels, list)
+                            or not labels or not all(isinstance(v, str) and v in options["labels"] for v in labels)):
+                        raise ValueError("Choose labels from the current ticket source.")
+                    s["start_labels"][self.ticket_source] = list(dict.fromkeys(labels))
+                s.pop("labels")
+                for flag in ("repair_ci", "repair_conflicts", "watch_alerts"):
+                    if flag in fields:
+                        s[flag] = fields[flag] == "true"
                 if "people" in fields:
                     s["people"] = [dict(github=row.partition(",")[0].strip(), chat=row.partition(",")[2].strip())
                                    for row in fields["people"].splitlines() if row.strip()]
                 s.update(max_concurrent=maximum, spend_limit_usd=float(fields.get("spend_limit_usd", s["spend_limit_usd"])),
                          auto_ci=fields.get("auto_ci", str(s["auto_ci"])).lower() == "true")
+                if not s["watch_alerts"]:
+                    self.store.put(c, "dependency_alerts", "pending")
+                self.store.put(c, "dirty", time.time())
                 self.store.put(c, "settings", {k: v for k, v in s.items() if not k.startswith("workflow")})
             elif cmd in ("dismiss", "undo"):
                 self.store.dismiss(c, fields["tickets"], cmd == "dismiss")
@@ -264,8 +302,22 @@ class Engine:
         started = time.time()
         with self.store.lock(-1) as sync:
             settings = self.settings()
+            if settings["watch_alerts"]:
+                try:
+                    alerts = self.host.alerts()
+                except (ValueError, RuntimeError, KeyError, TypeError):
+                    alerts = None
+                self.store.put(sync, "dependency_alerts", alerts)
             importing = self.import_existing and not self.store.get("synced")
-            issues = [] if self.ticket_source == "linear" else self.tracker.issues(settings["label"])
+            def matching(tracker):
+                rows = {}
+                for label in settings["labels"]:
+                    for row in tracker.issues(label):
+                        prior = rows.get(row["number"], {}).get("label_id")
+                        if not prior or (row.get("label_id") and row["label_id"] > prior):
+                            rows[row["number"]] = row
+                return rows.values()
+            issues = [] if self.ticket_source == "linear" else matching(self.tracker)
             pulls = {}
             for p in self.host.pulls():
                 match = re.fullmatch(r"teeny-tiny/(\d+)-\d+", p["head"]["ref"])
@@ -302,7 +354,7 @@ class Engine:
             if self.linear and self.ticket_source != "github":
                 initial = not self.store.get("linear_synced")
                 try:
-                    for issue in self.linear.issues(settings["label"]):
+                    for issue in matching(self.linear):
                         try:
                             self.refresh(issue, pulls.get(issue["number"]), settings, initial)
                         except BlockingIOError:
@@ -338,7 +390,11 @@ class Engine:
                 self.tracker.comments(n) if issue.get("comments") else [])
             if pull:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
-                project_pr(t, pr)
+                owned = (t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
+                         and t.get("run") and not t.get("dismissed") and t.get("started_by", "").lower() in allowed)
+                if not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
+                        and t.get("head_sha") == pr["head"]["sha"]):
+                    project_pr(t, pr)
                 replies = self.host.comments(pull["number"])
                 if linear_id:
                     replies = [dict(r, id=epoch(r["created_at"]) * 1000000) for r in replies]
@@ -376,6 +432,15 @@ class Engine:
                         and view(t)["can_message"] and not first):
                     self.queue(t, user, text)
                     break
+            if pull and owned and t["status"] == "pr_open" and not self.store.get("paused"):
+                kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
+                enabled = settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]
+                if kind and enabled and t.get("auto_repair") != t["pr_number"]:
+                    t["auto_repair"] = t["pr_number"]
+                    request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
+                               "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
+                               + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
+                    self.queue(t, t["started_by"], request, kind)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 
@@ -409,15 +474,18 @@ class Engine:
             if self.store.get("paused"):
                 return
             s = self.settings()
+            if "workflow_error" in s:
+                raise ValueError(s["workflow_error"])
             plan = workflow(s["workflow"])
-            s.update(plan.pop("models"))
+            plan["steps"][:-1] = s["workflow_steps"]
+            models = [step.get("model") or s["default_model"] for step in s["workflow_steps"]]
             job_id = self.store.claim(c, n, s["max_concurrent"], now())
             if not job_id:
                 return
             t.update(status="running", started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
-                     steps=plan["steps"], models=[s["planner_model"], s["implementer_model"]])
+                     steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
-            t["task"] = {**plan, **{k: s[k] for k in ("planner_model", "implementer_model", "spend_limit_usd", "auto_ci")},
+            t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
                          **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
             return
         job = self.store.job(c, n)
@@ -432,10 +500,10 @@ class Engine:
             task["conflict_files"] = meta["conflict_files"]
             self.store.prepare(c, n, source, meta, task, t["started_at"] + task["timeout"])
             return
+        t["cost_usd"] = job["spent"]
         if now() >= job["deadline"] or now() - job["touched"] > 1800:
             self.cluster.delete(job["id"], job["attempt"])
             return self.fail(c, t, "The agent reached its time or idle limit.")
-        t["cost_usd"] = job["spent"]
         index = job["progress"] or 0
         for i, step in enumerate(t["steps"]):
             step["state"] = "done" if i < index else "live" if i == index else "pending"
@@ -446,7 +514,7 @@ class Engine:
                 return
             self.cluster.delete(job["id"], attempt)
         if status == "missing" and attempt:
-            self.cluster.start(job["id"], attempt, job["deadline"])
+            self.cluster.start(job["id"], attempt, job["deadline"], job["task"]["worker_image"])
             return
         if attempt >= 4:
             return self.fail(c, t, "Agent stopped after three replacements.")
@@ -466,10 +534,13 @@ class Engine:
                                         safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
                                         job["task"]["auto_ci"])
             project_pr(t, pr)
+            t["published_sha"] = t["head_sha"]
             for step in t["steps"]:
                 step["state"] = "done"
         else:
             text = safe(result.get("question") or summary)[:30000]
+            if status == "failed" and job["task"].get("budget_blocked"):
+                text = "Spending limit reached. The next model request exceeds the remaining budget."
             marker = f"<!-- tf:run:{job['id']}:{status} -->"
             if t.get("linear_id"):
                 if not self.linear:

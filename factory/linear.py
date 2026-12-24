@@ -73,6 +73,16 @@ class Linear:
             return False
         return any(cid == str(uuid5(NAMESPACE_URL, issue_id + m)) for m in MARKER.findall(row.get("body") or ""))
 
+    def labels(self):
+        cursor, names = None, set()
+        while True:
+            page = self.query("""query($after:String){issueLabels(first:100,after:$after){
+                nodes{name team{key}} pageInfo{hasNextPage endCursor}}}""", after=cursor)["issueLabels"]
+            names.update(row["name"] for row in page["nodes"] if not row["team"] or row["team"]["key"] == self.team)
+            if not page["pageInfo"]["hasNextPage"]:
+                return sorted(names)
+            cursor = page["pageInfo"]["endCursor"]
+
     def issues(self, label):
         self._viewer()
         filters = dict(team={"key": {"eq": self.team}}, labels={"some": {"name": {"eq": label}}},

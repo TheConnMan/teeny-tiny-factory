@@ -1,6 +1,7 @@
 """HTTP boundary for the factory. All nodes use the same PostgreSQL database."""
 import base64
 import hashlib
+import json
 import math
 import secrets
 import time
@@ -163,7 +164,7 @@ def create_app(engine, db, config, providers=None):
             if request.endpoint != "logout" and g.user["role"] == "viewer":
                 return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
-        if cmd in ("provider_settings", "settings", "pause", "resume") and g.user["role"] != "admin":
+        if cmd in ("provider_settings", "labels", "settings", "pause", "resume") and g.user["role"] != "admin":
             return error(403, "Administrator access is required.")
 
     @app.get("/healthz")
@@ -338,9 +339,19 @@ def create_app(engine, db, config, providers=None):
         except providers.invalid as exc:
             return error(400, str(exc))
 
+    @app.get("/api/labels")
+    def labels():
+        try:
+            return jsonify(engine.label_options())
+        except (ValueError, RuntimeError):
+            return error(503, "Ticket labels unavailable.")
+
     @app.get("/api/settings")
     def settings():
-        return jsonify(engine.settings())
+        values = engine.settings()
+        if values.get("watch_alerts"):
+            values["alerts"] = engine.store.get("dependency_alerts", "pending")
+        return jsonify(values)
 
     @app.get("/api/output")
     def output():
@@ -358,6 +369,18 @@ def create_app(engine, db, config, providers=None):
         if cmd != "settings":
             fields = {k: v for k, v in fields.items() if k in {"number", "sha", "text", "id", "t"}}
         if cmd == "settings":
+            if "labels" in fields:
+                try:
+                    fields["labels"] = json.loads(fields["labels"])
+                except (ValueError, RecursionError):
+                    return error(400, "Invalid labels.")
+            if "workflow_edit" in fields and fields["workflow_edit"] != "reset":
+                try:
+                    fields["workflow_edit"] = json.loads(fields["workflow_edit"])
+                    if not isinstance(fields["workflow_edit"], list):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    return error(400, "Invalid workflow steps.")
             problem = validate_settings(fields, config["TF_REPO"])
             if problem:
                 key, message = problem

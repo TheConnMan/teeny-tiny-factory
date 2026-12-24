@@ -82,7 +82,7 @@ const S = {
   mode: 'dark', themeToastTimer: null,
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
-  mergeConfirm: null, closeConfirm: null, mergeErrors: new Map(), mergeCheckSeen: new Map(),
+  mergeConfirm: null, closeConfirm: null, mergeErrors: new Map(),
   mergeFadeFor: null, mergePending: new Set(), mergeCancelPending: new Set(),
   closePending: new Set(), mergeMoment: null, trackerPrev: {}
 };
@@ -551,8 +551,6 @@ const isMergeStatus = (t) => !!t && (t.status === 'pr_open' || t.status === 'wai
 const mergeShaReady = (t) => !!(t && typeof t.head_sha === 'string' && t.head_sha.trim());
 const hasOpenPr = (t) => !!t && (Number(t.pr_number || 0) > 0 || !!t.pr_url
   || ['pr_open', 'waiting_ci', 'merging'].includes(t.status));
-const visibleMergeNote = (t) => stripStaleConflict(typeof t?.merge_note === 'string' ? t.merge_note : '');
-const isStillCheckingNote = (t) => /still checking/i.test(visibleMergeNote(t));
 const isMergingQueue = (t) => !!t && (t.status === 'merging' || t.group === 'merging' || Number(t.queue_position || 0) > 0);
 const queueStepLabel = (t) => (t?.queue_step === 'waiting_ci' ? 'Waiting for CI' : 'Merging');
 const isFixingCi = (t) => !!t && isActiveTicket(t) && (Number(t.ci_attempt || 0) > 0 || t.ci === 'failed');
@@ -564,38 +562,9 @@ const ciSince = (t) => {
   return k ? Number(t[k]) : 0;
 };
 
-function hasMergeConflict(t) {
-  if (!t) return false;
-  if (typeof t.conflict === 'boolean') return t.conflict;
-  const note = visibleMergeNote(t);
-  return /onflict/i.test(note) && !/checking for conflicts/i.test(note);
-}
-
-function stillCheckingInfo(t, nowMs = Date.now()) {
-  if (!t || t.status !== 'pr_open' || !mergeShaReady(t) || t.can_merge !== false || !isStillCheckingNote(t)) {
-    return { active: false, grace: false };
-  }
-  let rec = S.mergeCheckSeen.get(t.number);
-  if (!rec || rec.sha !== t.head_sha) {
-    if (rec?.timer) clearTimeout(rec.timer);
-    rec = {
-      sha: t.head_sha, since: nowMs,
-      timer: setTimeout(() => { if (S.route === 'inbox' && S.data) renderInbox({ preserve: true }); }, 20050)
-    };
-    S.mergeCheckSeen.set(t.number, rec);
-  }
-  return { active: true, grace: nowMs - rec.since < 20000 };
-}
-
-function mergeChecking(t) {
-  if (!t || !isMergeStatus(t) || t.can_merge === true || t.conflict === true) return false;
-  const note = visibleMergeNote(t);
-  if (/checking for conflicts/i.test(note)) return true;
-  if (isStillCheckingNote(t)) return !stillCheckingInfo(t).grace;
-  return mergeShaReady(t) && t.can_merge === false && !hasMergeConflict(t) && !note && t.conflict == null;
-}
-const mergeCanArm = (t) => !!t && isMergeStatus(t) && mergeShaReady(t)
-  && (t.can_merge !== false || t.can_fix_conflict === true || stillCheckingInfo(t).grace);
+const hasMergeConflict = t => !!t?.conflict;
+const mergeChecking = t => t?.status === 'pr_open' && !t.can_merge && !t.conflict && t.ci !== 'failed';
+const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_merge || t.can_fix_conflict);
 
 function ciEffective(t) {
   const raw = t?.ci ? String(t.ci) : 'none';
@@ -609,7 +578,7 @@ function ciEffective(t) {
 }
 
 const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'ci'
-  : t?.group === 'needs' && t.status === 'pr_open' && t.can_merge ? 'review' : (t?.group || 'needs'));
+  : t?.group === 'needs' && t.status === 'pr_open' && !hasMergeConflict(t) && t.ci !== 'failed' ? 'review' : (t?.group || 'needs'));
 
 function groupRows(tickets, key) {
   const list = tickets.filter((t) => displayGroup(t) === key);
@@ -2207,7 +2176,7 @@ function mergeButtonState(t, pending) {
     return { cls: 'btn merge-btn updating-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: `Updating with ${branch}…`, action: '' };
   }
   if (mergeChecking(t)) {
-    return { cls: 'btn merge-btn checking-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: 'Checking for conflicts…', action: '' };
+    return { cls: 'btn merge-btn checking-btn', label: 'Checking…', icon: 'prOpen', disabled: true, title: 'Checking for conflicts…', action: '' };
   }
   const hasSha = mergeShaReady(t);
   const canMerge = mergeCanArm(t);
@@ -2217,7 +2186,7 @@ function mergeButtonState(t, pending) {
     disabled: pending || !canMerge,
     title: !hasSha ? 'Ready in a few minutes'
       : canMerge ? (conflict ? `Fix the conflict with ${branch}` : 'Merge this pull request')
-      : (visibleMergeNote(t) || (conflict ? 'Fix conflict not available' : 'Merge not available')),
+      : (conflict ? 'Fix conflict not available' : 'Merge not available'),
     action: canMerge ? 'arm-merge' : ''
   };
 }
@@ -2268,11 +2237,7 @@ function buildThreadHeader(t) {
       notes.push(h('span.merge-message.merge-note.conflict-line', { text: `Conflicts with ${branch}. Fix it to merge.` }));
     } else if (t.updating !== true) {
       const err = S.mergeErrors.get(t.number);
-      const note = visibleMergeNote(t);
       if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err }));
-      else if (note && !(isStillCheckingNote(t) && (stillCheckingInfo(t).grace || t.can_merge === true))) {
-        notes.push(h('span.merge-message.merge-note', { text: note }));
-      }
     }
   }
   const rowErr = S.rowErrors.get(t.number);
@@ -3295,20 +3260,32 @@ async function loadSettings() {
 }
 
 const ADMIN_FIELDS = [
-  { name: 'label', label: 'Label that starts work', hint: 'Adding this label to a ticket starts a run.', wide: true },
   { name: 'spend_limit_usd', label: 'Spending limit per ticket', prefix: '$', inputmode: 'decimal', hint: 'A run stops at this limit. It must be above zero.', num: true },
   { name: 'max_concurrent', label: 'Tickets at once', inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.', num: true }
 ];
-const WORKFLOW_MODELS = ['planner_model', 'implementer_model'];
 const ADMIN_SECS = [
-  ['Repository', 'Where work starts and where results land.', ['label'], true],
+  ['Repository', 'Where work starts and where results land.', [], true],
   ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
 ];
 const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users' };
 const adminSecHead = (title, desc) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
   h('p', { text: desc }));
-const comingSoon = (ok) => (ok ? null : 'Coming in a few minutes');
+async function refreshStartLabels() {
+  const box = $('.label-options');
+  if (!box) return;
+  delete box.dataset.source;
+  box.textContent = 'Loading labels…';
+  try {
+    const { data } = await fetchJson('/api/labels');
+    if (!data?.labels) throw Error();
+    box.dataset.source = data.source;
+    box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
+      h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved':String(data.selected.includes(name)) }),
+      h('span', { text: name }))));
+    if (!data.labels.length) box.textContent = 'No labels available.';
+  } catch { box.textContent = 'Labels unavailable. Reload to retry.'; }
+}
 
 function adminField(f, value) {
   const id = 'f-' + f.name;
@@ -3334,72 +3311,165 @@ const personRow = (p, i) => h('div.person',
   h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
-function workflowModelField(name, label, hint, set, overrides) {
-  const override = typeof overrides[name] === 'string' ? overrides[name].trim() : '';
-  const overridden = !!override;
-  const id = 'f-' + name;
-  const value = overridden ? override : (set[name] == null ? '' : String(set[name]));
-  return h('div.field.wf-model-field',
-    h('div.wf-model-head',
-      h('label', { for: id, text: label }),
-      h('span.wf-model-source', { class: overridden ? 'is-override' : null, text: overridden ? 'tiny-factory.yaml' : 'default setting' })),
-    h('div.input-wrap', h('input.in', {
-      id, name, type: 'text', value, title: value, autocomplete: 'off', spellcheck: 'false',
-      readonly: overridden, 'aria-describedby': id + '-hint'
-    })),
-    h('p.hint', {
-      id: id + '-hint',
-      text: overridden
-        ? 'Workflow override from tiny-factory.yaml. Change it in the file.'
-        : hint + ' Used when tiny-factory.yaml does not override it.'
-    }));
+const WF_MAX = 8;
+const wfReadStep = (st = {}) => ({
+  name: String(st.name ?? st.key ?? '').trim(),
+  do: String(st.do ?? '').trim(),
+  read_only: st.read_only === true,
+  model: typeof st.model === 'string' ? st.model.trim() : ''
+});
+const wfReadSteps = (set) => (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
+  .filter((s) => s && typeof s === 'object').map(wfReadStep);
+const wfReadRow = (row) => ({
+  name: $('[data-wf="name"]', row).value.trim(),
+  do: $('[data-wf="do"]', row).value.trim(),
+  read_only: $('[data-wf="read_only"]', row).checked,
+  model: $('[data-wf="model"]', row).value.trim()
+});
+
+function wfRow(st, i, total) {
+  const n = i + 1;
+  return h('li.wf-row', { 'data-wf-row': '' },
+    h('div.wf-row-head',
+      h('span.wf-step-num', { text: n + '.' }),
+      h('input.in.wf-name', { type: 'text', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
+        'aria-label': `Step ${n} name`, autocomplete: 'off' }),
+      h('div.wf-row-tools',
+        btn('button.icon-btn', { 'data-wf-up': '', 'aria-label': `Move step ${n} up`, disabled: i === 0 }, icon('arrowUp', 14)),
+        btn('button.icon-btn.is-down', { 'data-wf-down': '', 'aria-label': `Move step ${n} down`, disabled: i === total - 1 }, icon('arrowUp', 14)),
+        btn('button.icon-btn.danger', { 'data-wf-del': '', 'aria-label': `Delete step ${n}`, disabled: total <= 1 }, icon('x', 14)))),
+    h('label.wf-field', h('span', { text: 'Instructions' }),
+      h('textarea.in.wf-do', { rows: '2', 'data-wf': 'do', 'aria-label': `Step ${n} instructions`,
+        placeholder: 'What this step should do', text: st.do })),
+    h('div.wf-row-meta',
+      h('label.wf-check', h('input', { type: 'checkbox', 'data-wf': 'read_only', checked: st.read_only }),
+        h('span', { text: 'Read only' })),
+      h('label.wf-model-label', h('span', { text: 'Model (optional)' }),
+        h('input.in.wf-model', { type: 'text', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
+          'aria-label': `Step ${n} model (optional)`, autocomplete: 'off', spellcheck: 'false' }))));
 }
 
 function buildWorkflowSection(set) {
+  const oldApi = typeof set.default_model !== 'string';
+  const steps = wfReadSteps(set);
   const wfText = typeof set.workflow === 'string' ? set.workflow : '';
-  const steps = Array.isArray(set.workflow_steps) ? set.workflow_steps.filter((s) => s && typeof s === 'object') : [];
   const wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
-  const unused = Array.isArray(set.workflow_unused) ? set.workflow_unused.filter((k) => typeof k === 'string' && k.trim()) : [];
-  const overrides = set.workflow_models && typeof set.workflow_models === 'object' && !Array.isArray(set.workflow_models)
-    ? set.workflow_models : {};
   const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
   const base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
-  const stepList = steps.length > 0 ? h('ol.wf-steps',
-    ...steps.map((st, i) => {
-      const doText = typeof st.do === 'string' && st.do.trim();
-      return h('li.wf-step', h('details.wf-step-fold',
-        h('summary',
-          h('span.wf-step-num', { text: `${i + 1}.` }), h('span.wf-step-name', { text: String(st.name || st.key || 'Step') }),
-          st.read_only && h('span.wf-tag', { text: 'read only' })),
-        h('p.wf-step-do', { class: doText ? null : 'wf-step-do-empty', text: doText || 'No details.' })));
-    }),
-    h('li.wf-step.wf-step-check', h('div.wf-step-static',
-      h('span.wf-step-num', { text: `${steps.length + 1}.` }), h('span.wf-step-name', { text: 'Check' }),
-      h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }))))
-    : (!wfText && h('p.wf-empty', { text: 'No tiny-factory.yaml file yet. The built-in steps are Plan, Implement, Check.' }));
-  return h('section.form-sec.wf-sec',
+  const checkRow = h('div.wf-check-row',
+    h('span.wf-step-num', { 'data-wf-check-num': '', text: `${steps.length + 1}.` }),
+    h('span.wf-step-name', { text: 'Check' }),
+    h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }));
+  const section = h('section.form-sec.wf-sec',
     h('div.form-sec-head', h('h2.sec-label', icon('steps', 15), h('span', { text: 'Workflow' })),
       repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn',
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
-    h('p.hint.wf-help', { text: 'New runs use the file as it is on the default branch. Runs already started keep theirs.' }),
-    wfErr && h('p.wf-error', { role: 'alert', text: wfErr }),
-    h('div.wf-layout',
-      h('div.wf-steps-pane',
-        h('h3.wf-subtitle', { text: 'Steps' }),
-        h('p.wf-subhint', { text: 'Read-only steps use the planner model. Steps that edit files use the implementer model.' }),
-        stepList),
-      h('div.wf-models',
-        h('h3.wf-subtitle', { text: 'Models' }),
-        ...WORKFLOW_MODELS.map((name) => workflowModelField(
-          name,
-          name === 'planner_model' ? 'Planner model' : 'Implementer model',
-          name === 'planner_model'
-            ? 'Reads the ticket, plans the change and asks any question.'
-            : 'Writes the patch and runs the checks.',
-          set, overrides)))),
-    unused.length > 0 && h('p.wf-unused', { text: unused.map((k) => `${k} is not used yet`).join(', ') }),
+    h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
+    wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
+  if (oldApi) {
+    section.append(
+      h('p.wf-upgrade', { role: 'status', text: 'Workflow editing is waiting for a server upgrade. Reload after the upgrade to edit steps.' }),
+      steps.length ? h('ol.wf-steps', ...steps.map((st, i) => h('li.wf-step',
+        h('div.wf-step-static', h('span.wf-step-num', { text: `${i + 1}.` }), h('span.wf-step-name', { text: st.name || 'Step' }),
+          st.read_only && h('span.wf-tag', { text: 'read only' }), st.model && h('span.wf-tag', { text: st.model })),
+        h('p.wf-step-do', { class: st.do ? null : 'wf-step-do-empty', text: st.do || 'No details.' })))) : null,
+      checkRow);
+    return section;
+  }
+  const defaultModel = h('div.field.wf-default',
+    h('label', { for: 'f-default_model', text: 'Default model' }),
+    h('div.input-wrap', h('input.in', { id: 'f-default_model', name: 'default_model', type: 'text',
+      value: set.default_model, placeholder: 'provider/model', autocomplete: 'off', spellcheck: 'false',
+      'aria-describedby': 'f-default_model-hint' })),
+    h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
+  const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
+  const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
+  const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
+  const resetNote = h('div.wf-reset-note', { role: 'status', hidden: true },
+    h('span', { text: 'Repository steps will be restored when you save.' }),
+    btn('button.btn.sm', { 'data-wf-cancel-reset': '' }, h('span', { text: 'Keep editing' })));
+  const editor = h('div.wf-editor', { 'data-wf-editor': '' });
+  const rows = () => $$('[data-wf-row]', list);
+  const sync = () => {
+    const all = rows();
+    all.forEach((row, i) => {
+      const n = i + 1;
+      for (const field of $$('[data-wf][aria-label]', row)) field.ariaLabel = field.ariaLabel.replace(/^Step [0-9]+/, 'Step ' + n);
+      $('.wf-step-num', row).textContent = n + '.';
+      for (const [key, label] of [['up', 'Move step % up'], ['down', 'Move step % down'], ['del', 'Delete step %']]) {
+        const b = $(`[data-wf-${key}]`, row);
+        if (b) {
+          b.setAttribute('aria-label', label.replace('%', n));
+          b.disabled = key === 'up' ? i === 0 : key === 'down' ? i === all.length - 1 : all.length <= 1;
+        }
+      }
+    });
+    addBtn.disabled = all.length >= WF_MAX;
+    resetBtn.hidden = !set.workflow_custom;
+    const count = $('[data-wf-count]', editor);
+    if (count) count.textContent = `${all.length} of ${WF_MAX}`;
+    $('[data-wf-check-num]', section).textContent = `${all.length + 1}.`;
+  };
+  list.replaceChildren(...steps.map((st, i) => wfRow(st, i, steps.length)));
+  list.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    const row = b?.closest('[data-wf-row]');
+    if (!row) return;
+    if (b.hasAttribute('data-wf-del')) {
+      if (rows().length <= 1) return;
+      const next = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      sync();
+      setAdminDirty(true);
+      $('[data-wf="name"]', next || rows()[0])?.focus();
+    } else if (b.hasAttribute('data-wf-up') && row.previousElementSibling) {
+      list.insertBefore(row, row.previousElementSibling);
+      sync();
+      setAdminDirty(true);
+    } else if (b.hasAttribute('data-wf-down') && row.nextElementSibling) {
+      list.insertBefore(row.nextElementSibling, row);
+      sync();
+      setAdminDirty(true);
+    }
+  });
+  addBtn.onclick = () => {
+    const all = rows();
+    if (all.length >= WF_MAX) return;
+    const row = wfRow(wfReadStep(), all.length, all.length + 1);
+    list.append(row);
+    sync();
+    setAdminDirty(true);
+    $('[data-wf="name"]', row)?.focus();
+  };
+  resetBtn.onclick = () => {
+    if (!confirm('Reset workflow steps to the repository version? Save changes to apply.')) return;
+    editor.dataset.wfReset = 'true';
+    list.hidden = true;
+    addBtn.hidden = true;
+    resetBtn.hidden = true;
+    resetNote.hidden = false;
+    setAdminDirty(true);
+  };
+  $('[data-wf-cancel-reset]', resetNote).onclick = () => {
+    delete editor.dataset.wfReset;
+    list.hidden = false;
+    addBtn.hidden = false;
+    resetNote.hidden = true;
+    sync();
+    setAdminDirty(true);
+  };
+  editor.append(
+    defaultModel,
+    h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
+    list,
+    checkRow,
+    resetNote,
+    h('div.wf-editor-actions', addBtn, resetBtn));
+  section.append(editor,
     wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
       h('div.code-box', h('pre', { text: wfText }))));
+  sync();
+  return section;
 }
 
 function providerSetup() {
@@ -3453,17 +3523,18 @@ function providerSetup() {
     ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
       ['app_token', 'App token', 'xapp-…', true]]]
   };
-  function render(data) {
-    const choice = h('select.in', { 'aria-label': 'Ticket source' },
-      ...['github', 'linear'].map((key) => h('option', { value: key, selected: data.tickets === key, disabled: !data[key].configured },
-        key === 'github' ? 'GitHub Issues' : 'Linear')));
-    if (data.tickets === 'both') choice.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
-    const source = h('div.provider-row', h('strong', 'Ticket source'), choice,
-      button('Apply', () => submit('tickets', 'select', { choice: choice.value }, notice)));
+  const rowDefs = [
+    ['chat', 'Chat', ['slack'], 'Chat provider'],
+    ['tickets', 'Tickets', ['github', 'linear'], 'Ticket source'],
+    ['code', 'Code', ['github'], 'Code provider']
+  ];
+  function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
       if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows);
+      const previous = data.tickets;
+      const selection = $('select[aria-label="Ticket source"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
       status.textContent = action === 'disconnect' ? 'Disconnecting…' : 'Checking access…';
       try {
@@ -3472,78 +3543,111 @@ function providerSetup() {
         const next = await res.json();
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
-        render(next);
+        render(next, { tickets: selection });
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : provider === 'linear' && next.tickets === 'github' ? 'Connected. Choose Linear above and apply to start importing tickets.'
           : 'Access verified and settings saved.';
+        if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
       } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
-    const cards = Object.entries(specs).map(([name, [title, steps, fields]]) => {
-      const state = data[name];
-      const status = h('p.hint', { role: 'status' });
-      const form = h('form.provider-form.field', ...steps);
-      form.onsubmit = (e) => e.preventDefault();
-      const inputs = {};
-      const members = h('div.provider-members');
-      function addMember(id = '', login = '') {
-        const member = name === 'slack' ? 'Slack member ID' : 'Linear member ID';
-        const select = h('select.in', { 'aria-label': 'GitHub login' },
-          h('option', { value: '' }, 'GitHub login'),
-          ...[...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))]
-            .map((name) => h('option', { value: name, selected: name === login }, name)));
-        const row = h('div.provider-actions',
-          h('input.in', { value: id, placeholder: member, 'aria-label': member }),
-          select, button('Remove', () => row.remove()));
-        members.append(row);
-      }
-      let pem = '';
-      for (const [key, label, placeholder, secret] of fields) {
-        const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
-          placeholder: secret && state.configured ? 'Leave blank to keep saved value' : placeholder,
-          value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
-        if (key === 'users') {
-          const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
-          if (!saved.length) addMember();
-          for (const [id, login] of saved) addMember(id, login);
-          form.append(members, button('Add member', () => addMember()));
-        } else if (key === 'pem') {
-          const file = h('input.in', { type: 'file', accept: '.pem', 'aria-label': label });
-          file.onchange = async () => {
-            pem = '';
-            try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
-            catch { status.textContent = 'Could not read the key file.'; }
-          };
-          form.append(h('label', label, file));
-        } else form.append(h('label', label, input));
-      }
-      const send = (action) => {
-        const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
-        if (name === 'github') fields.pem = pem;
-        if (inputs.users) {
-          const pairs = [...members.children].map((row) => [$('input', row).value.trim(), $('select', row).value]);
-          if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
-            status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
-            return;
-          }
-          fields.users = JSON.stringify(Object.fromEntries(pairs));
-        }
-        submit(name, action, fields, status);
-      };
-      form.append(h('div.provider-actions', button('Test connection', () => send('test')),
-        button(state.configured ? 'Save changes' : 'Connect', () => send('connect'), true),
-        state.configured && button('Disconnect', () => submit(name, 'disconnect', {}, status))), status);
-      const toggle = button(state.configured ? 'Configure' : 'Set up', () => {
-        form.hidden = !form.hidden;
-        toggle.setAttribute('aria-expanded', String(!form.hidden));
+    const cards = rowDefs.map(([kind, label, options, aria]) => {
+      const active = kind === 'tickets' ? (data.tickets === 'linear' ? 'linear' : 'github') : options[0];
+      const initial = options.includes(picked[kind]) ? picked[kind] : active;
+      const picker = h('select.in', { 'aria-label': aria },
+        ...options.map((name) => h('option', { value: name, selected: name === initial },
+          kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specs[name][0].split(' · ').pop())));
+      if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
+      const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label }));
+      const rowStatus = h('span', { 'data-provider-status': '' });
+      const forms = {};
+      let open = null;
+      let apply = null;
+      const toggle = button('Configure', () => {
+        open = open === picker.value ? null : picker.value;
+        sync();
       });
-      form.hidden = name !== 'github' || state.configured;
-      toggle.setAttribute('aria-expanded', String(!form.hidden));
-      return h('div.provider-card', h('div.provider-row', h('strong.provider-name', brandIcon(name), h('span', { text: title })),
-        h('span', state.mounted ? 'Deployment' : state.configured ? 'Configured' : 'Not set up'), toggle), form);
+      const row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
+      for (const name of options) {
+        const state = data[name];
+        const status = h('p.hint', { role: 'status' });
+        const form = h('form.provider-form.field', ...specs[name][1]);
+        form.onsubmit = (e) => e.preventDefault();
+        const inputs = {};
+        const members = h('div.provider-members');
+        function addMember(id = '', login = '') {
+          const member = name === 'slack' ? 'Slack member ID' : 'Linear member ID';
+          const select = h('select.in', { 'aria-label': 'GitHub login' },
+            h('option', { value: '' }, 'GitHub login'),
+            ...[...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))]
+              .map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
+          const memberRow = h('div.provider-actions',
+            h('input.in', { value: id, placeholder: member, 'aria-label': member }),
+            select, button('Remove', () => memberRow.remove()));
+          members.append(memberRow);
+        }
+        let pem = '';
+        for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
+          const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
+            placeholder: secret && state.configured ? 'Leave blank to keep saved value' : placeholder,
+            value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
+          if (key === 'users') {
+            const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
+            if (!saved.length) addMember();
+            for (const [id, login] of saved) addMember(id, login);
+            form.append(members, button('Add member', () => addMember()));
+          } else if (key === 'pem') {
+            const file = h('input.in', { type: 'file', accept: '.pem', 'aria-label': fieldLabel });
+            file.onchange = async () => {
+              pem = '';
+              try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
+              catch { status.textContent = 'Could not read the key file.'; }
+            };
+            form.append(h('label', fieldLabel, file));
+          } else form.append(h('label', fieldLabel, input));
+        }
+        const send = (action) => {
+          const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
+          if (name === 'github') fields.pem = pem;
+          if (inputs.users) {
+            const pairs = [...members.children].map((memberRow) => [$('input', memberRow).value.trim(), $('select', memberRow).value]);
+            if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
+              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
+              return;
+            }
+            fields.users = JSON.stringify(Object.fromEntries(pairs));
+          }
+          submit(name, action, fields, status);
+        };
+        form.append(h('div.provider-actions', button('Test connection', () => send('test')),
+          button(state.configured ? 'Save changes' : 'Connect', () => send('connect'), true),
+          state.configured && button('Disconnect', () => submit(name, 'disconnect', {}, status))), status);
+        form.hidden = true;
+        forms[name] = form;
+      }
+      if (kind === 'tickets') {
+        apply = button('Apply', () => submit('tickets', 'select', { choice: picker.value }, notice));
+        row.append(apply);
+      }
+      const sync = () => {
+        const choice = options.includes(picker.value) ? picker.value : active;
+        const state = data[choice];
+        headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
+        rowStatus.textContent = state.mounted ? 'Deployment' : state.configured ? 'Configured' : 'Not set up';
+        toggle.textContent = state.configured ? 'Configure' : 'Set up';
+        toggle.setAttribute('aria-expanded', String(open === choice));
+        for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
+        if (apply) {
+          apply.hidden = choice === data.tickets || !state.configured;
+          apply.textContent = 'Use ' + (choice === 'github' ? 'GitHub Issues' : 'Linear') + ' for tickets';
+        }
+      };
+      picker.addEventListener('change', () => { open = null; sync(); });
+      sync();
+      return h('div.provider-card', { 'data-provider-row': kind }, row, ...Object.values(forms));
     });
-    rows.replaceChildren(source, ...cards);
+    rows.replaceChildren(...cards);
     if (!data.github.configured) notice.textContent = 'Set up GitHub for code before starting work.';
     else if (data.tickets === 'linear' && !data.linear.configured) notice.textContent = 'Set up Linear or switch tickets to GitHub Issues.';
   }
@@ -3553,26 +3657,15 @@ function providerSetup() {
   return root;
 }
 
+const rules = [
+  ['watch_alerts', 'Triage Dependabot alerts', 'Show open alerts and suggested upgrades here after sync. Requires Dependabot alerts read access.'],
+  ['auto_ci', 'Request CI on publication', 'Leave off if CI can access secrets. Workflow changes skip CI.'],
+  ['repair_ci', 'Repair failed checks', 'Try to reproduce and fix a failure locally.'],
+  ['repair_conflicts', 'Resolve merge conflicts', 'Update the PR and run checks. Merging still needs approval.']
+];
+
 function buildAdminView() {
   const set = S.settings;
-  const hasCi = Object.hasOwn(set, 'auto_ci');
-  const ciOn = hasCi ? set.auto_ci === true : true;
-  const ciInput = h('input.switch-input', {
-    type: 'checkbox', role: 'switch', id: 'f-auto_ci', name: 'auto_ci',
-    'aria-checked': String(ciOn), 'aria-describedby': 'f-auto_ci-hint',
-    checked: ciOn, disabled: !hasCi, title: comingSoon(hasCi)
-  });
-  ciInput.addEventListener('change', () => {
-    ciInput.setAttribute('aria-checked', String(ciInput.checked));
-    setAdminDirty(true);
-  });
-  ciInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !ciInput.disabled) {
-      e.preventDefault();
-      ciInput.checked = !ciInput.checked;
-      ciInput.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-  });
   const sec = (title, desc, body) => h('section.form-sec', adminSecHead(title, desc), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
   const form = h('form', { id: 'settings-form', novalidate: true },
@@ -3581,16 +3674,22 @@ function buildAdminView() {
       showRepo && h('div.field.wide',
         h('span.col-label', { text: 'Repo' }), h('div.fixed-value', { 'data-admin-repo': '', text: set.repo }),
         h('p.hint', { text: 'Set at install.' })),
+      showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
+        h('div.label-options', {role:'group', 'aria-label':'Labels that start work'}),
+        h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
-    sec('Pull requests', 'What happens when a run publishes a pull request.', h('div.form-grid',
-      h('div.field.wide.switch-field',
-        h('label.switch-row', { for: 'f-auto_ci', title: comingSoon(hasCi) },
-          ciInput, h('span.switch-track', { 'aria-hidden': 'true' }, h('span.switch-thumb')),
-          h('span.switch-text', { text: 'Request CI on publication' })),
-        h('p.hint', {
-          id: 'f-auto_ci-hint',
-          text: 'Lets GitHub run CI when the pull request is published. Changes to workflow files or .github skip CI either way, so leave this off if CI can reach secrets.'
-        })))),
+    sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
+      h('div.form-grid', ...rules.filter(([key]) => key in set).map(([key, text, hint]) =>
+        h('div.field.wide.switch-field',
+          h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
+            h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
+          h('p.hint', hint))))),
+    set.watch_alerts && h('div.field', h('strong', 'Dependabot recommendations'),
+      !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
+        : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
+        : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
+          extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
+            severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
     sec('People', 'Only these people can start or answer work.', [
       h('div.people',
         h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
@@ -3634,8 +3733,10 @@ function renderAdmin() {
     h('div.admin-wrap', providerSetup(), buildAdminView()))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
-  if (old?.parentNode) patchNode(old, view);
-  if (S.settings) setAdminDirty(false);
+  const scroll = $('.admin-wrap', old)?.scrollTop || 0;
+  if (old?.parentNode) old.replaceWith(view);
+  if (scroll && S.settings) $('.admin-wrap', view).scrollTop = scroll;
+  if (S.settings) { setAdminDirty(false); refreshStartLabels(); }
   updateDocTitle();
   updateChrome();
 }
@@ -3675,39 +3776,39 @@ async function onSaveSettings(e) {
     .map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() }))
     .filter((p) => p.github || p.chat);
   const set = S.settings || {};
-  const hasCi = Object.hasOwn(set, 'auto_ci');
-  const ciVal = !!form.elements.auto_ci?.checked;
-  const overrides = set.workflow_models && typeof set.workflow_models === 'object' && !Array.isArray(set.workflow_models)
-    ? set.workflow_models : {};
-  const modelValue = (name) => {
-    const override = typeof overrides[name] === 'string' ? overrides[name].trim() : '';
-    return override ? String(set[name] ?? '') : val(name);
-  };
   const params = new URLSearchParams({
     csrf: S.data?.csrf || '', repo: set.repo || '', channel: form.elements.channel ? val('channel') : (set.channel || ''),
     people: people.map((p) => `${p.github}, ${p.chat}`).join('\n')
   });
   for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name));
-  for (const name of WORKFLOW_MODELS) params.set(name, modelValue(name));
-  if (hasCi) params.set('auto_ci', ciVal ? 'true' : 'false');
+  const box = $('.label-options', form);
+  if (box?.dataset.source && box.querySelector('input:checked[data-saved=false], input[data-saved=true]:not(:checked)')) {
+    params.set('labels', JSON.stringify(fd.getAll('labels')));
+    params.set('label_source', box.dataset.source);
+  }
+  for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
+  if (typeof set.default_model === 'string') {
+    params.set('workflow_revision', set.workflow_revision);
+    params.set('default_model', val('default_model'));
+    const editor = $('[data-wf-editor]', form);
+    const reset = editor?.dataset.wfReset === 'true';
+    const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
+    if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {
+      params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
+
+    }
+  }
 
   const res = await postAction('/api/settings', params);
   S.saving = false;
   if (saveBtn) saveBtn.disabled = false;
   if (label) label.textContent = 'Save changes';
   if (res?.ok) {
-    const next = {
-      ...set, repo: set.repo || '', channel: params.get('channel'), people,
-      ...(hasCi && { auto_ci: ciVal })
-    };
-    for (const f of ADMIN_FIELDS) next[f.name] = f.num ? Number(val(f.name)) : val(f.name);
-    for (const name of WORKFLOW_MODELS) next[name] = modelValue(name);
-    S.settings = next;
+    await loadSettings();
+    renderAdmin();
     setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
     setSr('Settings saved.');
     showToast('Settings saved.');
-    renderInbox({ preserve: true });
-    updateChrome();
   } else {
     const entries = Object.entries(res?.fields || {});
     for (const [name, msg] of entries) {
@@ -3716,7 +3817,11 @@ async function onSaveSettings(e) {
       $$(name === 'people' ? '[data-person]' : `[name="${name}"]`, form)
         .forEach((el) => el.setAttribute('aria-invalid', 'true'));
     }
-    if (summary) { summary.textContent = res?.error || 'Check the fields marked below.'; summary.hidden = false; }
+    if (summary) {
+      summary.textContent = res?.error || 'Check the fields marked below.';
+      summary.hidden = false;
+      if (!entries.length) summary.scrollIntoView({ block: 'center' });
+    }
     ($('[aria-invalid="true"]', form)
       || (entries.some(([n]) => n === 'people') ? $('[data-add-person]', form) : null))?.focus();
     setAlert(res?.error || 'Could not save settings.');

@@ -11,32 +11,34 @@ DEFAULT_STEPS = [
 ]
 
 
-def workflow(text):
+def valid_model(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", value)
+
+
+def workflow(text, custom=None):
     try:
         data = yaml.safe_load(text) or {}
-        roles = {"planner_model", "implementer_model"}
-        if not isinstance(data, dict) or set(data) - roles - {"check", "setup", "timeout", "workflow", "image"}:
-            raise ValueError
-        models = {role: data[role] for role in roles if role in data}
-        if not all(isinstance(m, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", m) for m in models.values()):
+        if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "workflow", "image"}:
             raise ValueError
         timeout = re.fullmatch(r"(\d+)\s*([smh])", str(data.get("timeout", "30m")).strip().lower())
         seconds = int(timeout[1]) * {"s": 1, "m": 60, "h": 3600}[timeout[2]]
-        items = data.get("workflow", DEFAULT_STEPS)
+        items = data.get("workflow", DEFAULT_STEPS) if custom is None else custom
         if not 0 < seconds <= 86400 or not isinstance(items, list) or not 1 <= len(items) <= 8:
             raise ValueError
         steps = []
         for i, item in enumerate(items):
             if isinstance(item, str):
                 item = {"do": item}
-            if not isinstance(item, dict) or set(item) - {"do", "name", "read_only"}:
+            if not isinstance(item, dict) or set(item) - {"do", "name", "read_only", "model"}:
                 raise ValueError
             name = item.get("name") or item["do"][:40]
             if not isinstance(item.get("read_only", False), bool) or not item["do"].strip():
                 raise ValueError
+            if not name.strip() or (item.get("model", "") != "" and not valid_model(item["model"])):
+                raise ValueError
             steps.append({**item, "name": name.strip(), "key": f"s{i}", "state": "pending"})
         steps.append(dict(key="check", name="Check", state="pending", do="", read_only=False))
-        return dict(models=models, steps=steps, timeout=seconds, setup=data.get("setup", "").strip(),
+        return dict(steps=steps, timeout=seconds, setup=data.get("setup", "").strip(),
                     check=data.get("check", "").strip())
     except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise ValueError("Check tiny-factory.yaml models, step names, commands and timeout (1s to 24h).") from None

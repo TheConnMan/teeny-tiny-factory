@@ -341,3 +341,14 @@ def test_invalid_pem():
         _ = gh.login
     assert "private" not in str(error.value)
     gh._client.close()
+
+
+def test_repo_labels_and_dependency_recommendations(github):
+    gh, pending, calls = github
+    pending.extend([more([{"name":"bug"}]), [{"name":"run"}], [
+        {"number":4,"security_advisory":{"severity":"low"},"dependency":{"package":{"name":"example"}}},
+        {"number":5,"security_advisory":{"severity":"critical"},"dependency":{"package":{"name":"lib"}},
+         "security_vulnerability":{"first_patched_version":{"identifier":"2.0"}}}]])
+    assert gh.labels() == ["bug", "run"]
+    assert gh.alerts() == [(5, "critical", "lib", "2.0"), (4, "low", "example", None)]
+    assert calls[-1].url.params["state"] == "open"

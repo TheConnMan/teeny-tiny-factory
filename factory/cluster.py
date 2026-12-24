@@ -53,8 +53,8 @@ class Cluster:
         if attempt:
             self.call("DELETE", f"/tf-{job}-{attempt}", {"propagationPolicy": "Background"})
 
-    def start(self, job, attempt, deadline):
-        container = dict(name="agent", image=self.image, command=["python3", "/app/factory/worker.py"],
+    def start(self, job, attempt, deadline, image):
+        container = dict(name="agent", image=image, command=["python3", "/app/factory/worker.py"],
                          env=[dict(name="TF_INTERNAL", value=self.internal),
                               dict(name="TF_GRANT", value=self.token(job, attempt))],
                          resources=dict(limits=dict(cpu="1", memory="1Gi", **{"ephemeral-storage": "2Gi"})),

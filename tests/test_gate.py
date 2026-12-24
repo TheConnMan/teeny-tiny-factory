@@ -34,7 +34,7 @@ def pool(tmp_path_factory):
 
 @pytest.fixture
 def gate(pool):
-    task = {"planner_model": "cpa/plan", "implementer_model": "code", "spend_limit_usd": 0.05}
+    task = {"default_model": "cpa/plan", "steps": [{"model": "code"}], "spend_limit_usd": 0.05}
     with pool.connection() as c:
         c.execute("TRUNCATE jobs,logs")
         c.execute(

@@ -156,10 +156,21 @@ class GitHub:
                 return items
             page += 1
 
+    def alerts(self):
+        rows = []
+        for alert in self._pages("/dependabot/alerts", state="open"):
+            patched = (alert.get("security_vulnerability") or {}).get("first_patched_version") or {}
+            rows.append((alert["number"], alert["security_advisory"]["severity"],
+                         alert["dependency"]["package"]["name"], patched.get("identifier")))
+        return sorted(rows, key=lambda row: ("critical", "high", "medium", "low").index(row[1]))[:20]
+
+    def labels(self):
+        return [row["name"] for row in self._pages("/labels")]
+
     def issues(self, label):
         rows = self._pages("/issues", labels=label, state="open")
         issues = []
-        current = {}
+        current = {k:v for k,v in self._labels.items() if k[1] != label.casefold()}
         for row in rows:
             if "pull_request" in row or row.get("state") == "closed":
                 continue
@@ -288,6 +299,9 @@ class GitHub:
             ci = "passed"
         else:
             ci = "failed"
+        failed = [c["name"] for c in checks if c.get("name") and c.get("conclusion") in ("failure", "timed_out")]
+        if failed:
+            pull["failed_checks"] = list(dict.fromkeys(failed))[:8]
         pull["ci"] = ci
         pull["ci_url"] = pull["html_url"].rstrip("/") + "/checks"
         return pull

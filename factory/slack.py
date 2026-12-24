@@ -289,6 +289,11 @@ class SlackBot:
             detail = f"*Question:*\n{_esc(_trim(payload['question'], 2200))}\n_Reply in this thread to answer._"
         elif status == "failed" and payload.get("failure"):
             detail = f"*Error:* {_esc(_trim(payload['failure'], 1200))}"
+            if "limit" in payload["failure"].lower() or "timed out" in payload["failure"].lower():
+                detail += ("\n*Recommendation:* Reply with a smaller scope, or ask an admin to adjust limits first. "
+                           "Reply `retry` to authorize a new run under current limits. Otherwise work stays stopped.")
+            else:
+                detail += "\nCheck the failed step in the inbox. Reply with a correction or `retry` after fixing it."
         elif status in ("queued", "running", "publishing") and payload.get("activity"):
             detail = f"*Activity:* {_esc(_trim(payload['activity'], 260))}"
         elif payload.get("summary"):

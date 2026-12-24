@@ -138,8 +138,7 @@ def base_task(**overrides) -> dict:
         ],
         "setup": "",
         "check": "",
-        "planner_model": "cpa/fw-deepseek-v4.1-flash-ultrafast",
-        "implementer_model": "cpa/fw-deepseek-v4.1-flash-ultrafast",
+        "default_model": "cpa/fw-deepseek-v4.1-flash-ultrafast",
         "checkpoint": None,
         "scripted": False,
         "conflict_files": [],
@@ -253,6 +252,7 @@ def test_real_mode_opencode_exclusions_deletions_setup_and_grant_isolation(tmp_p
         f"""
 printf 'OC_GRANT=%s\\nOC_MODEL_TOKEN=%s\\n' "$TF_GRANT" "$MODEL_TOKEN" >> "{env_dump}"
 cp "$HOME/.config/opencode/opencode.json" "{cfg_dump}"
+echo "$7" >> "{tmp_path}/models"
 n=0
 [ -f "{state_file}" ] && n=$(cat "{state_file}")
 n=$((n + 1))
@@ -283,7 +283,9 @@ fi
     )
     setup_cmd = f'printf "SETUP_GRANT=%s\\n" "$TF_GRANT" >> "{env_dump}"; printf "setup-only\\n" > setup_tmp.txt; printf "temp\\n" > cfg.txt'
     check_cmd = f'printf "CHECK_GRANT=%s\\n" "$TF_GRANT" >> "{env_dump}"; test -f new.txt'
-    srv = FakeServer(base_task(setup=setup_cmd, check=check_cmd), archive)
+    task = base_task(setup=setup_cmd, check=check_cmd)
+    task["steps"][0]["model"] = "cpa/custom-plan"
+    srv = FakeServer(task, archive)
     try:
         proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
     finally:
@@ -298,6 +300,7 @@ fi
     assert "OC_GRANT=\n" in dumped_env
     assert "OC_MODEL_TOKEN=\n" in dumped_env
 
+    assert (tmp_path / "models").read_text().splitlines() == ["cpa/custom-plan", task["default_model"]]
     cfg = json.loads(cfg_dump.read_text())
     assert cfg["provider"]["cpa"]["options"]["baseURL"] == f"{srv.url}/v1"
     assert cfg["provider"]["cpa"]["options"]["apiKey"] == GRANT

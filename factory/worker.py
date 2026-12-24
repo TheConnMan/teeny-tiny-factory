@@ -298,7 +298,8 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
         "branches, commits, pushing and PR creation outside this container. Never run git or gh. "
         "For implementation, leave the edited files on disk and report outcome pr when ready for "
         "publication. A missing .git directory is expected. Only choose no_pr when the requested "
-        "code change is unnecessary.\n\n" + prompt
+        "code change is unnecessary. If blocked, put the key fact, a recommendation and one "
+        "alternative in the question field. Ask for one decision in under 80 words.\n\n" + prompt
     )
     for attempt in range(2):
         cmd = [opencode_bin, "run", "--standalone", "--format", "json", "--auto"] + (["-m", f"cpa/{mid}"] if mid else []) + [cur_prompt]
@@ -407,7 +408,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 raise RuntimeError(f"{label} failed: `{cut(cmd, 80)}`: {cut(output, 300, client.grant)}")
             client.log("say", f"Tests failed, asking implementer to repair ({attempt + 1}/2).")
             prompt = f"The test command `{cmd}` failed. Fix it and reply with JSON (outcome, summary, question, reason, tested).\n\nOutput:\n{output[-4000:]}\n\nTicket:\n{ticket}"
-            ans = call_opencode(client, repo, home, task.get("implementer_model") or "", prompt, "implementer")
+            ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer")
             if early := _check_early(ans, "outcome", "pr", "implementer"):
                 return early
         return None
@@ -455,7 +456,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             client.checkpoint(i + 1, summary, current_diff())
         return client.result("pr", summary=f"Scripted change to {edited}.", files=current_diff(), tested=tested)
 
-    cfg_path = write_opencode_config(home, client.base_url, client.grant, [task.get("planner_model") or "", task.get("implementer_model") or ""])
+    cfg_path = write_opencode_config(home, client.base_url, client.grant, [task["default_model"], *(s.get("model", "") for s in steps)])
     try:
         ticket = f"#{task.get('number', 0)}: {task.get('title', '')}\n\n{task.get('body') or ''}"
         if task.get("request"):
@@ -473,7 +474,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             elif step.get("read_only"):
                 before = scan_repo(repo)
                 prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason."
-                ans = call_opencode(client, repo, home, task.get("planner_model") or "", prompt, "planner")
+                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner")
                 if scan_repo(repo) != before or any(p.is_symlink() for p in repo.rglob("*")):
                     restore_repo(repo, before)
                     client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
@@ -482,7 +483,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), str(ans.get("test_command") or planner_cmd).strip()
             else:
                 prompt = f"Implementer in {repo}.\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested."
-                ans = call_opencode(client, repo, home, task.get("implementer_model") or "", prompt, "implementer")
+                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer")
                 if isinstance(ans.get("tested"), list):
                     tested.extend(str(x) for x in ans["tested"])
                 if early := _check_early(ans, "outcome", "pr", "implementer"):

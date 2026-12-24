@@ -513,3 +513,11 @@ def test_coalescing_rate_limit_retries_and_github_parent_post(slack_env):
     assert results.count(7) == 1
     assert node_b.handle_slack(reply) is None
     assert len(gh.comments(7)) == 2  # run result + single deduplicated reply
+
+
+def test_limit_card_asks_before_retry():
+    bot = SlackBot("test", "test", "testing", {"one": "alex"})
+    for reason in ["Spending limit reached.", "The agent reached its time or idle limit."]:
+        _, blocks = bot.render_run(dict(status="failed", failure=reason, ticket=7))
+        text = _blocks_text(blocks)
+        assert "retry" in text and "limits" in text and reason in text

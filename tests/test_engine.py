@@ -27,6 +27,9 @@ class Repo(Fake):
     branch = None
     entries = []
 
+    def labels(self):
+        return ["teeny-tiny", "bug"]
+
     def issues(self, label):
         return [dict(number=7, title="Change", body="A small change.", html_url="https://test/7",
                      label_id=1, label_actor="alex", comments=len(self.entries), user=dict(login="alex"),
@@ -68,10 +71,13 @@ class Repo(Fake):
 class Jobs(Cluster):
     def __init__(self):
         self.key = os.urandom(32)
+        self.image = "worker:v1"
+        self.images = []
         self.started = {}
 
-    def start(self, job, attempt, deadline):
+    def start(self, job, attempt, deadline, image):
         assert (job, attempt) not in self.started
+        self.images.append(image)
         self.started[job, attempt] = "running"
 
     def status(self, job, attempt):
@@ -113,10 +119,12 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
     old = gate.test_client()
     old.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
     assert old.post("/checkpoint", json=dict(index=1, summary="Plan", files={})).status_code == 200
+    jobs.image = "worker:v2"
     jobs.started[key] = "ended"
     b.tick()
     b.tick()
     assert old.post("/result", json=dict(status="no_pr", summary="Late")).status_code == 401
+    assert jobs.images == ["worker:v1", "worker:v1"]
     assert len(jobs.started) == 2
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
@@ -303,13 +311,59 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
 
 
 def test_workflow_model_overrides_are_snapshotted(system):
-    (node, _), repo, _, pool = system
-    repo.workflow = lambda: "planner_model: cpa/review\nimplementer_model: cpa/build"
-    node.sync()
-    node.tick()
-    node.tick()
+    (a, b), repo, _, pool = system
+    repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
+    a.sync()
+    revision = a.settings()["workflow_revision"]
+    steps = [dict(name="Plan", do="Read", read_only=True),
+             dict(name="Plan review", do="Review", read_only=True, model="cpa/review"),
+             dict(name="Implement", do="Build", model="")]
+    def save(items, rev=revision):
+        a.action("settings", None, dict(workflow_edit=items, workflow_revision=rev,
+                                       default_model="cpa/base"), "alex")
+    for bad in [[], steps * 3, [dict(do="")], [dict(do="ok", model="bad model")]]:
+        with pytest.raises(ValueError):
+            save(bad)
+    save(steps)
+    with pytest.raises(ValueError, match="changed"):
+        save(steps)
+    assert b.settings()["workflow_custom"]
+    b.tick()
+    save("reset", b.settings()["workflow_revision"])
+    assert not a.settings()["workflow_custom"]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
+    b.tick()
     with pool.connection() as c:
-        task = node.store.job(c, 7)["task"]
-        assert (task["planner_model"], task["implementer_model"]) == ("cpa/review", "cpa/build")
-    assert node.settings()["planner_model"] != "cpa/review"
-    assert node.state()["tickets"][0]["models"] == ["cpa/review", "cpa/build"]
+        task = a.store.job(c, 7)["task"]
+        assert task["default_model"] == "cpa/base"
+        assert task["steps"][1]["model"] == "cpa/review"
+        assert task["timeout"] == 7200 and task["check"] == "test -f README.md"
+    assert a.state()["tickets"][0]["models"] == ["cpa/base", "cpa/review"]
+
+
+def test_multi_label_and_bounded_repair(system):
+    (a,b), repo, _, _ = system
+    repo.labels = lambda: ["bug", "teeny-tiny"]
+    a.ticket_source = b.ticket_source = "github"
+    for source, labels in [("linear", ["bug"]), ("github", ["made-up"])]:
+        with pytest.raises(ValueError):
+            a.action("settings", None, dict(label_source=source, labels=labels), "alex")
+    a.action("settings", None, dict(label_source="github", labels=repo.labels(), repair_ci="true"), "alex")
+    assert b.settings()["labels"] == repo.labels()
+    a.sync()
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c,7)
+        t.update(status="pr_open",run=1,pr_number=9,head_sha="abc",published_sha="abc")
+        a.save(c,t)
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1",sha="abc"),
+             base=dict(ref="main"),html_url="https://example.test/9",ci="failed")
+    repo.pulls = lambda:[p]
+    repo.pr = lambda n:p
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c,7)
+        t.update(status="failed")
+        a.save(c,t)
+    a.sync()
+    assert a.state()["tickets"][0]["status"] != "queued"

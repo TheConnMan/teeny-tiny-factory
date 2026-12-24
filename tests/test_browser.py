@@ -264,7 +264,7 @@ def test_pinned_current_follows_live_status_changes(system, tmp_path):
             expect(page.locator('.sidebar .row[data-ticket="20"]')).to_have_count(1)
             expect(page.locator('.sidebar .row[data-ticket="21"]')).to_have_count(0)
 
-            save_ticket(node, 20, status="pr_open", ci="passed", mergeable=True)
+            save_ticket(node, 20, status="pr_open", ci="passed", mergeable=False, conflict=False)
             review = page.locator('.shelf[data-shelf="review"]')
             expect(review.locator(".row")).to_have_count(1, timeout=10000)
             review.locator(".shelf-head").click()
@@ -347,27 +347,28 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         browser = pw.chromium.launch()
         page = login(browser, origin, "alex", 360, errors)
         page.goto(origin + "/admin")
-        card = page.locator(".provider-card").filter(has_text="Tickets · Linear")
+        page.get_by_label("Ticket source").select_option("linear")
+        card = page.locator("[data-provider-row=tickets]")
         card.get_by_text("Set up", exact=True).click()
         fits(page)
         card.get_by_label("Team key").fill("ENG")
         card.get_by_label("Linear member ID").fill("one")
         card.get_by_label("GitHub login").select_option("alex")
         card.get_by_label("API key", exact=True).fill("synthetic-key")
-        card.get_by_text("Test connection").click()
+        card.get_by_role("button", name="Test connection", exact=True).click()
         expect(card).to_contain_text("Nothing saved")
         assert not providers.status()["linear"]["configured"]
-        card.get_by_text("Connect", exact=True).click()
+        card.get_by_role("button", name="Connect", exact=True).click()
         expect(card).to_contain_text("Configured")
         page.get_by_label("Ticket source").select_option("linear")
-        page.locator(".providers").get_by_text("Apply", exact=True).click()
+        page.locator(".providers").get_by_text("Use Linear for tickets", exact=True).click()
         expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
         page.reload()
         expect(page.get_by_label("Ticket source")).to_have_value("linear")
         card.get_by_text("Configure", exact=True).click()
         expect(card.get_by_label("API key", exact=True)).to_have_value("")
         page.on("dialog", lambda dialog: dialog.accept())
-        card.get_by_text("Disconnect", exact=True).click()
+        card.get_by_role("button", name="Disconnect", exact=True).click()
         expect(card).to_contain_text("Not set up")
         assert not errors
         browser.close()
@@ -376,7 +377,7 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
 def test_admin_scroll_and_workflow_controls(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
-    repo.workflow = lambda: "planner_model: cpa/review\ncheck: true-command"
+    repo.workflow = lambda: "check: true-command"
     node.sync()
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
@@ -389,11 +390,26 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             page.mouse.wheel(0, 3000)
             expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
             workflow = pane.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
-            expect(workflow.locator("#f-planner_model")).to_have_value("cpa/review")
-            expect(workflow.locator("#f-planner_model")).to_have_attribute("readonly", "")
-            expect(workflow.locator("#f-implementer_model")).to_be_editable()
+            page.get_by_label("bug", exact=True).check()
+            workflow.locator("#f-default_model").fill("cpa/base")
+            workflow.locator("[data-wf-add]").click()
+            row = workflow.locator("[data-wf-row]").last
+            row.locator("[data-wf=name]").fill("Review")
+            row.locator("[data-wf=do]").fill("Review plan")
+            row.locator("[data-wf=model]").fill("cpa/review")
+            row.locator("[data-wf-up]").click()
+            page.locator(".admin-save").click()
+            expect(page.locator(".save-state")).to_contain_text("Saved")
+            assert node.settings()["labels"] == ["teeny-tiny", "bug"]
+            assert node.settings()["workflow_steps"][1]["model"] == "cpa/review"
+            page.reload()
+            page.on("dialog", lambda dialog: dialog.accept())
+            workflow.locator("[data-wf-reset]").click()
+            page.locator(".admin-save").click()
+            expect(workflow.locator("[data-wf-row]")).to_have_count(2)
+            assert not node.settings()["workflow_custom"]
             assert pane.locator(".choice-radio").count() == 0
-            assert pane.locator(".switch-row").evaluate("el => getComputedStyle(el).display") == "flex"
+            assert pane.locator(".switch-row").first.evaluate("el => getComputedStyle(el).display") == "flex"
             for width in [960, 360]:
                 page.set_viewport_size(dict(width=width, height=620))
                 pane.hover()

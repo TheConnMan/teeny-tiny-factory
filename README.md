@@ -26,7 +26,9 @@ Back up the shared `provider-key` separately from PostgreSQL. Without that optio
 
 ## Workflow models
 
-In Admin, Workflow sets the defaults for read-only planning and implementation. To pin either model in the repository, set `planner_model` or `implementer_model` at the top level of `tiny-factory.yaml` on the default branch. Read-only steps use the planner. Editing steps and check repairs use the implementer. Both names must be available through the configured model endpoint. Runs keep the model choices they started with.
+In Admin, Workflow sets one default model. Each step can override it with a model available at the configured endpoint. Edit, reorder or reset steps here. Admin saves steps to PostgreSQL. Reset restores the repository workflow. Setup, check and timeout stay in tiny-factory.yaml. Running jobs retain their workflow and worker image across compatible rolling upgrades. Use immutable image tags and retain older images until their jobs finish. Changes to the worker protocol require a migration before rollout.
+
+In Connections, choose GitHub or Linear for tickets. Choose one or more start labels per source. Any selected label applied by an approved person can start work, including on existing tickets. Automatic CI and conflict repairs are opt-in and share one attempt per factory PR. The repair gets a fresh run budget and requires the last factory-published revision. Merge still requires approval. Dependabot triage needs alerts read permission. Admin shows up to 20 open alerts by severity with the first patched version when available. It never publishes advisory details to tickets or Slack. A mapped Slack user can reply `retry` to a failed run for a fresh attempt under current limits.
 
 ## Events and integrations
 
