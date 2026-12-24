@@ -3,6 +3,7 @@ set -eu
 : "${KUBECTL_CONTEXT:?}" "${NAMESPACE:?}" "${IMAGE:?}" "${AGENT_IMAGE:?}"
 : "${TF_REPO:?}" "${TF_ALLOWED_LOGINS:?}" "${TF_ORIGINS:?}" "${TF_MODEL_UPSTREAM:?}"
 export TF_PUBLIC_URL="${TF_PUBLIC_URL:-}" TF_GITHUB_CLIENT_ID="${TF_GITHUB_CLIENT_ID:-}"
+export TF_GITHUB_ADMIN="${TF_GITHUB_ADMIN:-}"
 export TF_LINEAR_TEAM="${TF_LINEAR_TEAM:-}" TF_SLACK_CHANNEL="${TF_SLACK_CHANNEL:-}"
 export TF_IMPORT_EXISTING="${TF_IMPORT_EXISTING:-false}"
 cd "$(dirname "$0")"
@@ -15,7 +16,7 @@ import os
 from pathlib import Path
 manifest = Path("k8s.yaml").read_text()
 for key in ("NAMESPACE", "IMAGE", "AGENT_IMAGE", "REPO", "ALLOWED_LOGINS", "ORIGINS", "MODEL_UPSTREAM",
-            "PUBLIC_URL", "GITHUB_CLIENT_ID", "IMPORT_EXISTING", "LINEAR_TEAM", "SLACK_CHANNEL"):
+            "PUBLIC_URL", "GITHUB_ADMIN", "GITHUB_CLIENT_ID", "IMPORT_EXISTING", "LINEAR_TEAM", "SLACK_CHANNEL"):
     value = os.environ[key if key in ("NAMESPACE", "IMAGE", "AGENT_IMAGE") else "TF_" + key]
     if any(c in value for c in '"\\\n\r'):
         raise SystemExit(f"Invalid {key}")

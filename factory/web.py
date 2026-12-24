@@ -97,7 +97,7 @@ def validate_settings(fields, repo):
     return "spend_limit_usd", "Enter an amount above zero."
 
 
-def create_app(engine, db, config):
+def create_app(engine, db, config, providers=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
@@ -106,6 +106,7 @@ def create_app(engine, db, config):
                if s.strip().lower().startswith(("https://", "http://"))}
     origins.update(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8080, 18590))
     allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
+    github_admin = config.get("TF_GITHUB_ADMIN", "").strip().lower()
     client_id = config.get("TF_GITHUB_CLIENT_ID")
     public = config.get("TF_PUBLIC_URL", "").rstrip("/")
     secret_path = directory / "github-client-secret"
@@ -139,7 +140,7 @@ def create_app(engine, db, config):
             if row["github"] is not None:
                 if not oauth or name.lower() not in allowed:
                     return None
-                return dict(row, role="member", author=name)
+                return dict(row, role="admin" if name.lower() == github_admin else "member", author=name)
             if name in users:
                 return dict(row, role=users[name][0], author="local:" + name)
 
@@ -162,7 +163,7 @@ def create_app(engine, db, config):
             if request.endpoint != "logout" and g.user["role"] == "viewer":
                 return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
-        if cmd in ("settings", "pause", "resume") and g.user["role"] != "admin":
+        if cmd in ("provider_settings", "settings", "pause", "resume") and g.user["role"] != "admin":
             return error(403, "Administrator access is required.")
 
     @app.get("/healthz")
@@ -325,6 +326,17 @@ def create_app(engine, db, config):
             response = Response(header[:-1] + ',"tickets":' + current.tickets + '}', mimetype="application/json")
         response.set_etag(tag)
         return response
+
+    @app.route("/api/providers", methods=["GET", "POST"])
+    def provider_settings():
+        if providers is None:
+            return error(503, "Provider setup unavailable.")
+        try:
+            if request.method == "POST":
+                providers.update(request.form)
+            return jsonify(providers.status())
+        except providers.invalid as exc:
+            return error(400, str(exc))
 
     @app.get("/api/settings")
     def settings():

@@ -149,9 +149,10 @@ def test_settings_and_stream(web):
     assert other.get("/api/state").json["online"] == []
 
 
-def test_oauth(web, tmp_path, monkeypatch):
+@pytest.mark.parametrize("admin,role", [("", "member"), ("Bob", "member"), ("ALICE", "admin")])
+def test_oauth(web, tmp_path, monkeypatch, admin, role):
     _, node, engine, pool, config = web
-    config.update(TF_GITHUB_CLIENT_ID="client", TF_PUBLIC_URL=ORIGIN["Origin"], TF_ALLOWED_LOGINS="alice")
+    config.update(TF_GITHUB_ADMIN=admin, TF_GITHUB_CLIENT_ID="client", TF_PUBLIC_URL=ORIGIN["Origin"], TF_ALLOWED_LOGINS="alice")
     (tmp_path / "github-client-secret").write_text("synthetic")
     client, other = node(), node()
     query = parse_qs(urlsplit(client.get("/auth/github").location).query)
@@ -171,9 +172,47 @@ def test_oauth(web, tmp_path, monkeypatch):
     assert other.get(path).status_code == 303
     assert client.get(path).status_code == 400
     state = other.get("/api/state")
-    assert state.json["comment_author"] == "Alice" and state.json["role"] == "member"
+    assert state.json["comment_author"] == "Alice" and state.json["role"] == role
+    assert other.get("/api/settings").status_code == (200 if role == "admin" else 403)
     assert fixture_token.encode() not in state.data
     with pool.connection() as conn:
         assert fixture_token.encode() not in conn.execute("SELECT github FROM web_sessions").fetchone()["github"]
     assert other.post("/api/message", headers=ORIGIN, data=dict(csrf=state.json["csrf"], number=8)).json["ok"]
     assert engine.action.call_args.kwargs["token"] == fixture_token
+
+
+def test_providers_admin_only_and_encrypted(web, monkeypatch):
+    from factory.main import provider_store
+    from factory.linear import Linear
+
+    _, _, engine, pool, config = web
+    config["TF_WORKER_SECRET"] = "s" * 32
+    providers = provider_store(pool, config, lambda _: "")
+    app = create_app(engine, pool, config, providers)
+    url = "/api/providers"
+    assert app.test_client().get(url).status_code == 401
+    for name in ("read", "write"):
+        client = app.test_client()
+        csrf = login(client, name)
+        assert client.get(url).status_code == 403
+        assert client.post(url, data=dict(csrf=csrf), headers=ORIGIN).status_code == 403
+    client = app.test_client()
+    csrf = login(client)
+    fields = dict(version="0", provider="linear", action="connect", team="ENG",
+                  users='{"uid":"alex"}', key="synthetic-key")
+    assert client.post(url, data=fields, headers=ORIGIN).status_code == 403
+    fields["csrf"] = csrf
+    assert client.post(url, data=fields).status_code == 403
+    monkeypatch.setattr(Linear, "query", Mock(side_effect=RuntimeError(fields["key"])))
+    failed = client.post(url, data=fields, headers=ORIGIN)
+    assert failed.status_code == 400 and fields["key"].encode() not in failed.data
+    monkeypatch.setattr(Linear, "query", Mock(return_value=dict(viewer=dict(id="uid"),
+        teams=dict(nodes=[dict(key="ENG", members=dict(nodes=[dict(id="uid")]))]))))
+    response = client.post(url, data=fields, headers=ORIGIN)
+    assert response.status_code == 200 and fields["key"].encode() not in response.data
+    assert client.post(url, data=fields, headers=ORIGIN).status_code == 400
+    with pool.connection() as c:
+        assert fields["key"].encode() not in c.execute("SELECT payload FROM provider_settings").fetchone()["payload"]
+    other = provider_store(pool, config, lambda _: "")
+    assert other.read()[1]["linear"]["key"] == fields["key"]
+    assert fields["key"].encode() not in client.get(url).data

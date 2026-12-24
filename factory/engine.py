@@ -15,6 +15,7 @@ def safe(text):
 
 class Engine:
     def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False, slack=False):
+        self.ticket_source = "both"
         self.linear, self.notifications, self.slack = linear, notifications, bool(slack)
         self.slack_coalesce = max(0, int(config.get("TF_SLACK_COALESCE_SECONDS", "2")))
         self.store, self.tracker, self.host = store, tracker, host
@@ -48,6 +49,8 @@ class Engine:
     def _sync_slack(self, c, t, old=None):
         n = t["number"]
         channel, thread_ts = self.store.slack_thread(c, n)
+        if not thread_ts and old and old["status"] == t["status"] and t["status"] not in ACTIVE and old.get("ci") == t.get("ci"):
+            return
         if t.get("run", 0) == 0 and t.get("status") != "queued" and not thread_ts:
             return
         run = t.get("run", 0) + 1 if t.get("status") == "queued" else max(t.get("run", 0), 1)
@@ -259,7 +262,7 @@ class Engine:
         with self.store.lock(-1) as sync:
             settings = self.settings()
             importing = self.import_existing and not self.store.get("synced")
-            issues = self.tracker.issues(settings["label"])
+            issues = [] if self.ticket_source == "linear" else self.tracker.issues(settings["label"])
             pulls = {}
             for p in self.host.pulls():
                 match = re.fullmatch(r"teeny-tiny/(\d+)-\d+", p["head"]["ref"])
@@ -293,7 +296,7 @@ class Engine:
                             self.save(c, ticket)
                 except BlockingIOError:
                     continue
-            if self.linear:
+            if self.linear and self.ticket_source != "github":
                 initial = not self.store.get("linear_synced")
                 try:
                     for issue in self.linear.issues(settings["label"]):

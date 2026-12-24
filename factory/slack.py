@@ -314,7 +314,9 @@ class SlackBot:
         return fallback, blocks
 
     def send_run(self, row):
-        channel_id = row.get("channel") or self.resolve_channel()
+        channel_id = self.resolve_channel()
+        if row.get("channel") and row["channel"] != channel_id:
+            raise ValueError("This run belongs to a different Slack channel.")
         text, blocks = self.render_run(row["payload"])
         if row.get("message_ts"):
             data = self._call("chat.update", dict(
@@ -347,7 +349,7 @@ class SlackBot:
                     raw = ws.recv(timeout=timeout)
                 except socket.timeout:
                     continue
-                if raw is None:
+                if raw is None or (stop and stop.is_set()):
                     break
                 envelope = json.loads(raw)
                 env_id = envelope.get("envelope_id")

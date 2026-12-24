@@ -13,10 +13,16 @@ Create a Secret named `factory` with these keys.
 1. `app.json` with the GitHub App id and `app.pem` with its signing key. Install the app on the selected repository with access to issues, pull requests, contents, checks and Actions.
 2. `database-url` with the PostgreSQL connection string, `worker-secret` with at least 32 random bytes encoded as text, and `model-key` for the model endpoint. Keep the same worker secret on all replicas.
 3. `admin-login` containing one username and password separated by a colon. Optional `team-logins` has one username, role and password per line separated by colons. Roles are admin, member and viewer. Restart the replicas after changes.
-4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Allowed GitHub users sign in as members and can post as themselves. Use a local admin account for settings. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
+4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Allowed GitHub users sign in as members and can post as themselves. Use a local admin account for settings or set TF_GITHUB_ADMIN to one allowed GitHub login. The sliders button opens Admin at the bottom of the sidebar. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
 5. Optional `webhook-secret` for signed requests at `/hooks/github`. When all enabled trackers have signing secrets, the engine reconciles every five minutes as a fallback. Otherwise it checks every 90 seconds. A cold import reads label histories and pull request checks, so large repositories need GitHub API headroom.
 
 Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS, TF_ORIGINS and TF_MODEL_UPSTREAM for `deploy/ship.sh`. Use an owner/repository pair, comma-separated login and HTTPS origin lists, and an OpenAI-compatible base URL including the API version. Route HTTPS to port 8080 from pods labeled `factory-access=web` in the same namespace. Keep port 8081 private to the workers. Check `/ready` before routing requests.
+
+## Admin connections
+
+Open Admin and choose Connections. Set up GitHub for the configured repository, then choose GitHub Issues or Linear as the ticket source. Pair each Linear or Slack member ID with an allowed GitHub login. Test connection checks access without saving. Connect stores encrypted settings shared by all replicas. Disconnect overrides mounted defaults and leaves ticket history intact. Revoke credentials at the provider separately.
+
+Back up the shared `provider-key` separately from PostgreSQL. Without that optional key the factory uses the shared worker secret for encryption. Keep the same key across upgrades and restores. Changing it without re-encrypting the saved settings prevents startup.
 
 ## Events and integrations
 

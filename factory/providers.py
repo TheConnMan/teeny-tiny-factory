@@ -1,0 +1,149 @@
+"""Shared, versioned provider configuration. Secrets never enter the public projection."""
+import base64
+import hashlib
+import json
+import re
+
+import httpx
+from cryptography.fernet import Fernet
+
+
+class InvalidSetup(Exception):
+    pass
+
+
+class Providers:
+    invalid = InvalidSetup
+    public = dict(github=("app_id",), linear=("team", "users"), slack=("channel", "users"))
+    private = dict(github=("pem",), linear=("key",), slack=("bot_token", "app_token"))
+
+    def __init__(self, pool, key, defaults, github, linear):
+        self.pool, self.defaults = pool, defaults
+        self.github, self.linear = github, linear
+        self.box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
+            b"factory/providers/v1\0" + key.encode()).digest())) if len(key) >= 32 else None
+        with pool.connection() as c:
+            c.execute("SELECT pg_advisory_xact_lock(74129002)")
+            c.execute("""CREATE TABLE IF NOT EXISTS provider_settings (
+                singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea)""")
+            c.execute("INSERT INTO provider_settings VALUES(true,0,NULL) ON CONFLICT DO NOTHING")
+
+    def read(self):
+        with self.pool.connection() as c:
+            row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
+        changes = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
+        return row["version"], changes
+
+    def status(self):
+        version, changes = self.read()
+        data = self.defaults | changes
+        result = dict(version=version, tickets=data["tickets"], writable=bool(self.box))
+        for name, fields in self.public.items():
+            values = data.get(name) or {}
+            result[name] = dict(configured=bool(values), mounted=name not in changes and bool(values),
+                                fields={k: values.get(k, "") for k in fields})
+        return result
+
+    def update(self, form):
+        name, action = form.get("provider"), form.get("action")
+        version, changes = self.read()
+        data = self.defaults | changes
+        if not self.box:
+            raise InvalidSetup("Set a shared provider encryption key before setup.")
+        if str(version) != form.get("version"):
+            raise InvalidSetup("Settings changed. Reload Admin before saving.")
+        if name == "tickets" and action == "select":
+            choice = form.get("choice")
+            if choice not in ("github", "linear") or not data.get(choice):
+                raise InvalidSetup("Configure the selected ticket provider first.")
+            self.check(choice, data[choice])
+            changes["tickets"] = choice
+        elif name in self.public and action == "disconnect":
+            changes[name] = None
+            if name == "linear" and data["tickets"] == "both":
+                changes["tickets"] = "github"
+        elif name in self.public and action in ("test", "connect"):
+            old = data.get(name) or {}
+            values = {k: form.get(k, old.get(k, "")).strip() for k in self.public[name]}
+            for k in self.private[name]:
+                values[k] = form.get(k, "").strip() or old.get(k, "")
+            self.check(name, values)
+            if action == "test":
+                return
+            changes[name] = values
+        else:
+            raise InvalidSetup("Unknown provider action.")
+        with self.pool.connection() as c:
+            result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
+                                  WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
+            if not result.rowcount:
+                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+
+    def check(self, name, v):
+        if not all(v.values()):
+            raise InvalidSetup("Fill in all required fields.")
+        try:
+            if name == "github":
+                if not re.fullmatch("[0-9]+", v["app_id"]):
+                    raise InvalidSetup("Enter the numeric GitHub App ID.")
+                gh = self.github(v)
+                try:
+                    install = gh._request("GET", gh._root + "/installation", token=gh._jwt()).json()
+                    permissions = install["permissions"]
+                    if any(permissions.get(k) != "write" for k in ("contents", "issues", "pull_requests", "actions")):
+                        raise InvalidSetup("Grant write access to contents, issues, pull requests and Actions.")
+                    if permissions.get("checks") not in ("read", "write"):
+                        raise InvalidSetup("Grant read access to checks.")
+                    if gh._request("GET", gh._root).json()["full_name"].lower() != gh.repo.lower():
+                        raise InvalidSetup("Install the app on the configured repository.")
+                finally:
+                    gh._client.close()
+            else:
+                try:
+                    users = json.loads(v["users"])
+                    if not isinstance(users, dict) or not users or not all(
+                            uid and isinstance(login, str) and re.fullmatch(r"[\w-]+", login)
+                            for uid, login in users.items()):
+                        raise ValueError
+                except ValueError:
+                    raise InvalidSetup("Pair each member ID with a GitHub login.")
+            if name == "linear":
+                client = self.linear(v)
+                try:
+                    result = client.query("""query($key:String!){viewer{id} teams(filter:{key:{eq:$key}}){
+                        nodes{key members(first:250){nodes{id}}}}}""", key=v["team"])
+                    team = result["teams"]["nodes"][0]
+                    if not result["viewer"]["id"] or team["key"] != v["team"] or not set(users) <= {
+                            u["id"] for u in team["members"]["nodes"]}:
+                        raise InvalidSetup("Check the team key and member IDs.")
+                finally:
+                    client.client.close()
+            elif name == "slack":
+                if not all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users):
+                    raise InvalidSetup("Copy each Slack member ID from their profile.")
+                if not (v["bot_token"].startswith("xoxb-") and v["app_token"].startswith("xapp-")
+                        and re.fullmatch("[CG][A-Z0-9]+", v["channel"])):
+                    raise InvalidSetup("Use xoxb and xapp tokens and a channel ID starting with C or G.")
+                with httpx.Client(base_url="https://slack.com/api/", timeout=8) as client:
+                    def call(method, token, **params):
+                        response = client.post(method, headers={"Authorization": "Bearer " + v[token]}, data=params)
+                        result = response.raise_for_status().json()
+                        if not result.get("ok"):
+                            raise InvalidSetup("Check Slack tokens, app scopes and channel access.")
+                        return result
+                    bot = call("auth.test", "bot_token")
+                    try:
+                        channel = call("conversations.info", "bot_token", channel=v["channel"])["channel"]
+                    except InvalidSetup:
+                        call("conversations.history", "bot_token", channel=v["channel"], limit=1)
+                        channel = {"is_member": True}
+                    if not bot.get("bot_id") or not channel.get("is_member") or channel.get("is_archived"):
+                        raise InvalidSetup("Invite the bot to an active channel.")
+                    if not call("apps.connections.open", "app_token").get("url", "").startswith("wss://"):
+                        raise InvalidSetup("Enable Socket Mode and grant connections:write.")
+        except InvalidSetup:
+            raise
+        except Exception:
+            raise InvalidSetup(dict(github="Check the App ID, private key and repository installation.",
+                                    linear="Check the API key, team key and team access.",
+                                    slack="Check Slack credentials and try again.")[name]) from None

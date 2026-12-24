@@ -1007,3 +1007,24 @@ dialog.quick-overlay{
 }
 
 @media (max-width:600px){.side-search .quick-hint{display:none}}
+
+.providers {font:13px/1.5 var(--font-data); color:var(--fg-2); overflow-wrap:anywhere}
+.provider-row,.provider-actions {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.provider-row {padding:10px 0}
+.provider-row strong {margin-right:auto; color:var(--fg)}
+.provider-row span,.providers .hint {color:var(--muted); font-size:12px}
+.provider-row select {width:auto; max-width:100%}
+.provider-card {border-top:1px solid var(--line)}
+.provider-form {gap:12px; padding:4px 0 16px; max-width:540px; align-items:flex-start}
+.provider-form[hidden] {display:none}
+.provider-form label {width:100%}
+.provider-form .in {margin-top:5px}
+.providers .hint:empty {display:none}
+@media(max-width:560px){
+  .providers .in {font-size:16px}
+  .providers .btn {min-height:42px}
+  .provider-row strong {flex-basis:100%}
+  .provider-row span {margin-right:auto}
+}
+.provider-members {width:100%; display:grid; gap:8px}
+.provider-members .in {flex:1 1 155px; min-width:0}

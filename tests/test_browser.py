@@ -32,11 +32,11 @@ def save_ticket(node, number, **changes):
 
 
 @contextmanager
-def serve(node, pool, directory):
+def serve(node, pool, directory, providers=None):
     server = make_server("127.0.0.1", 0, None, threaded=True)
     origin = f"http://127.0.0.1:{server.server_port}"
     server.app = create_app(node, pool, dict(TF_ORIGINS=origin, TF_SECRETS_DIR=str(directory),
-                                              TF_REPO=node.repo))
+                                              TF_REPO=node.repo), providers)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -264,7 +264,12 @@ def test_pinned_current_follows_live_status_changes(system, tmp_path):
             expect(page.locator('.sidebar .row[data-ticket="20"]')).to_have_count(1)
             expect(page.locator('.sidebar .row[data-ticket="21"]')).to_have_count(0)
 
-            save_ticket(node, 20, status="pr_open")
+            save_ticket(node, 20, status="pr_open", ci="passed", mergeable=True)
+            review = page.locator('.shelf[data-shelf="review"]')
+            expect(review.locator(".row")).to_have_count(1, timeout=10000)
+            review.locator(".shelf-head").click()
+            expect(review.locator(".row")).to_have_attribute("data-ticket", "20")
+            save_ticket(node, 20, ci="failed")
             expect(done.locator(".row")).to_have_count(0, timeout=10000)
             expect(page.locator('#side-main .row[data-ticket="20"]')).to_have_count(1, timeout=10000)
             expect(page.locator('.sidebar .row[data-ticket="20"]')).to_have_count(1)
@@ -326,3 +331,43 @@ def test_pinned_current_respects_filter_and_mobile(system, tmp_path):
             assert not errors
         finally:
             browser.close()
+
+
+def test_mobile_provider_setup(system, tmp_path, monkeypatch):
+    from factory.main import provider_store
+    from factory.linear import Linear
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s"*32), lambda _: "")
+    monkeypatch.setattr(Linear, "query", lambda *a, **k: dict(viewer=dict(id="one"),
+        teams=dict(nodes=[dict(key="ENG", members=dict(nodes=[dict(id="one")]))])))
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = login(browser, origin, "alex", 360, errors)
+        page.goto(origin + "/admin")
+        card = page.locator(".provider-card").filter(has_text="Tickets · Linear")
+        card.get_by_text("Set up", exact=True).click()
+        fits(page)
+        card.get_by_label("Team key").fill("ENG")
+        card.get_by_label("Linear member ID").fill("one")
+        card.get_by_label("GitHub login").select_option("alex")
+        card.get_by_label("API key", exact=True).fill("synthetic-key")
+        card.get_by_text("Test connection").click()
+        expect(card).to_contain_text("Nothing saved")
+        assert not providers.status()["linear"]["configured"]
+        card.get_by_text("Connect", exact=True).click()
+        expect(card).to_contain_text("Configured")
+        page.get_by_label("Ticket source").select_option("linear")
+        page.locator(".providers").get_by_text("Apply", exact=True).click()
+        expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
+        page.reload()
+        expect(page.get_by_label("Ticket source")).to_have_value("linear")
+        card.get_by_text("Configure", exact=True).click()
+        expect(card.get_by_label("API key", exact=True)).to_have_value("")
+        page.on("dialog", lambda dialog: dialog.accept())
+        card.get_by_text("Disconnect", exact=True).click()
+        expect(card).to_contain_text("Not set up")
+        assert not errors
+        browser.close()

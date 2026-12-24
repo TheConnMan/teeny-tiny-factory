@@ -6,7 +6,7 @@ const KEYS = {
   sidebarW: 'ttf.sidebar.w', sidebarH: 'ttf.sidebar.hidden',
   folds: 'ttf.folds.v1', tab: 'ttf.tab.v2', mine: 'ttf.mine.v1', workOpen: 'ttf.workopen.v1'
 };
-const SHELF_KEYS = [['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
+const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
@@ -47,7 +47,7 @@ const ICONS = {
   logout: ['M6 2.5H3.5v11H6', 'M9.5 5 12.5 8l-3 3', 'M6 8h6.5']
 };
 
-const GROUPS = ['needs', 'merging', 'ci', 'working', 'done'];
+const GROUPS = ['needs', 'review', 'merging', 'ci', 'working', 'done'];
 const STATUS_WORD = {
   queued: 'queued', running: 'running', question: 'question', no_pr: 'no pr',
   pr_open: 'pr open', waiting_ci: 'waiting for CI', merged: 'merged',
@@ -70,7 +70,7 @@ const S = {
   data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
   detailOpen: false, pending: new Set(), pausePending: false, saving: false,
   adminDirty: false, returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
-  shelves: { merging: true, ci: true, working: true, done: false }, emptyOpen: new Set(), shelfExpanded: null, rowSections: new Map(),
+  shelves: { review: true, merging: true, ci: true, working: true, done: false }, emptyOpen: new Set(), shelfExpanded: null, rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
@@ -595,7 +595,7 @@ function ciEffective(t) {
 }
 
 const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'ci'
-  : (t && ['needs', 'working', 'done'].includes(t.group) ? t.group : (t?.group || 'needs')));
+  : t?.group === 'needs' && t.status === 'pr_open' && t.can_merge ? 'review' : (t?.group || 'needs'));
 
 function groupRows(tickets, key) {
   const list = tickets.filter((t) => displayGroup(t) === key);
@@ -612,7 +612,7 @@ function groupRows(tickets, key) {
 }
 
 function counts(tickets) {
-  const c = { needs: 0, merging: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
+  const c = { needs: 0, review: 0, merging: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
   for (const t of tickets) {
     const g = displayGroup(t);
     if (c[g] !== undefined) c[g]++;
@@ -2603,7 +2603,7 @@ function renderInbox(opts = {}) {
     const cur = currentSidebarTicket();
     const all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
     const defs = [
-      ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
+      ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
       ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
     ];
     patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
@@ -2616,7 +2616,7 @@ function renderInbox(opts = {}) {
       if (!open) shown = pinned ? [cur] : [];
       else if (!expanded && rows.length > 4) {
         shown = rows.slice(0, 4);
-        if (curHere && !shown.some((t) => t.number === cur.number)) shown = [...shown, cur];
+        if (curHere && !shown.some((t) => t.number === cur.number)) shown = [cur, ...shown.slice(0, 3)];
       }
       const more = open && !expanded ? rows.length - shown.length : 0;
       return h('section.shelf', { class: [open && 'is-open', pinned && 'is-pinned'], 'data-shelf': key },
@@ -2633,6 +2633,9 @@ function renderInbox(opts = {}) {
     })));
   }
 
+  const selectedRow = $('.shelf-list .row[aria-current="true"]');
+  if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding')))
+    selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') return updateNav();
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
   ensureOutputState(sel);
@@ -3346,6 +3349,158 @@ function buildWorkflowSection(set) {
       h('div.code-box', h('pre', { text: wfText }))));
 }
 
+function providerSetup() {
+  const repo = S.settings.repo;
+  const manifest = JSON.stringify({
+    display_information: { name: 'Teeny Tiny Factory' },
+    features: { bot_user: { display_name: 'Factory', always_online: true } },
+    oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
+      'channels:history', 'groups:history', 'reactions:read'] } },
+    settings: { socket_mode_enabled: true, event_subscriptions: {
+      bot_events: ['app_mention', 'message.channels', 'message.groups', 'reaction_added'] } }
+  }, null, 2);
+  const github = 'https://github.com/settings/apps/new?' + new URLSearchParams({
+    name: 'Tiny Factory ' + repo.split('/').pop(), url: location.origin, webhook_active: 'false',
+    contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read'
+  });
+  const root = h('section.form-sec.providers', h('div.form-sec-head',
+    h('h2.sec-label', 'Connections'), h('p', 'Changes here save separately.')));
+  const rows = h('div', 'Loading connections…');
+  const notice = h('p.hint', { role: 'status' });
+  root.append(rows, notice);
+  const button = (title, run, primary = false) => {
+    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), title);
+    b.onclick = run;
+    return b;
+  };
+  const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
+  const copy = (title, value) => button(title, async () => {
+    try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
+    catch { window.prompt('Copy this value', value); }
+  });
+  const specs = {
+    github: ['Code · GitHub', [
+      h('p', '1. Create a private GitHub App with the suggested permissions. Turn off webhooks for polling.'),
+      h('div.provider-actions', link('Create GitHub App', github), copy('Copy repo', repo)),
+      h('p', '2. Install on ' + repo + ' only. In General, generate a private key and upload it below.'),
+      link('Manage apps', 'https://github.com/settings/apps')
+    ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
+    linear: ['Tickets · Linear', [
+      h('p', '1. Create a personal API key with read and comment access. The team key is the prefix in ENG-123.'),
+      link('Create API key', 'https://linear.app/settings/api'),
+      h('p', '2. Copy each member ID from Linear and pair it with an approved GitHub login from People.')
+    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'],
+      ['key', 'API key', 'lin_api_…', true]]],
+    slack: ['Chat · Slack', [
+      h('p', '1. Create an app from this manifest, install it and invite the bot to your channel.'),
+      h('div.provider-actions', copy('Copy manifest', manifest),
+        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest))),
+      h('p', '2. Under Basic Information, generate an app token with connections:write. Find the bot token under OAuth & Permissions. Copy the ID from channel details.'),
+      copy('Copy scope', 'connections:write'),
+      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair it with your GitHub login.')
+    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
+      ['app_token', 'App token', 'xapp-…', true]]]
+  };
+  function render(data) {
+    const choice = h('select.in', { 'aria-label': 'Ticket source' },
+      ...['github', 'linear'].map((key) => h('option', { value: key, selected: data.tickets === key, disabled: !data[key].configured },
+        key === 'github' ? 'GitHub Issues' : 'Linear')));
+    if (data.tickets === 'both') choice.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
+    const source = h('div.provider-row', h('strong', 'Ticket source'), choice,
+      button('Apply', () => submit('tickets', 'select', { choice: choice.value }, notice)));
+    async function submit(provider, action, fields, status) {
+      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
+          '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
+      const controls = $$('button', rows);
+      controls.forEach((b) => { b.disabled = true; });
+      status.textContent = action === 'disconnect' ? 'Disconnecting…' : 'Checking access…';
+      try {
+        const body = new URLSearchParams({ ...fields, provider, action, version: data.version, csrf: S.data.csrf });
+        const res = await fetch('/api/providers', { method: 'POST', body });
+        const next = await res.json();
+        if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
+        if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
+        render(next);
+        notice.textContent = action === 'disconnect' ? 'Disconnected.'
+          : provider === 'linear' && next.tickets === 'github' ? 'Connected. Choose Linear above and apply to start importing tickets.'
+          : 'Access verified and settings saved.';
+        showToast(notice.textContent);
+      } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
+      finally { controls.forEach((b) => { b.disabled = false; }); }
+    }
+    const cards = Object.entries(specs).map(([name, [title, steps, fields]]) => {
+      const state = data[name];
+      const status = h('p.hint', { role: 'status' });
+      const form = h('form.provider-form.field', ...steps);
+      form.onsubmit = (e) => e.preventDefault();
+      const inputs = {};
+      const members = h('div.provider-members');
+      function addMember(id = '', login = '') {
+        const member = name === 'slack' ? 'Slack member ID' : 'Linear member ID';
+        const select = h('select.in', { 'aria-label': 'GitHub login' },
+          h('option', { value: '' }, 'GitHub login'),
+          ...[...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))]
+            .map((name) => h('option', { value: name, selected: name === login }, name)));
+        const row = h('div.provider-actions',
+          h('input.in', { value: id, placeholder: member, 'aria-label': member }),
+          select, button('Remove', () => row.remove()));
+        members.append(row);
+      }
+      let pem = '';
+      for (const [key, label, placeholder, secret] of fields) {
+        const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
+          placeholder: secret && state.configured ? 'Leave blank to keep saved value' : placeholder,
+          value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
+        if (key === 'users') {
+          const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
+          if (!saved.length) addMember();
+          for (const [id, login] of saved) addMember(id, login);
+          form.append(members, button('Add member', () => addMember()));
+        } else if (key === 'pem') {
+          const file = h('input.in', { type: 'file', accept: '.pem', 'aria-label': label });
+          file.onchange = async () => {
+            pem = '';
+            try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
+            catch { status.textContent = 'Could not read the key file.'; }
+          };
+          form.append(h('label', label, file));
+        } else form.append(h('label', label, input));
+      }
+      const send = (action) => {
+        const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
+        if (name === 'github') fields.pem = pem;
+        if (inputs.users) {
+          const pairs = [...members.children].map((row) => [$('input', row).value.trim(), $('select', row).value]);
+          if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
+            status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
+            return;
+          }
+          fields.users = JSON.stringify(Object.fromEntries(pairs));
+        }
+        submit(name, action, fields, status);
+      };
+      form.append(h('div.provider-actions', button('Test connection', () => send('test')),
+        button(state.configured ? 'Save changes' : 'Connect', () => send('connect'), true),
+        state.configured && button('Disconnect', () => submit(name, 'disconnect', {}, status))), status);
+      const toggle = button(state.configured ? 'Configure' : 'Set up', () => {
+        form.hidden = !form.hidden;
+        toggle.setAttribute('aria-expanded', String(!form.hidden));
+      });
+      form.hidden = name !== 'github' || state.configured;
+      toggle.setAttribute('aria-expanded', String(!form.hidden));
+      return h('div.provider-card', h('div.provider-row', h('strong', title),
+        h('span', state.mounted ? 'Deployment' : state.configured ? 'Configured' : 'Not set up'), toggle), form);
+    });
+    rows.replaceChildren(source, ...cards);
+    if (!data.github.configured) notice.textContent = 'Set up GitHub for code before starting work.';
+    else if (data.tickets === 'linear' && !data.linear.configured) notice.textContent = 'Set up Linear or switch tickets to GitHub Issues.';
+  }
+  fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => {
+    rows.textContent = 'Connections unavailable. Reload to retry.';
+  });
+  return root;
+}
+
 function buildAdminView() {
   const set = S.settings;
   const branch = baseBranch();
@@ -3446,7 +3601,7 @@ function renderAdmin() {
       h('span.discard-text', { text: 'Discard changes?' }),
       btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
-    h('div.admin-wrap', buildAdminView()))
+    h('div.admin-wrap', providerSetup(), buildAdminView()))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
   if (old?.parentNode) patchNode(old, view);

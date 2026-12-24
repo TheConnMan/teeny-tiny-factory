@@ -284,3 +284,53 @@ def test_linear_personal_account_retry_dedup_and_negative_cases():
 
     with pytest.raises(ValueError):
         linear.comment(issue_id, "hello", "   ")
+
+
+def test_provider_changes_across_nodes(system, monkeypatch):
+    from factory.github import GitHub
+    from factory.main import Disconnected, provider_store, refresh_providers
+    from factory.providers import InvalidSetup
+
+    (first, second), _, _, pool = system
+    config = dict(TF_REPO="org/repo", TF_WORKER_SECRET="s" * 32)
+    providers = provider_store(pool, config, lambda _: "")
+    other = provider_store(pool, config, lambda _: "")
+    refresh_providers(first, providers)
+    assert isinstance(first.host, Disconnected)
+    permissions = dict(contents="write", actions="write", checks="read", issues="write", pull_requests="write")
+    calls = []
+
+    def respond(client, request, **kwargs):
+        calls.append(request.url.path)
+        data = {
+            "/repos/org/repo/installation": dict(id=1, permissions=permissions),
+            "/app/installations/1/access_tokens": dict(token="synthetic", expires_at="2099-01-01T00:00:00Z"),
+            "/repos/org/repo": dict(full_name="org/repo"),
+            "/api/auth.test": dict(ok=True, bot_id="B1"),
+            "/api/conversations.info": dict(ok=True, channel=dict(is_member=True)),
+            "/api/apps.connections.open": dict(ok=True, url="wss://example.test"),
+        }
+        return httpx.Response(200, json=data[request.url.path], request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", respond)
+    monkeypatch.setattr(GitHub, "_jwt", lambda self: "synthetic")
+    providers.update(dict(provider="github", version="0", action="connect", app_id="123", pem="synthetic"))
+    refresh_providers(second, other)
+    assert second.host is second.tracker is second.publisher.github
+    assert second.host.repo == "org/repo" and "/repos/org/repo" in calls
+    permissions["issues"] = "read"
+    with pytest.raises(InvalidSetup, match="write access"):
+        providers.update(dict(provider="github", version="1", action="test"))
+    providers.update(dict(provider="slack", version="1", action="connect", channel="C123456789", users='{"U123456789":"alex"}',
+                          bot_token="xoxb-synthetic", app_token="xapp-synthetic"))
+    assert calls[-1] == "/api/apps.connections.open"
+    assert other.status()["slack"]["fields"]["channel"] == "C123456789"
+    refresh_providers(second, other)
+    bot = second.slack_bot
+    assert second.slack and bot.users == {"U123456789": "alex"} and not bot.stop.is_set()
+    providers.update(dict(provider="slack", version="2", action="disconnect"))
+    refresh_providers(second, other)
+    assert bot.stop.is_set() and not second.slack and second.slack_bot is None
+    providers.update(dict(provider="github", version="3", action="disconnect"))
+    refresh_providers(second, other)
+    assert isinstance(second.host, Disconnected)

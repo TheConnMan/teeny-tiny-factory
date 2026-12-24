@@ -75,6 +75,7 @@ spec:
             - {name: TF_SLACK_CHANNEL, value: "__SLACK_CHANNEL__"}
             - {name: TF_REPO, value: "__REPO__"}
             - {name: TF_ALLOWED_LOGINS, value: "__ALLOWED_LOGINS__"}
+            - {name: TF_GITHUB_ADMIN, value: "__GITHUB_ADMIN__"}
             - {name: TF_ORIGINS, value: "__ORIGINS__"}
             - {name: TF_MODEL_UPSTREAM, value: "__MODEL_UPSTREAM__"}
           securityContext:
