@@ -6502,7 +6502,9 @@ impl Engine {
                 }
             }
             let default_head = self.store.get_meta("default_head");
-            let behind = !default_head.is_empty()
+            // GitHub merges a branch that is merely behind, so only the "always" setting updates it first.
+            let behind = self.store.get_settings().update_prs == "always"
+                && !default_head.is_empty()
                 && default_head != run.merged_default_sha
                 && default_head != run.base_sha;
             if behind {
@@ -10259,8 +10261,9 @@ mod tests {
         f.forge.set_branch_clean(&prs[1].1, false);
         f.engine.merge(41, &prs[0].2, "alice").await.unwrap();
         assert_eq!(f.engine.ticket(41).unwrap().status, "merged");
-        let err = f.engine.merge(42, &prs[1].2, "alice").await.unwrap_err();
-        assert!(err.error.to_lowercase().contains("conflict"), "{}", err.error);
+        *f.forge.fail_merge.lock().unwrap() = Some("Pull Request is not mergeable".into());
+        f.engine.merge(42, &prs[1].2, "alice").await.unwrap_err();
+        *f.forge.fail_merge.lock().unwrap() = None;
         let t42 = f.engine.ticket(42).unwrap();
         assert_eq!(t42.status, "running");
         assert_eq!(t42.group, "working");
@@ -10359,9 +10362,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_queue_main_moves_three_times_then_drops() {
+    async fn merge_leaves_a_behind_branch_to_github() {
         let f = setup();
         save_update_prs(&f, "when_needed").await;
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let row = f.store.run(run).unwrap().unwrap();
+        f.forge.set_ci_branch_state(&row.branch, "passed");
+        f.forge.set_branch_clean(&row.branch, true);
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
+        f.engine.merge(41, &row.head_sha, "alice").await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().status, "merged");
+        assert_eq!(*f.forge.merge_requests.lock().unwrap(), vec![(row.pr_number, row.head_sha.clone())]);
+        assert!(f.forge.branch_update_pushes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_queue_main_moves_three_times_then_drops() {
+        let f = setup();
+        save_update_prs(&f, "always").await;
         let (run, _) = open_pr_ticket(&f, 41).await;
         let row = f.store.run(run).unwrap().unwrap();
         let branch = row.branch.clone();

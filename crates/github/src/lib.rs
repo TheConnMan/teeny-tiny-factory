@@ -2142,6 +2142,7 @@ impl GitHub {
             }
             return Ok(());
         }
+        let conflicts: Vec<String> = conflicts.into_iter().filter(|p| !is_generated_path(p)).collect();
         let lost = self
             .conflict_lost_items(
                 git_dir,
@@ -2709,11 +2710,6 @@ impl GitHub {
         new_entries.retain(|path, _| {
             !is_generated_path(path) && !(ignored.contains(path) && !base_entries.contains_key(path))
         });
-        for (path, entry) in &base_entries {
-            if is_generated_path(path) {
-                new_entries.insert(path.clone(), entry.clone());
-            }
-        }
         let default_sha = parents.get(1).copied().unwrap_or(base_sha);
         let default_ls = self
             .git(
@@ -2729,6 +2725,33 @@ impl GitHub {
             )
             .await?;
         let default_entries = parse_ls_tree(&default_ls)?;
+        // Generated files come from git's own merge, never from the work folder.
+        let (_, merge_tree, merge_conflicts) = self
+            .merge_tree_probe_with_base(git_dir, guard_base_sha, guard_default_sha, guard_merge_base)
+            .await?;
+        let merge_ls = self
+            .git(
+                &git_base_args_with(
+                    Some(git_dir),
+                    None,
+                    &["ls-tree", "-r", "-z", "--full-tree", &merge_tree],
+                ),
+                None,
+                None,
+                &[],
+                30,
+            )
+            .await?;
+        for (path, entry) in parse_ls_tree(&merge_ls)? {
+            if is_generated_path(&path) && !merge_conflicts.contains(&path) {
+                new_entries.insert(path, entry);
+            }
+        }
+        for path in merge_conflicts.iter().filter(|p| is_generated_path(p)) {
+            if let Some(entry) = default_entries.get(path) {
+                new_entries.insert(path.clone(), entry.clone());
+            }
+        }
         let workflows = |entries: &HashMap<String, (String, String)>| -> Vec<(String, String, String)> {
             let mut out: Vec<(String, String, String)> = entries
                 .iter()
@@ -5905,6 +5928,34 @@ mod tests {
             .unwrap();
         assert_eq!(git_cmd(&["show", &format!("{}:LATER.md", fin.new_sha)], &bare), "later");
         assert_eq!(git_cmd(&["show", &format!("{}:note.txt", fin.new_sha)], &bare), "note");
+        // Compiled files the branch still tracks stay deleted when main deleted them.
+        git_cmd(&["checkout", "main"], &seed);
+        std::fs::create_dir_all(seed.join("__pycache__")).unwrap();
+        std::fs::write(seed.join("__pycache__/a.cpython-312.pyc"), "one\n").unwrap();
+        git_cmd(&["add", "-f", "."], &seed);
+        git_cmd(&["commit", "-m", "track a compiled file"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+        git_cmd(&["checkout", "-b", "feature/compiled"], &seed);
+        std::fs::write(seed.join("compiled.txt"), "mine\n").unwrap();
+        git_cmd(&["add", "."], &seed);
+        git_cmd(&["commit", "-m", "branch work"], &seed);
+        git_cmd(&["push", "origin", "feature/compiled"], &seed);
+        let head = git_cmd(&["rev-parse", "HEAD"], &seed);
+        git_cmd(&["checkout", "main"], &seed);
+        git_cmd(&["rm", "-r", "-q", "__pycache__"], &seed);
+        git_cmd(&["commit", "-m", "drop compiled files"], &seed);
+        git_cmd(&["push", "origin", "main"], &seed);
+        let p_repo = root.join("runs/compiled/repo");
+        let p_git = root.join("git/compiled");
+        let prep = gh.prepare_update("feature/compiled", &head, &p_repo, &p_git).await.unwrap();
+        assert!(prep.clean);
+        let fin = gh
+            .finish_conflict("feature/compiled", &head, "Update with main", &p_repo, &p_git)
+            .await
+            .unwrap();
+        let tree = git_cmd(&["ls-tree", "-r", "--name-only", &fin.new_sha], &bare);
+        assert!(!tree.contains("__pycache__"), "{tree}");
+        assert!(tree.contains("compiled.txt"), "{tree}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
