@@ -151,6 +151,32 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
 
 
+def _upstream_setup(key, auth, deadline):
+    headers = {"Accept-Encoding": "identity"}
+    if auth:
+        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    end = min(time.time() + 120, deadline)
+    remaining = end - time.time()
+    if remaining <= 0:
+        abort(401)
+    return headers, end, remaining
+
+
+def _read_upstream(status, end, read, before=None):
+    if not 200 <= status < 300:
+        abort(429 if status == 429 else 502)
+    raw = bytearray()
+    while True:
+        if before:
+            before()
+        chunk = read()
+        if not chunk:
+            return bytes(raw)
+        if time.time() >= end or len(raw) + len(chunk) > MAX_BODY:
+            abort(502)
+        raw.extend(chunk)
+
+
 def create_gate(db, config, providers=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
@@ -422,13 +448,7 @@ def create_gate(db, config, providers=None):
 
 
 def upstream(base, key, encoded, deadline, method="POST", path="/chat/completions", auth=True):
-    headers = {"Accept-Encoding": "identity"}
-    if auth:
-        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-    end = min(time.time() + 120, deadline)
-    remaining = end - time.time()
-    if remaining <= 0:
-        abort(401)
+    headers, end, remaining = _upstream_setup(key, auth, deadline)
     with httpx.stream(
         method,
         base + path,
@@ -437,14 +457,8 @@ def upstream(base, key, encoded, deadline, method="POST", path="/chat/completion
         timeout=remaining,
         trust_env=False,
     ) as response:
-        if not response.is_success:
-            abort(429 if response.status_code == 429 else 502)
-        raw = bytearray()
-        for chunk in response.iter_bytes():
-            if time.time() >= end or len(raw) + len(chunk) > MAX_BODY:
-                abort(502)
-            raw.extend(chunk)
-        return bytes(raw)
+        chunks = iter(response.iter_bytes())
+        return _read_upstream(response.status_code, end, lambda: next(chunks, b""))
 
 
 def upstream_public(provider, base, key, encoded, deadline, method="POST", path=None, auth=True):
@@ -453,13 +467,7 @@ def upstream_public(provider, base, key, encoded, deadline, method="POST", path=
         ips = provider.model_addresses(host, port)
     except provider.invalid:
         abort(502)
-    end = min(time.time() + 120, deadline)
-    remaining = end - time.time()
-    if remaining <= 0:
-        abort(401)
-    headers = {"Accept-Encoding": "identity"}
-    if auth:
-        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    headers, end, remaining = _upstream_setup(key, auth, deadline)
     conn = None
     try:
         for ip in ips:
@@ -474,21 +482,12 @@ def upstream_public(provider, base, key, encoded, deadline, method="POST", path=
             abort(502)
         conn.request(method, path or target, body=encoded, headers=headers)
         response = conn.getresponse()
-        if not 200 <= response.status < 300:
-            abort(429 if response.status == 429 else 502)
-        raw = bytearray()
-        while True:
-            if time.time() >= end or len(raw) > MAX_BODY:
+        def before():
+            if time.time() >= end:
                 abort(502)
             if conn.sock:
                 conn.sock.settimeout(max(0.001, end - time.time()))
-            chunk = response.read1(65536)
-            if not chunk:
-                break
-            if len(raw) + len(chunk) > MAX_BODY:
-                abort(502)
-            raw.extend(chunk)
-        return bytes(raw)
+        return _read_upstream(response.status, end, lambda: response.read1(65536), before)
     except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
         abort(502)
     finally:
