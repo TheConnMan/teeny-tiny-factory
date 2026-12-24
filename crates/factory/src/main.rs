@@ -1436,12 +1436,39 @@ async fn shutdown_signal() {
     }
 }
 
+
+fn check_git_version() -> Result<(), String> {
+    let out = std::process::Command::new("git")
+        .args(["--version"])
+        .output()
+        .map_err(|e| format!("git is required but could not be run: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text
+        .split_whitespace()
+        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or("");
+    let mut parts = version.split('.');
+    let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if (major, minor) < (2, 40) {
+        return Err(format!(
+            "git 2.40 or newer is required (found {version}); refusing to start"
+        ));
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("agent") {
         let code = tf_agent::run().await;
         std::process::exit(code);
+    }
+
+    if let Err(e) = check_git_version() {
+        eprintln!("factory: {e}");
+        std::process::exit(1);
     }
 
     let cfg = match Config::from_env() {

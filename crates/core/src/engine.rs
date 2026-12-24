@@ -1804,7 +1804,12 @@ impl Engine {
                         let _ = self.finish_pr_change(&mut run, false, false, true, now).await;
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    eprintln!(
+                        "factory: repair for ticket {} failed: {}",
+                        t.number,
+                        plain_reason(&e)
+                    );
                     all_ok = false;
                 }
             }
