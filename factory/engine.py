@@ -276,6 +276,23 @@ class Engine:
                     self.refresh(issue, pulls.get(n), settings, importing)
                 except BlockingIOError:
                     continue
+            # GitHub can close the linked issue as part of an external merge.
+            visible = {issue["number"] for issue in issues}
+            for row in self.store.pending_reviews(sync):
+                n = row["number"]
+                pull = pulls.get(n)
+                if n in visible or not pull or pull["state"] != "closed":
+                    continue
+                try:
+                    with self.store.lock(n) as c:
+                        ticket = self.store.ticket(c, n)
+                        if (ticket.get("pr_number") == pull["number"]
+                                and ticket["status"] in ("pr_open", "waiting_ci", "merging")):
+                            project_pr(ticket, pull)
+                            ticket.pop("approval", None)
+                            self.save(c, ticket)
+                except BlockingIOError:
+                    continue
             if self.linear:
                 initial = not self.store.get("linear_synced")
                 try:

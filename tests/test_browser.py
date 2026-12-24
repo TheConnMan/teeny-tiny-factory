@@ -117,3 +117,26 @@ def test_mobile_merge_rejects_new_head(system, tmp_path):
             assert not errors
         finally:
             browser.close()
+
+
+def test_ticket_markdown_on_phone(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    issue = repo.issues("teeny-tiny")[0]
+    issue["body"] = "## Problem\n\nSummarize `daily_sales`.\n\n1. Count\n2. Total\n\n<script>bad()</script>"
+    repo.issues = lambda label: [issue]
+    node.sync()
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 360, errors)
+            page.goto(origin + "/t/7")
+            body = page.locator(".is-ticket .msg-text")
+            expect(body.locator("code")).to_have_text("daily_sales")
+            assert body.locator("h2").all_text_contents() == ["Problem"]
+            assert body.locator("ol li").all_text_contents() == ["Count", "Total"]
+            assert not body.locator("script").count() and not errors
+            fits(page)
+        finally:
+            browser.close()

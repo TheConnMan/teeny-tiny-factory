@@ -284,3 +284,19 @@ def test_run_limits_are_terminal_across_replicas(system, limit):
     assert ticket["status"] == "failed" and ticket["failure"]
     with pool.connection() as c:
         assert not a.store.job(c, 7)
+
+
+def test_external_merge_closing_issue_updates_cached_ticket(system):
+    (a, b), gh, jobs, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    gh.issues = lambda label: []
+    gh.merged = 1
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "merged" and ticket["group"] == "done"
+    assert not ticket["can_merge"] and ticket["messages"][0]["text"] == "A small change."
+    assert not jobs.started and gh.merged == 1

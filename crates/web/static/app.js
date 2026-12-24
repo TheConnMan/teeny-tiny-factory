@@ -2009,7 +2009,7 @@ function buildThreadMessage(m) {
       h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) }),
       Number(m.run) > 1 && h('span.msg-run', { text: 'run ' + m.run }),
       m.pending && h('span.msg-sending', { text: 'Sending' })),
-    mdEl('div', 'msg-text md', text, who !== 'ticket'));
+    mdEl('div', 'msg-text md', text, true));
 }
 
 function buildDetailTabs(t) {

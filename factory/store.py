@@ -106,6 +106,10 @@ class Store:
     def attempt(self, c, n, digest, ts):
         c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=%s WHERE ticket=%s", (digest, ts, n))
 
+    def pending_reviews(self, c):
+        return c.execute("""SELECT number FROM inbox
+            WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
+
     def active(self):
         with self.pool.connection() as c:
             return [r["number"] for r in c.execute(
