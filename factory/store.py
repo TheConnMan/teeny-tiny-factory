@@ -97,7 +97,11 @@ class Store:
     def cancel(self, c, n):
         c.execute("DELETE FROM jobs WHERE ticket=%s", (n,))
 
+    def model_lock(self, c):
+        c.execute("SELECT pg_advisory_xact_lock(-5)")
+
     def claim(self, c, n, limit, ts):
+        self.model_lock(c)
         if not c.execute("SELECT pg_try_advisory_xact_lock(-2) AS ok").fetchone()["ok"]:
             return
         if c.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] >= limit:

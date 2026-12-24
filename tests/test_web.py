@@ -216,3 +216,81 @@ def test_providers_admin_only_and_encrypted(web, monkeypatch):
     other = provider_store(pool, config, lambda _: "")
     assert other.read()[1]["linear"]["key"] == fields["key"]
     assert fields["key"].encode() not in client.get(url).data
+
+
+def test_model_provider_authorization_persistence_rotation_and_validation(web, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+    from factory.store import Store
+
+    _, node, engine, pool, config = web
+    config["TF_WORKER_SECRET"] = "w" * 32
+    Store(pool)
+    with pool.connection() as conn:
+        conn.execute("TRUNCATE provider_settings, inbox")
+
+    def resolve(host, port, *args, **kwargs):
+        ip = "127.0.0.1" if host == "private.test" else "93.184.216.34"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    first = provider_store(pool, config, lambda _: "")
+    second = provider_store(pool, config, lambda _: "")
+    app_a, app_b = create_app(engine, pool, config, first), create_app(engine, pool, config, second)
+    url = "/api/providers"
+    payload = dict(provider="model", action="connect", version="0",
+                   base_url="https://provider.test/v1", key="saved-model-key", model="openai/gpt-4.1")
+    for name in ("read", "write"):
+        client = app_a.test_client()
+        csrf = login(client, name)
+        assert client.post(url, headers=ORIGIN, data=dict(payload, csrf=csrf)).status_code == 403
+    client = app_a.test_client()
+    csrf = login(client)
+    saved = client.post(url, headers=ORIGIN, data=dict(payload, csrf=csrf))
+    assert saved.status_code == 200 and b"saved-model-key" not in saved.data
+    model = saved.json["model"]
+    assert model["configured"] and model["key_present"]
+    assert model["fields"] == {"base_url": "https://provider.test/v1", "model": "openai/gpt-4.1"}
+    with pool.connection() as conn:
+        assert b"saved-model-key" not in conn.execute("SELECT payload FROM provider_settings").fetchone()["payload"]
+    other = app_b.test_client()
+    login(other)
+    visible = other.get(url)
+    assert visible.status_code == 200 and b"saved-model-key" not in visible.data
+    assert visible.json["model"]["fields"]["model"] == "openai/gpt-4.1"
+    assert second.model()["key"] == "saved-model-key"
+
+    bad_cases = [
+        dict(base_url="http://provider.test/v1"),
+        dict(base_url="https://user:pass@provider.test/v1"),
+        dict(base_url="https://provider.test/v1?token=1"),
+        dict(base_url="https://provider.test/v1#part"),
+        dict(base_url="https://private.test/v1", key="fresh-key"),
+    ]
+    for case in bad_cases:
+        bad = dict(payload, version="1", key="fresh-key", csrf=csrf, **case)
+        result = client.post(url, headers=ORIGIN, data=bad)
+        assert result.status_code == 400 and b"saved-model-key" not in result.data
+    stale = client.post(url, headers=ORIGIN, data=dict(payload, version="0", csrf=csrf))
+    assert stale.status_code == 400 and "Reload" in stale.json["error"]
+    assert second.read()[0] == 1
+
+    rotate = dict(payload, csrf=csrf, version="1", key="", model="anthropic/claude-3.5-sonnet")
+    assert client.post(url, headers=ORIGIN, data=rotate).status_code == 200
+    assert second.model()["key"] == "saved-model-key"
+    assert second.model()["model"] == "anthropic/claude-3.5-sonnet"
+    changed = dict(rotate, csrf=csrf, version="2", base_url="https://other.test/v1")
+    assert client.post(url, headers=ORIGIN, data=changed).status_code == 400
+    assert second.read()[0] == 2
+    changed.update(key="rotated-model-key", version="2")
+    assert client.post(url, headers=ORIGIN, data=changed).status_code == 200
+    assert second.model()["key"] == "rotated-model-key"
+    assert b"rotated-model-key" not in client.get(url).data
+    with pool.connection() as conn:
+        conn.execute("""INSERT INTO inbox(number,data) VALUES (9,'{"number":9,"status":"queued"}'::jsonb)""")
+    active = client.post(url, headers=ORIGIN, data=dict(changed, csrf=csrf, version="3", key="next-key"))
+    assert active.status_code == 400 and "active" in active.json["error"]
+    assert second.read()[0] == 3
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM inbox WHERE number=9")

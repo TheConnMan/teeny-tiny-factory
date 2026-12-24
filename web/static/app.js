@@ -3353,12 +3353,14 @@ function buildWorkflowSection(set) {
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
+  const managed = set.model_provider === true;
   const defaultModel = h('div.field.wf-default',
     h('label', { for: 'f-default_model', text: 'Default model' }),
     h('div.input-wrap', h('input.in', { id: 'f-default_model', name: 'default_model', type: 'text',
       value: set.default_model, placeholder: 'provider/model', autocomplete: 'off', spellcheck: 'false',
-      'aria-describedby': 'f-default_model-hint' })),
-    h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
+      readOnly: managed, disabled: managed, 'aria-describedby': 'f-default_model-hint' })),
+    h('p.hint', { id: 'f-default_model-hint', text: managed ? 'Set in Connections → Model. Steps can override it.'
+      : 'Used for steps that leave their model blank.' }));
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
   const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
@@ -3502,12 +3504,18 @@ function providerSetup() {
       copy('Copy scope', 'connections:write'),
       h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
     ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
-      ['app_token', 'App token', 'xapp-…', true]]]
+      ['app_token', 'App token', 'xapp-…', true]]],
+    model: ['Model', [
+      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Saved settings apply to new runs.'),
+      h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
+    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true],
+      ['model', 'Default model', 'provider/model']]]
   });
   const rowDefs = [
     ['chat', 'Chat', ['slack'], 'Chat provider'],
     ['tickets', 'Tickets', ['github', 'linear'], 'Ticket source'],
-    ['code', 'Code', ['github'], 'Code provider']
+    ['code', 'Code', ['github'], 'Code provider'],
+    ['model', 'Model', ['model'], 'Model provider']
   ];
   function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
@@ -3517,7 +3525,7 @@ function providerSetup() {
       const previous = data.tickets;
       const selection = $('select[aria-label="Ticket source"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
-      status.textContent = action === 'disconnect' ? 'Disconnecting…' : 'Checking access…';
+      status.textContent = action === 'disconnect' ? 'Disconnecting…' : provider === 'model' ? 'Saving…' : 'Checking access…';
       try {
         const body = new URLSearchParams({ ...fields, provider, action, version: data.version, csrf: S.data.csrf });
         const res = await fetch('/api/providers', { method: 'POST', body });
@@ -3527,7 +3535,14 @@ function providerSetup() {
         render(next, { tickets: selection });
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : provider === 'linear' && next.tickets === 'github' ? 'Connected. Choose Linear above and apply to start importing tickets.'
-          : 'Access verified and settings saved.';
+          : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
+        if (provider === 'model') {
+          const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
+          if (rowStatus) rowStatus.textContent = 'Saved';
+          await loadSettings();
+          const field = $('#f-default_model');
+          if (field && S.settings) { field.value = S.settings.default_model || ''; field.readOnly = field.disabled = Boolean(S.settings.model_provider); }
+        }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
       } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
@@ -3608,9 +3623,10 @@ function providerSetup() {
           }
           submit(name, action, fields, status);
         };
-        const actions = [button('Test connection', () => send('test'))];
-        if (!shared) actions.push(button(state.configured ? 'Save changes' : 'Connect', () => send('connect'), true));
-        if (state.configured && !shared) actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
+        const actions = name === 'model' ? [] : [button('Test connection', () => send('test'))];
+        if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
+          () => send('connect'), true));
+        if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
         form.append(h('div.provider-actions', ...actions), status);
         form.hidden = true;
         forms[name] = form;
@@ -3928,7 +3944,7 @@ async function onSaveSettings(e) {
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
   params.set('workflow_revision', set.workflow_revision);
-  params.set('default_model', val('default_model'));
+  params.set('default_model', val('default_model') || (set.model_provider ? set.default_model : ''));
   const editor = $('[data-wf-editor]', form);
   const reset = editor?.dataset.wfReset === 'true';
   const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];

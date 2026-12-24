@@ -152,3 +152,106 @@ def test_limits(gate, monkeypatch):
     assert gate.post(CHAT, json=dict(PROMPT, model="other/plan")).status_code == 403
     assert gate.post("/log", json={"text": "x" * 65537}).status_code == 400
     assert gate.post("/log", json={"text": "x" * (4 * 1024 * 1024)}).status_code == 413
+
+
+def _model_provider(pool, monkeypatch, ip="93.184.216.34"):
+    import socket
+
+    from factory.providers import Providers
+
+    def resolve(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    providers = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="connect", version=str(version),
+                          base_url="https://provider.test/v1", key="saved-provider-key",
+                          model="openai/gpt-4.1"))
+    return providers
+
+
+def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinations(pool, monkeypatch):
+    import socket
+
+    import factory.gate as module
+
+    providers = _model_provider(pool, monkeypatch)
+    task = {"default_model": "openai/gpt-4.1",
+            "steps": [{"model": "anthropic/claude-3.5-sonnet"}], "spend_limit_usd": 10}
+    with pool.connection() as c:
+        c.execute("TRUNCATE jobs,logs")
+        c.execute("INSERT INTO jobs(ticket,grant_hash,deadline,task,source) VALUES(8,%s,%s,%s,%s)",
+                  (hashlib.sha256(GRANT.encode()).hexdigest(), int(time.time()) + 300, Jsonb(task), b"archive"))
+
+    seen = []
+
+    class Response:
+        status = 200
+        body = json.dumps({"choices": [{"message": {"content": "saved-provider-key"}}],
+                           "usage": {"prompt_tokens": 2, "completion_tokens": 1}}).encode()
+
+        @property
+        def is_success(self):
+            return self.status < 400
+
+        def read1(self, _n):
+            chunk, self.body = self.body, b""
+            return chunk
+
+    class Connection:
+        def __init__(self, host, port, ip, timeout):
+            self.host, self.port, self.ip, self.sock = host, port, ip, None
+
+        def connect(self):
+            seen.append(("connect", self.host, self.port, self.ip))
+
+        def request(self, method, path, body=None, headers=None):
+            seen.append((method, path, body, headers))
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(module, "PinnedHTTPSConnection", Connection)
+    config = dict(TF_PROVIDER_KEY="provider-secret-" * 3, TF_MODEL_KEY=KEY,
+                  TF_MODEL_UPSTREAM="https://legacy.invalid/v1")
+    gate = create_gate(pool, config).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
+    reply = gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1"))
+    assert reply.status_code == 200 and b"saved-provider-key" not in reply.data
+    assert "[redacted]" in reply.get_data(as_text=True)
+    assert seen[0] == ("connect", "provider.test", 443, "93.184.216.34")
+    method, path, body, headers = seen[1]
+    payload = json.loads(body)
+    assert method == "POST" and path == "/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer saved-provider-key"
+    assert payload["model"] == "openai/gpt-4.1" and payload["max_tokens"] == 16384
+    assert "thinking" not in payload
+    assert gate.post(CHAT, json=dict(PROMPT, model="anthropic/claude-3.5-sonnet")).status_code == 200
+    assert json.loads(seen[3][2])["model"] == "anthropic/claude-3.5-sonnet"
+    assert gate.post(CHAT, json=dict(PROMPT, model="other/model")).status_code == 403
+
+    assert gate.post("/log", json={"text": "saved-provider-key", "kind": "test"}).status_code == 200
+    encoded = base64.b64encode(b"saved-provider-key").decode()
+    assert gate.post("/checkpoint", json={"index": 0, "summary": "saved-provider-key",
+                                          "files": {"a": encoded}}).status_code == 400
+    with pool.connection() as c:
+        assert c.execute("SELECT body FROM logs ORDER BY seq DESC LIMIT 1").fetchone()["body"] == "[redacted]"
+
+    Response.status = 302
+    assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 502
+    Response.status = 200
+    seen.clear()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))])
+    assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 502
+    assert not seen
+    # The legacy path remains on the deployment endpoint without validation.
+    with pool.connection() as c:
+        c.execute("TRUNCATE provider_settings")
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(
+        200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))
+    assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 200
