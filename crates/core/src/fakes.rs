@@ -335,30 +335,6 @@ impl CodeHost for FakeForge {
         Ok(self.base_sha.lock().unwrap().clone())
     }
 
-    async fn publish(
-        &self,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-        branch: &str,
-        _base: &str,
-        _message: &str,
-    ) -> Result<PublishOutcome, String> {
-        if self.fail_publish.load(Ordering::SeqCst) {
-            return Err(self
-                .publish_error
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| "The push failed.".into()));
-        }
-        self.published.lock().unwrap().push(branch.to_string());
-        Ok(self
-            .publish_outcome
-            .lock()
-            .unwrap()
-            .unwrap_or(PublishOutcome::Pushed))
-    }
-
     async fn factory_prs(&self) -> Result<Vec<(String, PullRequest)>, String> {
         self.factory_pr_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_factory_prs.load(Ordering::SeqCst) {
@@ -552,27 +528,6 @@ impl CodeHost for FakeForge {
         })
     }
 
-    async fn prepare_conflict(
-        &self,
-        branch: &str,
-        sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> Result<ConflictPrep, String> {
-        self.conflict_prepare_calls
-            .lock()
-            .unwrap()
-            .push((branch.to_string(), sha.to_string()));
-        Ok(self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
-            clean: false,
-            new_sha: String::new(),
-            conflict_files: vec!["README.md".into()],
-            default_changes: vec!["Main change".into()],
-            default_sha: "main-sha".into(),
-            up_to_date: false,
-        }))
-    }
-
     async fn default_head(&self) -> Result<String, String> {
         Ok(self.default_head.lock().unwrap().clone())
     }
@@ -587,24 +542,6 @@ impl CodeHost for FakeForge {
 
 
 
-
-    async fn finish_conflict(
-        &self,
-        branch: &str,
-        sha: &str,
-        _message: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> Result<ConflictFinish, String> {
-        self.conflict_finish_calls
-            .lock()
-            .unwrap()
-            .push((branch.to_string(), sha.to_string()));
-        if let Some(err) = self.conflict_finish_error.lock().unwrap().clone() {
-            return Err(err);
-        }
-        Ok(ConflictFinish { new_sha: "conflict-merge-sha".into(), default_sha: "main-sha".into(), up_to_date: false })
-    }
 
     async fn checkout_branch(
         &self,
@@ -657,55 +594,6 @@ impl CodeHost for FakeForge {
 
     async fn repo_has_ci(&self) -> Result<bool, String> {
         Ok(self.ci_has_workflows.load(Ordering::SeqCst))
-    }
-
-    async fn publish_branch_update(
-        &self,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-        branch: &str,
-        old_sha: &str,
-        _message: &str,
-    ) -> Result<PublishOutcome, String> {
-        if self.fail_publish.load(Ordering::SeqCst) {
-            return Err(self
-                .publish_error
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| "The push failed.".into()));
-        }
-        if let Some(moved) = self.branch_moved_once.lock().unwrap().remove(branch) {
-            self.branch_heads
-                .lock()
-                .unwrap()
-                .insert(branch.to_string(), moved);
-            return Err("The branch changed since you looked. Review it again.".into());
-        }
-        match self
-            .publish_outcome
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(PublishOutcome::Pushed)
-        {
-            PublishOutcome::NoChanges => Ok(PublishOutcome::NoChanges),
-            PublishOutcome::Pushed => {
-                let n = self.merge_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                let new_sha = format!("{branch}-update-{n}");
-                self.branch_heads
-                    .lock()
-                    .unwrap()
-                    .insert(branch.to_string(), new_sha.clone());
-                self.published.lock().unwrap().push(branch.to_string());
-                self.branch_update_pushes.lock().unwrap().push((
-                    branch.to_string(),
-                    old_sha.to_string(),
-                    new_sha,
-                ));
-                Ok(PublishOutcome::Pushed)
-            }
-        }
     }
 
     async fn publish_ci(
@@ -1068,4 +956,119 @@ impl Workspace for FakeWorkspace {
         self.removed.lock().unwrap().push(run);
         Ok(())
     }
+}
+
+impl FakeForge {
+    async fn publish(
+        &self,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+        branch: &str,
+        _base: &str,
+        _message: &str,
+    ) -> Result<PublishOutcome, String> {
+        if self.fail_publish.load(Ordering::SeqCst) {
+            return Err(self
+                .publish_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "The push failed.".into()));
+        }
+        self.published.lock().unwrap().push(branch.to_string());
+        Ok(self
+            .publish_outcome
+            .lock()
+            .unwrap()
+            .unwrap_or(PublishOutcome::Pushed))
+    }
+
+    async fn prepare_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> Result<ConflictPrep, String> {
+        self.conflict_prepare_calls
+            .lock()
+            .unwrap()
+            .push((branch.to_string(), sha.to_string()));
+        Ok(self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
+            clean: false,
+            new_sha: String::new(),
+            conflict_files: vec!["README.md".into()],
+            default_changes: vec!["Main change".into()],
+            default_sha: "main-sha".into(),
+            up_to_date: false,
+        }))
+    }
+
+    async fn finish_conflict(
+        &self,
+        branch: &str,
+        sha: &str,
+        _message: &str,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+    ) -> Result<ConflictFinish, String> {
+        self.conflict_finish_calls
+            .lock()
+            .unwrap()
+            .push((branch.to_string(), sha.to_string()));
+        if let Some(err) = self.conflict_finish_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(ConflictFinish { new_sha: "conflict-merge-sha".into(), default_sha: "main-sha".into(), up_to_date: false })
+    }
+
+    async fn publish_branch_update(
+        &self,
+        _repo_dir: &Path,
+        _git_dir: &Path,
+        branch: &str,
+        old_sha: &str,
+        _message: &str,
+    ) -> Result<PublishOutcome, String> {
+        if self.fail_publish.load(Ordering::SeqCst) {
+            return Err(self
+                .publish_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "The push failed.".into()));
+        }
+        if let Some(moved) = self.branch_moved_once.lock().unwrap().remove(branch) {
+            self.branch_heads
+                .lock()
+                .unwrap()
+                .insert(branch.to_string(), moved);
+            return Err("The branch changed since you looked. Review it again.".into());
+        }
+        match self
+            .publish_outcome
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(PublishOutcome::Pushed)
+        {
+            PublishOutcome::NoChanges => Ok(PublishOutcome::NoChanges),
+            PublishOutcome::Pushed => {
+                let n = self.merge_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let new_sha = format!("{branch}-update-{n}");
+                self.branch_heads
+                    .lock()
+                    .unwrap()
+                    .insert(branch.to_string(), new_sha.clone());
+                self.published.lock().unwrap().push(branch.to_string());
+                self.branch_update_pushes.lock().unwrap().push((
+                    branch.to_string(),
+                    old_sha.to_string(),
+                    new_sha,
+                ));
+                Ok(PublishOutcome::Pushed)
+            }
+        }
+    }
+
 }

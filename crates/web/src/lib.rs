@@ -495,15 +495,15 @@ impl Web {
             .route("/static/{file}", get(static_file))
             .route("/api/state", get(api_state))
             .route("/api/settings", get(api_settings_get).post(api_settings_post))
-            .route("/api/stop", post(cmd_stop))
-            .route("/api/merge", post(cmd_merge))
-            .route("/api/merge/cancel", post(cmd_merge_cancel))
-            .route("/api/close", post(cmd_close))
-            .route("/api/reopen", post(cmd_reopen))
-            .route("/api/answer", post(cmd_answer))
-            .route("/api/message", post(cmd_message))
-            .route("/api/fix-conflict", post(cmd_fix_conflict))
-            .route("/api/retry", post(cmd_retry))
+            .route("/api/stop", post(ticket_action))
+            .route("/api/merge", post(ticket_action))
+            .route("/api/merge/cancel", post(ticket_action))
+            .route("/api/close", post(ticket_action))
+            .route("/api/reopen", post(ticket_action))
+            .route("/api/answer", post(ticket_action))
+            .route("/api/message", post(ticket_action))
+            .route("/api/fix-conflict", post(ticket_action))
+            .route("/api/retry", post(ticket_action))
             .route("/api/pause", post(cmd_pause))
             .route("/api/resume", post(cmd_resume))
             .route("/tickets/{n}/dismiss", post(cmd_dismiss))
@@ -1127,7 +1127,7 @@ async fn api_settings_post(State(st): State<AppState>, headers: HeaderMap, body:
         if repo.trim() != current_repo {
             let err = UserError::new("The repository cannot be changed here.")
                 .field("repo", "The repository is set at install and cannot be changed here.");
-            return settings_error(err);
+            return user_error(err);
         }
     }
     if let Some(limit) = fields.get("spend_limit_usd") {
@@ -1135,7 +1135,7 @@ async fn api_settings_post(State(st): State<AppState>, headers: HeaderMap, body:
         if !matches!(parsed, Ok(v) if v > 0.0 && v.is_finite()) {
             let err = UserError::new("The spending limit must be above zero.")
                 .field("spend_limit_usd", "Enter an amount above zero.");
-            return settings_error(err);
+            return user_error(err);
         }
     }
     if let Some(max) = fields.get("max_concurrent") {
@@ -1143,7 +1143,7 @@ async fn api_settings_post(State(st): State<AppState>, headers: HeaderMap, body:
         if !matches!(parsed, Ok(v) if v > 0) {
             let err = UserError::new("At least one run must be allowed at once.")
                 .field("max_concurrent", "Enter a whole number of at least one.");
-            return settings_error(err);
+            return user_error(err);
         }
     }
     let action = match Action::begin(&st, &sess, "settings", &[]) {
@@ -1152,18 +1152,18 @@ async fn api_settings_post(State(st): State<AppState>, headers: HeaderMap, body:
     };
     match action.finish(st.backend.save_settings(fields).await) {
         Ok(()) => json_resp(StatusCode::OK, json!({"ok": true})),
-        Err(err) => settings_error(err),
+        Err(err) => user_error(err),
     }
 }
 
-fn settings_error(err: UserError) -> Response {
+fn user_error(err: UserError) -> Response {
     json_resp(StatusCode::OK, json!({"ok": false, "error": err.message, "fields": err.fields}))
 }
 
 fn user_result(res: Result<(), UserError>) -> Response {
     match res {
         Ok(()) => json_resp(StatusCode::OK, json!({"ok": true})),
-        Err(err) => json_resp(StatusCode::OK, json!({"ok": false, "error": err.message, "fields": err.fields})),
+        Err(err) => user_error(err),
     }
 }
 
@@ -1185,196 +1185,55 @@ async fn run_command(st: &AppState, headers: &HeaderMap, body: &Bytes, cmd: &str
     user_result(action.finish(st.backend.command(cmd, ticket).await))
 }
 
-async fn cmd_stop(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
-    };
-    run_command(&st, &headers, &body, "stop", Some(t)).await
-}
-
-async fn cmd_retry(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
-    };
-    run_command(&st, &headers, &body, "retry", Some(t)).await
-}
-
-async fn cmd_merge(
+async fn ticket_action(
     State(st): State<AppState>,
+    path: axum::extract::MatchedPath,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+) -> Result<Response, Response> {
+    let cmd = match path.as_str() {
+        "/api/merge/cancel" => "cancel_merge",
+        "/api/fix-conflict" => "fix_conflict",
+        path => path.trim_start_matches("/api/"),
     };
     let fields = parse_form(&body);
-    let sess = match check_post(&st, &headers, &fields) {
-        Ok(s) => s,
-        Err(res) => return res,
-    };
-    let sha = fields.get("sha").map(|s| s.trim().to_string()).unwrap_or_default();
-    if sha.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
+    let number = fields.get("number").filter(|_| cmd == "message").or_else(|| q.get("t"));
+    let ticket = number.and_then(|n| parse_ticket(n))
+        .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "A ticket number is required."))?;
+    let t = ticket as u64;
+    let sess = check_post(&st, &headers, &fields)?;
+    let sha = fields.get("sha").map(|s| s.trim().to_owned()).unwrap_or_default();
+    if matches!(cmd, "merge" | "close" | "fix_conflict") && sha.is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "A commit id is required."));
     }
-    let action = match Action::begin(&st, &sess, "merge", &[t as u64]) {
-        Ok(action) => action,
-        Err(res) => return res,
-    };
-    match action.finish(st.backend.merge(t as u64, sha, sess.username).await) {
-        Ok(v) => {
-            let mut obj = match v {
-                Value::Object(o) => o,
-                _ => serde_json::Map::new(),
-            };
-            obj.insert("ok".into(), Value::Bool(true));
-            json_resp(StatusCode::OK, Value::Object(obj))
+    let action = Action::begin(&st, &sess, cmd, &[t])?;
+    let backend = &st.backend;
+    let result = match cmd {
+        "stop" | "retry" => backend.command(cmd, Some(ticket)).await,
+        "close" => backend.close_pr(t, sha, sess.username).await,
+        "reopen" => backend.reopen_pr(t, sess.username).await,
+        "cancel_merge" => backend.cancel_merge(t).await,
+        "fix_conflict" => backend.fix_conflict(t, sha).await,
+        "message" | "answer" => {
+            let text = fields.get("text").cloned().unwrap_or_default();
+            let id = fields.get("id").cloned().unwrap_or_default();
+            if cmd == "message" {
+                backend.message(t, text, id, sess.comment_author()).await
+            } else {
+                backend.answer(t, text, id, sess.comment_author()).await
+            }
         }
-        Err(err) => user_result(Err(err)),
-    }
-}
-
-async fn cmd_close(
-    State(st): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+        "merge" => {
+            let value = action.finish(backend.merge(t, sha, sess.username).await)
+                .map_err(user_error)?;
+            let mut obj = value.as_object().cloned().unwrap_or_default();
+            obj.insert("ok".into(), Value::Bool(true));
+            return Ok(json_resp(StatusCode::OK, Value::Object(obj)));
+        }
+        _ => return Err(StatusCode::NOT_FOUND.into_response()),
     };
-    let fields = parse_form(&body);
-    let sess = match check_post(&st, &headers, &fields) {
-        Ok(s) => s,
-        Err(res) => return res,
-    };
-    let sha = fields.get("sha").map(|s| s.trim().to_string()).unwrap_or_default();
-    if sha.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
-    }
-    let action = match Action::begin(&st, &sess, "close", &[t as u64]) {
-        Ok(action) => action,
-        Err(res) => return res,
-    };
-    user_result(action.finish(st.backend.close_pr(t as u64, sha, sess.username).await))
-}
-
-async fn cmd_reopen(
-    State(st): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
-    };
-    let fields = parse_form(&body);
-    let sess = match check_post(&st, &headers, &fields) {
-        Ok(s) => s,
-        Err(res) => return res,
-    };
-    let action = match Action::begin(&st, &sess, "reopen", &[t as u64]) {
-        Ok(action) => action,
-        Err(res) => return res,
-    };
-    user_result(action.finish(st.backend.reopen_pr(t as u64, sess.username).await))
-}
-
-async fn cmd_merge_cancel(
-    State(st): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
-    };
-    let fields = parse_form(&body);
-    let sess = match check_post(&st, &headers, &fields) {
-        Ok(s) => s,
-        Err(res) => return res,
-    };
-    let action = match Action::begin(&st, &sess, "cancel_merge", &[t as u64]) {
-        Ok(action) => action,
-        Err(res) => return res,
-    };
-    user_result(action.finish(st.backend.cancel_merge(t as u64).await))
-}
-
-async fn cmd_answer(
-    State(st): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
-    };
-    let fields = parse_form(&body);
-    let sess = match check_post(&st, &headers, &fields) {
-        Ok(s) => s,
-        Err(res) => return res,
-    };
-    let text = fields.get("text").cloned().unwrap_or_default();
-    let id = fields.get("id").cloned().unwrap_or_default();
-    let action = match Action::begin(&st, &sess, "answer", &[t as u64]) {
-        Ok(action) => action,
-        Err(res) => return res,
-    };
-    user_result(action.finish(st.backend.answer(t as u64, text, id, sess.comment_author()).await))
-}
-
-async fn cmd_message(
-    State(st): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let fields = parse_form(&body);
-    let sess = match check_post(&st, &headers, &fields) {
-        Ok(s) => s,
-        Err(res) => return res,
-    };
-    let raw_number = fields
-        .get("number")
-        .or_else(|| q.get("t"))
-        .map(String::as_str)
-        .unwrap_or("");
-    let Some(t) = parse_ticket(raw_number) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
-    };
-    let text = fields.get("text").cloned().unwrap_or_default();
-    let id = fields.get("id").cloned().unwrap_or_default();
-    let action = match Action::begin(&st, &sess, "message", &[t as u64]) {
-        Ok(action) => action,
-        Err(res) => return res,
-    };
-    user_result(action.finish(st.backend.message(t as u64, text, id, sess.comment_author()).await))
-}
-
-async fn cmd_fix_conflict(
-    State(st): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
-        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
-    };
-    let fields = parse_form(&body);
-    let sess = match check_post(&st, &headers, &fields) {
-        Ok(s) => s,
-        Err(res) => return res,
-    };
-    let sha = fields.get("sha").map(|s| s.trim().to_string()).unwrap_or_default();
-    if sha.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
-    }
-    let action = match Action::begin(&st, &sess, "fix_conflict", &[t as u64]) {
-        Ok(action) => action,
-        Err(res) => return res,
-    };
-    user_result(action.finish(st.backend.fix_conflict(t as u64, sha).await))
+    Ok(user_result(action.finish(result)))
 }
 
 async fn cmd_pause(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {

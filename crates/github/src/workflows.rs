@@ -8,23 +8,13 @@ impl GitHub {
         _head_sha: &str,
     ) -> Result<bool, Error> {
         let token = self.installation_token().await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/pulls/{}/files?per_page=100&page=1",
-            enc(&self.owner),
-            enc(&self.name),
-            pr_number
-        ));
+        let url = self.repo(&format!("pulls/{}/files?per_page=100&page=1", pr_number));
         let files = match self.get_paged(&url, &token).await {
             Ok(v) => v,
             Err(Error::Api { status: 403, .. }) => return Ok(false),
             Err(e) => return Err(e),
         };
-        Ok(files.iter().any(|f| {
-            f.get("filename")
-                .and_then(as_str)
-                .map(touches_ci_config)
-                .unwrap_or(false)
-        }))
+        Ok(files.iter().any(|f| touches_ci_config(string(&f["filename"]))))
     }
 
     pub async fn workflow_text(&self) -> Result<String, Error> {
@@ -35,12 +25,7 @@ impl GitHub {
         let token = self.installation_token().await?;
         let default = self.default_branch(&token).await?;
         let ref_name = if sha.trim().is_empty() { default } else { sha.trim().to_string() };
-        let url = self.api_url(&format!(
-            "repos/{}/{}/contents/tiny-factory.yaml?ref={}",
-            enc(&self.owner),
-            enc(&self.name),
-            enc(&ref_name)
-        ));
+        let url = self.repo(&format!("contents/tiny-factory.yaml?ref={}", enc(&ref_name)));
         match self.get_with_bearer(&url, &token).await {
             Ok(value) => {
                 let Some(content) = value.get("content").and_then(as_str) else {
@@ -74,49 +59,15 @@ impl GitHub {
         validate_branch(self, branch).await?;
         let token = self.installation_token().await?;
         let bot = self.bot_identity(&token).await?;
-        let remote = self.remote_url();
-        let tmp = std::env::temp_dir().join(format!(
-            "tf-ci-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
-        ));
-        fs::create_dir_all(&tmp).map_err(|_| Error::Refused("Could not create a temporary directory".into()))?;
-        let _guard = TempGuard(tmp.clone());
-        let tmp_str = tmp.to_string_lossy().to_string();
-        let clone_args = git_base_args_with(None, None, &[
-            "clone",
-            "--depth=1",
-            "--single-branch",
-            "--branch",
-            branch,
-            &remote,
-            &tmp_str,
-        ]);
-        self.git(&clone_args, None, Some(&token), &[], GIT_TIMEOUT).await?;
-        let tmp_git = tmp.join(".git");
-        let env = [
-            ("GIT_AUTHOR_NAME", bot.login.as_str()),
-            ("GIT_AUTHOR_EMAIL", bot.email.as_str()),
-            ("GIT_COMMITTER_NAME", bot.login.as_str()),
-            ("GIT_COMMITTER_EMAIL", bot.email.as_str()),
-        ];
-        self.git(
-            &git_base_args_with(Some(&tmp_git), Some(&tmp), &["commit", "--allow-empty", "-m", "Trigger CI"]),
-            None,
-            None,
-            &env,
-            60,
-        )
-        .await?;
-        let refspec = format!("HEAD:refs/heads/{}", branch);
-        self.git(
-            &git_base_args_with(Some(&tmp_git), Some(&tmp), &["push", "origin", &refspec]),
-            None,
-            Some(&token),
-            &[],
-            GIT_TIMEOUT,
-        )
-        .await?;
+        let tmp = TempGuard::new()?;
+        let dir = &tmp.0;
+        self.setup_git_remote(dir).await?;
+        let reference = format!("refs/heads/{branch}");
+        self.network(dir, &token, &["fetch", "--no-tags", "--depth=1", "origin", &reference]).await?;
+        let head = self.text(dir, &["rev-parse", "FETCH_HEAD"]).await?;
+        let tree = self.text(dir, &["rev-parse", "FETCH_HEAD^{tree}"]).await?;
+        let sha = self.commit(dir, &tree, &[&head], "Trigger CI", &bot, false).await?;
+        self.network(dir, &token, &["push", "origin", &format!("{sha}:{reference}")]).await?;
         self.etags.lock().unwrap().clear();
         self.ci_denials.lock().unwrap().clear();
         Ok(())
@@ -131,45 +82,22 @@ impl GitHub {
     pub(super) async fn base_gitignored(
         &self,
         git_dir: &Path,
-        base_entries: &HashMap<String, (String, String)>,
+        base_entries: &Tree,
         candidates: &[String],
     ) -> Result<HashSet<String>, Error> {
-        if candidates.is_empty() {
+        let ignores = base_entries.iter().filter(|(p, _)| p.rsplit('/').next() == Some(".gitignore"));
+        if candidates.is_empty() || ignores.clone().next().is_none() {
             return Ok(HashSet::new());
         }
-        let has_ignore = base_entries
-            .keys()
-            .any(|p| p.rsplit('/').next() == Some(".gitignore"));
-        if !has_ignore {
-            return Ok(HashSet::new());
-        }
-        let tmp = std::env::temp_dir().join(format!(
-            "tf-ignore-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
-        ));
-        let work = tmp.join("work");
-        let bare = tmp.join("git.git");
-        let _guard = TempGuard(tmp.clone());
-        fs::create_dir_all(&work)
-            .map_err(|_| Error::Refused("Could not create a temporary directory".into()))?;
-        for (path, (_, sha)) in base_entries {
-            if path.rsplit('/').next() != Some(".gitignore") {
-                continue;
-            }
+        let tmp = TempGuard::new()?;
+        let work = tmp.0.join("work");
+        let bare = tmp.0.join("git.git");
+        for (path, (_, sha)) in ignores {
             let rel = Path::new(path);
             if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
                 continue;
             }
-            let content = self
-                .git(
-                    &git_base_args_with(Some(git_dir), None, &["cat-file", "blob", sha]),
-                    None,
-                    None,
-                    &[],
-                    30,
-                )
-                .await?;
+            let content = self.local(git_dir, &["cat-file", "blob", sha]).await?;
             let dest = work.join(rel);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)
@@ -178,41 +106,22 @@ impl GitHub {
             fs::write(&dest, content)
                 .map_err(|_| Error::Refused("Could not write a temporary file".into()))?;
         }
-        let bare_str = bare.to_string_lossy().to_string();
-        self.git(
-            &git_base_args_with(None, None, &["init", "--bare", "-q", &bare_str]),
-            None,
-            None,
-            &[],
-            30,
-        )
-        .await?;
-        let mut input = Vec::new();
-        for candidate in candidates {
-            input.extend_from_slice(candidate.as_bytes());
-            input.push(0);
-        }
+        let init = git_base_args_with(None, None, &["init", "--bare", "-q", &bare.to_string_lossy()]);
+        self.git(&init, None, None, &[], 30).await?;
+        let input = candidates.join("\0") + "\0";
         let args = git_base_args_with(
             Some(&bare),
             Some(&work),
             &["-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "-z", "--stdin"],
         );
-        let out = self.git_run(&args, Some(&input), None, &[], 30).await?;
+        let out = self.git_run(&args, Some(input.as_bytes()), None, &[], 30).await?;
         let code = out.status.code();
         if code != Some(0) && code != Some(1) {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
             return Err(Error::Git(line.to_string()));
         }
-        let mut ignored = HashSet::new();
-        for chunk in out.stdout.split(|b| *b == 0) {
-            if !chunk.is_empty() {
-                if let Ok(path) = std::str::from_utf8(chunk) {
-                    ignored.insert(path.to_string());
-                }
-            }
-        }
-        Ok(ignored)
+        Ok(String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(String::from).collect())
     }
 
     pub(super) async fn git(
@@ -269,31 +178,26 @@ impl GitHub {
             cmd.env("GIT_CONFIG_KEY_0", "http.extraHeader");
             cmd.env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {}", basic));
         }
-        for (key, value) in extra_env {
-            cmd.env(key, value);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Git(sanitize(&e.to_string(), &secrets)))?;
-        if let Some(data) = stdin {
-            if let Some(mut si) = child.stdin.take() {
+        cmd.envs(extra_env.iter().copied());
+        let execute = async {
+            let mut child = cmd.spawn()?;
+            if let Some(data) = stdin {
                 use tokio::io::AsyncWriteExt;
-                let _ = si.write_all(data).await;
-                let _ = si.shutdown().await;
+                child.stdin.take().unwrap().write_all(data).await?;
             }
-        } else {
-            drop(child.stdin.take());
-        }
-        let output = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
-        )
-        .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(e)) => return Err(Error::Git(sanitize(&e.to_string(), &secrets))),
-            Err(_) => return Err(Error::Git("git command timed out".into())),
+            child.wait_with_output().await
         };
-        Ok(output)
+        tokio::time::timeout(Duration::from_secs(timeout_secs), execute).await
+            .map_err(|_| Error::Git("git command timed out".into()))?
+            .map_err(|e| Error::Git(sanitize(&e.to_string(), &secrets)))
+    }
+}
+
+impl TempGuard {
+    fn new() -> Result<Self, Error> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let path = std::env::temp_dir().join(format!("tf-git-{}-{now}", std::process::id()));
+        fs::create_dir(&path).map_err(|_| Error::Refused("Could not create a temporary directory".into()))?;
+        Ok(Self(path))
     }
 }

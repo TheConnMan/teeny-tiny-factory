@@ -5,73 +5,27 @@ impl GitHub {
         let token = self.installation_token().await?;
         let default = self.default_branch(&token).await?;
         let kind = *self.default_head_kind.lock().unwrap();
-        let urls = [
-            (
-                1u8,
-                self.api_url(&format!(
-                    "repos/{}/{}/git/ref/heads/{}",
-                    enc(&self.owner),
-                    enc(&self.name),
-                    enc(&default)
-                )),
-            ),
-            (
-                2u8,
-                self.api_url(&format!(
-                    "repos/{}/{}/branches/{}",
-                    enc(&self.owner),
-                    enc(&self.name),
-                    enc(&default)
-                )),
-            ),
-            (
-                3u8,
-                self.api_url(&format!(
-                    "repos/{}/{}/commits/{}",
-                    enc(&self.owner),
-                    enc(&self.name),
-                    enc(&default)
-                )),
-            ),
-        ];
-        let mut last_err = None;
-        for (k, url) in urls {
+        for (k, path, field) in [
+            (1, "git/ref/heads", "/object/sha"),
+            (2, "branches", "/commit/sha"),
+            (3, "commits", "/sha"),
+        ] {
             if kind != 0 && kind != k {
                 continue;
             }
-            match self.get_cached(&url, &token).await {
-                Ok((value, _)) => {
-                    let sha = if k == 1 {
-                        value
-                            .get("object")
-                            .and_then(|o| o.get("sha"))
-                            .and_then(as_str)
-                            .or_else(|| value.get("sha").and_then(as_str))
-                    } else if k == 2 {
-                        value
-                            .get("commit")
-                            .and_then(|c| c.get("sha"))
-                            .and_then(as_str)
-                            .or_else(|| value.get("sha").and_then(as_str))
-                    } else {
-                        value.get("sha").and_then(as_str)
-                    };
-                    if let Some(sha) = sha {
-                        if !sha.is_empty() {
-                            *self.default_head_kind.lock().unwrap() = k;
-                            return Ok(sha.to_string());
-                        }
-                    }
-                    last_err = Some(Error::Invalid("GitHub did not return the default branch head".into()));
-                }
+            let url = self.repo(&format!("{path}/{}", enc(&default)));
+            let value = match self.get_cached(&url, &token).await {
+                Ok((v, _)) => v,
                 Err(Error::Api { status: 404, .. }) => continue,
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
+                Err(e) => return Err(e),
+            };
+            let sha = value.pointer(field).and_then(as_str).or_else(|| value["sha"].as_str());
+            if let Some(sha) = sha.filter(|s| !s.is_empty()) {
+                *self.default_head_kind.lock().unwrap() = k;
+                return Ok(sha.into());
             }
         }
-        Err(last_err.unwrap_or_else(|| Error::Invalid("GitHub did not return the default branch head".into())))
+        Err(Error::Invalid("GitHub did not return the default branch head".into()))
     }
 
     pub async fn own_login(&self) -> Result<String, Error> {
@@ -90,32 +44,13 @@ impl GitHub {
         }
         let token = self.installation_token().await?;
         let bot = self.bot_identity(&token).await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/commits/{}",
-            enc(&self.owner),
-            enc(&self.name),
-            enc(sha)
-        ));
+        let url = self.repo(&format!("commits/{}", enc(sha)));
         let value = match self.get_cached(&url, &token).await {
             Ok((value, _)) => value,
             Err(_) => return Ok(String::new()),
         };
-        let mut fields: Vec<String> = Vec::new();
-        if let Some(login) = value
-            .get("author")
-            .and_then(|a| a.get("login"))
-            .and_then(as_str)
-        {
-            fields.push(login.to_string());
-        }
-        if let Some(commit_author) = value.get("commit").and_then(|c| c.get("author")) {
-            if let Some(name) = commit_author.get("name").and_then(as_str) {
-                fields.push(name.to_string());
-            }
-            if let Some(email) = commit_author.get("email").and_then(as_str) {
-                fields.push(email.to_string());
-            }
-        }
+        let fields: Vec<_> = ["/author/login", "/commit/author/name", "/commit/author/email"]
+            .iter().filter_map(|p| value.pointer(p)?.as_str()).collect();
         if fields.is_empty() {
             return Ok(String::new());
         }

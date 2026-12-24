@@ -177,41 +177,8 @@ impl Config {
 }
 
 fn rfc3339_to_epoch(s: &str) -> Option<i64> {
-    let (date, time) = s.split_once('T')?;
-    let mut dparts = date.split('-');
-    let year: i64 = dparts.next()?.parse().ok()?;
-    let month: u32 = dparts.next()?.parse().ok()?;
-    let day: u32 = dparts.next()?.parse().ok()?;
-    // Days since Unix epoch for a civil date (Howard Hinnant's algorithm).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u32;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe as i64 - 719468;
-    let t = time.trim_end_matches('Z');
-    let (hms, frac) = match t.split_once('.') {
-        Some((h, f)) => (h, f),
-        None => (t, ""),
-    };
-    let offset: i64 = if let Some(sign) = hms.find(['+', '-']) {
-        let (base, off) = hms.split_at(sign);
-        let digits: String = off.chars().filter(|c| c.is_ascii_digit()).collect();
-        let hours: i64 = digits.get(0..2).and_then(|v| v.parse().ok()).unwrap_or(0);
-        let mins: i64 = digits.get(2..4).and_then(|v| v.parse().ok()).unwrap_or(0);
-        let total = hours * 3600 + mins * 60;
-        let _ = base;
-        if off.starts_with('-') { total } else { -total }
-    } else {
-        0
-    };
-    let mut it = hms.split(':');
-    let h: i64 = it.next()?.parse().ok()?;
-    let m: i64 = it.next().unwrap_or("0").parse().unwrap_or(0);
-    let sec: i64 = it.next().unwrap_or("0").chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
-    let _ = frac;
-    Some(days * 86400 + h * 3600 + m * 60 + sec + offset)
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    Some(OffsetDateTime::parse(s, &Rfc3339).ok()?.unix_timestamp())
 }
 
 fn extract_marker(body: &str) -> Option<String> {

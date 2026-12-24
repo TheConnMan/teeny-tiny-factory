@@ -622,21 +622,54 @@ impl CodeHost for HangForge {
         }
         self.inner.checkout(repo_dir, git_dir).await
     }
-    async fn publish(
+    async fn publish_ci(
         &self,
         repo_dir: &Path,
         git_dir: &Path,
         branch: &str,
         base: &str,
         message: &str,
-    ) -> Result<PublishOutcome, String> {
+        auto_ci: bool,
+    ) -> Result<(PublishOutcome, bool), String> {
         if self.hang_publish {
             self.entered_publish.store(true, std::sync::atomic::Ordering::SeqCst);
             std::future::pending::<()>().await;
         }
-        let out = self.inner.publish(repo_dir, git_dir, branch, base, message).await?;
+        let out = self.inner.publish_ci(repo_dir, git_dir, branch, base, message, auto_ci).await?;
         self.publish_completed.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
+    }
+    async fn publish_branch_update_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        old_sha: &str,
+        message: &str,
+        auto_ci: bool,
+    ) -> crate::PortResult<(PublishOutcome, bool)> {
+        self.inner.publish_branch_update_ci(repo_dir, git_dir, branch, old_sha, message, auto_ci).await
+    }
+    async fn prepare_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> crate::PortResult<(ConflictPrep, bool)> {
+        self.inner.prepare_conflict_ci(branch, sha, repo_dir, git_dir, auto_ci).await
+    }
+    async fn finish_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> crate::PortResult<(crate::ConflictFinish, bool)> {
+        self.inner.finish_conflict_ci(branch, sha, message, repo_dir, git_dir, auto_ci).await
     }
     async fn factory_prs(&self) -> Result<Vec<(String, PullRequest)>, String> {
         self.inner.factory_prs().await
@@ -3344,4 +3377,10 @@ async fn usage_limit_ends_plainly_and_does_not_use_up_an_attempt() {
     assert_eq!(g.store.get_meta(&format!("conflict_redo:{}", conflict_run.id)), "");
     let until: i64 = g.store.get_meta("usage_limit_until").parse().unwrap_or(0);
     assert!(until > now_unix());
+}
+
+#[test]
+fn usage_limit_respects_the_utc_day_boundary() {
+    assert_eq!(usage_limit_reset_unix("resets on 1970-01-02T00:30:00+01:00", 0), Some(84600));
+    assert_eq!(usage_limit_reset_unix("resets at 23:30-02:00", 0), Some(5400));
 }

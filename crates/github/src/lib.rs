@@ -67,20 +67,9 @@ fn trim_sentence(s: &str) -> &str {
     s.trim().trim_end_matches('.')
 }
 
-fn word_tokens(s: &str) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    let mut cur = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            out.insert(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        out.insert(cur);
-    }
-    out
+fn word_tokens(s: &str) -> HashSet<&str> {
+    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty()).collect()
 }
 
 fn strip_ws(s: &str) -> String {
@@ -94,12 +83,7 @@ fn sanitize(s: &str, secrets: &[&str]) -> String {
             out = out.replace(secret, "[redacted]");
         }
     }
-    let out = out.trim();
-    if out.chars().count() > 200 {
-        out.chars().take(200).collect()
-    } else {
-        out.to_string()
-    }
+    out.trim().chars().take(200).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,6 +240,7 @@ impl GitHub {
         private_key_pem: impl Into<String>,
     ) -> Result<Self, Error> {
         let client = Client::builder()
+            .user_agent("tiny-factory")
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(API_TIMEOUT))
             .build()
@@ -288,6 +273,11 @@ impl GitHub {
 
     fn api_url(&self, path: &str) -> String {
         format!("{}/{}", self.api, path.trim_start_matches('/'))
+    }
+
+    fn repo(&self, path: &str) -> String {
+        let root = format!("{}/repos/{}/{}", self.api, enc(&self.owner), enc(&self.name));
+        if path.is_empty() { root } else { format!("{root}/{path}") }
     }
 
     fn remote_url(&self) -> String {
@@ -337,11 +327,7 @@ impl GitHub {
             if let Some(id) = *id_guard {
                 id
             } else {
-                let url = self.api_url(&format!(
-                    "repos/{}/{}/installation",
-                    enc(&self.owner),
-                    enc(&self.name)
-                ));
+                let url = self.repo("installation");
                 let value = self.get_with_bearer(&url, &jwt).await?;
                 let id = value
                     .get("id")
@@ -352,19 +338,8 @@ impl GitHub {
             }
         };
         let url = self.api_url(&format!("app/installations/{}/access_tokens", installation_id));
-        let req = self
-            .client
-            .post(&url)
-            .bearer_auth(&jwt)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "tiny-factory");
-        let resp = self.send_checked(req, &[&jwt]).await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|_| Error::Http("Could not read the token response".into()))?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|_| Error::Invalid("GitHub returned invalid JSON for the installation token".into()))?;
+        let req = self.request(self.client.post(url), &jwt);
+        let value = response_json(self.send_checked(req, &[&jwt]).await?).await?;
         let token = value
             .get("token")
             .and_then(as_str)
@@ -392,19 +367,10 @@ impl GitHub {
         let headers = resp.headers().clone();
         let text = resp.text().await.unwrap_or_default();
         let lower = text.to_ascii_lowercase();
-        let retry_after = headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let reset = headers
-            .get("x-ratelimit-reset")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<i64>().ok());
-        let remaining_zero = headers
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim() == "0")
-            .unwrap_or(false);
+        let header = |key: &str| headers.get(key).and_then(|v| v.to_str().ok()).map(str::trim);
+        let retry_after = header("retry-after").and_then(|s| s.parse::<u64>().ok());
+        let reset = header("x-ratelimit-reset").and_then(|s| s.parse::<i64>().ok());
+        let remaining_zero = header("x-ratelimit-remaining") == Some("0");
         let limited = status == StatusCode::TOO_MANY_REQUESTS
             || retry_after.is_some()
             || remaining_zero
@@ -432,30 +398,18 @@ impl GitHub {
         Err(Error::Api { status: status.as_u16(), message: sanitize(&message, secrets) })
     }
 
-    async fn get_with_bearer(&self, url: &str, bearer: &str) -> Result<Value, Error> {
-        let req = self
-            .client
-            .get(url)
-            .bearer_auth(bearer)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "tiny-factory");
-        let resp = self.send_checked(req, &[bearer]).await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|_| Error::Http("Could not read the response body".into()))?;
-        serde_json::from_str(&text)
-            .map_err(|_| Error::Invalid("GitHub returned a response that was not valid JSON".into()))
+    fn request(&self, req: RequestBuilder, token: &str) -> RequestBuilder {
+        req.bearer_auth(token).header("Accept", "application/vnd.github+json")
+    }
+
+    async fn get_with_bearer(&self, url: &str, token: &str) -> Result<Value, Error> {
+        let req = self.request(self.client.get(url), token);
+        response_json(self.send_checked(req, &[token]).await?).await
     }
 
     async fn get_cached(&self, url: &str, token: &str) -> Result<(Value, Option<String>), Error> {
         let cached = self.etags.lock().unwrap().get(url).cloned();
-        let mut req = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "tiny-factory");
+        let mut req = self.request(self.client.get(url), token);
         if let Some((etag, _, _)) = &cached {
             req = req.header("If-None-Match", etag);
         }
@@ -466,22 +420,10 @@ impl GitHub {
             }
             return Err(Error::Http("GitHub returned 304 without a cached response".into()));
         }
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-        let link = resp
-            .headers()
-            .get("link")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-        let text = resp
-            .text()
-            .await
-            .map_err(|_| Error::Http("Could not read the response body".into()))?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|_| Error::Invalid("GitHub returned a response that was not valid JSON".into()))?;
+        let header = |key: &str| resp.headers().get(key).and_then(|v| v.to_str().ok()).map(String::from);
+        let etag = header("etag");
+        let link = header("link");
+        let value = response_json(resp).await?;
         if let Some(etag) = etag {
             self.etags
                 .lock()
@@ -491,18 +433,6 @@ impl GitHub {
         Ok((value, link))
     }
 
-    async fn post_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
-        self.request_json(reqwest::Method::POST, url, token, body).await
-    }
-
-    async fn put_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
-        self.request_json(reqwest::Method::PUT, url, token, body).await
-    }
-
-    async fn patch_json(&self, url: &str, token: &str, body: &Value) -> Result<Value, Error> {
-        self.request_json(reqwest::Method::PATCH, url, token, body).await
-    }
-
     async fn request_json(
         &self,
         method: reqwest::Method,
@@ -510,13 +440,7 @@ impl GitHub {
         token: &str,
         body: &Value,
     ) -> Result<Value, Error> {
-        let req = self
-            .client
-            .request(method, url)
-            .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "tiny-factory")
-            .json(body);
+        let req = self.request(self.client.request(method, url), token).json(body);
         let resp = self.send_checked(req, &[token]).await?;
         let text = resp
             .text()
@@ -560,119 +484,56 @@ impl GitHub {
 
     async fn workflows_at(&self, token: &str, ref_name: &str, version: &str) -> Result<(Option<bool>, String), Error> {
         let cache_key = format!("workflows:{ref_name}:{version}");
-        if let Some((at, has, note)) = self.workflows_cache.lock().unwrap().get(&cache_key).cloned() {
-            if unix_now() - at < 300 {
-                if note.is_empty() {
-                    return Ok((Some(has), String::new()));
-                }
-                return Ok((None, note));
-            }
+        if let Some((_, has, note)) = self.workflows_cache.lock().unwrap().get(&cache_key)
+            .filter(|(at, _, _)| unix_now() - at < 300) {
+            return Ok((note.is_empty().then_some(*has), note.clone()));
         }
-        let url = self.api_url(&format!(
-            "repos/{}/{}/contents/.github/workflows?ref={}",
-            enc(&self.owner),
-            enc(&self.name),
-            enc(ref_name)
-        ));
-        let req = self
-            .client
-            .get(&url)
-            .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "tiny-factory");
-        let result = match self.send_checked(req, &[token]).await {
-            Ok(resp) => {
-                let text = resp
-                    .text()
-                    .await
-                    .map_err(|_| Error::Http("Could not read the response body".into()))?;
-                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                let has = if let Some(items) = value.as_array() {
-                    items.iter().any(|item| {
-                        let name = item.get("name").and_then(as_str).unwrap_or("");
-                        let kind = item.get("type").and_then(as_str).unwrap_or("file");
-                        kind == "file" && (name.ends_with(".yml") || name.ends_with(".yaml"))
-                    })
-                } else if let Some(name) = value.get("name").and_then(as_str) {
-                    name.ends_with(".yml") || name.ends_with(".yaml")
-                } else {
-                    false
-                };
-                self.workflows_cache_insert(&cache_key, has, "");
-                return Ok((Some(has), String::new()));
-            }
-            Err(Error::Api { status: 404, .. }) => {
-                self.workflows_cache_insert(&cache_key, false, "");
-                return Ok((Some(false), String::new()));
-            }
-            Err(Error::Api { status: 403, .. }) => {
-                let note = "The bot isn't allowed to read workflow files; look on GitHub.".to_string();
-                self.workflows_cache_insert(&cache_key, true, &note);
-                return Ok((None, note));
-            }
-            Err(e) => Err(e),
+        let url = self.repo(&format!("contents/.github/workflows?ref={}", enc(ref_name)));
+        let yaml = |item: &Value| {
+            let name = string(&item["name"]);
+            name.ends_with(".yml") || name.ends_with(".yaml")
         };
-        result
-    }
-
-    fn workflows_cache_insert(&self, key: &str, has: bool, note: &str) {
-        self.workflows_cache
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), (unix_now(), has, note.to_string()));
+        let has = match self.get_with_bearer(&url, token).await {
+            Ok(value) => Some(match value.as_array() {
+                Some(items) => items.iter().any(|i| i["type"].as_str().unwrap_or("file") == "file" && yaml(i)),
+                None => yaml(&value),
+            }),
+            Err(Error::Invalid(_) | Error::Api { status: 404, .. }) => Some(false),
+            Err(Error::Api { status: 403, .. }) => None,
+            Err(e) => return Err(e),
+        };
+        let note = if has.is_none() {
+            "The bot isn't allowed to read workflow files; look on GitHub."
+        } else { "" };
+        self.workflows_cache.lock().unwrap().insert(cache_key, (unix_now(), has.unwrap_or(true), note.into()));
+        Ok((has, note.into()))
     }
 
     async fn default_branch(&self, token: &str) -> Result<String, Error> {
-        {
-            let guard = self.default_branch.lock().await;
-            if let Some(branch) = guard.as_ref() {
-                return Ok(branch.clone());
-            }
+        if let Some(branch) = self.default_branch.lock().await.clone() {
+            return Ok(branch);
         }
-        let url = self.api_url(&format!("repos/{}/{}", enc(&self.owner), enc(&self.name)));
-        let value = self.get_with_bearer(&url, token).await?;
-        let branch = value
-            .get("default_branch")
-            .and_then(as_str)
-            .unwrap_or("main")
-            .to_string();
+        let value = self.get_with_bearer(&self.repo(""), token).await?;
+        let branch = value["default_branch"].as_str().unwrap_or("main").to_owned();
         *self.default_branch.lock().await = Some(branch.clone());
         Ok(branch)
     }
 
     async fn bot_identity(&self, token: &str) -> Result<BotIdentity, Error> {
-        {
-            let guard = self.bot.lock().await;
-            if let Some(bot) = guard.as_ref() {
-                return Ok(bot.clone());
-            }
+        if let Some(bot) = self.bot.lock().await.clone() {
+            return Ok(bot);
         }
-        let url = self.api_url("user");
-        if let Ok(value) = self.get_with_bearer(&url, token).await {
-            if let Some(login) = value.get("login").and_then(as_str) {
-                if !login.is_empty() {
-                    let id = value.get("id").and_then(as_u64).unwrap_or(self.app_id);
-                    let bot = BotIdentity {
-                        login: login.to_string(),
-                        email: format!("{}+{}@users.noreply.github.com", id, login),
-                    };
-                    *self.bot.lock().await = Some(bot.clone());
-                    return Ok(bot);
-                }
-            }
-        }
-        let jwt = self.app_jwt()?;
-        let slug = self
-            .get_with_bearer(&self.api_url("app"), &jwt)
-            .await?
-            .get("slug")
-            .and_then(as_str)
-            .filter(|slug| !slug.is_empty())
-            .ok_or_else(|| Error::Invalid("GitHub did not return the App identity.".into()))?
-            .to_owned();
-        let login = format!("{}[bot]", slug);
+        let user = self.get_with_bearer(&self.api_url("user"), token).await.unwrap_or_default();
+        let (id, login) = if let Some(login) = user["login"].as_str().filter(|s| !s.is_empty()) {
+            (as_u64(&user["id"]).unwrap_or(self.app_id), login.to_owned())
+        } else {
+            let app = self.get_with_bearer(&self.api_url("app"), &self.app_jwt()?).await?;
+            let slug = app["slug"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::Invalid("GitHub did not return the App identity.".into()))?;
+            (self.app_id, format!("{slug}[bot]"))
+        };
         let bot = BotIdentity {
-            email: format!("{}+{}@users.noreply.github.com", self.app_id, login),
+            email: format!("{id}+{login}@users.noreply.github.com"),
             login,
         };
         *self.bot.lock().await = Some(bot.clone());
@@ -681,38 +542,21 @@ impl GitHub {
 
     pub async fn labelled_issues(&self) -> Result<Vec<Issue>, Error> {
         let token = self.installation_token().await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/issues?state=open&labels={}&per_page=100&page=1",
-            enc(&self.owner),
-            enc(&self.name),
-            enc(&self.label)
-        ));
+        let url = self.repo(&format!("issues?state=open&labels={}&per_page=100&page=1", enc(&self.label)));
         let values = self.get_paged(&url, &token).await?;
         let mut issues = Vec::new();
         let mut current = HashSet::new();
         for value in values {
-            if value.get("pull_request").is_some() {
+            if value.get("pull_request").is_some() || value["state"] == "closed" {
                 continue;
             }
-            if value.get("state").and_then(as_str) == Some("closed") {
+            if value["labels"].as_array().is_some_and(|labels| {
+                !labels.iter().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&self.label)))
+            }) {
                 continue;
             }
-            if let Some(labels) = value.get("labels").and_then(|l| l.as_array()) {
-                let has_label = labels.iter().any(|l| {
-                    l.get("name")
-                        .and_then(as_str)
-                        .map(|n| n.eq_ignore_ascii_case(&self.label))
-                        .unwrap_or(false)
-                });
-                if !has_label {
-                    continue;
-                }
-            }
-            let number = match value.get("number").and_then(as_u64) {
-                Some(n) => n,
-                None => continue,
-            };
-            let updated = value.get("updated_at").and_then(as_str).unwrap_or("");
+            let Some(number) = as_u64(&value["number"]) else { continue };
+            let updated = string(&value["updated_at"]);
             let cached = self.label_events.lock().unwrap().get(&number)
                 .filter(|(stamp, _)| !updated.is_empty() && stamp == updated)
                 .map(|(_, event)| event.clone());
@@ -726,25 +570,11 @@ impl GitHub {
             }
             issues.push(Issue {
                 number,
-                title: value.get("title").and_then(as_str).unwrap_or("").to_string(),
-                body: value.get("body").and_then(as_str).unwrap_or("").to_string(),
-                url: value
-                    .get("html_url")
-                    .and_then(as_str)
-                    .or_else(|| value.get("url").and_then(as_str))
-                    .unwrap_or("")
-                    .to_string(),
-                author: value
-                    .get("user")
-                    .and_then(|u| u.get("login"))
-                    .and_then(as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                created_at: value
-                    .get("created_at")
-                    .and_then(as_str)
-                    .map(parse_rfc3339)
-                    .unwrap_or(0),
+                title: string(&value["title"]).into(),
+                body: string(&value["body"]).into(),
+                url: web_url(&value),
+                author: string(&value["user"]["login"]).into(),
+                created_at: created(&value),
                 labeled,
                 has_comments: value.get("comments").and_then(as_u64) != Some(0),
             });
@@ -754,61 +584,22 @@ impl GitHub {
     }
 
     async fn latest_label(&self, number: u64, token: &str) -> Result<LabelEvent, Error> {
-        let events_url = self.api_url(&format!(
-            "repos/{}/{}/issues/{}/events?per_page=100&page=1",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
+        let events_url = self.repo(&format!("issues/{}/events?per_page=100&page=1", number));
         let events = self.get_paged(&events_url, token).await?;
-        let mut newest: Option<(i64, u64, String)> = None;
-        for event in events {
-            if event.get("event").and_then(as_str) != Some("labeled") {
-                continue;
-            }
-            let label_name = event
-                .get("label")
-                .and_then(|l| l.get("name").and_then(as_str).or_else(|| l.as_str()));
-            if !label_name
-                .map(|n| n.eq_ignore_ascii_case(&self.label))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let id = event.get("id").and_then(as_u64).unwrap_or(0);
-            let created = event
-                .get("created_at")
-                .and_then(as_str)
-                .map(parse_rfc3339)
-                .unwrap_or(0);
-            let actor = event
-                .get("actor")
-                .and_then(|a| a.get("login"))
-                .and_then(as_str)
-                .unwrap_or("")
-                .to_string();
-            let better = match &newest {
-                None => true,
-                Some((t, i, _)) => (created, id) > (*t, *i),
-            };
-            if better {
-                newest = Some((created, id, actor));
-            }
-        }
-        Ok(match newest {
-            Some((_, id, actor)) => LabelEvent { id, actor },
-            None => LabelEvent { id: 0, actor: String::new() },
+        let latest = events.iter().filter(|event| {
+            let label = &event["label"];
+            event["event"] == "labeled" && label["name"].as_str().or_else(|| label.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&self.label))
+        }).max_by_key(|event| (created(event), id(event)));
+        Ok(LabelEvent {
+            id: latest.map(id).unwrap_or_default(),
+            actor: latest.map(|e| string(&e["actor"]["login"])).unwrap_or_default().into(),
         })
     }
 
     pub async fn comments(&self, number: u64) -> Result<Vec<Comment>, Error> {
         let token = self.installation_token().await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/issues/{}/comments?per_page=100&page=1",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
+        let url = self.repo(&format!("issues/{}/comments?per_page=100&page=1", number));
         let values = self.get_paged(&url, &token).await?;
         Ok(values.iter().map(parse_comment).collect())
     }
@@ -832,14 +623,7 @@ impl GitHub {
         } else {
             format!("{}\n\n{}", body.trim_end(), marker)
         };
-        let url = self.api_url(&format!(
-            "repos/{}/{}/issues/{}/comments",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
-        let value = self.post_json(&url, &token, &json!({ "body": full_body })).await?;
-        Ok(parse_comment(&value))
+        self.post_comment_as_token(number, &token, &full_body).await
     }
 
     fn oauth_base(&self) -> String {
@@ -875,25 +659,8 @@ impl GitHub {
         secrets: &[&str],
     ) -> Result<Value, Error> {
         let url = format!("{}/login/oauth/access_token", self.oauth_base());
-        let body = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-        let req = self
-            .client
-            .post(&url)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("User-Agent", "tiny-factory")
-            .body(body);
-        let resp = self.send_checked(req, secrets).await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|_| Error::Http("Could not read the GitHub sign-in response".into()))?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|_| Error::Invalid("GitHub returned an invalid sign-in response".into()))?;
+        let req = self.client.post(url).header("Accept", "application/json").form(params);
+        let value = response_json(self.send_checked(req, secrets).await?).await?;
         if value.get("access_token").and_then(as_str).is_none() {
             let detail = value
                 .get("error_description")
@@ -920,21 +687,15 @@ impl GitHub {
             .map(String::from)
             .or_else(|| old_refresh.map(|o| o.refresh_token.clone()))
             .unwrap_or_default();
-        let expires_in = value.get("expires_in").and_then(as_u64);
-        let refresh_expires_in = value.get("refresh_token_expires_in").and_then(as_u64);
-        let expires_at = match expires_in {
-            Some(secs) => now + secs as i64,
-            None => old_refresh.map(|o| o.expires_at).unwrap_or(0),
-        };
-        let refresh_expires_at = match refresh_expires_in {
-            Some(secs) => now + secs as i64,
-            None => old_refresh.map(|o| o.refresh_expires_at).unwrap_or(0),
+        let expiry = |key: &str, previous: fn(&UserTokens) -> i64| {
+            as_u64(&value[key]).map(|secs| now + secs as i64)
+                .or_else(|| old_refresh.map(previous)).unwrap_or_default()
         };
         Ok(UserTokens {
             access_token,
             refresh_token,
-            expires_at,
-            refresh_expires_at,
+            expires_at: expiry("expires_in", |o| o.expires_at),
+            refresh_expires_at: expiry("refresh_token_expires_in", |o| o.refresh_expires_at),
         })
     }
 
@@ -997,14 +758,9 @@ impl GitHub {
         token: &str,
         body: &str,
     ) -> Result<Comment, Error> {
-        let url = self.api_url(&format!(
-            "repos/{}/{}/issues/{}/comments",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
+        let url = self.repo(&format!("issues/{}/comments", number));
         let value = self
-            .post_json(&url, token, &json!({ "body": body }))
+            .request_json(reqwest::Method::POST, &url, token, &json!({ "body": body }))
             .await?;
         Ok(parse_comment(&value))
     }
@@ -1014,10 +770,7 @@ impl GitHub {
             return Err(Error::Invalid("Missing GitHub App login.".into()));
         }
         let token = self.installation_token().await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/pulls?state=all&per_page=100&page=1",
-            enc(&self.owner), enc(&self.name)
-        ));
+        let url = self.repo("pulls?state=all&per_page=100&page=1");
         let repo = format!("{}/{}", self.owner, self.name);
         let values = self.get_paged(&url, &token).await?;
         Ok(values.iter().filter(|v| {
@@ -1030,30 +783,10 @@ impl GitHub {
 
     pub async fn find_pr(&self, branch: &str) -> Result<Option<Pr>, Error> {
         let token = self.installation_token().await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/pulls?state=all&head={}:{}&per_page=100&page=1",
-            enc(&self.owner),
-            enc(&self.name),
-            enc(&self.owner),
-            enc(branch)
-        ));
+        let url = self.repo(&format!("pulls?state=all&head={}:{}&per_page=100&page=1", enc(&self.owner),
+            enc(branch)));
         let values = self.get_paged(&url, &token).await?;
-        let mut best: Option<Pr> = None;
-        for value in values {
-            let head_ref = value
-                .get("head")
-                .and_then(|h| h.get("ref"))
-                .and_then(as_str)
-                .unwrap_or("");
-            if head_ref != branch {
-                continue;
-            }
-            let pr = parse_pr(&value);
-            if best.as_ref().map(|b| pr.number > b.number).unwrap_or(true) {
-                best = Some(pr);
-            }
-        }
-        Ok(best)
+        Ok(values.iter().map(parse_pr).filter(|pr| pr.head_ref == branch).max_by_key(|pr| pr.number))
     }
 
     pub async fn open_pr_once(&self, branch: &str, title: &str, body: &str) -> Result<Pr, Error> {
@@ -1062,7 +795,7 @@ impl GitHub {
         }
         let token = self.installation_token().await?;
         let base = self.default_branch(&token).await?;
-        let url = self.api_url(&format!("repos/{}/{}/pulls", enc(&self.owner), enc(&self.name)));
+        let url = self.repo("pulls");
         let payload = json!({
             "title": title,
             "body": body,
@@ -1070,7 +803,7 @@ impl GitHub {
             "base": base,
             "draft": false,
         });
-        match self.post_json(&url, &token, &payload).await {
+        match self.request_json(reqwest::Method::POST, &url, &token, &payload).await {
             Ok(value) => Ok(parse_pr(&value)),
             Err(Error::Api { status: 422, .. }) => {
                 if let Some(pr) = self.find_pr(branch).await? {
@@ -1092,72 +825,38 @@ impl GitHub {
 
     pub async fn pr_details(&self, number: u64) -> Result<Pr, Error> {
         let token = self.installation_token().await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/pulls/{}",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
+        let url = self.repo(&format!("pulls/{}", number));
         let (value, _) = self.get_cached(&url, &token).await?;
         Ok(parse_pr(&value))
     }
 
     pub async fn close_pr(&self, number: u64, sha: &str, branch: &str) -> Result<(), Error> {
-        let token = self.installation_token().await?;
-        let default = self.default_branch(&token).await?;
-        let details = self.pr_details(number).await?;
-        if details.state != PrState::Open {
-            return Err(Error::Refused("This pull request is not open".into()));
-        }
-        if details.head_sha != sha {
-            return Err(Error::Refused(
-                "The branch changed since you looked. Review it again".into(),
-            ));
-        }
-        if details.head_ref != branch || details.base_ref != default {
-            return Err(Error::Refused(
-                "This pull request was not opened by the factory for this ticket".into(),
-            ));
-        }
-        let url = self.api_url(&format!(
-            "repos/{}/{}/pulls/{}",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
-        self.patch_json(&url, &token, &json!({"state": "closed"})).await?;
-        self.etags.lock().unwrap().remove(&url);
-        Ok(())
+        self.change_pr(number, branch, Some(sha)).await
     }
 
     pub async fn reopen_pr(&self, number: u64, branch: &str) -> Result<(), Error> {
+        self.change_pr(number, branch, None).await
+    }
+
+    async fn change_pr(&self, number: u64, branch: &str, closing: Option<&str>) -> Result<(), Error> {
         let token = self.installation_token().await?;
         let default = self.default_branch(&token).await?;
-        let details = self.pr_details(number).await?;
-        if details.state == PrState::Merged {
-            return Err(Error::Refused("This pull request is already merged".into()));
+        let pr = self.pr_details(number).await?;
+        let state = match closing {
+            Some(_) if pr.state != PrState::Open => return Err(Error::Refused("This pull request is not open".into())),
+            Some(sha) if pr.head_sha != sha => return Err(moved()),
+            Some(_) => "closed",
+            None if pr.state == PrState::Merged => return Err(Error::Refused("This pull request is already merged".into())),
+            None => "open",
+        };
+        if pr.head_ref != branch || pr.base_ref != default {
+            return Err(Error::Refused("This pull request was not opened by the factory for this ticket".into()));
         }
-        if details.head_ref != branch || details.base_ref != default {
-            return Err(Error::Refused(
-                "This pull request was not opened by the factory for this ticket".into(),
-            ));
-        }
-        let url = self.api_url(&format!(
-            "repos/{}/{}/pulls/{}",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
-        match self.patch_json(&url, &token, &json!({"state": "open"})).await {
-            Ok(_) => {
-                self.etags.lock().unwrap().remove(&url);
-                Ok(())
-            }
-            Err(Error::Api { status: 422, message }) => Err(Error::Refused(format!(
-                "GitHub could not reopen the pull request: {}",
-                message
-            ))),
-            Err(e) => Err(e),
+        let url = self.repo(&format!("pulls/{number}"));
+        match self.request_json(reqwest::Method::PATCH, &url, &token, &json!({"state": state})).await {
+            Err(Error::Api { status: 422, message }) if closing.is_none() =>
+                Err(Error::Refused(format!("GitHub could not reopen the pull request: {message}"))),
+            other => other.map(|_| ()),
         }
     }
 
@@ -1171,12 +870,7 @@ impl GitHub {
     ) -> Result<MergeOutcome, Error> {
         let token = self.installation_token().await?;
         let default = self.default_branch(&token).await.unwrap_or_else(|_| "main".into());
-        let pr_url = self.api_url(&format!(
-            "repos/{}/{}/pulls/{}",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
+        let pr_url = self.repo(&format!("pulls/{}", number));
         let value = self.get_with_bearer(&pr_url, &token).await?;
         let pr = parse_pr(&value);
         if pr.state == PrState::Merged {
@@ -1191,77 +885,46 @@ impl GitHub {
                     .into(),
             ));
         }
-        let repo_url = self.api_url(&format!("repos/{}/{}", enc(&self.owner), enc(&self.name)));
+        let repo_url = self.repo("");
         let repo = self.get_with_bearer(&repo_url, &token).await.unwrap_or_else(|_| json!({}));
-        let mut methods: Vec<&str> = Vec::new();
-        if repo.get("allow_squash_merge").and_then(as_bool).unwrap_or(true) {
-            methods.push("squash");
-        }
-        if repo.get("allow_merge_commit").and_then(as_bool).unwrap_or(true) {
-            methods.push("merge");
-        }
-        if repo.get("allow_rebase_merge").and_then(as_bool).unwrap_or(true) {
-            methods.push("rebase");
-        }
-        if methods.is_empty() {
-            return Err(Error::Refused(
-                "The repository does not allow any merge method for this pull request".into(),
-            ));
-        }
-        let merge_url = self.api_url(&format!(
-            "repos/{}/{}/pulls/{}/merge",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
-        let clean_title = strip_skip_ci(title);
-        let clean_message = strip_skip_ci(message);
-        let mut last_err = None;
-        for method in methods {
+        let merge_url = format!("{pr_url}/merge");
+        let mut last_err = Error::Refused("The repository does not allow any merge method for this pull request".into());
+        for (method, setting) in [
+            ("squash", "allow_squash_merge"),
+            ("merge", "allow_merge_commit"),
+            ("rebase", "allow_rebase_merge"),
+        ] {
+            if repo.get(setting).and_then(as_bool) == Some(false) {
+                continue;
+            }
             let payload = json!({
-                "commit_title": clean_title,
-                "commit_message": clean_message,
+                "commit_title": strip_skip_ci(title),
+                "commit_message": strip_skip_ci(message),
                 "sha": sha,
                 "merge_method": method,
             });
-            match self.put_json(&merge_url, &token, &payload).await {
+            let err = match self.request_json(reqwest::Method::PUT, &merge_url, &token, &payload).await {
                 Ok(_) => return Ok(MergeOutcome::Merged),
-                Err(Error::Api { status, message: msg }) => {
-                    let low = msg.to_ascii_lowercase();
-                    if (status == 405 || status == 422)
-                        && (low.contains("merge method") || low.contains("not allowed") || low.contains("not enabled"))
-                        && !low.contains("not mergeable")
-                    {
-                        last_err = Some(Error::Api { status, message: msg });
-                        continue;
-                    }
-                    let fresh = self.get_with_bearer(&pr_url, &token).await.ok().map(|v| parse_pr(&v));
-                    if fresh.as_ref().is_some_and(|p| p.state == PrState::Merged) {
-                        return Ok(MergeOutcome::AlreadyMerged);
-                    }
-                    return map_merge_error(Error::Api { status, message: msg }, fresh.as_ref());
-                }
-                Err(e) => {
-                    let fresh = self.get_with_bearer(&pr_url, &token).await.ok().map(|v| parse_pr(&v));
-                    if fresh.as_ref().is_some_and(|p| p.state == PrState::Merged) {
-                        return Ok(MergeOutcome::AlreadyMerged);
-                    }
-                    return map_merge_error(e, fresh.as_ref());
+                Err(e) => e,
+            };
+            if let Error::Api { status: 405 | 422, message } = &err {
+                let low = message.to_ascii_lowercase();
+                if !low.contains("not mergeable") && ["merge method", "not allowed", "not enabled"]
+                    .iter().any(|s| low.contains(s)) {
+                    last_err = err;
+                    continue;
                 }
             }
+            let fresh = self.get_with_bearer(&pr_url, &token).await.ok().map(|v| parse_pr(&v));
+            return map_merge_error(err, fresh.as_ref());
         }
-        Err(last_err.unwrap_or_else(|| Error::Refused("GitHub refused to merge this pull request".into())))
+        Err(last_err)
     }
 
     pub async fn update_branch(&self, number: u64, expected_head_sha: &str) -> Result<(), Error> {
         let token = self.installation_token().await?;
-        let url = self.api_url(&format!(
-            "repos/{}/{}/pulls/{}/update-branch",
-            enc(&self.owner),
-            enc(&self.name),
-            number
-        ));
-        self.put_json(
+        let url = self.repo(&format!("pulls/{}/update-branch", number));
+        self.request_json(reqwest::Method::PUT,
             &url,
             &token,
             &json!({ "expected_head_sha": expected_head_sha }),
@@ -1321,12 +984,8 @@ async fn validate_branch(gh: &GitHub, branch: &str) -> Result<(), Error> {
 }
 
 fn tail_chars(s: &str, max: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        s.to_string()
-    } else {
-        chars[chars.len() - max..].iter().collect()
-    }
+    let start = s.char_indices().rev().nth(max - 1).map_or(0, |(i, _)| i);
+    s[start..].into()
 }
 
 fn redact_ci_log(text: &str) -> String {
@@ -1407,67 +1066,39 @@ fn touches_ci_config(path: &str) -> bool {
 }
 
 fn apply_skip_ci(message: &str, skip: bool) -> String {
-    if skip {
-        ensure_skip_ci(message)
-    } else {
-        let trimmed = message.trim_end();
-        if trimmed.is_empty() {
-            "Update\n".to_string()
-        } else {
-            format!("{trimmed}\n")
-        }
-    }
-}
-
-fn entries_touch_ci(
-    base: &HashMap<String, (String, String)>,
-    new: &HashMap<String, (String, String)>,
-) -> bool {
-    let mut paths: HashSet<&String> = base.keys().collect();
-    paths.extend(new.keys());
-    paths
-        .into_iter()
-        .any(|p| base.get(p) != new.get(p) && touches_ci_config(p))
-}
-
-fn ensure_skip_ci(message: &str) -> String {
     let trimmed = message.trim_end();
-    let has_last = trimmed
-        .lines()
-        .last()
-        .map(|l| l.trim() == "[skip ci]")
-        .unwrap_or(false);
-    if trimmed.is_empty() {
-        "[skip ci]\n".to_string()
-    } else if has_last {
-        format!("{}\n", trimmed)
-    } else {
-        format!("{}\n\n[skip ci]\n", trimmed)
+    match (trimmed, skip) {
+        ("", true) => "[skip ci]\n".into(),
+        ("", false) => "Update\n".into(),
+        (_, true) if trimmed.lines().last().map(str::trim) != Some("[skip ci]") =>
+            format!("{trimmed}\n\n[skip ci]\n"),
+        _ => format!("{trimmed}\n"),
     }
 }
 
-fn parse_ls_tree(bytes: &[u8]) -> Result<HashMap<String, (String, String)>, Error> {
-    let mut map = HashMap::new();
-    for chunk in bytes.split(|b| *b == 0) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let tab = chunk
-            .iter()
-            .position(|b| *b == b'\t')
-            .ok_or_else(|| Error::Git("Could not parse the base tree".into()))?;
-        let left = std::str::from_utf8(&chunk[..tab])
-            .map_err(|_| Error::Git("Could not parse the base tree".into()))?;
-        let path = std::str::from_utf8(&chunk[tab + 1..])
-            .map_err(|_| Error::Refused("A tracked file name is not valid UTF-8".into()))?
-            .to_string();
-        let mut parts = left.split_whitespace();
-        let mode = parts.next().unwrap_or("").to_string();
-        let _kind = parts.next();
-        let sha = parts.next().unwrap_or("").to_string();
-        map.insert(path, (mode, sha));
+type Tree = std::collections::BTreeMap<String, (String, String)>;
+
+fn differs(base: &Tree, new: &Tree, select: impl Fn(&str) -> bool) -> bool {
+    base.keys().chain(new.keys()).any(|p| select(p) && base.get(p) != new.get(p))
+}
+
+fn moved() -> Error {
+    Error::Refused("The branch changed since you looked. Review it again".into())
+}
+
+fn parse_ls_tree(bytes: &[u8]) -> Result<Tree, Error> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Refused("A tracked file name is not valid UTF-8".into()))?;
+    let mut tree = Tree::new();
+    for record in raw.split_terminator('\0') {
+        let invalid = || Error::Git("Could not parse the base tree".into());
+        let (info, path) = record.split_once('\t').ok_or_else(invalid)?;
+        let mut fields = info.split_whitespace();
+        let mode = fields.next().ok_or_else(invalid)?;
+        let sha = fields.nth(1).ok_or_else(invalid)?;
+        tree.insert(path.into(), (mode.into(), sha.into()));
     }
-    Ok(map)
+    Ok(tree)
 }
 
 fn is_generated_path(path: &str) -> bool {
@@ -1518,57 +1149,19 @@ fn clear_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn clean_untrusted(root: &Path, dir: &Path) -> Result<(), Error> {
-    let rd = fs::read_dir(dir)
-        .map_err(|_| Error::Refused("Could not read the work tree directory".into()))?;
-    for entry in rd {
-        let entry = entry.map_err(|_| Error::Refused("Could not read the work tree directory".into()))?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|_| Error::Refused("Could not inspect a work tree entry".into()))?;
-        if name == ".git" {
-            remove_any(&path);
-            continue;
-        }
-        if meta.file_type().is_symlink() {
-            check_symlink_inside(root, dir, &path)?;
-            continue;
-        }
-        if meta.is_dir() {
-            clean_untrusted(root, &path)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_symlink_inside(root: &Path, dir: &Path, path: &Path) -> Result<(), Error> {
+fn symlink_target(root: &Path, dir: &Path, path: &Path) -> Result<PathBuf, Error> {
     let target = fs::read_link(path)
         .map_err(|_| Error::Refused("Could not read a symlink in the work tree".into()))?;
-    if target.is_absolute() {
-        return Err(Error::Refused("A symlink points outside the repository".into()));
-    }
-    let rel_dir = dir.strip_prefix(root).unwrap_or(Path::new(""));
-    let mut depth: i32 = rel_dir
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count() as i32;
-    for comp in target.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(Error::Refused("A symlink points outside the repository".into()));
-                }
-            }
+    let mut depth = dir.strip_prefix(root).unwrap_or(Path::new("")).components().count();
+    for part in target.components() {
+        match part {
             Component::Normal(_) => depth += 1,
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::Refused("A symlink points outside the repository".into()));
-            }
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return Err(Error::Refused("A symlink points outside the repository".into())),
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 fn collect_files(root: &Path) -> Result<Vec<(String, String, Vec<u8>)>, Error> {
@@ -1589,6 +1182,10 @@ fn collect_files_inner(
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)
             .map_err(|_| Error::Refused("Could not inspect a work tree entry".into()))?;
+        if entry.file_name() == ".git" {
+            remove_any(&path);
+            continue;
+        }
         let rel = path
             .strip_prefix(root)
             .map_err(|_| Error::Refused("Could not resolve a work tree path".into()))?;
@@ -1597,9 +1194,7 @@ fn collect_files_inner(
             .ok_or_else(|| Error::Refused("A file name in the work tree is not valid UTF-8".into()))?
             .replace('\\', "/");
         if meta.file_type().is_symlink() {
-            check_symlink_inside(root, dir, &path)?;
-            let target = fs::read_link(&path)
-                .map_err(|_| Error::Refused("Could not read a symlink in the work tree".into()))?;
+            let target = symlink_target(root, dir, &path)?;
             #[cfg(unix)]
             let bytes = {
                 use std::os::unix::ffi::OsStrExt;
@@ -1652,35 +1247,36 @@ fn open_nofollow(path: &Path) -> Result<fs::File, Error> {
     }
 }
 
-fn parse_comment(value: &Value) -> Comment {
-    let login = value
-        .get("user")
-        .and_then(|u| u.get("login"))
-        .and_then(as_str)
-        .unwrap_or("")
-        .to_string();
-    let user_type = value
-        .get("user")
-        .and_then(|u| u.get("type"))
-        .and_then(as_str)
-        .unwrap_or("");
-    let is_bot = user_type.eq_ignore_ascii_case("bot") || login.ends_with("[bot]");
+async fn response_json(resp: Response) -> Result<Value, Error> {
+    let text = resp.text().await.map_err(|_| Error::Http("Could not read the response body".into()))?;
+    serde_json::from_str(&text).map_err(|_| Error::Invalid("GitHub returned a response that was not valid JSON".into()))
+}
+
+fn string(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+fn web_url(v: &Value) -> String {
+    v["html_url"].as_str().unwrap_or_else(|| string(&v["url"])).into()
+}
+
+fn created(v: &Value) -> i64 {
+    parse_rfc3339(string(&v["created_at"]))
+}
+
+fn id(v: &Value) -> u64 {
+    as_u64(&v["id"]).unwrap_or_default()
+}
+
+fn parse_comment(v: &Value) -> Comment {
+    let login = string(&v["user"]["login"]);
     Comment {
-        id: value.get("id").and_then(as_u64).unwrap_or(0),
-        author: login,
-        is_bot,
-        body: value.get("body").and_then(as_str).unwrap_or("").to_string(),
-        created_at: value
-            .get("created_at")
-            .and_then(as_str)
-            .map(parse_rfc3339)
-            .unwrap_or(0),
-        url: value
-            .get("html_url")
-            .and_then(as_str)
-            .or_else(|| value.get("url").and_then(as_str))
-            .unwrap_or("")
-            .to_string(),
+        id: id(v),
+        author: login.into(),
+        is_bot: string(&v["user"]["type"]).eq_ignore_ascii_case("bot") || login.ends_with("[bot]"),
+        body: string(&v["body"]).into(),
+        created_at: created(v),
+        url: web_url(v),
     }
 }
 
@@ -1693,74 +1289,37 @@ fn strip_skip_ci(s: &str) -> String {
 }
 
 fn map_merge_error(err: Error, pr: Option<&Pr>) -> Result<MergeOutcome, Error> {
-    if let Error::Api { status, message } = &err {
+    let conflict = "The pull request has conflicts that must be resolved";
+    let blocked = "A required check or review is still needed";
+    if pr.is_some_and(|p| p.state == PrState::Merged) {
+        return Ok(MergeOutcome::AlreadyMerged);
+    }
+    let reason = if let Error::Api { status, message } = &err {
         let low = message.to_ascii_lowercase();
+        let contains = |terms: &[&str]| terms.iter().any(|s| low.contains(s));
         if low.contains("already merged") {
             return Ok(MergeOutcome::AlreadyMerged);
+        } else if low.contains("conflict") {
+            conflict
+        } else if (low.contains("required") && contains(&["check", "status", "review"]))
+            || contains(&["protected branch", "blocked"]) {
+            blocked
+        } else if *status == 409 || contains(&["head branch was modified", "head sha", "sha does not match", "expected head"]) {
+            return Err(moved());
+        } else if *status == 403 && contains(&["permission", "not accessible by integration", "forbidden"]) {
+            "The bot does not have permission to merge this pull request"
+        } else {
+            message
         }
-        if low.contains("conflict") {
-            return Err(Error::Refused(
-                "The pull request has conflicts that must be resolved".into(),
-            ));
+    } else {
+        match pr.map(|p| p.merge_state.as_str()) {
+            Some("dirty") => conflict,
+            Some("blocked") => blocked,
+            Some("behind") => "The branch is behind the default branch and must be updated",
+            _ => return Err(err),
         }
-        if (low.contains("required") && (low.contains("check") || low.contains("status") || low.contains("review")))
-            || low.contains("protected branch")
-            || low.contains("blocked")
-            || low.contains("review is required")
-        {
-            return Err(Error::Refused(
-                "A required check or review is still needed".into(),
-            ));
-        }
-        if *status == 409
-            || low.contains("head branch was modified")
-            || low.contains("head sha")
-            || low.contains("sha does not match")
-            || low.contains("expected head")
-        {
-            return Err(Error::Refused(
-                "The branch changed since you looked. Review it again".into(),
-            ));
-        }
-        if *status == 403
-            && (low.contains("permission")
-                || low.contains("not accessible by integration")
-                || low.contains("forbidden"))
-        {
-            return Err(Error::Refused(
-                "The bot does not have permission to merge this pull request".into(),
-            ));
-        }
-        return Err(Error::Refused(message.clone()));
-    }
-    if let Some(pr) = pr {
-        match pr.merge_state.as_str() {
-            "dirty" => {
-                return Err(Error::Refused(
-                    "The pull request has conflicts that must be resolved".into(),
-                ))
-            }
-            "blocked" => {
-                return Err(Error::Refused(
-                    "A required check or review is still needed".into(),
-                ))
-            }
-            "behind" => {
-                return Err(Error::Refused(
-                    "The branch is behind the default branch and must be updated".into(),
-                ))
-            }
-            _ => {}
-        }
-    }
-    match err {
-        Error::Api { status, message } => Err(Error::Refused(format!(
-            "GitHub refused to merge this pull request ({}): {}",
-            status,
-            trim_sentence(&message)
-        ))),
-        other => Err(other),
-    }
+    };
+    Err(Error::Refused(reason.into()))
 }
 
 fn find_conflict_markers(root: &Path) -> Result<Vec<String>, Error> {
@@ -1783,52 +1342,26 @@ fn find_conflict_markers(root: &Path) -> Result<Vec<String>, Error> {
     Ok(out)
 }
 
-fn parse_pr(value: &Value) -> Pr {
-    let merged = value.get("merged").and_then(as_bool) == Some(true)
-        || value.get("merged_at").map(|v| !v.is_null()).unwrap_or(false);
-    let state = if merged {
+fn parse_pr(v: &Value) -> Pr {
+    let state = if v["merged"] == true || !v["merged_at"].is_null() {
         PrState::Merged
-    } else if value.get("state").and_then(as_str) == Some("open") {
+    } else if v["state"] == "open" {
         PrState::Open
     } else {
         PrState::Closed
     };
     Pr {
-        merged_by: value.pointer("/merged_by/login").and_then(as_str).unwrap_or_default().into(),
-        number: value.get("number").and_then(as_u64).unwrap_or(0),
-        url: value
-            .get("html_url")
-            .and_then(as_str)
-            .or_else(|| value.get("url").and_then(as_str))
-            .unwrap_or("")
-            .to_string(),
+        merged_by: string(&v["merged_by"]["login"]).into(),
+        number: as_u64(&v["number"]).unwrap_or_default(),
+        url: web_url(v),
         state,
-        head_sha: value
-            .get("head")
-            .and_then(|h| h.get("sha"))
-            .and_then(as_str)
-            .unwrap_or("")
-            .to_string(),
-        mergeable: value.get("mergeable").and_then(as_bool),
-        merge_state: value
-            .get("mergeable_state")
-            .and_then(as_str)
-            .unwrap_or("")
-            .to_string(),
-        base_ref: value
-            .get("base")
-            .and_then(|b| b.get("ref"))
-            .and_then(as_str)
-            .unwrap_or("")
-            .to_string(),
-        head_ref: value
-            .get("head")
-            .and_then(|h| h.get("ref"))
-            .and_then(as_str)
-            .unwrap_or("")
-            .to_string(),
-        additions: value.get("additions").and_then(as_u64).map(|v| v as i64),
-        deletions: value.get("deletions").and_then(as_u64).map(|v| v as i64),
+        head_sha: string(&v["head"]["sha"]).into(),
+        mergeable: v["mergeable"].as_bool(),
+        merge_state: string(&v["mergeable_state"]).into(),
+        base_ref: string(&v["base"]["ref"]).into(),
+        head_ref: string(&v["head"]["ref"]).into(),
+        additions: as_u64(&v["additions"]).map(|n| n as i64),
+        deletions: as_u64(&v["deletions"]).map(|n| n as i64),
     }
 }
 
@@ -1852,57 +1385,8 @@ fn unix_now() -> i64 {
 }
 
 fn parse_rfc3339(s: &str) -> i64 {
-    let s = s.trim();
-    if s.len() < 19 {
-        return 0;
-    }
-    let year: i64 = match s.get(0..4).and_then(|v| v.parse().ok()) {
-        Some(v) => v,
-        None => return 0,
-    };
-    let month: i64 = match s.get(5..7).and_then(|v| v.parse().ok()) {
-        Some(v) => v,
-        None => return 0,
-    };
-    let day: i64 = match s.get(8..10).and_then(|v| v.parse().ok()) {
-        Some(v) => v,
-        None => return 0,
-    };
-    let hour: i64 = match s.get(11..13).and_then(|v| v.parse().ok()) {
-        Some(v) => v,
-        None => return 0,
-    };
-    let minute: i64 = match s.get(14..16).and_then(|v| v.parse().ok()) {
-        Some(v) => v,
-        None => return 0,
-    };
-    let second: i64 = match s.get(17..19).and_then(|v| v.parse().ok()) {
-        Some(v) => v,
-        None => return 0,
-    };
-    let rest = &s[19..];
-    let mut offset = 0i64;
-    for (i, ch) in rest.char_indices() {
-        if ch == '+' || ch == '-' {
-            let sign = if ch == '+' { 1 } else { -1 };
-            let tz = &rest[i + 1..];
-            let oh: i64 = tz.get(0..2).and_then(|v| v.parse().ok()).unwrap_or(0);
-            let om: i64 = tz.get(3..5).and_then(|v| v.parse().ok()).unwrap_or(0);
-            offset = sign * (oh * 3600 + om * 60);
-            break;
-        }
-    }
-    days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    OffsetDateTime::parse(s.trim(), &Rfc3339).map_or(0, |t| t.unix_timestamp())
 }
 
 fn enc(s: &str) -> String {

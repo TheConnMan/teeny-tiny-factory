@@ -165,155 +165,63 @@ fn is_usage_limit_text(s: &str) -> bool {
         || (l.contains("usage limit") && (l.contains("reset") || l.contains("reached")))
 }
 
-fn find_reset_substring(s: &str) -> Option<String> {
-    let lower = s.to_ascii_lowercase();
-    for marker in ["resets on ", "resets at ", "reset on ", "reset at "] {
-        if let Some(i) = lower.find(marker) {
-            let rest = &s[i + marker.len()..];
-            let mut end = rest.len();
-            for (j, ch) in rest.char_indices() {
-                if matches!(ch, '\n' | '\r' | '"' | '}' | '<' | '>' | ',') {
-                    end = j;
-                    break;
-                }
-            }
-            let t = rest[..end]
-                .trim()
-                .trim_end_matches(|c: char| matches!(c, '.' | ';' | ')' | ']'))
-                .trim()
-                .to_string();
-            if !t.is_empty() {
-                return Some(t);
-            }
-        }
-    }
-    None
+fn reset_text(raw: &str) -> Option<&str> {
+    let lower = raw.to_ascii_lowercase();
+    ["resets on ", "resets at ", "reset on ", "reset at "].into_iter().find_map(|marker| {
+        let tail = &raw[lower.find(marker)? + marker.len()..];
+        let text = tail.split(['\n', '\r', '"', '}', '<', '>', ',']).next()?
+            .trim().trim_end_matches(['.', ';', ')', ']']).trim();
+        (!text.is_empty()).then_some(text)
+    })
 }
 
-fn parse_date_ymd(s: &str) -> Option<(i64, u32, u32)> {
-    let b = s.as_bytes();
-    for i in 0..b.len().saturating_sub(9) {
-        if b[i].is_ascii_digit()
-            && b[i + 1].is_ascii_digit()
-            && b[i + 2].is_ascii_digit()
-            && b[i + 3].is_ascii_digit()
-            && b[i + 4] == b'-'
-            && b[i + 5].is_ascii_digit()
-            && b[i + 6].is_ascii_digit()
-            && b[i + 7] == b'-'
-            && b[i + 8].is_ascii_digit()
-            && b[i + 9].is_ascii_digit()
-        {
-            let year: i64 = s[i..i + 4].parse().ok()?;
-            let month: u32 = s[i + 5..i + 7].parse().ok()?;
-            let day: u32 = s[i + 8..i + 10].parse().ok()?;
-            if (1..=12).contains(&month) && (1..=31).contains(&day) {
-                return Some((year, month, day));
-            }
-        }
-    }
-    None
+fn clock_minutes(s: &str) -> Option<(i64, &str)> {
+    s.char_indices().find_map(|(i, _)| {
+        let t = s.get(i..i+5)?;
+        let (h, m) = t.split_once(':')?;
+        let time = time::Time::from_hms(h.parse().ok()?, m.parse().ok()?, 0).ok()?;
+        Some((i64::from(time.hour()) * 60 + i64::from(time.minute()), &s[i+5..]))
+    })
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u32;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe as i64 - 719468
-}
-
-fn parse_hhmm(s: &str) -> Option<(i64, i64, usize)> {
-    let b = s.as_bytes();
-    for i in 0..b.len().saturating_sub(4) {
-        if b[i].is_ascii_digit()
-            && b[i + 1].is_ascii_digit()
-            && b[i + 2] == b':'
-            && b[i + 3].is_ascii_digit()
-            && b[i + 4].is_ascii_digit()
-        {
-            let h: i64 = s[i..i + 2].parse().ok()?;
-            let m: i64 = s[i + 3..i + 5].parse().ok()?;
-            if h <= 23 && m <= 59 {
-                return Some((h, m, i));
-            }
-        }
-    }
-    None
-}
-
-fn extract_reset(raw: &str) -> Option<(String, Option<i64>)> {
-    let sub = find_reset_substring(raw)?;
-    let (mut h, mut m, pos) = match parse_hhmm(&sub) {
-        Some(v) => v,
-        None => {
-            let display: String = sub.chars().take(60).collect();
-            return Some((display, None));
-        }
+fn reset_minutes(text: &str) -> Option<i64> {
+    let (local, tail) = clock_minutes(text)?;
+    let zone = tail.to_ascii_lowercase();
+    let offset = if zone.contains('z') || zone.contains("utc") || zone.contains("gmt") {
+        0
+    } else {
+        tail.match_indices(['+', '-']).find_map(|(i, sign)| {
+            let (minutes, _) = clock_minutes(tail.get(i+1..i+6)?)?;
+            Some(if sign == "+" { minutes } else { -minutes })
+        }).unwrap_or(0)
     };
-    let after = &sub[pos + 5..];
-    let after_trim = after.trim_start_matches(':');
-    let mut offset_min: i64 = 0;
-    let after_low = after.to_ascii_lowercase();
-    if !(after_low.contains('z') || after_low.contains("utc") || after_low.contains("gmt")) {
-        let b = after_trim.as_bytes();
-        for i in 0..b.len().saturating_sub(5) {
-            if (b[i] == b'+' || b[i] == b'-')
-                && b[i + 1].is_ascii_digit()
-                && b[i + 2].is_ascii_digit()
-                && b[i + 3] == b':'
-                && b[i + 4].is_ascii_digit()
-                && b[i + 5].is_ascii_digit()
-            {
-                let oh: i64 = after_trim[i + 1..i + 3].parse().ok()?;
-                let om: i64 = after_trim[i + 4..i + 6].parse().ok()?;
-                offset_min = (oh * 60 + om) * if b[i] == b'+' { 1 } else { -1 };
-                break;
-            }
-        }
-        if offset_min == 0 {
-            // A timestamp with no zone is treated as UTC.
-        }
-    }
-    let total = h * 60 + m - offset_min;
-    h = total.div_euclid(60).rem_euclid(24);
-    m = total.rem_euclid(60);
-    let display = format!("{:02}:{:02} UTC", h, m);
-    let epoch = parse_date_ymd(&sub).map(|(y, mo, d)| {
-        let days = days_from_civil(y, mo, d);
-        let mut ts = days * 86400 + h * 3600 + m * 60;
-        if offset_min != 0 {
-            ts = days * 86400 + ((total.div_euclid(60).rem_euclid(24)) * 3600 + m * 60);
-        }
-        ts
-    });
-    Some((display, epoch))
+    Some(local - offset)
 }
 
 fn usage_limit_sentence(raw: &str) -> String {
-    match extract_reset(raw) {
-        Some((display, _)) if !display.is_empty() => {
-            format!("The model's usage limit is reached. It resets at {display}.")
-        }
-        _ => "The model's usage limit is reached.".to_string(),
-    }
+    let reason = "The model's usage limit is reached.";
+    let Some(text) = reset_text(raw) else { return reason.into() };
+    let display = match reset_minutes(text) {
+        Some(m) => format!("{:02}:{:02} UTC", m.div_euclid(60).rem_euclid(24), m.rem_euclid(60)),
+        None => text.chars().take(60).collect(),
+    };
+    format!("{reason} It resets at {display}.")
 }
 
 fn usage_limit_reset_unix(raw: &str, now: i64) -> Option<i64> {
-    let (_, epoch) = extract_reset(raw)?;
-    if let Some(ts) = epoch {
-        return Some(ts);
+    let text = reset_text(raw)?;
+    let seconds = reset_minutes(text)? * 60;
+    let date = text.char_indices().find_map(|(i, _)| {
+        let mut parts = text.get(i..i+10)?.split('-');
+        let year = parts.next()?.parse().ok()?;
+        let month = time::Month::try_from(parts.next()?.parse::<u8>().ok()?).ok()?;
+        time::Date::from_calendar_date(year, month, parts.next()?.parse().ok()?).ok()
+    });
+    if let Some(date) = date {
+        return Some(date.midnight().assume_utc().unix_timestamp() + seconds);
     }
-    let sub = find_reset_substring(raw)?;
-    let (h, m, _) = parse_hhmm(&sub)?;
-    let day = now.div_euclid(86400);
-    let mut ts = day * 86400 + h * 3600 + m * 60;
-    if ts <= now {
-        ts += 86400;
-    }
-    Some(ts)
+    let next = now.div_euclid(86400) * 86400 + seconds.rem_euclid(86400);
+    Some(if next <= now { next + 86400 } else { next })
 }
 
 fn is_conflict_state(mergeable: Option<bool>, merge_state: &str) -> bool {

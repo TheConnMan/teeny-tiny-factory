@@ -294,14 +294,6 @@ pub trait TicketTracker: Send + Sync {
 pub trait CodeHost: Send + Sync {
     /// Clone the repo into repo_dir using the private git_dir; returns base sha.
     async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> PortResult<String>;
-    async fn publish(
-        &self,
-        repo_dir: &Path,
-        git_dir: &Path,
-        branch: &str,
-        base: &str,
-        message: &str,
-    ) -> PortResult<PublishOutcome>;
     /// Same-repository pull requests by the factory bot, including closed ones.
     async fn factory_prs(&self) -> PortResult<Vec<(String, PullRequest)>>;
     async fn find_pr(&self, branch: &str) -> PortResult<Option<PullRequest>>;
@@ -345,15 +337,6 @@ pub trait CodeHost: Send + Sync {
     ) -> PortResult<CiInfo> {
         Ok(CiInfo::default())
     }
-    async fn prepare_conflict(
-        &self,
-        _branch: &str,
-        _sha: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> PortResult<ConflictPrep> {
-        Err("Fixing conflicts is not available.".into())
-    }
     /// Check out an existing PR branch at its current remote head for a follow-up run.
     async fn checkout_branch(
         &self,
@@ -374,17 +357,6 @@ pub trait CodeHost: Send + Sync {
     ) -> PortResult<String> {
         Ok(String::new())
     }
-    /// Publish the worktree changes on top of an existing PR branch without force.
-    async fn publish_branch_update(
-        &self,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-        _branch: &str,
-        _old_sha: &str,
-        _message: &str,
-    ) -> PortResult<PublishOutcome> {
-        Err("Updating a pull request branch is not available.".into())
-    }
     async fn default_head(&self) -> PortResult<String> {
         Ok(String::new())
     }
@@ -393,16 +365,6 @@ pub trait CodeHost: Send + Sync {
     }
     async fn head_by(&self, _sha: &str) -> PortResult<String> {
         Ok(String::new())
-    }
-    async fn finish_conflict(
-        &self,
-        _branch: &str,
-        _sha: &str,
-        _message: &str,
-        _repo_dir: &Path,
-        _git_dir: &Path,
-    ) -> PortResult<ConflictFinish> {
-        Err("Fixing conflicts is not available.".into())
     }
     async fn run_ci(&self, branch: &str) -> PortResult<()>;
     /// The repository's workflow file text on the default branch, size-capped, empty when absent.
@@ -446,10 +408,8 @@ pub trait CodeHost: Send + Sync {
         branch: &str,
         base: &str,
         message: &str,
-        _auto_ci: bool,
-    ) -> PortResult<(PublishOutcome, bool)> {
-        Ok((self.publish(repo_dir, git_dir, branch, base, message).await?, false))
-    }
+        auto_ci: bool,
+    ) -> PortResult<(PublishOutcome, bool)>;
     async fn publish_branch_update_ci(
         &self,
         repo_dir: &Path,
@@ -457,24 +417,16 @@ pub trait CodeHost: Send + Sync {
         branch: &str,
         old_sha: &str,
         message: &str,
-        _auto_ci: bool,
-    ) -> PortResult<(PublishOutcome, bool)> {
-        Ok((
-            self.publish_branch_update(repo_dir, git_dir, branch, old_sha, message)
-                .await?,
-            false,
-        ))
-    }
+        auto_ci: bool,
+    ) -> PortResult<(PublishOutcome, bool)>;
     async fn prepare_conflict_ci(
         &self,
         branch: &str,
         sha: &str,
         repo_dir: &Path,
         git_dir: &Path,
-        _auto_ci: bool,
-    ) -> PortResult<(ConflictPrep, bool)> {
-        Ok((self.prepare_conflict(branch, sha, repo_dir, git_dir).await?, false))
-    }
+        auto_ci: bool,
+    ) -> PortResult<(ConflictPrep, bool)>;
     async fn finish_conflict_ci(
         &self,
         branch: &str,
@@ -482,14 +434,8 @@ pub trait CodeHost: Send + Sync {
         message: &str,
         repo_dir: &Path,
         git_dir: &Path,
-        _auto_ci: bool,
-    ) -> PortResult<(ConflictFinish, bool)> {
-        Ok((
-            self.finish_conflict(branch, sha, message, repo_dir, git_dir)
-                .await?,
-            false,
-        ))
-    }
+        auto_ci: bool,
+    ) -> PortResult<(ConflictFinish, bool)>;
 }
 
 #[async_trait]

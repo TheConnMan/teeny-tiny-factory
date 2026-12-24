@@ -2,38 +2,13 @@ use super::*;
 
 impl GitHub {
     pub(super) async fn remote_branch_sha(&self, git_dir: &Path, token: &str, branch: &str) -> Result<String, Error> {
-        let out = self
-            .git(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-                ),
-                None,
-                Some(token),
-                &[],
-                GIT_TIMEOUT,
-            )
-            .await?;
-        let text = String::from_utf8_lossy(&out);
-        Ok(text
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().next())
-            .unwrap_or("")
-            .to_string())
+        let reference = format!("refs/heads/{branch}");
+        let out = self.network(git_dir, token, &["ls-remote", "origin", &reference]).await?;
+        Ok(String::from_utf8_lossy(&out).split_whitespace().next().unwrap_or("").into())
     }
 
     pub(super) async fn git_merge_base(&self, git_dir: &Path, a: &str, b: &str) -> Result<String, Error> {
-        self.git(
-            &git_base_args_with(Some(git_dir), None, &["merge-base", a, b]),
-            None,
-            None,
-            &[],
-            30,
-        )
-        .await
-        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+        self.text(git_dir, &["merge-base", a, b]).await
     }
 
     pub(super) async fn merge_tree_probe_with_base(
@@ -43,25 +18,12 @@ impl GitHub {
         other: &str,
         merge_base: Option<&str>,
     ) -> Result<(bool, String, Vec<String>), Error> {
-        let mut args: Vec<OsString> = vec!["merge-tree".into(), "--write-tree".into(), "--name-only".into(), "-z".into()];
+        let mut args = git_base_args_with(Some(git_dir), None, &["merge-tree", "--write-tree", "--name-only", "-z"]);
         if let Some(mb) = merge_base {
-            args.push(format!("--merge-base={}", mb).into());
+            args.push(format!("--merge-base={mb}").into());
         }
-        args.push(base.into());
-        args.push(other.into());
-        let out = self
-            .git_run(
-                &{
-                    let mut a = git_base_args_with(Some(git_dir), None, &[]);
-                    a.extend(args);
-                    a
-                },
-                None,
-                None,
-                &[],
-                60,
-            )
-            .await?;
+        args.extend([OsString::from(base), OsString::from(other)]);
+        let out = self.git_run(&args, None, None, &[], 60).await?;
         if !out.status.success() && out.status.code() != Some(1) {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("merge failed");
@@ -87,25 +49,9 @@ impl GitHub {
     }
 
     pub(super) async fn diff_name_list(&self, git_dir: &Path, from: &str, to: &str) -> Result<Vec<String>, Error> {
-        let out = self
-            .git(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["diff", "--name-only", "--no-ext-diff", from, to],
-                ),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await?;
-        Ok(String::from_utf8_lossy(&out)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect())
+        let out = self.local(git_dir, &["diff", "--name-only", "--no-ext-diff", "-z", from, to]).await?;
+        let paths = std::str::from_utf8(&out).map_err(|_| Error::Refused("Invalid file name".into()))?;
+        Ok(paths.split_terminator('\0').map(String::from).collect())
     }
 
     pub(super) async fn tree_file_lines(
@@ -114,19 +60,7 @@ impl GitHub {
         treeish: &str,
         path: &str,
     ) -> Result<Vec<String>, Error> {
-        let out = self
-            .git(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["cat-file", "blob", &format!("{treeish}:{path}")],
-                ),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await?;
+        let out = self.local(git_dir, &["cat-file", "blob", &format!("{treeish}:{path}")]).await?;
         let text = std::str::from_utf8(&out)
             .map_err(|_| Error::Refused(format!("Cannot verify non-UTF-8 file {path}")))?;
         if text.contains('\0') {
@@ -135,25 +69,8 @@ impl GitHub {
         Ok(text.split_inclusive('\n').map(str::to_owned).collect())
     }
 
-    pub(super) async fn ls_tree_entries(
-        &self,
-        git_dir: &Path,
-        treeish: &str,
-    ) -> Result<HashMap<String, (String, String)>, Error> {
-        let out = self
-            .git(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["ls-tree", "-r", "-z", "--full-tree", treeish],
-                ),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await?;
-        parse_ls_tree(&out)
+    pub(super) async fn ls_tree_entries(&self, dir: &Path, tree: &str) -> Result<Tree, Error> {
+        parse_ls_tree(&self.local(dir, &["ls-tree", "-r", "-z", "--full-tree", tree]).await?)
     }
 
     pub(super) async fn conflict_lost_items(
@@ -281,237 +198,6 @@ impl GitHub {
         Ok(())
     }
 
-    pub(super) async fn commit_conflict_worktree(
-        &self,
-        repo_dir: &Path,
-        git_dir: &Path,
-        base_sha: &str,
-        parents: &[&str],
-        message: &str,
-        bot: &BotIdentity,
-        auto_ci: bool,
-    ) -> Result<(String, bool), Error> {
-        let default = parents.get(1).copied().unwrap_or(base_sha);
-        self.commit_conflict_worktree_guarded(
-            repo_dir,
-            git_dir,
-            base_sha,
-            base_sha,
-            default,
-            None,
-            parents,
-            message,
-            bot,
-            auto_ci,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn commit_conflict_worktree_guarded(
-        &self,
-        repo_dir: &Path,
-        git_dir: &Path,
-        base_sha: &str,
-        guard_base_sha: &str,
-        guard_default_sha: &str,
-        guard_merge_base: Option<&str>,
-        parents: &[&str],
-        message: &str,
-        bot: &BotIdentity,
-        auto_ci: bool,
-    ) -> Result<(String, bool), Error> {
-        clean_untrusted(repo_dir, repo_dir)?;
-        let base_ls = self
-            .git(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["ls-tree", "-r", "-z", "--full-tree", base_sha],
-                ),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await?;
-        let base_entries = parse_ls_tree(&base_ls)?;
-        let files = collect_files(repo_dir)?;
-        let mut new_entries: HashMap<String, (String, String)> = HashMap::new();
-        for (path, mode, content) in files {
-            let sha = self.hash_object(git_dir, &content).await?;
-            new_entries.insert(path, (mode, sha));
-        }
-        let untracked: Vec<String> = new_entries
-            .keys()
-            .filter(|p| !base_entries.contains_key(*p))
-            .cloned()
-            .collect();
-        let ignored = self.base_gitignored(git_dir, &base_entries, &untracked).await?;
-        new_entries.retain(|path, _| {
-            !is_generated_path(path) && !(ignored.contains(path) && !base_entries.contains_key(path))
-        });
-        let default_sha = parents.get(1).copied().unwrap_or(base_sha);
-        let default_ls = self
-            .git(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["ls-tree", "-r", "-z", "--full-tree", default_sha],
-                ),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await?;
-        let default_entries = parse_ls_tree(&default_ls)?;
-        // Generated files come from git's own merge, never from the work folder.
-        let (_, merge_tree, merge_conflicts) = self
-            .merge_tree_probe_with_base(git_dir, guard_base_sha, guard_default_sha, guard_merge_base)
-            .await?;
-        let merge_ls = self
-            .git(
-                &git_base_args_with(
-                    Some(git_dir),
-                    None,
-                    &["ls-tree", "-r", "-z", "--full-tree", &merge_tree],
-                ),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await?;
-        for (path, entry) in parse_ls_tree(&merge_ls)? {
-            if is_generated_path(&path) && !merge_conflicts.contains(&path) {
-                new_entries.insert(path, entry);
-            }
-        }
-        for path in merge_conflicts.iter().filter(|p| is_generated_path(p)) {
-            if let Some(entry) = default_entries.get(path) {
-                new_entries.insert(path.clone(), entry.clone());
-            }
-        }
-        let workflows = |entries: &HashMap<String, (String, String)>| -> Vec<(String, String, String)> {
-            let mut out: Vec<(String, String, String)> = entries
-                .iter()
-                .filter(|(path, _)| path.starts_with(".github/workflows/"))
-                .map(|(path, (mode, sha))| (path.clone(), mode.clone(), sha.clone()))
-                .collect();
-            out.sort();
-            out
-        };
-        if workflows(&new_entries) != workflows(&default_entries) {
-            return Err(Error::Refused(
-                "Changes under .github/workflows must match the default branch".into(),
-            ));
-        }
-        self.git(
-            &git_base_args_with(Some(git_dir), None, &["read-tree", "--empty"]),
-            None,
-            None,
-            &[],
-            30,
-        )
-        .await?;
-        let mut entries: Vec<(&String, &(String, String))> = new_entries.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut index_data = Vec::new();
-        for (path, (mode, sha)) in entries {
-            index_data.extend_from_slice(format!("{} {}\t{}\0", mode, sha, path).as_bytes());
-        }
-        self.git(
-            &git_base_args_with(Some(git_dir), None, &["update-index", "-z", "--index-info"]),
-            Some(&index_data),
-            None,
-            &[],
-            60,
-        )
-        .await?;
-        let new_tree = self
-            .git(
-                &git_base_args_with(Some(git_dir), None, &["write-tree"]),
-                None,
-                None,
-                &[],
-                30,
-            )
-            .await
-            .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
-        if parents.len() >= 2 {
-            self.guard_merge_result(
-                git_dir,
-                guard_base_sha,
-                guard_default_sha,
-                &new_tree,
-                guard_merge_base,
-            )
-            .await?;
-        }
-        let mut args = git_base_args_with(Some(git_dir), None, &["commit-tree", &new_tree]);
-        for parent in parents {
-            args.push(OsString::from("-p"));
-            args.push(OsString::from(parent));
-        }
-        args.push(OsString::from("-F"));
-        args.push(OsString::from("-"));
-        let skip_ci = !auto_ci || entries_touch_ci(&base_entries, &new_entries);
-        let full_message = apply_skip_ci(message, skip_ci);
-        let env = [
-            ("GIT_AUTHOR_NAME", bot.login.as_str()),
-            ("GIT_AUTHOR_EMAIL", bot.email.as_str()),
-            ("GIT_COMMITTER_NAME", bot.login.as_str()),
-            ("GIT_COMMITTER_EMAIL", bot.email.as_str()),
-        ];
-        let out = self
-            .git(&args, Some(full_message.as_bytes()), None, &env, 60)
-            .await?;
-        Ok((String::from_utf8_lossy(&out).trim().to_string(), skip_ci))
-    }
-
-    pub(super) async fn push_conflict_branch(
-        &self,
-        git_dir: &Path,
-        token: &str,
-        branch: &str,
-        old_sha: &str,
-        new_sha: &str,
-    ) -> Result<(), Error> {
-        let current = self.remote_branch_sha(git_dir, token, branch).await?;
-        if current != old_sha {
-            return Err(Error::Refused(
-                "The branch changed since you looked. Review it again".into(),
-            ));
-        }
-        let refspec = format!("{}:refs/heads/{}", new_sha, branch);
-        match self
-            .git(
-                &git_base_args_with(Some(git_dir), None, &["push", "origin", &refspec]),
-                None,
-                Some(token),
-                &[],
-                GIT_TIMEOUT,
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let low = e.to_string().to_ascii_lowercase();
-                if low.contains("non-fast-forward")
-                    || low.contains("fetch first")
-                    || low.contains("rejected")
-                    || low.contains("failed to push")
-                {
-                    Err(Error::Refused(
-                        "The branch changed since you looked. Review it again".into(),
-                    ))
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
 }
 
 fn marker(line: &str) -> bool {

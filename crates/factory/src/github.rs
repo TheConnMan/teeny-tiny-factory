@@ -239,25 +239,6 @@ impl CodeHost for ForgeAdapter {
         gh.checkout(repo_dir, git_dir).await.map_err(|e| e.to_string())
     }
 
-    async fn publish(
-        &self,
-        repo_dir: &Path,
-        git_dir: &Path,
-        branch: &str,
-        _base: &str,
-        message: &str,
-    ) -> PortResult<CorePublish> {
-        let gh = self.gh(&self.configured_label())?;
-        let out = gh
-            .publish(repo_dir, git_dir, branch, message)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(match out {
-            tf_github::PublishOutcome::Pushed { .. } => CorePublish::Pushed,
-            tf_github::PublishOutcome::NoChanges => CorePublish::NoChanges,
-        })
-    }
-
     async fn factory_prs(&self) -> PortResult<Vec<(String, PullRequest)>> {
         let gh = self.gh(&self.configured_label())?;
         let login = self.own_login().await?;
@@ -355,28 +336,6 @@ impl CodeHost for ForgeAdapter {
         })
     }
 
-    async fn prepare_conflict(
-        &self,
-        branch: &str,
-        sha: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-    ) -> PortResult<tf_core::ConflictPrep> {
-        let gh = self.gh(&self.configured_label())?;
-        let prep = gh
-            .prepare_conflict(branch, sha, repo_dir, git_dir)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(tf_core::ConflictPrep {
-            clean: prep.clean,
-            new_sha: prep.new_sha,
-            conflict_files: prep.conflict_files,
-            default_changes: prep.default_changes,
-            default_sha: prep.default_sha,
-            up_to_date: prep.up_to_date,
-        })
-    }
-
     async fn checkout_branch(
         &self,
         branch: &str,
@@ -401,25 +360,6 @@ impl CodeHost for ForgeAdapter {
         gh.branch_diff(repo_dir, git_dir, base_sha, head_sha)
             .await
             .map_err(|e| e.to_string())
-    }
-
-    async fn publish_branch_update(
-        &self,
-        repo_dir: &Path,
-        git_dir: &Path,
-        branch: &str,
-        old_sha: &str,
-        message: &str,
-    ) -> PortResult<CorePublish> {
-        let gh = self.gh(&self.configured_label())?;
-        let out = gh
-            .publish_branch_update(repo_dir, git_dir, branch, old_sha, message)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(match out {
-            tf_github::PublishOutcome::Pushed { .. } => CorePublish::Pushed,
-            tf_github::PublishOutcome::NoChanges => CorePublish::NoChanges,
-        })
     }
 
     async fn publish_ci(
@@ -559,26 +499,6 @@ impl CodeHost for ForgeAdapter {
 
 
 
-
-    async fn finish_conflict(
-        &self,
-        branch: &str,
-        sha: &str,
-        message: &str,
-        repo_dir: &Path,
-        git_dir: &Path,
-    ) -> PortResult<tf_core::ConflictFinish> {
-        let gh = self.gh(&self.configured_label())?;
-        let out = gh
-            .finish_conflict(branch, sha, message, repo_dir, git_dir)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(tf_core::ConflictFinish {
-            new_sha: out.new_sha,
-            default_sha: out.default_sha,
-            up_to_date: out.up_to_date,
-        })
-    }
 
     async fn run_ci(&self, branch: &str) -> PortResult<()> {
         let gh = self.gh(&self.configured_label())?;

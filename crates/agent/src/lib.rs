@@ -8,8 +8,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -138,10 +138,7 @@ impl Default for Outcome {
 }
 
 fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 fn model_token() -> String {
@@ -149,108 +146,57 @@ fn model_token() -> String {
 }
 
 fn redact_secret(s: &str, token: &str) -> String {
-    if token.is_empty() {
-        return s.to_string();
+    if token.is_empty() || token.chars().count() < 12 {
+        return if token.is_empty() { s.into() } else { s.replace(token, "[redacted]") };
     }
-    let tchars: Vec<char> = token.chars().collect();
-    if tchars.len() < 12 {
-        return s.replace(token, "[redacted]");
+    let secret: Vec<_> = token.chars().collect();
+    let mut starts = HashMap::<_, Vec<_>>::new();
+    for (i, prefix) in secret.windows(12).enumerate() {
+        starts.entry(prefix).or_default().push(&secret[i..]);
     }
-    let schars: Vec<char> = s.chars().collect();
-    let mut starts: HashMap<(char, char, char, char, char, char, char, char, char, char, char, char), Vec<usize>> =
-        HashMap::new();
-    for start in 0..=tchars.len() - 12 {
-        let w = &tchars[start..start + 12];
-        starts
-            .entry((w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]))
-            .or_default()
-            .push(start);
-    }
+    let chars: Vec<_> = s.chars().collect();
+    let mut rest = chars.as_slice();
     let mut out = String::new();
-    let mut i = 0;
-    let n = schars.len();
-    while i < n {
-        let mut best = 0usize;
-        if i + 12 <= n {
-            let key = (
-                schars[i],
-                schars[i + 1],
-                schars[i + 2],
-                schars[i + 3],
-                schars[i + 4],
-                schars[i + 5],
-                schars[i + 6],
-                schars[i + 7],
-                schars[i + 8],
-                schars[i + 9],
-                schars[i + 10],
-                schars[i + 11],
-            );
-            if let Some(positions) = starts.get(&key) {
-                for &start in positions {
-                    let mut k = 0usize;
-                    while start + k < tchars.len() && i + k < n && tchars[start + k] == schars[i + k] {
-                        k += 1;
-                    }
-                    if k > best {
-                        best = k;
-                    }
-                }
-            }
-        }
-        if best >= 12 {
+    while let Some((&first, tail)) = rest.split_first() {
+        if let Some(matches) = rest.get(..12).and_then(|key| starts.get(key)) {
+            let longest =
+                matches.iter().map(|suffix| suffix.iter().zip(rest).take_while(|(a, b)| a == b).count()).max().unwrap();
             out.push_str("[redacted]");
-            i += best;
+            rest = &rest[longest..];
         } else {
-            out.push(schars[i]);
-            i += 1;
+            out.push(first);
+            rest = tail;
         }
     }
     out
 }
 
-fn redact_value(v: &Value, token: &str) -> Value {
-    match v {
-        Value::String(s) => Value::String(redact_secret(s, token)),
-        Value::Array(a) => Value::Array(a.iter().map(|x| redact_value(x, token)).collect()),
-        Value::Object(o) => {
-            let mut m = serde_json::Map::new();
-            for (k, val) in o {
-                m.insert(redact_secret(k, token), redact_value(val, token));
+fn redact(mut value: Value, token: &str, keys: bool) -> Value {
+    match &mut value {
+        Value::String(s) => *s = redact_secret(s, token),
+        Value::Array(items) => {
+            for item in items {
+                *item = redact(item.take(), token, keys)
             }
-            Value::Object(m)
         }
-        other => other.clone(),
+        Value::Object(map) => {
+            for (key, item) in std::mem::take(map) {
+                let name = if keys { redact_secret(&key, token) } else { key };
+                map.insert(name, redact(item, token, keys));
+            }
+        }
+        _ => {}
     }
+    value
 }
 
 fn redacted_json_line(v: &Value) -> String {
     let token = model_token();
-    let v = redact_value(v, &token);
-    let line = serde_json::to_string(&v).unwrap_or_else(|_| v.to_string());
-    redact_secret(&line, &token)
+    redact_secret(&redact(v.clone(), &token, true).to_string(), &token)
 }
 
 fn redact_outcome(out: &Outcome, token: &str) -> Outcome {
-    let mut o = out.clone();
-    o.outcome = redact_secret(&o.outcome, token);
-    o.title = redact_secret(&o.title, token);
-    o.summary = redact_secret(&o.summary, token);
-    o.question = redact_secret(&o.question, token);
-    o.recommendation = redact_secret(&o.recommendation, token);
-    o.evidence = redact_secret(&o.evidence, token);
-    o.reason = redact_secret(&o.reason, token);
-    o.plan = redact_secret(&o.plan, token);
-    o.tested = o.tested.iter().map(|s| redact_secret(s, token)).collect();
-    o.untested = o.untested.iter().map(|s| redact_secret(s, token)).collect();
-    o.decisions = o.decisions.iter().map(|s| redact_secret(s, token)).collect();
-    for step in &mut o.steps {
-        step.key = redact_secret(&step.key, token);
-        step.name = redact_secret(&step.name, token);
-        step.summary = redact_secret(&step.summary, token);
-        step.outcome = redact_secret(&step.outcome, token);
-    }
-    o
+    serde_json::from_value(redact(json!(out), token, false)).unwrap()
 }
 
 struct Runner {
@@ -275,64 +221,18 @@ impl Runner {
             return;
         }
         let now = unix_now();
-        if let Some(pos) = self.out.steps.iter().position(|s| s.key == key) {
-            if matches!(state, "live" | "done" | "failed") {
-                let current = self.out.steps[pos].outcome.clone();
-                if !matches!(current.as_str(), "done" | "failed") {
-                    match state {
-                        "live" => {
-                            let step = &mut self.out.steps[pos];
-                            step.outcome = "live".into();
-                            if step.started_at == 0 {
-                                step.started_at = now;
-                            }
-                            for earlier in &mut self.out.steps[..pos] {
-                                if matches!(earlier.outcome.as_str(), "pending" | "live" | "not_reported" | "") {
-                                    earlier.outcome = "done".into();
-                                    if earlier.started_at == 0 {
-                                        earlier.started_at = now;
-                                    }
-                                    if earlier.ended_at == 0 {
-                                        earlier.ended_at = now;
-                                    }
-                                }
-                            }
-                        }
-                        "done" | "failed" => {
-                            let step = &mut self.out.steps[pos];
-                            step.outcome = state.into();
-                            if step.started_at == 0 {
-                                step.started_at = now;
-                            }
-                            step.ended_at = now;
-                            if !summary.is_empty() {
-                                step.summary = summary.to_string();
-                            }
-                            for earlier in &mut self.out.steps[..pos] {
-                                if matches!(earlier.outcome.as_str(), "pending" | "live" | "not_reported" | "") {
-                                    earlier.outcome = "done".into();
-                                    if earlier.started_at == 0 {
-                                        earlier.started_at = now;
-                                    }
-                                    if earlier.ended_at == 0 {
-                                        earlier.ended_at = now;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if matches!(state, "done" | "failed") && !summary.is_empty() {
-                    let step = &mut self.out.steps[pos];
-                    if step.summary.is_empty() {
-                        step.summary = summary.to_string();
-                    }
-                }
+        if let Some(current) = self.out.steps.iter_mut().find(|s| s.key == key) {
+            if current.started_at == 0 {
+                current.started_at = now;
+            }
+            current.outcome = state.into();
+            if state != "live" {
+                current.ended_at = now;
+                current.summary = summary.into();
             }
         }
         self.emit(json!({"type":"step","key":key,"name":name,"state":state,"summary":summary}));
     }
-
     fn finalize_steps(&mut self) {
         let now = unix_now();
         for step in &mut self.out.steps {
@@ -384,34 +284,19 @@ impl Drop for Runner {
 }
 
 pub async fn run() -> i32 {
-    run_in(&work_dir()).await
+    let work = ["TF_WORK_DIR", "WORK_DIR", "WORK"].iter().filter_map(|k| std::env::var(k).ok()).find(|v| !v.is_empty());
+    run_in(Path::new(work.as_deref().unwrap_or("/work"))).await
 }
 
 pub async fn run_in(work: &Path) -> i32 {
     SIGNAL.store(0, Ordering::SeqCst);
     install_signal_handlers();
-    let work = work.to_path_buf();
-    let panic_work = work.clone();
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run_sync(work))).unwrap_or_else(|_| {
-        let mut out = Outcome::default();
-        out.outcome = "failed".into();
-        out.reason = "agent crashed".into();
-        out.unfinished = true;
-        let _ = atomic_write_result(&panic_work, &out);
+    std::panic::catch_unwind(|| run_sync(work)).unwrap_or_else(|_| {
+        let out = Outcome { reason: "agent crashed".into(), unfinished: true, ..Default::default() };
+        let _ = atomic_write_result(work, &out);
         eprintln!("agent crashed");
         1
     })
-}
-
-fn work_dir() -> PathBuf {
-    for k in ["TF_WORK_DIR", "WORK_DIR", "WORK"] {
-        if let Ok(v) = std::env::var(k) {
-            if !v.is_empty() {
-                return PathBuf::from(v);
-            }
-        }
-    }
-    PathBuf::from("/work")
 }
 
 fn atomic_write_result(work: &Path, out: &Outcome) -> std::io::Result<()> {
@@ -432,82 +317,71 @@ fn atomic_write(work: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
     File::open(work)?.sync_all()
 }
 
-fn run_sync(work: PathBuf) -> i32 {
-    let repo = work.join("repo");
-    let task = match read_task(&work.join("task.json")) {
-        Ok(t) => t,
-        Err(e) => {
-            let mut out = Outcome::default();
-            out.outcome = "failed".into();
-            out.reason = format!("could not read task.json: {e}");
-            out.unfinished = true;
-            let _ = atomic_write_result(&work, &out);
-            println!("{}", redacted_json_line(&json!({"type":"out","kind":"raw","text":format!("could not read task.json: {e}")})));
-            return 1;
-        }
-    };
-    let env_proxy = proxy_env(&task);
+fn run_sync(work: &Path) -> i32 {
     let mut r = Runner {
-        work: work.clone(),
-        repo: repo.clone(),
+        work: work.into(),
+        repo: work.join("repo"),
         out: Outcome::default(),
         written: false,
-        gate_url: task.gate_url.clone(),
-        env_proxy,
+        gate_url: String::new(),
+        env_proxy: Vec::new(),
     };
-    if task.kind.is_empty() {
-        r.out.steps = effective_steps(&task)
-            .into_iter()
-            .map(|s| OutcomeStep {
-                key: s.key,
-                name: s.name,
-                outcome: "not_reported".into(),
-                ..Default::default()
-            })
-            .collect();
-    }
-    let code = if task.scripted {
-        match wait_network_isolated() {
-            Ok(()) => run_scripted(&mut r, &task),
-            Err(e) => {
-                r.out_line("say", &e);
-                r.fail(&e, false);
-                1
-            }
+    let mut unfinished = true;
+    let result = (|| -> Result<&'static str, String> {
+        let task: Task = read_untrusted(&work.join("task.json"), 1_048_576)
+            .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+            .map_err(|e| format!("could not read task.json: {e}"))?;
+        r.env_proxy = proxy_env(&task);
+        r.gate_url = task.gate_url.clone();
+        if task.kind.is_empty() {
+            r.out.steps = effective_steps(&task)
+                .into_iter()
+                .map(|s| OutcomeStep { key: s.key, name: s.name, outcome: "not_reported".into(), ..Default::default() })
+                .collect();
         }
-    } else {
-        run_real(&mut r, &task)
+        unfinished = false;
+        wait_network_isolated()?;
+        unfinished = true;
+        if task.scripted {
+            r.out.title = task.title.clone()
+        }
+        if task.kind == "check" {
+            r.stage("checking");
+            r.out.summary = standalone_check(&mut r, &task)?.into();
+            return Ok("pr");
+        }
+        if task.scripted {
+            return run_scripted(&mut r, &task);
+        }
+        write_opencode_config(&task);
+        unfinished = false;
+        wait_gate(&task.gate_url)?;
+        unfinished = true;
+        let temp = prepare_temp_git(&r.repo);
+        let result = workflow(&mut r, &task);
+        if temp {
+            let _ = fs::remove_dir_all(r.repo.join(".git"));
+        }
+        result
+    })();
+    let code = match result {
+        Ok(outcome) => {
+            r.finish(outcome);
+            0
+        }
+        Err(e) => {
+            r.out_line("say", &e);
+            r.fail(&e, unfinished);
+            1
+        }
     };
-    let _ = r.write_result();
-    match signal_received() {
-        Some(sig) => 128 + sig,
-        None => code,
-    }
-}
-
-fn read_task(path: &Path) -> Result<Task, String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let mut s = String::new();
-    f.take(1_048_576)
-        .read_to_string(&mut s)
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&s).map_err(|e| e.to_string())
+    signal_received().map_or(code, |sig| 128 + sig)
 }
 
 fn read_untrusted(path: &Path, cap: u64) -> Result<String, String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let f = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path).map_err(|e| e.to_string())?;
     let mut s = String::new();
-    f.take(cap)
-        .read_to_string(&mut s)
-        .map_err(|e| e.to_string())?;
+    f.take(cap).read_to_string(&mut s).map_err(|e| e.to_string())?;
     Ok(s)
 }
 
@@ -553,9 +427,7 @@ fn proxy_env(task: &Task) -> Vec<(String, String)> {
 }
 
 fn gate_host(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))?;
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
     let authority = rest.split('/').next().unwrap_or(rest);
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     if authority.is_empty() {
@@ -572,27 +444,9 @@ fn wait_gate(url: &str) -> Result<(), String> {
         return Ok(());
     }
     let host = gate_host(url).ok_or_else(|| format!("bad gate_url {url}"))?;
-    let addr = host
-        .parse::<std::net::SocketAddr>()
-        .map_err(|e| format!("bad gate_url {url}: {e}"))?;
-    let wait_ms: u64 = std::env::var("TF_AGENT_GATE_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(120_000);
-    let start = Instant::now();
-    let limit = Duration::from_millis(wait_ms);
-    loop {
-        if let Some(sig) = signal_received() {
-            return Err(format!("terminated by signal {sig}"));
-        }
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
-            return Ok(());
-        }
-        if start.elapsed() >= limit {
-            return Err(format!("model gate at {addr} did not answer in {}s", wait_ms / 1000));
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    let addr = host.parse::<std::net::SocketAddr>().map_err(|e| format!("bad gate_url {url}: {e}"))?;
+    let wait = millis("TF_AGENT_GATE_WAIT_MS", 120_000);
+    wait_for_socket(addr, wait, false)
 }
 
 fn env_first(keys: &[&str]) -> Option<String> {
@@ -633,301 +487,226 @@ fn wait_network_isolated() -> Result<(), String> {
         "TF_AGENT_EGRESS_ADDR",
     ])
     .unwrap_or_else(|| "1.1.1.1:443".to_string());
-    let addr = if let Ok(addr) = raw.parse::<std::net::SocketAddr>() {
-        addr
-    } else {
-        use std::net::ToSocketAddrs;
-        raw.to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| format!("bad network check address {raw}"))?
-    };
-    let wait_ms: u64 = env_first(&[
-        "TF_AGENT_NETWORK_CHECK_WAIT_MS",
-        "TF_AGENT_NETWORK_WAIT_MS",
-        "TF_AGENT_NETWORK_CHECK_MS",
-    ])
-    .and_then(|v| v.parse().ok())
-    .unwrap_or(60_000);
+    use std::net::ToSocketAddrs;
+    let addr = raw
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .ok_or_else(|| format!("bad network check address {raw}"))?;
+    let wait_ms: u64 =
+        env_first(&["TF_AGENT_NETWORK_CHECK_WAIT_MS", "TF_AGENT_NETWORK_WAIT_MS", "TF_AGENT_NETWORK_CHECK_MS"])
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60_000);
+    wait_for_socket(addr, wait_ms, true)
+}
+
+fn wait_for_socket(addr: std::net::SocketAddr, wait: u64, isolated: bool) -> Result<(), String> {
     let start = Instant::now();
-    let limit = Duration::from_millis(wait_ms);
-    let mut refused = 0u32;
-    let mut attempts = 0u32;
+    let timeout = Duration::from_millis(if isolated { 1000 } else { 500 });
+    let mut previous = None;
     loop {
         if let Some(sig) = signal_received() {
             return Err(format!("terminated by signal {sig}"));
         }
-        attempts += 1;
-        match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
-            Err(_) => refused += 1,
-            Ok(_) => refused = 0,
-        }
-        if refused >= 2 {
+        let open = std::net::TcpStream::connect_timeout(&addr, timeout).is_ok();
+        if (isolated && !open && previous == Some(false)) || (!isolated && open) {
             return Ok(());
         }
-        if start.elapsed() >= limit && attempts >= 2 {
-            return Err("The pod could not be isolated from the internet within 60 seconds.".into());
+        if start.elapsed() >= Duration::from_millis(wait) {
+            if !isolated {
+                return Err(format!("model gate at {addr} did not answer in {}s", wait / 1000));
+            }
+            if previous.is_some() {
+                return Err("The pod could not be isolated from the internet within 60 seconds.".into());
+            }
         }
+        previous = Some(open);
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-fn apply_env(cmd: &mut Command, env: &[(String, String)]) {
-    for (k, v) in env {
-        cmd.env(k, v);
+const PASSED: &str = "The combined tree passed the check.";
+const NO_CHECK: &str = "No check command was found in the repository.";
+
+fn configured_check(repo: &Path, task: &Task) -> Result<Option<String>, String> {
+    match task.check_command.trim() {
+        "" => read_repo_check(repo),
+        cmd => Ok(Some(cmd.into())),
     }
 }
 
-// ---------- scripted ----------
-
-fn run_scripted(r: &mut Runner, task: &Task) -> i32 {
-    let body = task.body.to_lowercase();
-    r.out.title = task.title.clone();
-    if task.kind == "check" {
-        r.stage("checking");
-        let cmd = if !task.check_command.trim().is_empty() {
-            Some(task.check_command.trim().to_string())
-        } else {
-            match read_repo_check(&r.repo) {
-                Ok(c) => c,
-                Err(e) => { r.fail(&e, true); return 1; }
-            }
-        };
-        if let Some(cmd) = cmd {
-            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
-            if !ok {
-                r.fail(&format!("Check failed: {}", cut(&out, 300)), true);
-                return 1;
-            }
-            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
-            r.out.tested.push(format!("ran `{cmd}`: passed"));
-            r.out.summary = "The combined tree passed the check.".into();
-        } else {
-            r.out.untested.push("no test command was found in the repository".into());
-            r.out.summary = "No check command was found in the repository.".into();
-        }
-        r.finish("pr");
-        return 0;
+fn check(r: &mut Runner, cmd: &str) -> Result<(), String> {
+    let (ok, output) = run_shell_timeout(cmd, &r.repo, &r.env_proxy, test_timeout_ms());
+    let status = if ok { "passed" } else { "failed" };
+    r.out_line("run", &format!("Ran {}: {status}", cut(cmd, 80)));
+    if !ok {
+        return Err(output);
     }
-    let _setup_guard = match run_setup(r, task) {
-        Ok(g) => g,
-        Err(e) => { r.out_line("say", &e); r.fail(&e, true); return 1; }
-    };
+    r.out.tested.push(format!("ran `{cmd}`: passed"));
+    Ok(())
+}
+
+fn standalone_check(r: &mut Runner, task: &Task) -> Result<&'static str, String> {
+    let conflict = task.kind == "conflict";
+    if let Some(cmd) = configured_check(&r.repo, task)? {
+        let label = if conflict { "Conflict check" } else { "Check" };
+        check(r, &cmd).map_err(|out| format!("{label} failed: {}", cut(&out, 300)))?;
+        return Ok(PASSED);
+    }
+    if conflict {
+        r.out.tested.push("Resolved the conflicting files.".into());
+    } else {
+        r.out.untested.push("no test command was found in the repository".into());
+    }
+    Ok(NO_CHECK)
+}
+
+fn run_scripted(r: &mut Runner, task: &Task) -> Result<&'static str, String> {
+    let body = task.body.to_lowercase();
+    let _setup = run_setup(r, task)?;
     r.stage("planning");
     if body.contains("scripted: question") {
-        let q = format!(
-            "Should ticket #{} be handled the way the ticket asks?",
-            task.number
-        );
-        let rec = "Proceed with the smallest change the repository documents allow.".to_string();
-        let ev = "The ticket body requested scripted: question.".to_string();
-        r.out_line("say", &format!("Question: {q}"));
-        r.out_line("say", &format!("Recommendation: {rec}"));
-        r.out.question = q;
-        r.out.recommendation = rec;
-        r.out.evidence = ev;
+        r.out.question = format!("Should ticket #{} be handled the way the ticket asks?", task.number);
+        r.out.recommendation = "Proceed with the smallest change the repository documents allow.".into();
+        r.out.evidence = "The ticket body requested scripted: question.".into();
         r.out.summary = "Scripted run asked one question.".into();
-        r.finish("question");
-        return 0;
+        r.out_line("say", &format!("Question: {}", r.out.question));
+        r.out_line("say", &format!("Recommendation: {}", r.out.recommendation));
+        return Ok("question");
     }
     if body.contains("scripted: no_pr") {
-        let reason = "The ticket body requested scripted: no_pr; no change was made.".to_string();
-        let evidence = "The ticket body contains the scripted: no_pr marker.".to_string();
-        r.out_line("say", &format!("No PR: {reason}"));
-        r.out.reason = reason;
-        r.out.evidence = evidence;
+        r.out.reason = "The ticket body requested scripted: no_pr; no change was made.".into();
+        r.out.evidence = "The ticket body contains the scripted: no_pr marker.".into();
         r.out.summary = "Scripted run declined to open a PR.".into();
-        r.finish("no_pr");
-        return 0;
+        r.out_line("say", &format!("No PR: {}", r.out.reason));
+        return Ok("no_pr");
     }
     if task.kind == "conflict" {
         r.stage("working");
-        if body.contains("scripted: markers")
-            || body.contains("scripted: leave markers")
-            || body.contains("scripted: conflict markers")
-            || body.contains("scripted: leave conflict markers")
-            || (body.contains("scripted") && body.contains("marker"))
-        {
+        if body.contains("scripted") && body.contains("marker") {
             r.out_line("say", "Scripted conflict run left the conflict markers in place.");
             r.out.summary = "Scripted conflict run left markers.".into();
             r.stage("checking");
-            r.finish("pr");
-            return 0;
+            return Ok("pr");
         }
         let mut files = task.conflict_files.clone();
         if files.is_empty() {
-            files = scripted_conflict_files(&r.repo);
+            walk(&r.repo, &r.repo, true, &mut |rel, path, _| {
+                if fs::read_to_string(path)
+                    .is_ok_and(|s| s.lines().any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ")))
+                {
+                    files.push(rel);
+                }
+            });
+            files.sort();
         }
         for rel in &files {
-            let path = r.repo.join(rel);
-            if let Ok(content) = fs::read_to_string(&path) {
-                let resolved = resolve_conflict_text(&content);
-                if fs::write(&path, resolved).is_ok() {
-                    r.out_line("edit", &format!("Resolved conflict in {rel}"));
-                }
-            }
+            let path = safe_path(&r.repo, rel)?;
+            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            fs::write(path, resolve_conflict_text(&text)).map_err(|e| e.to_string())?;
+            r.out_line("edit", &format!("Resolved conflict in {rel}"));
         }
         r.stage("checking");
-        let cmd = if !task.check_command.trim().is_empty() {
-            Some(task.check_command.trim().to_string())
-        } else {
-            match read_repo_check(&r.repo) {
-                Ok(c) => c,
-                Err(e) => { r.fail(&e, true); return 1; }
-            }
-        };
-        if let Some(cmd) = cmd {
-            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
-            if !ok {
-                r.fail(&format!("Conflict check failed: {}", cut(&out, 300)), true);
-                return 1;
-            }
-            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
-            r.out.tested.push(format!("ran `{cmd}`: passed"));
-        } else {
-            r.out.tested.push("Resolved the conflicting files.".into());
-        }
+        standalone_check(r, task)?;
         r.out.summary = format!("Resolved merge conflicts in {}.", files.join(", "));
-        r.out_line("say", &r.out.summary.clone());
-        r.finish("pr");
-        return 0;
-    }
-    if task.kind.is_empty() {
-        return run_scripted_workflow(r, task);
-    }
-    let plan = "Scripted plan: make one small harmless documentation edit.".to_string();
-    r.out_line("plan", &plan);
-    r.out.plan = format!("- {plan}");
-    std::thread::sleep(Duration::from_secs(2));
-    r.stage("working");
-    let edited = match scripted_edit(&r.repo, task) {
-        Ok(p) => p,
-        Err(e) => {
-            r.out_line("say", &format!("Could not edit repository: {e}"));
-            r.fail(&format!("scripted edit failed: {e}"), true);
-            return 1;
-        }
-    };
-    r.out_line("edit", &format!("Edited {edited}"));
-    r.out_line("say", "Applied a small harmless documentation edit.");
-    std::thread::sleep(Duration::from_secs(2));
-    r.stage("checking");
-    r.out_line("run", "Ran scripted check: ok");
-    let summary = format!(
-        "Scripted change: added a short note to {edited} for ticket #{}.",
-        task.number
-    );
-    r.out_line("say", &summary);
-    r.out.summary = summary;
-    r.out.tested = vec![format!("scripted edit applied to {edited}")];
-    r.out.untested = vec![];
-    r.out.decisions = vec![];
-    r.out.unfinished = false;
-    r.finish("pr");
-    0
-}
-
-fn scripted_conflict_files(repo: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
-                    continue;
+    } else {
+        let workflow = task.kind.is_empty();
+        let steps = if workflow { effective_steps(task) } else { default_task_steps() };
+        let mut edited = "NOTE.md".to_owned();
+        r.out.plan = "- Scripted plan: make one small harmless documentation edit.".into();
+        for step in &steps {
+            if workflow {
+                r.step_event(&step.key, &step.name, "live", "")
+            }
+            let summary = if step.key == "check" {
+                r.stage("checking");
+                r.out_line("run", "Ran scripted check: ok");
+                PASSED.into()
+            } else if step.read_only {
+                if workflow {
+                    r.stage("planning");
+                    r.out.plan =
+                        format!("- Scripted plan for {}: make one small harmless documentation edit.", step.name);
                 }
-                if p.is_dir() {
-                    walk(root, &p, out);
-                } else if let Ok(text) = fs::read_to_string(&p) {
-                    if text.lines().any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ")) {
-                        if let Ok(rel) = p.strip_prefix(root) {
-                            out.push(rel.to_string_lossy().to_string());
-                        }
+                r.out_line("plan", &r.out.plan[2..]);
+                format!("Scripted plan from {}.", step.name)
+            } else {
+                r.stage("working");
+                edited = scripted_edit(&r.repo, task).map_err(|e| {
+                    if workflow {
+                        r.step_event(&step.key, &step.name, "failed", &e)
                     }
+                    format!("scripted edit failed: {e}")
+                })?;
+                r.out_line("edit", &format!("Edited {edited}"));
+                if !workflow {
+                    r.out_line("say", "Applied a small harmless documentation edit.")
                 }
+                format!("Scripted edit applied to {edited}.")
+            };
+            if workflow {
+                r.step_event(&step.key, &step.name, "done", &summary);
+            } else if step.key != "check" {
+                std::thread::sleep(Duration::from_secs(2));
             }
         }
+        r.out.summary = format!("Scripted change: added a short note to {edited} for ticket #{}.", task.number);
+        r.out.tested.push(format!("scripted edit applied to {edited}"));
     }
-    walk(repo, repo, &mut out);
-    out.sort();
-    out
+    r.out_line("say", &r.out.summary);
+    Ok("pr")
 }
 
 fn resolve_conflict_text(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut ours: Vec<String> = Vec::new();
-    let mut theirs: Vec<String> = Vec::new();
-    let mut mode = 0;
+    let mut lines = Vec::new();
+    let mut conflict = Vec::new();
+    let mut side = 0;
     for line in text.lines() {
-        if line.starts_with("<<<<<<< ") || line == "<<<<<<<" {
-            mode = 1;
-            ours.clear();
-            theirs.clear();
-            continue;
-        }
-        if (line == "=======" || line.starts_with("======= ")) && mode == 1 {
-            mode = 2;
-            continue;
-        }
-        if line.starts_with(">>>>>>> ") || line == ">>>>>>>" {
-            for l in ours.iter().chain(theirs.iter()) {
-                if !out.contains(l) {
-                    out.push(l.clone());
-                }
+        match line.split(' ').next().unwrap() {
+            "<<<<<<<" => {
+                conflict.clear();
+                side = 1;
             }
-            mode = 0;
-            continue;
-        }
-        match mode {
-            1 => ours.push(line.to_string()),
-            2 => theirs.push(line.to_string()),
-            _ => out.push(line.to_string()),
+            "=======" if side == 1 => side = 2,
+            ">>>>>>>" => {
+                for item in conflict.drain(..) {
+                    if !lines.contains(&item) {
+                        lines.push(item)
+                    }
+                }
+                side = 0;
+            }
+            _ if side == 0 => lines.push(line),
+            _ => conflict.push(line),
         }
     }
-    let mut s = out.join("\n");
+    let mut out = lines.join("\n");
     if text.ends_with('\n') {
-        s.push('\n');
+        out.push('\n')
     }
-    s
+    out
 }
 
 fn scripted_edit(repo: &Path, task: &Task) -> Result<String, String> {
-    let _ = fs::create_dir_all(repo);
-    let mut target: Option<PathBuf> = None;
-    let readme = repo.join("README.md");
-    if readme.is_file() {
-        target = Some(readme);
-    } else if let Ok(rd) = fs::read_dir(repo) {
-        let mut cands: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().map(|e| e == "md").unwrap_or(false))
-            .collect();
-        cands.sort();
-        target = cands.into_iter().next();
-    }
-    if target.is_none() {
-        let docs = repo.join("docs");
-        if let Ok(rd) = fs::read_dir(&docs) {
-            let mut cands: Vec<PathBuf> = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_file() && p.extension().map(|e| e == "md").unwrap_or(false))
-                .collect();
-            cands.sort();
-            target = cands.into_iter().next();
-        }
-    }
-    let (path, name) = match target {
-        Some(p) => {
-            let name = p
-                .strip_prefix(repo)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .to_string();
-            (p, name)
-        }
-        None => (repo.join("NOTE.md"), "NOTE.md".to_string()),
+    fs::create_dir_all(repo).map_err(|e| e.to_string())?;
+    let path = [repo.to_owned(), repo.join("docs")]
+        .into_iter()
+        .find_map(|dir| {
+            fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "md"))
+                .min_by_key(|p| (p != &repo.join("README.md"), p.clone()))
+        })
+        .unwrap_or_else(|| repo.join("NOTE.md"));
+    let name = path.strip_prefix(repo).unwrap().to_string_lossy().into_owned();
+    let path = safe_path(repo, &name)?;
+    let mut content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
     };
-    let mut content = fs::read_to_string(&path).unwrap_or_default();
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
@@ -939,7 +718,6 @@ fn scripted_edit(repo: &Path, task: &Task) -> Result<String, String> {
     fs::write(&path, content).map_err(|e| e.to_string())?;
     Ok(name)
 }
-
 
 fn default_task_steps() -> Vec<TaskStep> {
     vec![
@@ -965,11 +743,7 @@ fn default_task_steps() -> Vec<TaskStep> {
 }
 
 fn effective_steps(task: &Task) -> Vec<TaskStep> {
-    if task.steps.is_empty() {
-        default_task_steps()
-    } else {
-        task.steps.clone()
-    }
+    if task.steps.is_empty() { default_task_steps() } else { task.steps.clone() }
 }
 
 fn summaries_text(summaries: &[(String, String)]) -> String {
@@ -981,132 +755,6 @@ fn summaries_text(summaries: &[(String, String)]) -> String {
         .map(|(name, sum)| format!("- {}: {}", name, if sum.trim().is_empty() { "Done." } else { sum.trim() }))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn read_only_step_prompt(
-    repo: &Path,
-    work: &Path,
-    ticket: &str,
-    step: &TaskStep,
-    plan: &str,
-    summaries: &[(String, String)],
-) -> String {
-    let mut p = planner_prompt(repo, work, ticket);
-    p.push_str(&format!(
-        "\n\nWorkflow step: {}\nThis step's instructions:\n{}\n\nCurrent plan:\n{}\n\nEarlier steps:\n{}\n\nReturn the plan for this step; a later read-only review returns the plan it approves or corrects plus a short summary of what it found or changed. Use decision build for a plan, question for one question, or no_pr with the reason. Keep the JSON keys decision, title, summary, plan, test_command, question, recommendation, evidence, reason.",
-        step.name,
-        step.do_text,
-        if plan.trim().is_empty() { "(none yet)" } else { plan.trim() },
-        summaries_text(summaries)
-    ));
-    p
-}
-
-fn implementer_step_prompt(
-    repo: &Path,
-    work: &Path,
-    ticket: &str,
-    step: &TaskStep,
-    plan: &str,
-    summaries: &[(String, String)],
-) -> String {
-    let mut p = implementer_prompt(repo, work, ticket, plan);
-    p.push_str(&format!(
-        "\n\nWorkflow step: {}\nThis step's instructions:\n{}\n\nEarlier steps:\n{}",
-        step.name,
-        step.do_text,
-        summaries_text(summaries)
-    ));
-    p
-}
-
-enum CheckResult {
-    Passed(String),
-    Failed(String),
-    EndQuestion,
-    EndNoPr,
-}
-
-fn run_workflow_check(
-    r: &mut Runner,
-    task: &Task,
-    ticket: &str,
-    test_cmd: &str,
-    impl_json_path: &Path,
-    temp_git: &bool,
-) -> CheckResult {
-    let test_cmd = test_cmd.trim();
-    if test_cmd.is_empty() {
-        r.out.untested.push("no test command was provided by the planner".into());
-        r.out_line("say", "No test command was provided by the planner.");
-        return CheckResult::Passed("No check command was found in the repository.".into());
-    }
-    let implementer_model = model_arg(&task.implementer_model);
-    let mut last_fail = String::new();
-    let mut passed = false;
-    let mut attempts = 0;
-    loop {
-        let (ok, output) = run_shell_timeout(test_cmd, &r.repo, &r.env_proxy, test_timeout_ms());
-        if let Some(sig) = signal_received() {
-            cleanup_temp_git(&r.repo, temp_git);
-            return CheckResult::Failed(format!("The run was terminated by signal {sig}."));
-        }
-        if ok {
-            passed = true;
-            r.out_line("run", &format!("Ran {}: passed", cut(test_cmd, 80)));
-            r.out.tested.push(format!("ran `{test_cmd}`: passed"));
-            break;
-        }
-        last_fail = output;
-        r.out_line("run", &format!("Ran {}: failed", cut(test_cmd, 80)));
-        if attempts >= 2 {
-            break;
-        }
-        attempts += 1;
-        r.out_line("say", &format!("Tests failed, asking implementer to repair ({attempts}/2)."));
-        let repair_prompt = repair_test_prompt(test_cmd, &last_fail, ticket);
-        let val = match call_model_json(
-            r,
-            &implementer_model,
-            &repair_prompt,
-            impl_json_path,
-            "implementer",
-            &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
-        ) {
-            Ok(v) => v,
-            Err(e) => return CheckResult::Failed(e),
-        };
-        let o2 = str_field(&val, "outcome").to_lowercase().replace('-', "_");
-        if o2 == "question" || o2 == "question?" {
-            if str_field(&val, "question").trim().is_empty() {
-                return CheckResult::Failed("The implementer asked a question without a question.".into());
-            }
-            apply_impl_fields(r, &val, &task.title);
-            return CheckResult::EndQuestion;
-        }
-        if o2 == "no_pr" || o2 == "no pr" {
-            if str_field(&val, "reason").trim().is_empty() {
-                return CheckResult::Failed("The implementer declined without a reason.".into());
-            }
-            apply_impl_fields(r, &val, &task.title);
-            return CheckResult::EndNoPr;
-        }
-        if o2 != "pr" {
-            return CheckResult::Failed(format!("implementer returned unknown outcome '{}'", o2));
-        }
-        apply_impl_fields(r, &val, &task.title);
-    }
-    if !passed {
-        let msg = format!(
-            "Tests failed after 2 repair attempts: `{}`: {}",
-            cut(test_cmd, 80),
-            cut(&last_fail, 300)
-        );
-        r.out.untested.push(format!("`{test_cmd}` still failed"));
-        r.out_line("say", &msg);
-        return CheckResult::Failed(msg);
-    }
-    CheckResult::Passed("The combined tree passed the check.".into())
 }
 
 type Snapshot = BTreeMap<String, (u64, u64)>;
@@ -1162,15 +810,17 @@ fn resume_workflow(r: &mut Runner, task: &Task) -> Result<Checkpoint, String> {
         },
         Ok(meta) if meta.is_file() && meta.len() <= CHECKPOINT_LIMIT => {
             let data = read_untrusted(&path, CHECKPOINT_LIMIT)?;
-            let mut saved: Checkpoint = serde_json::from_str(&data)
-                .map_err(|_| "Invalid workflow checkpoint data.")?;
+            let mut saved: Checkpoint = serde_json::from_str(&data).map_err(|_| "Invalid workflow checkpoint data.")?;
             let mut pending = false;
-            if saved.run != task.run || saved.number != task.number
-                || saved.workflow != workflow_id(task) || has_setup != saved.setup.is_some()
+            if saved.run != task.run
+                || saved.number != task.number
+                || saved.workflow != workflow_id(task)
+                || has_setup != saved.setup.is_some()
                 || saved.outcome.steps.len() != r.out.steps.len()
                 || !saved.outcome.steps.iter().zip(&r.out.steps).all(|(step, expected)| {
                     pending |= step.outcome == "not_reported";
-                    step.key == expected.key && step.name == expected.name
+                    step.key == expected.key
+                        && step.name == expected.name
                         && (step.outcome == "not_reported" || (!pending && step.outcome == "done"))
                 })
             {
@@ -1207,396 +857,206 @@ fn resume_workflow(r: &mut Runner, task: &Task) -> Result<Checkpoint, String> {
     Ok(saved)
 }
 
-fn run_workflow_real(r: &mut Runner, task: &Task, temp_git: bool) -> i32 {
-    let steps = effective_steps(task);
-    let ticket = ticket_text(task);
-    let mut checkpoint = match resume_workflow(r, task) {
-        Ok(state) => state,
-        Err(e) => {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail(&format!("Cannot start or resume the workflow: {e}"), true);
-            return 1;
+struct Workflow<'a> {
+    task: &'a Task,
+    ticket: String,
+    command: String,
+    implementation: PathBuf,
+}
+
+enum Action {
+    Continue(String),
+    Finish(&'static str),
+}
+
+fn decision(v: &Value, planner: bool, workflow: bool) -> Result<Action, String> {
+    let (role, key) = if planner { ("planner", "decision") } else { ("implementer", "outcome") };
+    let answer = str_field(v, key).to_lowercase().replace('-', "_");
+    match answer.as_str() {
+        "question" | "question?" if str_field(v, "question").is_empty() => {
+            Err(format!("The {role} asked a question without a question."))
         }
-    };
-    let mut last_plan_test_cmd = checkpoint.test_command.clone();
-    let mut current_plan = r.out.plan.clone();
-    let mut summaries: Vec<(String, String)> = Vec::new();
-    let test_cmd = task.check_command.trim();
-    let mut last_impl_json = r.work.join("implement.json");
-    for (index, step) in steps.iter().enumerate() {
-        if r.out.steps[index].outcome == "done" {
-            summaries.push((step.name.clone(), r.out.steps[index].summary.clone()));
-            if !step.read_only && !task.steps.is_empty() {
-                last_impl_json = r.work.join(format!("step-{}.json", step.key));
+        "no_pr" | "no pr" if str_field(v, "reason").is_empty() => Err(format!("The {role} declined without a reason.")),
+        "question" | "question?" => Ok(Action::Finish("question")),
+        "no_pr" | "no pr" => Ok(Action::Finish("no_pr")),
+        "build" if planner => Ok(Action::Continue(str_field(v, "summary"))),
+        "" if planner && workflow => Ok(Action::Continue(str_field(v, "summary"))),
+        "pr" if !planner => Ok(Action::Continue(str_field(v, "summary"))),
+        _ => Err(format!("{role} returned unknown {key} '{answer}'")),
+    }
+}
+
+impl Workflow<'_> {
+    fn implement(&self, r: &mut Runner, prompt: &str) -> Result<Action, String> {
+        let model = model_arg(&self.task.implementer_model);
+        let v = call_model_json(
+            r,
+            &model,
+            prompt,
+            &self.implementation,
+            "implementer",
+            &[
+                "outcome",
+                "title",
+                "summary",
+                "tested",
+                "untested",
+                "decisions",
+                "unfinished",
+                "question",
+                "recommendation",
+                "evidence",
+                "reason",
+            ],
+        )?;
+        let action = decision(&v, false, false)?;
+        let out = &mut r.out;
+        out.title = nonempty(str_field(&v, "title"), &nonempty(out.title.clone(), &self.task.title));
+        out.summary = str_field(&v, "summary");
+        out.question = str_field(&v, "question");
+        out.recommendation = str_field(&v, "recommendation");
+        out.evidence = str_field(&v, "evidence");
+        out.reason = nonempty(str_field(&v, "reason"), &out.reason);
+        out.tested.extend(str_vec(&v, "tested"));
+        out.untested.extend(str_vec(&v, "untested"));
+        out.decisions.extend(str_vec(&v, "decisions"));
+        out.unfinished = v["unfinished"].as_bool().unwrap_or(false);
+        Ok(action)
+    }
+
+    fn verify(&self, r: &mut Runner) -> Result<Action, String> {
+        r.stage("checking");
+        let cmd = nonempty(self.task.check_command.trim().into(), self.command.trim());
+        if cmd.is_empty() {
+            r.out.untested.push("no test command was provided by the planner".into());
+            r.out_line("say", "No test command was provided by the planner.");
+            return Ok(Action::Continue(NO_CHECK.into()));
+        }
+        let mut attempts = 0;
+        while let Err(output) = check(r, &cmd) {
+            if let Some(sig) = signal_received() {
+                return Err(format!("terminated by signal {sig}"));
             }
-            continue;
+            if attempts == 2 {
+                r.out.untested.push(format!("`{cmd}` still failed"));
+                return Err(format!(
+                    "Tests failed after 2 repair attempts: `{}`: {}",
+                    cut(&cmd, 80),
+                    cut(&output, 300)
+                ));
+            }
+            attempts += 1;
+            r.out_line("say", &format!("Tests failed, asking implementer to repair ({attempts}/2)."));
+            let prompt = repair_test_prompt(&cmd, &output, &self.ticket);
+            if let Action::Finish(result) = self.implement(r, &prompt)? {
+                return Ok(Action::Finish(result));
+            }
         }
-        if let Err(e) = checkpoint.save(r, &last_plan_test_cmd) {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail(&format!("Cannot save workflow progress: {e}"), true);
-            return 1;
-        }
-        r.step_event(&step.key, &step.name, "live", "");
+        Ok(Action::Continue(PASSED.into()))
+    }
+
+    fn step(&mut self, r: &mut Runner, step: &TaskStep, index: usize) -> Result<Action, String> {
         if step.key == "check" {
-            r.stage("checking");
-            let cmd = if test_cmd.is_empty() { &last_plan_test_cmd } else { test_cmd };
-            match run_workflow_check(r, task, &ticket, cmd, &last_impl_json, &temp_git) {
-                CheckResult::Passed(summary) => {
-                    r.step_event(&step.key, &step.name, "done", &summary);
-                }
-                CheckResult::Failed(reason) => {
-                    r.step_event(&step.key, &step.name, "failed", &reason);
-                    cleanup_temp_git(&r.repo, &temp_git);
-                    r.out_line("say", &reason);
-                    r.fail(&reason, true);
-                    return 1;
-                }
-                CheckResult::EndQuestion => {
-                    r.step_event(&step.key, &step.name, "done", "");
-                    cleanup_temp_git(&r.repo, &temp_git);
-                    r.finish("question");
-                    return 0;
-                }
-                CheckResult::EndNoPr => {
-                    r.step_event(&step.key, &step.name, "done", "");
-                    cleanup_temp_git(&r.repo, &temp_git);
-                    r.finish("no_pr");
-                    return 0;
-                }
-            }
-            continue;
+            return self.verify(r);
         }
-        if step.read_only {
-            r.stage("planning");
-            let backup = snapshot_full(&r.repo);
-            let before_step = snapshot(&r.repo);
-            let prompt = read_only_step_prompt(&r.repo, &r.work, &ticket, step, &current_plan, &summaries);
-            let model = model_arg(&task.planner_model);
-            let json_path = if task.steps.is_empty() && step.key == "s0" {
-                r.work.join("plan.json")
-            } else {
-                r.work.join(format!("step-{}.json", step.key))
-            };
-            let val = match call_model_json(
-                r,
-                &model,
-                &prompt,
-                &json_path,
-                "planner",
-                &["decision", "title", "summary", "plan", "test_command", "question", "recommendation", "evidence", "reason"],
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    r.step_event(&step.key, &step.name, "failed", &e);
-                    cleanup_temp_git(&r.repo, &temp_git);
-                    r.out_line("say", &e);
-                    r.fail(&e, true);
-                    return 1;
-                }
-            };
-            let after_step = snapshot(&r.repo);
-            if after_step != before_step {
-                let changed: Vec<String> = after_step
-                    .keys()
-                    .filter(|k| before_step.get(*k) != Some(&after_step[*k]))
-                    .cloned()
-                    .collect();
-                let _ = restore_full(&r.repo, &backup);
+        let workflow = self.task.kind.is_empty();
+        let mut prompt = if step.read_only {
+            planner_prompt(&r.repo, &r.work, &self.ticket)
+        } else {
+            implementer_prompt(&r.repo, &r.work, &self.ticket, &r.out.plan)
+        };
+        if workflow {
+            let summaries: Vec<_> = r.out.steps[..index].iter().map(|s| (s.name.clone(), s.summary.clone())).collect();
+            prompt.push_str(&format!("\n\nWorkflow step: {}\nThis step's instructions:\n{}", step.name, step.do_text));
+            if step.read_only {
+                prompt.push_str(&format!("\n\nCurrent plan:\n{}", nonempty(r.out.plan.clone(), "(none yet)")));
+            }
+            prompt.push_str(&format!("\n\nEarlier steps:\n{}", summaries_text(&summaries)));
+            if step.read_only {
+                prompt.push_str("\n\nReturn the plan for this step; a later read-only review returns the plan it approves or corrects plus a short summary of what it found or changed. Use decision build for a plan, question for one question, or no_pr with the reason. Keep the JSON keys decision, title, summary, plan, test_command, question, recommendation, evidence, reason.");
+            }
+        } else if self.task.kind == "message" && step.read_only {
+            prompt.push_str(MESSAGE_FOLLOWUP_PLANNER_SUFFIX);
+        }
+        if !step.read_only {
+            r.stage("working");
+            return self.implement(r, &prompt);
+        }
+        r.stage("planning");
+        let path = if workflow && !self.task.steps.is_empty() {
+            r.work.join(format!("step-{}.json", step.key))
+        } else {
+            r.work.join("plan.json")
+        };
+        let backup = workflow.then(|| (snapshot_full(&r.repo), snapshot(&r.repo)));
+        let model = model_arg(&self.task.planner_model);
+        let result = call_model_json(
+            r,
+            &model,
+            &prompt,
+            &path,
+            "planner",
+            &[
+                "decision",
+                "title",
+                "summary",
+                "plan",
+                "test_command",
+                "question",
+                "recommendation",
+                "evidence",
+                "reason",
+            ],
+        );
+        if let Some((files, before)) = backup {
+            let after = snapshot(&r.repo);
+            if before != after {
+                restore_full(&r.repo, &files)?;
                 r.out_line(
                     "say",
                     &format!(
                         "Read-only step {} changed files; put them back: {}.",
                         step.name,
-                        changed.join(", ")
+                        changed(&before, &after)
                     ),
                 );
             }
-            let decision = str_field(&val, "decision").to_lowercase().replace('-', "_");
-            if decision == "question" || decision == "question?" {
-                let q = str_field(&val, "question");
-                if q.trim().is_empty() {
-                    let e = "The planner asked a question without a question.".to_string();
-                    r.step_event(&step.key, &step.name, "failed", &e);
-                    cleanup_temp_git(&r.repo, &temp_git);
-                    r.fail(&e, true);
-                    return 1;
-                }
-                r.out.question = q.clone();
-                r.out.recommendation = str_field(&val, "recommendation");
-                r.out.evidence = str_field(&val, "evidence");
-                r.out.summary = str_field(&val, "summary");
-                r.out_line("say", &format!("Question: {}", cut(&q, 200)));
-                r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.finish("question");
-                return 0;
-            }
-            if decision == "no_pr" || decision == "no pr" {
-                let reason = str_field(&val, "reason");
-                if reason.trim().is_empty() {
-                    let e = "The planner declined without a reason.".to_string();
-                    r.step_event(&step.key, &step.name, "failed", &e);
-                    cleanup_temp_git(&r.repo, &temp_git);
-                    r.fail(&e, true);
-                    return 1;
-                }
-                r.out.reason = reason.clone();
-                r.out.summary = str_field(&val, "summary");
-                r.out_line("say", &format!("No PR: {}", cut(&reason, 200)));
-                r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.finish("no_pr");
-                return 0;
-            }
-            if !decision.is_empty() && decision != "build" {
-                let e = format!("planner returned unknown decision '{}'", decision);
-                r.step_event(&step.key, &step.name, "failed", &e);
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.fail(&e, true);
-                return 1;
-            }
-            let plan_md = str_field(&val, "plan");
-            if !plan_md.trim().is_empty() {
-                current_plan = plan_md;
-            }
-            r.out.plan = current_plan.clone();
-            r.out.title = nonempty(str_field(&val, "title"), &task.title);
-            let tc = str_field(&val, "test_command");
-            if !tc.trim().is_empty() {
-                last_plan_test_cmd = tc;
-            }
-            let summary = str_field(&val, "summary");
-            if !summary.trim().is_empty() {
-                r.out.summary = summary.clone();
-            }
-            r.out_line("plan", &format!("Plan: {}", cut(&current_plan, 200)));
-            r.step_event(&step.key, &step.name, "done", &summary);
-            summaries.push((step.name.clone(), summary));
-            continue;
         }
-        r.stage("working");
-        let prompt = implementer_step_prompt(&r.repo, &r.work, &ticket, step, &current_plan, &summaries);
-        let model = model_arg(&task.implementer_model);
-        let json_path = if task.steps.is_empty() {
-            r.work.join("implement.json")
-        } else {
-            r.work.join(format!("step-{}.json", step.key))
-        };
-        last_impl_json = json_path.clone();
-        let val = match call_model_json(
-            r,
-            &model,
-            &prompt,
-            &json_path,
-            "implementer",
-            &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                r.step_event(&step.key, &step.name, "failed", &e);
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.out_line("say", &e);
-                r.fail(&e, true);
-                return 1;
+        let v = result?;
+        let action = decision(&v, true, workflow)?;
+        if !workflow || matches!(action, Action::Continue(_)) {
+            r.out.plan = nonempty(str_field(&v, "plan"), &r.out.plan);
+            r.out.title = nonempty(str_field(&v, "title"), &self.task.title);
+            self.command = nonempty(str_field(&v, "test_command"), &self.command);
+            if !workflow {
+                self.command = configured_check(&r.repo, self.task)?.unwrap_or_else(|| self.command.clone());
             }
-        };
-        let outcome = str_field(&val, "outcome").to_lowercase().replace('-', "_");
-        if outcome == "question" || outcome == "question?" {
-            if str_field(&val, "question").trim().is_empty() {
-                let e = "The implementer asked a question without a question.".to_string();
-                r.step_event(&step.key, &step.name, "failed", &e);
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.fail(&e, true);
-                return 1;
+        }
+        if let Action::Finish(kind) = action {
+            r.out.summary = str_field(&v, "summary");
+            if kind == "question" {
+                r.out.question = str_field(&v, "question");
+                r.out.recommendation = str_field(&v, "recommendation");
+                r.out.evidence = str_field(&v, "evidence");
+                r.out_line("say", &format!("Question: {}", cut(&r.out.question, 200)));
+            } else {
+                r.out.reason = str_field(&v, "reason");
+                r.out_line("say", &format!("No PR: {}", cut(&r.out.reason, 200)));
             }
-            apply_impl_fields(r, &val, &task.title);
-            r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.finish("question");
-            return 0;
+        } else if workflow {
+            r.out.summary = nonempty(str_field(&v, "summary"), &r.out.summary);
+            r.out_line("plan", &format!("Plan: {}", cut(&r.out.plan, 200)));
         }
-        if outcome == "no_pr" || outcome == "no pr" {
-            if str_field(&val, "reason").trim().is_empty() {
-                let e = "The implementer declined without a reason.".to_string();
-                r.step_event(&step.key, &step.name, "failed", &e);
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.fail(&e, true);
-                return 1;
-            }
-            apply_impl_fields(r, &val, &task.title);
-            r.step_event(&step.key, &step.name, "done", &r.out.summary.clone());
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.finish("no_pr");
-            return 0;
-        }
-        if outcome != "pr" {
-            let e = format!("implementer returned unknown outcome '{}'", outcome);
-            r.step_event(&step.key, &step.name, "failed", &e);
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail(&e, true);
-            return 1;
-        }
-        apply_impl_fields(r, &val, &task.title);
-        let summary = str_field(&val, "summary");
-        r.step_event(&step.key, &step.name, "done", &summary);
-        summaries.push((step.name.clone(), summary));
+        Ok(action)
     }
-    // A crash during cleanup must resume cleanup without running the check again.
-    if let Err(e) = checkpoint.save(r, &last_plan_test_cmd).and_then(|()| {
-        if let Some(setup) = &checkpoint.setup {
-            setup.restore(&r.repo, &checkpoint.before)?;
-        }
-        Ok(())
-    }) {
-        cleanup_temp_git(&r.repo, &temp_git);
-        r.fail(&format!("Cannot finalize workflow: {e}"), true);
-        return 1;
-    }
-    let before = checkpoint.before;
-    let after = snapshot(&r.repo);
-    if after == before {
-        cleanup_temp_git(&r.repo, &temp_git);
-        let e = "Implementer reported a PR but changed no files".to_string();
-        r.out_line("say", &e);
-        r.fail(&e, true);
-        return 1;
-    }
-    let changed: Vec<String> = after
-        .iter()
-        .filter(|(k, v)| before.get(*k) != Some(*v))
-        .map(|(k, _)| k.clone())
-        .collect();
-    r.out.decisions.push(format!("changed files: {}", changed.join(", ")));
-    cleanup_temp_git(&r.repo, &temp_git);
-    r.finish("pr");
-    0
 }
 
-fn run_scripted_workflow(r: &mut Runner, task: &Task) -> i32 {
-    let steps = effective_steps(task);
-    let mut edited_name: Option<String> = None;
-    let mut plan = String::new();
-    let mut summaries: Vec<String> = Vec::new();
-    for step in &steps {
-        r.step_event(&step.key, &step.name, "live", "");
-        if step.key == "check" {
-            r.stage("checking");
-            r.out_line("run", "Ran scripted check: ok");
-            r.step_event(&step.key, &step.name, "done", "The combined tree passed the check.");
-            continue;
-        }
-        if step.read_only {
-            r.stage("planning");
-            let p = format!("Scripted plan for {}: make one small harmless documentation edit.", step.name);
-            r.out_line("plan", &p);
-            plan = format!("- {p}");
-            r.out.plan = plan.clone();
-            let summary = format!("Scripted plan from {}.", step.name);
-            r.step_event(&step.key, &step.name, "done", &summary);
-            summaries.push(format!("- {}: {}", step.name, summary));
-            continue;
-        }
-        r.stage("working");
-        let edited = match scripted_edit(&r.repo, task) {
-            Ok(p) => p,
-            Err(e) => {
-                r.step_event(&step.key, &step.name, "failed", &e);
-                r.out_line("say", &format!("Could not edit repository: {e}"));
-                r.fail(&format!("scripted edit failed: {e}"), true);
-                return 1;
-            }
-        };
-        r.out_line("edit", &format!("Edited {edited}"));
-        r.step_event(
-            &step.key,
-            &step.name,
-            "done",
-            &format!("Scripted edit applied to {edited}."),
-        );
-        edited_name = Some(edited);
-    }
-    if plan.is_empty() {
-        r.out.plan = "- Scripted plan: make one small harmless documentation edit.".into();
-    }
-    let edited = edited_name.unwrap_or_else(|| "NOTE.md".into());
-    let summary = format!(
-        "Scripted change: added a short note to {edited} for ticket #{}.",
-        task.number
-    );
-    r.out_line("say", &summary);
-    r.out.summary = summary;
-    r.out.tested = vec![format!("scripted edit applied to {edited}")];
-    r.out.untested = vec![];
-    r.out.decisions = vec![];
-    r.out.unfinished = false;
-    r.finish("pr");
-    0
+fn changed(before: &Snapshot, after: &Snapshot) -> String {
+    after.keys().filter(|k| before.get(*k) != after.get(*k)).cloned().collect::<Vec<_>>().join(", ")
 }
 
-// ---------- real ----------
-
-fn run_real(r: &mut Runner, task: &Task) -> i32 {
-    if let Some(sig) = signal_received() {
-        let e = format!("terminated by signal {sig}");
-        r.fail(&e, true);
-        return 1;
-    }
-    if let Err(e) = wait_network_isolated() {
-        r.out_line("say", &e);
-        r.fail(&e, false);
-        return 1;
-    }
-    if task.kind == "check" {
-        r.stage("checking");
-        let cmd = if !task.check_command.trim().is_empty() {
-            Some(task.check_command.trim().to_string())
-        } else {
-            match read_repo_check(&r.repo) {
-                Ok(c) => c,
-                Err(e) => { r.fail(&e, true); return 1; }
-            }
-        };
-        if let Some(cmd) = cmd {
-            let (ok, out) = run_shell_timeout(&cmd, &r.repo, &r.env_proxy, test_timeout_ms());
-            if !ok {
-                r.out_line("run", &format!("Ran {}: failed", cut(&cmd, 80)));
-                r.fail(&format!("Check failed: {}", cut(&out, 300)), true);
-                return 1;
-            }
-            r.out_line("run", &format!("Ran {}: passed", cut(&cmd, 80)));
-            r.out.tested.push(format!("ran `{cmd}`: passed"));
-            r.out.summary = "The combined tree passed the check.".into();
-        } else {
-            r.out.untested.push("no test command was found in the repository".into());
-            r.out.summary = "No check command was found in the repository.".into();
-        }
-        r.finish("pr");
-        return 0;
-    }
-    let _opencode_config = write_opencode_config(task);
-    if let Err(e) = wait_gate(&task.gate_url) {
-        r.out_line("say", &e);
-        r.fail(&e, false);
-        return 1;
-    }
-    let temp_git = prepare_temp_git(&r.repo);
-    if task.kind.is_empty() {
-        return run_workflow_real(r, task, temp_git);
-    }
-    let checkpoint = match resume_workflow(r, task).and_then(|mut saved| {
-        saved.save(r, "")?;
-        Ok(saved)
-    }) {
-        Ok(saved) => saved,
-        Err(e) => {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.out_line("say", &e);
-            r.fail(&e, true);
-            return 1;
-        }
-    };
-
-    let before = checkpoint.before;
+fn workflow(r: &mut Runner, task: &Task) -> Result<&'static str, String> {
+    let mut saved = resume_workflow(r, task).map_err(|e| format!("Cannot start or resume the workflow: {e}"))?;
     let mut ticket = ticket_text(task);
     if task.kind == "conflict" {
         append_conflict_fix(&mut ticket, task);
@@ -1614,282 +1074,56 @@ fn run_real(r: &mut Runner, task: &Task) -> i32 {
     if task.kind == "message" {
         append_message_followup(&mut ticket, task);
     }
-    let mut plan_prompt = planner_prompt(&r.repo, &r.work, &ticket);
-    if task.kind == "message" {
-        plan_prompt.push_str(MESSAGE_FOLLOWUP_PLANNER_SUFFIX);
-    }
-    r.stage("planning");
-    let planner_model = model_arg(&task.planner_model);
-    let plan_val = match call_model_json(
-        r,
-        &planner_model,
-        &plan_prompt,
-        &r.work.join("plan.json"),
-        "planner",
-        &["decision", "title", "summary", "plan", "test_command", "question", "recommendation", "evidence", "reason"],
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.out_line("say", &e);
-            r.fail(&e, true);
-            return 1;
-        }
-    };
-    let decision = str_field(&plan_val, "decision").to_lowercase().replace('-', "_");
-    let plan_md = str_field(&plan_val, "plan");
-    let test_cmd = if !task.check_command.trim().is_empty() {
-        task.check_command.trim().to_string()
-    } else {
-        match read_repo_check(&r.repo) {
-            Ok(Some(c)) => c,
-            Ok(None) => str_field(&plan_val, "test_command"),
-            Err(e) => {
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.out_line("say", &e);
-                r.fail(&e, true);
-                return 1;
-            }
-        }
-    };
-    r.out.plan = plan_md.clone();
-    r.out.title = nonempty(str_field(&plan_val, "title"), &task.title);
-    if decision == "question" || decision == "question?" {
-        let q = str_field(&plan_val, "question");
-        if q.trim().is_empty() {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail("The planner asked a question without a question.", true);
-            return 1;
-        }
-        r.out.question = q.clone();
-        r.out.recommendation = str_field(&plan_val, "recommendation");
-        r.out.evidence = str_field(&plan_val, "evidence");
-        r.out.summary = str_field(&plan_val, "summary");
-        r.out_line("say", &format!("Question: {}", cut(&q, 200)));
-        cleanup_temp_git(&r.repo, &temp_git);
-        r.finish("question");
-        return 0;
-    }
-    if decision == "no_pr" || decision == "no pr" {
-        let reason = str_field(&plan_val, "reason");
-        if reason.trim().is_empty() {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail("The planner declined without a reason.", true);
-            return 1;
-        }
-        r.out.reason = reason.clone();
-        r.out.summary = str_field(&plan_val, "summary");
-        r.out_line("say", &format!("No PR: {}", cut(&reason, 200)));
-        cleanup_temp_git(&r.repo, &temp_git);
-        r.finish("no_pr");
-        return 0;
-    }
-    if decision != "build" {
-        let e = format!("planner returned unknown decision '{}'", decision);
-        cleanup_temp_git(&r.repo, &temp_git);
-        r.fail(&e, true);
-        return 1;
-    }
 
-    r.stage("working");
-    let implementer_model = model_arg(&task.implementer_model);
-    let impl_prompt = implementer_prompt(&r.repo, &r.work, &ticket, &plan_md);
-    let mut impl_val = match call_model_json(
-        r,
-        &implementer_model,
-        &impl_prompt,
-        &r.work.join("implement.json"),
-        "implementer",
-        &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.out_line("say", &e);
-            r.fail(&e, true);
-            return 1;
-        }
-    };
-    let outcome = str_field(&impl_val, "outcome").to_lowercase().replace('-', "_");
-    if outcome == "question" || outcome == "question?" {
-        if str_field(&impl_val, "question").trim().is_empty() {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail("The implementer asked a question without a question.", true);
-            return 1;
-        }
-        apply_impl_fields(r, &impl_val, &task.title);
-        cleanup_temp_git(&r.repo, &temp_git);
-        r.finish("question");
-        return 0;
+    let mut flow =
+        Workflow { task, ticket, command: saved.test_command.clone(), implementation: r.work.join("implement.json") };
+    let tracked = task.kind.is_empty();
+    let steps = if tracked { effective_steps(task) } else { default_task_steps() };
+    if !tracked {
+        saved.save(r, "")?
     }
-    if outcome == "no_pr" || outcome == "no pr" {
-        if str_field(&impl_val, "reason").trim().is_empty() {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail("The implementer declined without a reason.", true);
-            return 1;
+    for (index, step) in steps.iter().enumerate() {
+        if tracked {
+            if !task.steps.is_empty() && !step.read_only && step.key != "check" {
+                flow.implementation = r.work.join(format!("step-{}.json", step.key));
+            }
+            if r.out.steps[index].outcome == "done" {
+                continue;
+            }
+            saved.save(r, &flow.command)?;
+            r.step_event(&step.key, &step.name, "live", "");
         }
-        apply_impl_fields(r, &impl_val, &task.title);
-        cleanup_temp_git(&r.repo, &temp_git);
-        r.finish("no_pr");
-        return 0;
-    }
-    if outcome != "pr" {
-        let e = format!("implementer returned unknown outcome '{}'", outcome);
-        cleanup_temp_git(&r.repo, &temp_git);
-        r.fail(&e, true);
-        return 1;
-    }
-    apply_impl_fields(r, &impl_val, &task.title);
-
-    r.stage("checking");
-    if test_cmd.trim().is_empty() {
-        r.out.untested.push("no test command was provided by the planner".into());
-        r.out_line("say", "No test command was provided by the planner.");
-    } else {
-        let mut last_fail = String::new();
-        let mut passed = false;
-        let mut attempts = 0;
-        loop {
-            let (ok, output) = run_shell_timeout(&test_cmd, &r.repo, &r.env_proxy, test_timeout_ms());
-            if let Some(sig) = signal_received() {
-                let e = format!("terminated by signal {sig}");
-                cleanup_temp_git(&r.repo, &temp_git);
-                r.fail(&e, true);
-                return 1;
-            }
-            if ok {
-                passed = true;
-                r.out_line("run", &format!("Ran {}: passed", cut(&test_cmd, 80)));
-                r.out.tested.push(format!("ran `{test_cmd}`: passed"));
-                break;
-            }
-            last_fail = output;
-            r.out_line("run", &format!("Ran {}: failed", cut(&test_cmd, 80)));
-            if attempts >= 2 {
-                break;
-            }
-            attempts += 1;
-            r.out_line("say", &format!("Tests failed, asking implementer to repair ({attempts}/2)."));
-            let repair_prompt = repair_test_prompt(&test_cmd, &last_fail, &ticket);
-            match call_model_json(
-                r,
-                &implementer_model,
-                &repair_prompt,
-                &r.work.join("implement.json"),
-                "implementer",
-                &["outcome", "title", "summary", "tested", "untested", "decisions", "unfinished", "question", "recommendation", "evidence", "reason"],
-            ) {
-                Ok(v) => {
-                    impl_val = v;
-                    let o2 = str_field(&impl_val, "outcome").to_lowercase().replace('-', "_");
-                    if o2 == "question" || o2 == "question?" {
-                        if str_field(&impl_val, "question").trim().is_empty() {
-                            cleanup_temp_git(&r.repo, &temp_git);
-                            r.fail("The implementer asked a question without a question.", true);
-                            return 1;
-                        }
-                        apply_impl_fields(r, &impl_val, &task.title);
-                        cleanup_temp_git(&r.repo, &temp_git);
-                        r.finish("question");
-                        return 0;
-                    }
-                    if o2 == "no_pr" || o2 == "no pr" {
-                        if str_field(&impl_val, "reason").trim().is_empty() {
-                            cleanup_temp_git(&r.repo, &temp_git);
-                            r.fail("The implementer declined without a reason.", true);
-                            return 1;
-                        }
-                        apply_impl_fields(r, &impl_val, &task.title);
-                        cleanup_temp_git(&r.repo, &temp_git);
-                        r.finish("no_pr");
-                        return 0;
-                    }
-                    apply_impl_fields(r, &impl_val, &task.title);
-                }
-                Err(e) => {
-                    cleanup_temp_git(&r.repo, &temp_git);
-                    r.out_line("say", &e);
-                    r.fail(&e, true);
-                    return 1;
-                }
+        let result = flow.step(r, step, index);
+        if tracked {
+            match &result {
+                Err(e) => r.step_event(&step.key, &step.name, "failed", e),
+                Ok(Action::Continue(summary)) => r.step_event(&step.key, &step.name, "done", summary),
+                Ok(Action::Finish(_)) => r.step_event(&step.key, &step.name, "done", &r.out.summary.clone()),
             }
         }
-        if !passed {
-            let msg = format!(
-                "Tests failed after 2 repair attempts: `{}`: {}",
-                cut(&test_cmd, 80),
-                cut(&last_fail, 300)
-            );
-            r.out.untested.push(format!("`{test_cmd}` still failing"));
-            r.out_line("say", &msg);
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail(&msg, true);
-            return 1;
+        if let Action::Finish(kind) = result? {
+            return Ok(kind);
         }
     }
-
-    if let Some(setup) = checkpoint.setup {
-        if let Err(e) = setup.restore(&r.repo, &before) {
-            cleanup_temp_git(&r.repo, &temp_git);
-            r.fail(&e, true);
-            return 1;
-        }
+    // Resume cleanup without running the final check again.
+    if tracked {
+        saved.save(r, &flow.command)?
+    }
+    if let Some(setup) = saved.setup {
+        setup.restore(&r.repo, &saved.before)?
     }
     let after = snapshot(&r.repo);
-    if after == before {
-        cleanup_temp_git(&r.repo, &temp_git);
-        if task.kind == "message" {
-            let reason = if !r.out.reason.trim().is_empty() {
-                r.out.reason.clone()
-            } else if !r.out.summary.trim().is_empty() {
-                r.out.summary.clone()
-            } else {
-                "No files changed; I considered the pull request diff and found nothing to change.".to_string()
-            };
-            r.out.reason = reason.clone();
-            r.out_line("say", &format!("No change: {}", cut(&reason, 200)));
-            r.finish("no_pr");
-            return 0;
-        }
-        let e = "Implementer reported a PR but changed no files".to_string();
-        r.out_line("say", &e);
-        r.fail(&e, true);
-        return 1;
+    if after != saved.before {
+        r.out.decisions.push(format!("changed files: {}", changed(&saved.before, &after)));
+        return Ok("pr");
     }
-    let changed: Vec<String> = after
-        .iter()
-        .filter(|(k, v)| before.get(*k) != Some(*v))
-        .map(|(k, _)| k.clone())
-        .collect();
-    r.out.decisions.push(format!("changed files: {}", changed.join(", ")));
-    cleanup_temp_git(&r.repo, &temp_git);
-    r.finish("pr");
-    0
-}
-
-fn apply_impl_fields(r: &mut Runner, v: &Value, fallback_title: &str) {
-    r.out.title = nonempty(str_field(v, "title"), &nonempty(r.out.title.clone(), fallback_title));
-    r.out.summary = str_field(v, "summary");
-    r.out.question = str_field(v, "question");
-    r.out.recommendation = str_field(v, "recommendation");
-    r.out.evidence = str_field(v, "evidence");
-    let reason = str_field(v, "reason");
-    if !reason.is_empty() {
-        r.out.reason = reason;
+    if task.kind != "message" {
+        return Err("Implementer reported a PR but changed no files".into());
     }
-    let tested = str_vec(v, "tested");
-    if !tested.is_empty() {
-        r.out.tested.extend(tested);
-    }
-    let untested = str_vec(v, "untested");
-    if !untested.is_empty() {
-        r.out.untested.extend(untested);
-    }
-    let decisions = str_vec(v, "decisions");
-    if !decisions.is_empty() {
-        r.out.decisions.extend(decisions);
-    }
-    r.out.unfinished = v.get("unfinished").and_then(|x| x.as_bool()).unwrap_or(false);
+    let fallback = "No files changed; I considered the pull request diff and found nothing to change.";
+    r.out.reason = nonempty(r.out.reason.clone(), &nonempty(r.out.summary.clone(), fallback));
+    r.out_line("say", &format!("No change: {}", cut(&r.out.reason, 200)));
+    Ok("no_pr")
 }
 
 fn nonempty(a: String, b: &str) -> String {
@@ -2033,11 +1267,7 @@ fn model_id(model: &str) -> String {
 
 fn model_arg(model: &str) -> String {
     let id = model_id(model);
-    if id.is_empty() {
-        String::new()
-    } else {
-        format!("cpa/{id}")
-    }
+    if id.is_empty() { String::new() } else { format!("cpa/{id}") }
 }
 
 fn write_opencode_config(task: &Task) -> PathBuf {
@@ -2139,34 +1369,70 @@ fn read_repo_check(repo: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn snapshot_full(repo: &Path) -> std::collections::BTreeMap<String, (Vec<u8>, u32)> {
-    let mut out = std::collections::BTreeMap::new();
-    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (Vec<u8>, u32)>) {
-        let Ok(rd) = fs::read_dir(dir) else { return; };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name();
-            if name == ".git" {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&p) else { continue; };
-            if meta.is_dir() {
-                walk(root, &p, out);
-            } else if meta.is_file() {
-                if let Ok(rel) = p.strip_prefix(root) {
-                    if let Ok(bytes) = fs::read(&p) {
-                        use std::os::unix::fs::PermissionsExt;
-                        out.insert(rel.to_string_lossy().replace('\\', "/"), (bytes, meta.permissions().mode() & 0o777));
-                    }
-                }
-            }
+type Files = BTreeMap<String, (Vec<u8>, u32)>;
+
+fn walk(root: &Path, dir: &Path, all: bool, visit: &mut impl FnMut(String, &Path, fs::Metadata)) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+        if !all && is_generated_agent_path(&rel) {
+            continue;
+        }
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        if meta.is_dir() {
+            walk(root, &path, all, visit);
+        } else if meta.is_file() {
+            visit(rel, &path, meta);
         }
     }
-    walk(repo, repo, &mut out);
-    out
 }
 
-fn restore_full(repo: &Path, snap: &std::collections::BTreeMap<String, (Vec<u8>, u32)>) -> Result<(), String> {
+fn snapshot(repo: &Path) -> Snapshot {
+    let mut map = Snapshot::new();
+    walk(repo, repo, false, &mut |rel, path, meta| {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (meta.permissions().mode() & 0o777).hash(&mut hash);
+        if let Ok(mut file) = File::open(path) {
+            let mut buf = [0; 8192];
+            while let Ok(n) = file.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                buf[..n].hash(&mut hash);
+            }
+        }
+        map.insert(rel, (meta.len(), hash.finish()));
+    });
+    map
+}
+
+fn is_generated_agent_path(rel: &str) -> bool {
+    for comp in rel.split('/') {
+        if matches!(comp, "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | "node_modules" | ".venv")
+            || comp.ends_with(".egg-info")
+        {
+            return true;
+        }
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.ends_with(".pyc") || name.ends_with(".pyo") || name == ".coverage" || name == ".DS_Store"
+}
+
+fn snapshot_full(repo: &Path) -> Files {
+    let mut files = Files::new();
+    walk(repo, repo, true, &mut |rel, path, meta| {
+        if let Ok(bytes) = fs::read(path) {
+            files.insert(rel, (bytes, meta.permissions().mode() & 0o777));
+        }
+    });
+    files
+}
+
+fn restore_full(repo: &Path, snap: &Files) -> Result<(), String> {
     if let Ok(rd) = fs::read_dir(repo) {
         for e in rd.flatten() {
             if e.file_name() == ".git" {
@@ -2194,16 +1460,21 @@ fn restore_full(repo: &Path, snap: &std::collections::BTreeMap<String, (Vec<u8>,
 
 #[derive(Default, Serialize, Deserialize)]
 struct SetupState {
-    originals: BTreeMap<String, (Vec<u8>, u32)>,
+    originals: Files,
     // None means setup was interrupted before any workflow step started.
     after: Option<Snapshot>,
 }
 
 fn setup_path(repo: &Path, rel: &str) -> Result<PathBuf, String> {
+    if is_generated_agent_path(rel) {
+        return Err("Invalid setup path.".into());
+    }
+    safe_path(repo, rel)
+}
+
+fn safe_path(repo: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut path = repo.to_owned();
-    if is_generated_agent_path(rel) || rel.contains('\\')
-        || !fs::symlink_metadata(repo).is_ok_and(|m| m.is_dir())
-    {
+    if rel.contains('\\') || !fs::symlink_metadata(repo).is_ok_and(|m| m.is_dir()) {
         return Err("Invalid setup path.".into());
     }
     let mut parts = rel.split('/').peekable();
@@ -2252,20 +1523,21 @@ impl SetupState {
 
     fn load_backup(&mut self, work: &Path, before: &Snapshot) -> Result<(), String> {
         let path = work.join("setup.backup");
-        let size = before.values().try_fold(0u64, |n, (len, _)| n.checked_add(*len)?.checked_add(4))
+        let size = before
+            .values()
+            .try_fold(0u64, |n, (len, _)| n.checked_add(*len)?.checked_add(4))
             .ok_or("Invalid setup backup length.")?;
-        if !self.originals.is_empty() || size > 256 * 1024 * 1024
+        if !self.originals.is_empty()
+            || size > 256 * 1024 * 1024
             || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == size)
         {
             return Err("Invalid setup backup.".into());
         }
-        let mut file = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path)
-            .map_err(|e| e.to_string())?;
+        let mut file = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path).map_err(|e| e.to_string())?;
         for (rel, (len, _)) in before {
             let mut mode = [0; 4];
             let mut bytes = vec![0; *len as usize];
-            file.read_exact(&mut mode).and_then(|_| file.read_exact(&mut bytes))
-                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut mode).and_then(|_| file.read_exact(&mut bytes)).map_err(|e| e.to_string())?;
             self.originals.insert(rel.clone(), (bytes, u32::from_le_bytes(mode)));
         }
         Ok(())
@@ -2323,8 +1595,7 @@ impl SetupState {
             // Replace the entry atomically, never write through a link.
             let tmp = repo.parent().unwrap().join(format!(".tf-restore-{}", std::process::id()));
             let _ = fs::remove_file(&tmp);
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)
-                .map_err(|e| e.to_string())?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
             file.write_all(bytes)
                 .and_then(|_| file.set_permissions(fs::Permissions::from_mode(*mode)))
                 .and_then(|_| file.sync_all())
@@ -2370,42 +1641,24 @@ fn execute_setup(r: &Runner, task: &Task) -> Result<(), String> {
     Ok(())
 }
 
-fn opencode_bin() -> String {
-    std::env::var("OPENCODE_BIN").unwrap_or_else(|_| "opencode".into())
-}
-
-fn opencode_timeout_ms() -> u64 {
-    std::env::var("TF_AGENT_OPENCODE_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(900_000)
+fn millis(key: &str, default: u64) -> u64 {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 fn test_timeout_ms() -> u64 {
-    std::env::var("TF_AGENT_TEST_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600_000)
+    millis("TF_AGENT_TEST_TIMEOUT_MS", 600_000)
 }
 
-fn run_opencode(
-    r: &Runner,
-    model: &str,
-    prompt: &str,
-) -> Result<Vec<String>, String> {
-    let bin = opencode_bin();
+fn run_opencode(r: &Runner, model: &str, prompt: &str) -> Result<Vec<String>, String> {
+    let bin = std::env::var("OPENCODE_BIN").unwrap_or_else(|_| "opencode".into());
     let mut cmd = Command::new(&bin);
-    cmd.arg("run")
-        .arg("--standalone")
-        .arg("--format")
-        .arg("json")
-        .arg("--auto");
+    cmd.args(["run", "--standalone", "--format", "json", "--auto"]);
     if !model.is_empty() {
         cmd.arg("-m").arg(model);
     }
     cmd.arg(prompt);
     cmd.current_dir(&r.repo);
-    apply_env(&mut cmd, &r.env_proxy);
+    cmd.envs(r.env_proxy.iter().cloned());
     cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
     cmd.env("OPENCODE_DISABLE_MODELS_FETCH", "1");
     cmd.env("OPENCODE_DISABLE_FREE_MODELS", "1");
@@ -2418,107 +1671,47 @@ fn run_opencode(
     if std::env::var("HOME").is_err() {
         cmd.env("HOME", "/home/agent");
     }
-    cmd.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not start opencode ({bin}): {e}"))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let texts = Arc::new(Mutex::new(Vec::<String>::new()));
-    let track = Arc::new(Mutex::new(EventTrack::default()));
-    let texts_t = texts.clone();
-    let track_t = track.clone();
-    let out_thread = std::thread::spawn(move || {
-        let mut last_line = String::new();
-        if let Some(out) = stdout {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    inspect_event(&v, &track_t);
-                }
-                emit_event_line(&line, &texts_t);
-                last_line = line;
-            }
-        }
-        last_line
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut e) = stderr {
-            let _ = e.by_ref().take(65536).read_to_string(&mut s);
-        }
-        s
-    });
-    let timeout = Duration::from_millis(opencode_timeout_ms());
-    let start = Instant::now();
-    let mut progress = CommandProgress::default();
-    let mut timed_out = false;
-    let mut terminated: Option<i32> = None;
-    let status = loop {
-        if let Some(sig) = signal_received() {
-            stop_command(&mut child);
-            let _ = child.wait();
-            terminated = Some(sig);
-            break None;
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    stop_command(&mut child);
-                    let _ = child.wait();
-                    timed_out = true;
-                    break None;
-                }
-                if progress.active(start.elapsed(), child.id()) {
-                    print_out("run", "The command is still doing work.");
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => break None,
-        }
-    };
-    let last_line = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
-    if let Some(sig) = terminated {
-        return Err(format!("terminated by signal {sig}"));
-    }
-    if timed_out {
-        return Err(format!("opencode timed out after {}s", opencode_timeout_ms() / 1000));
-    }
-    let status = status.ok_or_else(|| "opencode failed to exit".to_string())?;
-    let tr = track.lock().unwrap().clone();
-    if !status.success() {
-        let detail = if let Some(e) = tr.error {
-            e
-        } else if !err.trim().is_empty() {
-            err
-        } else {
-            last_line
-        };
-        if is_usage_limit_error(&detail) {
-            return Err(usage_limit_sentence(&detail));
-        }
-        return Err(format!(
-            "opencode exited with {}: {}",
-            status.code().unwrap_or(-1),
-            cut(&detail, 300)
-        ));
-    }
-    if let Some(e) = tr.error {
+    let timeout = millis("TF_AGENT_OPENCODE_TIMEOUT_MS", 900_000);
+    let (status, (track, texts, last), err) = execute(cmd, timeout, "opencode", read_events)?;
+    let detail = track.error.or_else(|| (!status.success()).then(|| nonempty(err, &last)));
+    if let Some(e) = detail {
         if is_usage_limit_error(&e) {
             return Err(usage_limit_sentence(&e));
         }
-        return Err(format!("opencode error: {}", cut(&e, 300)));
+        let prefix = if status.success() {
+            "opencode error".into()
+        } else {
+            format!("opencode exited with {}", status.code().unwrap_or(-1))
+        };
+        return Err(format!("{prefix}: {}", cut(&e, 300)));
     }
-    if !tr.saw_stop {
+    if !track.saw_stop {
         return Err("opencode ended without a final stop step".into());
     }
-    Ok(std::mem::take(&mut *texts.lock().unwrap()))
+    Ok(texts)
 }
 
-#[derive(Default, Clone)]
-#[allow(dead_code)]
+fn read_events(pipe: std::process::ChildStdout) -> (EventTrack, Vec<String>, String) {
+    let track = Mutex::new(EventTrack::default());
+    let texts = Mutex::new(Vec::new());
+    let mut last = String::new();
+    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            inspect_event(&v, &track);
+            if let Some((kind, text)) = map_event(&v, &texts) {
+                print_out(kind, &text);
+            } else if !line.trim().is_empty() {
+                print_out("raw", &line);
+            }
+        } else if !line.trim().is_empty() {
+            print_out("raw", &line);
+        }
+        last = line;
+    }
+    (track.into_inner().unwrap(), texts.into_inner().unwrap(), last)
+}
+
+#[derive(Default)]
 struct EventTrack {
     saw_stop: bool,
     error: Option<String>,
@@ -2527,240 +1720,93 @@ struct EventTrack {
     cache_tokens: u64,
 }
 
-fn inspect_event(v: &Value, track: &Arc<Mutex<EventTrack>>) {
-    let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-    let part = v.get("part").unwrap_or(v);
-    if typ == "step_finish" {
-        let mut t = track.lock().unwrap();
-        if part.get("reason").and_then(|x| x.as_str()) == Some("stop") {
-            t.saw_stop = true;
-        }
-        if let Some(tok) = part.get("tokens") {
-            t.input_tokens += tok.get("input").and_then(|x| x.as_u64()).unwrap_or(0);
-            t.output_tokens += tok.get("output").and_then(|x| x.as_u64()).unwrap_or(0);
-            let reasoning = tok.get("reasoning").and_then(|x| x.as_u64()).unwrap_or(0);
-            t.output_tokens += reasoning;
-            if let Some(cache) = tok.get("cache") {
-                t.cache_tokens += cache.get("read").and_then(|x| x.as_u64()).unwrap_or(0);
-                t.cache_tokens += cache.get("write").and_then(|x| x.as_u64()).unwrap_or(0);
-            }
-        }
-    } else if typ == "error" {
-        let msg = v
-            .get("error")
-            .and_then(|e| e.get("message").or_else(|| e.get("data").and_then(|d| d.get("message"))))
-            .and_then(|x| x.as_str())
-            .or_else(|| v.get("message").and_then(|x| x.as_str()))
-            .unwrap_or("opencode error");
-        let mut t = track.lock().unwrap();
-        if t.error.is_none() {
-            t.error = Some(msg.to_string());
-        }
-    }
+fn error_message(v: &Value) -> Option<&str> {
+    v["error"]["message"].as_str().or_else(|| v["error"]["data"]["message"].as_str()).or_else(|| v["message"].as_str())
 }
 
-fn emit_event_line(line: &str, texts: &Arc<Mutex<Vec<String>>>) -> Option<()> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
+fn inspect_event(v: &Value, track: &Mutex<EventTrack>) {
+    let part = v.get("part").unwrap_or(v);
+    let mut t = track.lock().unwrap();
+    if v["type"] == "step_finish" {
+        t.saw_stop |= part["reason"] == "stop";
+        let tokens = &part["tokens"];
+        t.input_tokens += tokens["input"].as_u64().unwrap_or(0);
+        t.output_tokens += tokens["output"].as_u64().unwrap_or(0) + tokens["reasoning"].as_u64().unwrap_or(0);
+        t.cache_tokens +=
+            tokens["cache"]["read"].as_u64().unwrap_or(0) + tokens["cache"]["write"].as_u64().unwrap_or(0);
     }
-    let v: Value = match serde_json::from_str(trimmed) {
-        Ok(v) => v,
-        Err(_) => {
-            print_out("raw", trimmed);
-            return None;
-        }
-    };
-    let mapped = map_event(&v, texts);
-    match mapped {
-        Some((kind, text)) => {
-            print_out(kind, &text);
-        }
-        None => {
-            print_out("raw", trimmed);
-        }
+    if v["type"] == "error" && t.error.is_none() {
+        t.error = Some(error_message(v).unwrap_or("opencode error").into());
     }
-    Some(())
 }
 
 fn print_out(kind: &str, text: &str) {
-    println!(
-        "{}",
-        redacted_json_line(&json!({"type":"out","kind":kind,"text":cut(text, 240)}))
-    );
+    println!("{}", redacted_json_line(&json!({"type":"out","kind":kind,"text":cut(text, 240)})));
     let _ = std::io::stdout().flush();
 }
 
-fn map_event(v: &Value, texts: &Arc<Mutex<Vec<String>>>) -> Option<(&'static str, String)> {
-    let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+fn map_event(v: &Value, texts: &Mutex<Vec<String>>) -> Option<(&'static str, String)> {
+    let typ = v["type"].as_str().unwrap_or("");
     let part = v.get("part").unwrap_or(v);
-    let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
-    if typ == "text" || ptype == "text" {
-        let t = part
-            .get("text")
-            .or_else(|| v.get("text"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        if !t.trim().is_empty() {
-            // Only recent text is used to recover a missing final JSON answer.
-            let mut recent = texts.lock().unwrap();
-            if recent.len() >= 32 {
-                recent.remove(0);
-            }
-            recent.push(t.chars().take(262_144).collect());
-            return Some(("say", t.to_string()));
+    let text = part.get("text").or_else(|| v.get("text")).and_then(Value::as_str).unwrap_or("");
+    if matches!(typ, "text" | "assistant") || part["type"] == "text" {
+        if text.trim().is_empty() {
+            return None;
         }
-        return None;
+        let mut recent = texts.lock().unwrap();
+        if recent.len() >= 32 {
+            recent.remove(0);
+        }
+        recent.push(text.chars().take(262_144).collect());
+        return Some(("say", text.into()));
     }
-    if typ == "tool_use" || typ == "tool" || typ == "tool_call" || ptype == "tool" {
-        let tool = part
-            .get("tool")
-            .or_else(|| part.get("name"))
-            .or_else(|| v.get("tool"))
-            .or_else(|| v.get("name"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("tool")
-            .to_lowercase();
-        let state = part.get("state").unwrap_or(&Value::Null);
-        let input = part
-            .get("input")
-            .or_else(|| part.get("args"))
-            .or_else(|| state.get("input"))
-            .or_else(|| state.get("args"))
-            .or_else(|| v.get("input"))
-            .unwrap_or(&Value::Null);
-        let output = state
-            .get("output")
-            .or_else(|| part.get("output"))
-            .or_else(|| v.get("output"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        let path = pick_str(input, &["filePath", "file_path", "path", "file", "filename"]);
-        let cmd = pick_str(input, &["command", "cmd", "script"]).or_else(|| {
-            input
-                .as_str()
-                .map(|s| s.to_string())
-        });
-        let pattern = pick_str(input, &["pattern", "query", "glob"]);
-        let kind = match tool.as_str() {
-            "read" | "read_file" | "view" | "cat" => {
-                return Some(("read", format!("Read {}", path.unwrap_or_else(|| "file".into()))));
-            }
-            "edit" | "write" | "apply_patch" | "patch" | "multiedit" | "edit_file" | "write_file" => {
-                return Some(("edit", format!("Edited {}", path.unwrap_or_else(|| "file".into()))));
-            }
-            "bash" | "shell" | "run" | "execute" | "command" | "terminal" => {
-                let c = cmd.unwrap_or_else(|| "command".into());
-                let last = last_line(output);
-                let text = if last.is_empty() {
-                    format!("Ran {}", cut(&c, 90))
-                } else {
-                    format!("Ran {}: {}", cut(&c, 90), cut(&last, 60))
-                };
-                return Some(("run", text));
-            }
-            "plan" | "todowrite" | "todo" | "todoread" => {
-                let t = pick_str(input, &["plan", "content", "text", "title"])
-                    .unwrap_or_else(|| "updated plan".into());
-                return Some(("plan", cut(&t, 180)));
-            }
-            "glob" | "grep" | "list" | "ls" | "search" | "find" => {
-                let what = pattern.or(path).unwrap_or_else(|| "files".into());
-                return Some(("read", format!("Read {}", cut(&what, 100))));
-            }
-            _ => {
-                let what = path.or(cmd).or(pattern).unwrap_or_default();
-                let text = if what.is_empty() {
-                    tool.clone()
-                } else {
-                    format!("{tool} {}", cut(&what, 100))
-                };
-                return Some(("raw", text));
-            }
+    if !matches!(typ, "tool_use" | "tool" | "tool_call") && part["type"] != "tool" {
+        return match typ {
+            "reasoning" | "thinking" => (!text.trim().is_empty()).then(|| ("say", text.into())),
+            "error" => Some(("raw", error_message(part).or_else(|| error_message(v)).unwrap_or("error").into())),
+            _ => Some(("raw", nonempty(text.into(), &v.to_string()))),
         };
-        #[allow(unreachable_code)]
-        Some((kind, String::new()))
-    } else if typ == "assistant" {
-        let t = part
-            .get("text")
-            .or_else(|| v.get("text"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        if !t.trim().is_empty() {
-            // Only recent text is used to recover a missing final JSON answer.
-            let mut recent = texts.lock().unwrap();
-            if recent.len() >= 32 {
-                recent.remove(0);
-            }
-            recent.push(t.chars().take(262_144).collect());
-            return Some(("say", t.to_string()));
-        }
-        None
-    } else if typ == "reasoning" || typ == "thinking" {
-        let t = part
-            .get("text")
-            .or_else(|| v.get("text"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        if !t.trim().is_empty() {
-            return Some(("say", t.to_string()));
-        }
-        None
-    } else if typ == "error" {
-        let t = part
-            .get("error")
-            .and_then(|x| x.get("data").or(Some(x)))
-            .and_then(|x| x.get("message"))
-            .and_then(|x| x.as_str())
-            .or_else(|| v.get("message").and_then(|x| x.as_str()))
-            .unwrap_or("error");
-        Some(("raw", t.to_string()))
-    } else {
-        let t = v
-            .get("text")
-            .or_else(|| part.get("text"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        if !t.trim().is_empty() {
-            return Some(("raw", t.to_string()));
-        }
-        Some(("raw", v.to_string()))
     }
-}
-
-fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
-            if !s.trim().is_empty() {
-                return Some(s.to_string());
-            }
+    let tool =
+        pick_str(part, &["tool", "name"]).or_else(|| pick_str(v, &["tool", "name"])).unwrap_or("tool").to_lowercase();
+    let state = &part["state"];
+    let input =
+        [part, state, v].into_iter().find_map(|p| p.get("input").or_else(|| p.get("args"))).unwrap_or(&Value::Null);
+    let path = pick_str(input, &["filePath", "file_path", "path", "file", "filename"]);
+    let cmd = pick_str(input, &["command", "cmd", "script"]).or_else(|| input.as_str());
+    let pattern = pick_str(input, &["pattern", "query", "glob"]);
+    Some(match tool.as_str() {
+        "read" | "read_file" | "view" | "cat" => ("read", format!("Read {}", path.unwrap_or("file"))),
+        "edit" | "write" | "apply_patch" | "patch" | "multiedit" | "edit_file" | "write_file" => {
+            ("edit", format!("Edited {}", path.unwrap_or("file")))
         }
-    }
-    None
+        "bash" | "shell" | "run" | "execute" | "command" | "terminal" => {
+            let output = [state, part, v].into_iter().find_map(|p| p["output"].as_str()).unwrap_or("");
+            let mut line = format!("Ran {}", cut(cmd.unwrap_or("command"), 90));
+            if let Some(last) = output.lines().rev().find(|s| !s.trim().is_empty()) {
+                line.push_str(&format!(": {}", cut(last, 60)));
+            }
+            ("run", line)
+        }
+        "plan" | "todowrite" | "todo" | "todoread" => {
+            let plan = pick_str(input, &["plan", "content", "text", "title"]).unwrap_or("updated plan");
+            ("plan", cut(plan, 180))
+        }
+        "glob" | "grep" | "list" | "ls" | "search" | "find" => {
+            ("read", format!("Read {}", cut(pattern.or(path).unwrap_or("files"), 100)))
+        }
+        _ => (
+            "raw",
+            match path.or(cmd).or(pattern) {
+                Some(what) => format!("{tool} {}", cut(what, 100)),
+                None => tool,
+            },
+        ),
+    })
 }
 
-fn last_line(s: &str) -> String {
-    s.lines()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn gate_retry_ms() -> u64 {
-    std::env::var("TF_AGENT_GATE_RETRY_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(120_000)
-}
-
-fn gate_backoff_ms() -> u64 {
-    std::env::var("TF_AGENT_GATE_BACKOFF_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1_000)
-        .max(1)
+fn pick_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v[*k].as_str().filter(|s| !s.trim().is_empty()))
 }
 
 fn is_usage_limit_error(err: &str) -> bool {
@@ -2774,38 +1820,15 @@ fn is_usage_limit_error(err: &str) -> bool {
 fn extract_reset_display(err: &str) -> Option<String> {
     let lower = err.to_ascii_lowercase();
     for marker in ["resets on", "resets at", "reset on", "reset at"] {
-        if let Some(i) = lower.find(marker) {
-            let tail = &err[i + marker.len()..];
-            let bytes = tail.as_bytes();
-            for j in 0..bytes.len().saturating_sub(4) {
-                let d1 = bytes[j].is_ascii_digit();
-                let d2 = j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit();
-                // Match H:MM or HH:MM, ensuring the hour starts at a non-digit boundary.
-                let m = if d1 && bytes[j + 1] == b':' && j + 3 < bytes.len()
-                    && bytes[j + 2].is_ascii_digit()
-                    && bytes[j + 3].is_ascii_digit()
-                    && (j == 0 || !bytes[j - 1].is_ascii_digit())
-                {
-                    Some((1usize, j))
-                } else if d1
-                    && d2
-                    && j + 4 < bytes.len()
-                    && bytes[j + 2] == b':'
-                    && bytes[j + 3].is_ascii_digit()
-                    && bytes[j + 4].is_ascii_digit()
-                    && (j == 0 || !bytes[j - 1].is_ascii_digit())
-                {
-                    Some((2usize, j))
-                } else {
-                    None
-                };
-                if let Some((len, at)) = m {
-                    let hour: u32 = tail[at..at + len].parse().ok()?;
-                    let minute: u32 = tail[at + len + 1..at + len + 3].parse().ok()?;
-                    if hour <= 23 && minute <= 59 {
-                        return Some(format!("{:02}:{:02} UTC", hour, minute));
-                    }
-                }
+        let Some((_, tail)) = lower.split_once(marker) else { continue };
+        for (i, _) in tail.match_indices(':') {
+            let hour = tail[..i].rsplit(|c: char| !c.is_ascii_digit()).next()?;
+            if hour.len() > 2 {
+                continue;
+            }
+            let Some(minute) = tail.get(i + 1..i + 3) else { continue };
+            if let (Ok(h @ 0..=23), Ok(m @ 0..=59)) = (hour.parse::<u8>(), minute.parse::<u8>()) {
+                return Some(format!("{h:02}:{m:02} UTC"));
             }
         }
     }
@@ -2854,9 +1877,9 @@ fn is_transient_gate_error(err: &str) -> bool {
 }
 
 fn run_opencode_with_retry(r: &Runner, model: &str, prompt: &str) -> Result<Vec<String>, String> {
-    let budget = Duration::from_millis(gate_retry_ms());
+    let budget = Duration::from_millis(millis("TF_AGENT_GATE_RETRY_MS", 120_000));
     let start = Instant::now();
-    let mut backoff = gate_backoff_ms();
+    let mut backoff = millis("TF_AGENT_GATE_BACKOFF_MS", 1_000).max(1);
     loop {
         if let Some(sig) = signal_received() {
             return Err(format!("terminated by signal {sig}"));
@@ -2872,10 +1895,7 @@ fn run_opencode_with_retry(r: &Runner, model: &str, prompt: &str) -> Result<Vec<
                 }
                 let remaining = budget.saturating_sub(start.elapsed());
                 let wait = Duration::from_millis(backoff).min(remaining);
-                r.out_line(
-                    "say",
-                    &format!("Model gate unavailable, retrying: {}", cut(&e, 160)),
-                );
+                r.out_line("say", &format!("Model gate unavailable, retrying: {}", cut(&e, 160)));
                 std::thread::sleep(wait);
                 backoff = backoff.saturating_mul(2).min(15_000);
             }
@@ -2891,6 +1911,9 @@ fn call_model_json(
     kind: &str,
     keys: &[&str],
 ) -> Result<Value, String> {
+    if file.parent() != Some(r.work.as_path()) {
+        return Err("Invalid model output path.".into());
+    }
     let mut current_prompt = prompt.to_string();
     for attempt in 0..2 {
         if let Some(sig) = signal_received() {
@@ -2900,23 +1923,14 @@ fn call_model_json(
         let run = run_opencode_with_retry(r, model, &current_prompt)?;
         let file_content = read_untrusted(file, 262_144).ok();
         let joined = run.join("\n");
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(fc) = file_content.clone() {
-            if !fc.trim().is_empty() {
-                candidates.push(fc);
-            }
-        }
-        if !joined.trim().is_empty() {
-            candidates.push(joined.clone());
-        }
         let mut last_err = String::new();
-        for cand in &candidates {
-            match extract_json(cand) {
+        for candidate in file_content.iter().chain([&joined]).filter(|s| !s.trim().is_empty()) {
+            match extract_json(candidate) {
                 Ok(v) => return Ok(v),
                 Err(e) => last_err = e,
             }
         }
-        if candidates.is_empty() {
+        if last_err.is_empty() {
             if attempt == 0 {
                 current_prompt = format!(
                     "Your previous {kind} answer was empty. Reply with ONLY the JSON object containing keys: {}.\n\nOriginal request:\n{}",
@@ -2939,69 +1953,43 @@ fn call_model_json(
 }
 
 fn extract_json(s: &str) -> Result<Value, String> {
-    let trimmed = s.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if v.is_object() {
-            return Ok(v);
-        }
+    if let Some((_, block)) = s.split_once("```")
+        && let Some((body, _)) = block.split_once("```")
+        && let Ok(v @ Value::Object(_)) = serde_json::from_str(body.strip_prefix("json").unwrap_or(body))
+    {
+        return Ok(v);
     }
-    if let Some(start) = trimmed.find("```") {
-        let after = &trimmed[start + 3..];
-        let after = after.strip_prefix("json").unwrap_or(after);
-        if let Some(end) = after.find("```") {
-            if let Ok(v) = serde_json::from_str::<Value>(after[..end].trim()) {
-                if v.is_object() {
-                    return Ok(v);
-                }
+    let mut error = "no JSON object found".to_string();
+    let mut depth = 0;
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, byte) in s.bytes().enumerate() {
+        match byte {
+            b'{' if depth == 0 => {
+                depth = 1;
+                start = i;
             }
-        }
-    }
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    let mut last_err = "no JSON object found".to_string();
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            let mut depth = 0i32;
-            let mut in_str = false;
-            let mut esc = false;
-            let mut j = i;
-            while j < bytes.len() {
-                let c = bytes[j];
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if c == b'\\' {
-                        esc = true;
-                    } else if c == b'"' {
-                        in_str = false;
-                    }
-                } else if c == b'"' {
-                    in_str = true;
-                } else if c == b'{' {
-                    depth += 1;
-                } else if c == b'}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        let sub = &trimmed[i..=j];
-                        match serde_json::from_str::<Value>(sub) {
-                            Ok(v) if v.is_object() => return Ok(v),
-                            Ok(_) => {}
-                            Err(e) => last_err = e.to_string(),
-                        }
-                        break;
+            _ if depth == 0 => {}
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    match serde_json::from_str(&s[start..=i]) {
+                        Ok(object) => return Ok(object),
+                        Err(e) => error = e.to_string(),
                     }
                 }
-                j += 1;
             }
-            i = j + 1;
-        } else {
-            i += 1;
+            _ => {}
         }
     }
-    Err(last_err)
+    Err(error)
 }
-
-// ---------- test command / git / snapshot ----------
 
 fn stop_command(child: &mut std::process::Child) {
     // Both commands lead their own group. Descendants can hold the pipes open.
@@ -3024,16 +2012,19 @@ impl CommandProgress {
         }
         self.sampled = elapsed;
         let Ok(entries) = fs::read_dir("/proc") else { return false };
-        let ticks = entries.flatten().filter_map(|entry| {
-            entry.file_name().to_str()?.parse::<u32>().ok()?;
-            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
-            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-            if fields.nth(2)?.parse::<u32>().ok()? != group {
-                return None;
-            }
-            // Fields 14 through 17 are utime, stime, cutime and cstime.
-            Some(fields.skip(8).take(4).filter_map(|v| v.parse::<u64>().ok()).sum::<u64>())
-        }).sum::<u64>();
+        let ticks = entries
+            .flatten()
+            .filter_map(|entry| {
+                entry.file_name().to_str()?.parse::<u32>().ok()?;
+                let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+                let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+                if fields.nth(2)?.parse::<u32>().ok()? != group {
+                    return None;
+                }
+                // Fields 14 through 17 are utime, stime, cutime and cstime.
+                Some(fields.skip(8).take(4).filter_map(|v| v.parse::<u64>().ok()).sum::<u64>())
+            })
+            .sum::<u64>();
         ticks > std::mem::replace(&mut self.ticks, ticks)
     }
 }
@@ -3056,84 +2047,75 @@ fn capture_command_output(mut pipe: impl Read) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
-fn run_shell_timeout(
-    cmd: &str,
-    cwd: &Path,
-    env: &[(String, String)],
-    timeout_ms: u64,
-) -> (bool, String) {
-    let mut c = Command::new("sh");
-    c.arg("-c").arg(cmd).current_dir(cwd);
-    apply_env(&mut c, env);
-    c.env_remove("MODEL_TOKEN");
-    c.env("PYTHONDONTWRITEBYTECODE", "1");
-    c.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
-    let mut child = match c.spawn() {
-        Ok(ch) => ch,
-        Err(e) => return (false, format!("could not start test command: {e}")),
-    };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let o_t = std::thread::spawn(move || stdout.map(capture_command_output).unwrap_or_default());
-    let e_t = std::thread::spawn(move || stderr.map(capture_command_output).unwrap_or_default());
-    let timeout = Duration::from_millis(timeout_ms);
+fn execute<T: Send + 'static>(
+    mut cmd: Command,
+    timeout: u64,
+    name: &str,
+    read: impl FnOnce(std::process::ChildStdout) -> T + Send + 'static,
+) -> Result<(std::process::ExitStatus, T, String), String> {
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start {name}: {e}"))?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || read(stdout));
+    let err = std::thread::spawn(move || capture_command_output(stderr));
     let start = Instant::now();
     let mut progress = CommandProgress::default();
-    let mut timed_out = false;
-    let mut terminated: Option<i32> = None;
-    let ok = loop {
+    let result = loop {
         if let Some(sig) = signal_received() {
-            stop_command(&mut child);
-            let _ = child.wait();
-            terminated = Some(sig);
-            break false;
+            break Err(format!("terminated by signal {sig}"));
         }
         match child.try_wait() {
-            Ok(Some(st)) => break st.success(),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    stop_command(&mut child);
-                    let _ = child.wait();
-                    timed_out = true;
-                    break false;
-                }
-                if progress.active(start.elapsed(), child.id()) {
-                    print_out("run", "The command is still doing work.");
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => break false,
+            Ok(Some(status)) => break Ok(status),
+            Err(e) => break Err(format!("{name} failed to exit: {e}")),
+            Ok(None) => {}
         }
+        if start.elapsed() >= Duration::from_millis(timeout) {
+            break Err(format!("{name} timed out after {}s", timeout / 1000));
+        }
+        if progress.active(start.elapsed(), child.id()) {
+            print_out("run", "The command is still doing work.");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let out = o_t.join().unwrap_or_default();
-    let err = e_t.join().unwrap_or_default();
-    let mut all = out;
-    if !err.trim().is_empty() {
-        if !all.is_empty() && !all.ends_with('\n') {
-            all.push('\n');
-        }
-        all.push_str(&err);
+    if result.is_err() {
+        stop_command(&mut child);
+        let _ = child.wait();
     }
-    if let Some(sig) = terminated {
-        all.push_str(&format!("\nterminated by signal {sig}"));
-    } else if timed_out {
-        all.push_str("\ntest command timed out");
-    }
-    (ok, all)
+    let output = out.join().map_err(|_| format!("failed to read {name} output"))?;
+    let errors = err.join().unwrap_or_default();
+    Ok((result?, output, errors))
 }
 
-fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn run_shell_timeout(cmd: &str, cwd: &Path, env: &[(String, String)], timeout_ms: u64) -> (bool, String) {
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", cmd])
+        .current_dir(cwd)
+        .envs(env.iter().cloned())
+        .env_remove("MODEL_TOKEN")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    match execute(shell, timeout_ms, "test command", capture_command_output) {
+        Err(e) => (false, e),
+        Ok((status, mut out, err)) => {
+            if !err.trim().is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n')
+                }
+                out.push_str(&err);
+            }
+            (status.success(), out)
+        }
+    }
 }
 
 fn prepare_temp_git(repo: &Path) -> bool {
-    if !repo.is_dir() || repo.join(".git").exists() || !git_available() {
+    if !repo.is_dir() || repo.join(".git").exists() {
         return false;
     }
     let run = |args: &[&str]| {
@@ -3159,99 +2141,10 @@ fn prepare_temp_git(repo: &Path) -> bool {
     true
 }
 
-fn cleanup_temp_git(repo: &Path, temp: &bool) {
-    if *temp {
-        let _ = fs::remove_dir_all(repo.join(".git"));
-    }
-}
-
-fn snapshot(repo: &Path) -> BTreeMap<String, (u64, u64)> {
-    let mut map = BTreeMap::new();
-    walk_snapshot(repo, repo, &mut map);
-    map
-}
-
-fn is_generated_agent_path(rel: &str) -> bool {
-    for comp in rel.split('/') {
-        if matches!(
-            comp,
-            "__pycache__"
-                | ".pytest_cache"
-                | ".mypy_cache"
-                | ".ruff_cache"
-                | "node_modules"
-                | ".venv"
-        ) || comp.ends_with(".egg-info")
-        {
-            return true;
-        }
-    }
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    name.ends_with(".pyc")
-        || name.ends_with(".pyo")
-        || name == ".coverage"
-        || name == ".DS_Store"
-}
-
-fn walk_snapshot(root: &Path, dir: &Path, map: &mut BTreeMap<String, (u64, u64)>) {
-    let rd = match fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    for e in rd.filter_map(|e| e.ok()) {
-        let p = e.path();
-        let name = e.file_name();
-        if name == ".git" {
-            continue;
-        }
-        let meta = match fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let rel_dir = p
-                .strip_prefix(root)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if is_generated_agent_path(&rel_dir) {
-                continue;
-            }
-            walk_snapshot(root, &p, map);
-        } else if meta.is_file() {
-            let rel = p
-                .strip_prefix(root)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if is_generated_agent_path(&rel) {
-                continue;
-            }
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (meta.permissions().mode() & 0o777).hash(&mut hasher);
-            if let Ok(mut f) = File::open(&p) {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match f.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            buf[..n].hash(&mut hasher);
-                        }
-                    }
-                }
-            }
-            map.insert(rel, (meta.len(), hasher.finish()));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     static LOCK: Mutex<()> = Mutex::new(());
 
