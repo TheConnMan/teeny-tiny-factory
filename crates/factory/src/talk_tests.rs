@@ -433,4 +433,3 @@ async fn workspace_remove_reports_folder_failure() {
     assert!(root.join("runs/1").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
-

@@ -3345,4 +3345,3 @@ async fn usage_limit_ends_plainly_and_does_not_use_up_an_attempt() {
     let until: i64 = g.store.get_meta("usage_limit_until").parse().unwrap_or(0);
     assert!(until > now_unix());
 }
-
