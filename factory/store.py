@@ -90,12 +90,12 @@ class Store:
                 WHERE ticket=%(n)s AND seq>%(after)s ORDER BY seq LIMIT 1000
             """, dict(n=n, after=after)).fetchall()
 
-    def dismiss(self, c, numbers, dismissed):
+    def dismiss(self, c, numbers, dismissed, skip=None):
         for n in sorted(numbers):
             if not c.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok", (n,)).fetchone()["ok"]:
                 raise BlockingIOError
             t = self.ticket(c, n)
-            if t:
+            if t and not (skip and skip(t)):
                 self.save(c, dict(t, dismissed=dismissed))
 
     def cancel(self, c, n):
@@ -133,7 +133,7 @@ class Store:
 
     def pending_reviews(self, c):
         return c.execute("""SELECT number FROM inbox
-            WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
+            WHERE data->>'status' IN ('pr_open','waiting_ci','merging','no_pr')""").fetchall()
 
     def active(self, c=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "

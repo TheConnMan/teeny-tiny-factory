@@ -700,7 +700,7 @@ function quickCommandsList() {
     ['cmd-theme-mode', S.mode === 'light' ? 'Switch to dark' : 'Switch to light', S.mode === 'light' ? 'moon' : 'sun', true, toggleThemeMode],
     ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl), openPr],
     ['cmd-merge', 'Merge PR', 'prOpen', canMerge, () => doMerge(t)],
-    ['cmd-retry', 'Retry', 'retry', !!t?.can_retry, () => doRetry(t.number)],
+    ['cmd-retry', 'Retry', 'retry', !!t?.can_retry && t?.status !== 'no_pr', () => doRetry(t.number)],
     ['cmd-stop', 'Stop', 'stop', !!t?.can_stop, () => doStop(t.number)]
   ].filter((d) => d[3]).map(([id, label, ico, , run]) => ({ kind: 'command', id, label, icon: ico, run }));
 }
@@ -1868,7 +1868,7 @@ function buildThreadHeader(t) {
   }
   const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
   const acts = [
-    !isViewer() && displayGroup(t) === 'needs' && buildCloseButton(t),
+    !isViewer() && displayGroup(t) === 'needs' && t.can_dismiss !== false && buildCloseButton(t),
     viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', {
       'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
     }, icon('external', 14), actionLabel('View PR', 'View PR')),
@@ -1952,7 +1952,11 @@ function buildComposer(t) {
     t.status === 'question' && t.can_answer !== true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action', {
       'data-focus': 'answer-link'
     }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
-    t.can_retry && btn('button.btn.sm.quiet.composer-action', {
+    t.can_acknowledge === true && btn('button.btn.sm.quiet.composer-action', {
+      'data-action': 'acknowledge', 'data-ticket': String(t.number), title: 'Acknowledge',
+      'data-focus': 'acknowledge-' + t.number, disabled: S.pending.has(t.number)
+    }, icon('check', 14), actionLabel('Acknowledge', 'Acknowledge')),
+    t.can_retry && t.status !== 'no_pr' && btn('button.btn.sm.quiet.composer-action', {
       'data-action': 'retry', 'data-ticket': String(t.number), title: 'Retry',
       'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number)
     }, icon('retry', 14), actionLabel('Retry', 'Retry'))
@@ -2503,7 +2507,7 @@ async function doClose(t) {
   }
 }
 
-async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyRes }) {
+async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyRes, fields }) {
   if (S.pending.has(n)) return;
   const t = findTicket(n);
   if (!t || !can(t)) return;
@@ -2512,7 +2516,9 @@ async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyR
   S.pending.add(n);
   mutate?.(t, now);
   renderInbox({ preserve: true });
-  const res = await postAction(url, new URLSearchParams({ csrf: S.data?.csrf || '' }));
+  const params = new URLSearchParams({ csrf: S.data?.csrf || '' });
+  Object.entries(fields?.(t) || {}).forEach(([key, value]) => params.set(key, String(value ?? '')));
+  const res = await postAction(url, params);
   S.pending.delete(n);
   if (res?.ok) {
     applyRes?.(t, res);
@@ -2535,7 +2541,8 @@ const doStop = (n) => ticketAction(n, {
   }
 });
 const doRetry = (n) => ticketAction(n, {
-  can: (t) => t.can_retry, url: '/api/retry?t=' + n, errVerb: 'retry', okSr: (id) => `Retry queued for #${id}.`,
+  can: (t) => t.can_retry && t.status !== 'no_pr', url: '/api/retry?t=' + n, errVerb: 'retry',
+  okSr: (id) => `Retry queued for #${id}.`,
   mutate: (t, now) => {
     setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
       status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1,
@@ -2543,6 +2550,11 @@ const doRetry = (n) => ticketAction(n, {
       started_at: null, created_at: now, ended_at: 0
     });
   }
+});
+const doAcknowledge = (n) => ticketAction(n, {
+  can: (t) => t.can_acknowledge === true, url: '/api/acknowledge?t=' + n, errVerb: 'acknowledge',
+  okSr: (id) => `Acknowledged #${id}.`, fields: (t) => ({ id: t.decision_id }),
+  applyRes: (t, res) => Object.assign(t, res.ticket)
 });
 const doRunCi = (n) => ticketAction(n, {
   can: (t) => t.can_run_ci === true, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
@@ -2608,12 +2620,12 @@ async function dismissRows(nums, verb = 'Cleared') {
 }
 const clearFinished = () => {
   const rows = (S.data?.tickets || []).filter((t) =>
-    t.can_dismiss !== false && ['failed', 'stopped', 'no_pr'].includes(t.status) && !hasOpenPr(t));
+    t.can_dismiss !== false && ['failed', 'stopped'].includes(t.status) && !hasOpenPr(t));
   if (rows.length) dismissRows(rows.map((t) => t.number));
 };
 
 const ACTIONS = {
-  stop: doStop, retry: doRetry, 'run-ci': doRunCi, reopen: doReopen, pause: doPauseToggle,
+  stop: doStop, retry: doRetry, acknowledge: doAcknowledge, 'run-ci': doRunCi, reopen: doReopen, pause: doPauseToggle,
   'send-answer': sendAnswer, merge: (_, t) => t && doMerge(t), 'merge-cancel': cancelMergeQueue,
   close: (_, t) => t && doClose(t),
   'close-ticket': (n) => dismissRows([n], 'Closed'),

@@ -1194,3 +1194,70 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
             assert not errors
         finally:
             browser.close()
+
+
+def test_declined_ticket_acknowledges_on_desktop_and_phone(system, tmp_path):
+    (first, second), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    (tmp_path / "team-logins").write_text("reader:viewer:sample\n")
+    now = int(time.time())
+    seed_tickets(first, [
+        {"number": 90, "title": "Declined desktop", "status": "no_pr", "updated_at": now + 1},
+        {"number": 92, "title": "Declined phone", "status": "no_pr", "updated_at": now + 2},
+    ])
+    save_ticket(first, 90, decision_id="job-90", summary="Already implemented.", ended_at=now)
+    save_ticket(first, 92, decision_id="job-92", summary="Nothing to change.", ended_at=now)
+    errors = []
+    with serve(first, pool, tmp_path) as a, serve(second, pool, tmp_path) as b, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            desktop = login(browser, a, "alex", 1280, errors)
+            desktop.goto(a + "/t/90")
+            expect(desktop.locator(".detail-pane")).to_contain_text("Already implemented.")
+            expect(desktop.locator("textarea.composer-input")).to_be_visible()
+            ack = desktop.locator('[data-action="acknowledge"]')
+            expect(ack).to_have_count(1)
+            expect(desktop.locator('[data-action="retry"]')).to_have_count(0)
+            expect(desktop.locator('[data-focus="close-90"]')).to_have_count(0)
+            expect(desktop.locator('#side-main .row[data-ticket="90"]')).to_have_count(1)
+            with desktop.expect_response("**/api/acknowledge?t=90") as response:
+                ack.click()
+            assert response.value.json()["ok"]
+            assert parse_qs(response.value.request.post_data)["id"] == ["job-90"]
+            expect(desktop.locator('[data-action="acknowledge"]')).to_have_count(0)
+            expect(desktop.locator('#side-main .row[data-ticket="90"]')).to_have_count(0)
+            state = desktop.request.get(a + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 90)
+            assert ticket["group"] == "done" and ticket["acknowledged"] is True
+            desktop.reload()
+            expect(desktop.locator(".detail-pane")).to_contain_text("Already implemented.")
+            expect(desktop.locator('[data-action="acknowledge"]')).to_have_count(0)
+            expect(desktop.locator(".composer-status-text")).to_contain_text("Declined")
+
+            viewer = login(browser, a, "reader", 1280, errors)
+            viewer.goto(a + "/t/92")
+            expect(viewer.locator(".detail-pane")).to_contain_text("Nothing to change.")
+            expect(viewer.locator('[data-action="acknowledge"]')).to_have_count(0)
+
+            phone = login(browser, b, "alex", 360, errors)
+            fits(phone)
+            expect(phone.locator('#side-main .row[data-ticket="92"]')).to_have_count(1)
+            phone.goto(b + "/t/92")
+            expect(phone.locator(".detail-pane")).to_contain_text("Nothing to change.")
+            expect(phone.locator("textarea.composer-input")).to_be_visible()
+            ack = phone.locator('[data-action="acknowledge"]')
+            expect(ack).to_have_count(1)
+            expect(phone.locator('[data-action="retry"]')).to_have_count(0)
+            fits(phone)
+            with phone.expect_response("**/api/acknowledge?t=92") as response:
+                ack.click()
+            assert response.value.json()["ok"]
+            assert parse_qs(response.value.request.post_data)["id"] == ["job-92"]
+            expect(phone.locator('[data-action="acknowledge"]')).to_have_count(0)
+            expect(phone.locator('#side-main .row[data-ticket="92"]')).to_have_count(0)
+            state = phone.request.get(b + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 92)
+            assert ticket["group"] == "done" and ticket["acknowledged"] is True
+            assert not errors
+        finally:
+            browser.close()

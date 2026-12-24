@@ -15,7 +15,7 @@ Signed providers -> HTTPS proxy -> hooks :8083 ---------> Store
 
 ## Where to change things
 
-1. [Domain](factory/domain.py) turns provider data into status, permissions and workflow steps. It does no I/O. A declined result belongs in Done and remains retryable.
+1. [Domain](factory/domain.py) turns provider data into status, permissions and workflow steps. It does no I/O. A declined result waits in Needs You until a maintainer acknowledges it; a follow-up comment can start another run.
 2. [Engine](factory/engine.py) decides when to act. Its constructor takes objects with the methods it needs. The tracker reads issues and writes comments, the host checks and merges PRs, the publisher prepares and publishes Git changes, and the cluster manages attempts. [Main](factory/main.py) supplies concrete implementations. GitHub plays both tracker and host by default. Linear replaces only ticket operations for its team.
 3. [Web](factory/web.py) checks sessions, roles, origin and request tokens. Admins manage settings and pause, members act on tickets, viewers read. A local login speaks through the app. GitHub sign-in uses the user's token for comments. A shared database holds sessions and audit entries. Each replica caches its own inbox by revision. The browser receives a snapshot, then changes over a server event stream. Reconnection can require another snapshot.
 4. [Store](factory/store.py) owns SQL for the engine. Hooks also use Store. Gate and web execute their own SQL. [Boundary checks](deploy/check-boundaries.py) catch imports across layers. They cannot verify adapter behavior. [Engine tests](tests/test_engine.py) substitute the remote providers and cluster while keeping real Git and PostgreSQL.

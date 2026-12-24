@@ -183,15 +183,29 @@ def case_decline_no_pr_done_retryable(ws, monkeypatch):
     ws.post_result(key, "no_pr", summary="Already implemented")
     ws.tick()
     before = ws.ticket()
-    ws.engine.action("retry", 7, {}, "alex")
+    stale = False
+    try:
+        ws.engine.action("acknowledge", 7, {"id": "stale"}, "alex")
+    except ValueError:
+        stale = True
+    ws.engine.action("acknowledge", 7, {"id": before["decision_id"]}, "alex")
+    acked = ws.ticket()
+    comments_before = len(ws.gh.comment_calls)
+    ws.engine.action("message", 7, {"id": "follow-1", "text": "Please try again."}, "alex")
     after = ws.ticket()
     return {
         "status": before["status"],
         "group": before["group"],
         "can_retry": before["can_retry"],
+        "can_acknowledge": before["can_acknowledge"],
         "summary": before["summary"],
-        "after_retry_status": after["status"],
-        "after_retry_run": after["run"],
+        "stale_rejected": stale,
+        "acked_group": acked["group"],
+        "acked": acked["acknowledged"],
+        "after_followup_status": after["status"],
+        "after_followup_run": after["run"],
+        "after_acknowledged": after["acknowledged"],
+        "followup_comments": len(ws.gh.comment_calls) - comments_before,
     }
 
 
@@ -435,11 +449,17 @@ CASES = [
         run=case_decline_no_pr_done_retryable,
         criteria={
             "status": "no_pr",
-            "group": "done",
-            "can_retry": True,
+            "group": "needs",
+            "can_retry": False,
+            "can_acknowledge": True,
             "summary": "Already implemented",
-            "after_retry_status": "queued",
-            "after_retry_run": 1,
+            "stale_rejected": True,
+            "acked_group": "done",
+            "acked": True,
+            "after_followup_status": "queued",
+            "after_followup_run": 1,
+            "after_acknowledged": False,
+            "followup_comments": 1,
         },
     ),
     dict(

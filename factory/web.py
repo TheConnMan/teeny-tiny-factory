@@ -424,10 +424,10 @@ def create_app(engine, db, config, providers=None):
                              (user["login"], github, cmd, ids, outcome))
 
     for route in ("settings", "stop", "merge", "merge/cancel", "close", "reopen", "answer", "message",
-                  "fix-conflict", "retry", "pause", "resume", "dismiss", "undismiss"):
+                  "fix-conflict", "retry", "acknowledge", "pause", "resume", "dismiss", "undismiss"):
         cmd = {"merge/cancel": "cancel_merge", "undismiss": "undo"}.get(route, route.replace("-", "_"))
         app.add_url_rule("/api/" + route, view_func=action, defaults={"cmd": cmd}, methods=["POST"])
-    for cmd in ("dismiss", "run_ci"):
+    for cmd in ("dismiss", "run_ci", "acknowledge"):
         app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action,
                          defaults={"cmd": cmd}, methods=["POST"])
 

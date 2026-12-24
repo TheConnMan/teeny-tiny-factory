@@ -5,6 +5,7 @@ from datetime import datetime
 import yaml
 
 ACTIVE = {"queued", "running", "publishing"}
+WAITING_LABEL = "Waiting for an authorized label."
 DEFAULT_STEPS = [
     {"name": "Plan", "do": "Read the ticket and repository. Plan or ask one question.", "read_only": True},
     {"name": "Implement", "do": "Implement the approved request, test and report the change."},
@@ -69,8 +70,25 @@ def restore(comments, bot):
         marker, _, text = (comment.get("body") or "").partition("\n")
         match = re.fullmatch(r"<!-- tf:run:(\d+):(question|no_pr|failed|stopped) -->", marker)
         if match:
-            return dict(status=match[2], summary=text, question=text if match[2] == "question" else "")
+            result = dict(status=match[2], summary=text, question=text if match[2] == "question" else "")
+            if match[2] == "no_pr":
+                result["decision_id"] = match[1]
+            return result
     return {}
+
+
+def is_decline(t):
+    if t.get("status") != "no_pr":
+        return False
+    if t.get("decision_id"):
+        return True
+    return not (t.get("summary") == WAITING_LABEL and not t.get("ended_at") and not t.get("run"))
+
+
+def decline_id(t):
+    if not is_decline(t):
+        return ""
+    return str(t.get("decision_id") or f"run:{t.get('run', 0)}")
 
 
 def project_pr(t, pr):
@@ -89,17 +107,24 @@ def view(t, waiting=False):
     status = "queued" if waiting else t["status"]
     active = t["status"] in ACTIVE
     opened = status in ("pr_open", "waiting_ci")
-    done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
+    declined = is_decline(t)
+    decision = decline_id(t)
+    acknowledged = declined and t.get("acknowledged_id") == decision
+    done = (status in ("merged", "closed", "stopped")
+            or (status == "no_pr" and (not declined or acknowledged))
+            or (t.get("dismissed") and not declined))
     group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
     public = {k: v for k, v in t.items() if k not in ("task", "approval", "sent", "last_comment", "linear_id")}
     if waiting:
         public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
     return dict(public, group=group, status="running" if status == "publishing" else status,
+                decision_id=decision, acknowledged=acknowledged,
                 can_answer=status == "question", can_stop=active, can_close=opened,
-                can_reopen=status == "closed", can_dismiss=group == "needs",
+                can_reopen=status == "closed", can_dismiss=group == "needs" and not declined,
+                can_acknowledge=declined and not acknowledged,
                 can_message=not active and status not in ("merged", "closed", "merging"),
-                can_retry=status in ("failed", "stopped", "no_pr"),
+                can_retry=status in ("failed", "stopped") or (status == "no_pr" and not declined),
                 can_run_ci=opened and t.get("ci") in ("failed", "none"),
                 can_merge=opened and not dirty and bool(t.get("mergeable")) and t.get("ci") in ("passed", "none", "running"),
                 can_fix_conflict=opened and dirty, ci_expected=t.get("ci", "none") != "none")

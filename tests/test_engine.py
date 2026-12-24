@@ -26,7 +26,10 @@ from test_publish import Fake, encode
 class Repo(Fake):
     merged = 0
     branch = None
-    entries = []
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.entries = []
 
     def labels(self):
         return ["teeny-tiny", "bug"]
@@ -63,6 +66,19 @@ class Repo(Fake):
 
     def comments(self, number):
         return self.entries.copy() if number == 7 else []
+
+    def comment(self, number, body, marker, token=None):
+        if not marker.strip():
+            raise ValueError("Missing comment marker.")
+        for row in self.comments(number):
+            if marker in (row.get("body") or ""):
+                return row
+        if marker not in body:
+            body += "\n\n" + marker
+        row = dict(id=1000 + len(self.entries), body=body,
+                   user=dict(login=self.login, type="Bot"), created_at="2026-01-01T00:01:00Z")
+        self.entries.append(row)
+        return row
 
     def merge(self, number, sha):
         assert self.pr(number)["head"]["sha"] == sha
@@ -121,6 +137,16 @@ def finish_pr(node, jobs, pool, files):
         headers={"Authorization": "Bearer " + jobs.token(*key)})
     assert response.status_code == 200
     node.tick()
+
+
+def finish_result(node, jobs, pool, status, summary, **extra):
+    key = max(jobs.started)
+    response = create_gate(pool, {}).test_client().post(
+        "/result", json=dict(status=status, summary=summary, files={}, **extra),
+        headers={"Authorization": "Bearer " + jobs.token(*key)})
+    assert response.status_code == 200
+    node.tick()
+    return key
 
 
 def existing_pr(node, repo, jobs, pool):
@@ -760,11 +786,162 @@ def test_cache_across_nodes(system):
     assert changed.status_code == 200 and changed.json["tickets"][0]["status"] == "stopped"
 
 
-def test_declined_work_is_done_and_retryable():
+def test_declined_work_waits_for_acknowledgment_and_followup(system):
+    (a, b), gh, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = finish_result(a, jobs, pool, "no_pr", "Already implemented", tested=["Checked main."])
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "no_pr" and ticket["group"] == "needs"
+    assert ticket["summary"] == "Already implemented"
+    assert ticket["decision_id"] == str(key[0])
+    assert ticket["can_acknowledge"] and not ticket["acknowledged"]
+    assert not ticket["can_retry"] and not ticket["can_dismiss"] and ticket["can_message"]
+    b.sync()
+    assert b.state()["tickets"][0]["decision_id"] == str(key[0])
+    with pytest.raises(ValueError, match="changed"):
+        a.action("acknowledge", 7, {"id": "stale"}, "alex")
+    assert a.state()["tickets"][0]["group"] == "needs"
+    a.action("acknowledge", 7, {"id": ticket["decision_id"]}, "alex")
+    acked = b.state()["tickets"][0]
+    assert acked["status"] == "no_pr" and acked["group"] == "done"
+    assert acked["acknowledged"] and not acked["can_acknowledge"]
+    assert not acked["can_retry"] and not acked["can_dismiss"] and acked["can_message"]
+    b.sync()
+    assert a.state()["tickets"][0]["acknowledged"]
+    restarted = Engine(Store(pool), gh, gh, a.publisher, jobs, {"TF_REPO": gh.repo, "TF_ALLOWED_LOGINS": "alex"})
+    assert restarted.state()["tickets"][0]["acknowledged"]
+    fields = dict(id="follow-1", text="Please try again.")
+    results = [node.action("message", 7, fields, "alex") for node in (a, b)]
+    assert all(result["ticket"]["status"] == "queued" for result in results)
+    assert len([row for row in gh.entries if "Please try again." in row["body"]]) == 1
+    queued = a.state()["tickets"][0]
+    assert queued["status"] == "queued" and not queued["acknowledged"]
+    assert not queued.get("decision_id")
+    with pool.connection() as c:
+        assert a.store.ticket(c, 7)["messages"][-1]["text"] == "Please try again."
+    a.action("stop", 7, {}, "alex")
+    with pool.connection() as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="queued")
+        a.save(c, ticket)
+    for _ in range(4):
+        a.tick()
+    key2 = finish_result(a, jobs, pool, "no_pr", "Still no change.")
+    later = a.state()["tickets"][0]
+    assert later["group"] == "needs" and later["decision_id"] == str(key2[0])
+    assert not later["acknowledged"] and later["can_acknowledge"]
+    with pytest.raises(ValueError, match="changed"):
+        a.action("acknowledge", 7, {"id": str(key[0])}, "alex")
+    assert a.state()["tickets"][0]["group"] == "needs"
+    a.action("acknowledge", 7, {"id": later["decision_id"]}, "alex")
+    assert a.state()["tickets"][0]["group"] == "done"
+
+
+def test_declined_followup_comment_sync_queues_once_across_replicas(system):
+    (a, b), gh, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, "no_pr", "Already implemented.")
+    decision = a.state()["tickets"][0]["decision_id"]
+    a.action("acknowledge", 7, {"id": decision}, "alex")
+    gh.entries.append(dict(id=3000, user=dict(login="alex", type="User"),
+                           created_at="2026-01-01T00:02:00Z", body="@demo please try again"))
+    a.sync()
+    queued = a.state()["tickets"][0]
+    assert queued["status"] == "queued" and not queued["acknowledged"]
+    b.sync()
+    again = a.state()["tickets"][0]
+    assert again["status"] == "queued" and again["run"] == 1
+    with pool.connection() as c:
+        assert a.store.job(c, 7) is None
+
+
+def test_declined_work_projection_distinguishes_placeholder_restore_and_legacy(system):
     from factory.domain import view
-    declined = view({"number": 96, "status": "no_pr"})
-    assert declined["group"] == "done"
-    assert declined["can_retry"] and not declined["can_dismiss"]
+    placeholder = view(dict(number=96, status="no_pr", run=0, summary="Waiting for an authorized label."))
+    assert placeholder["group"] == "done" and not placeholder["can_acknowledge"]
+    assert placeholder["can_retry"] and not placeholder["can_dismiss"]
+    legacy = view(dict(number=96, status="no_pr", run=2, summary="Legacy reason"))
+    assert legacy["group"] == "needs" and legacy["decision_id"] == "run:2"
+    assert legacy["can_acknowledge"] and not legacy["can_retry"] and not legacy["can_dismiss"]
+    acked = view(dict(number=96, status="no_pr", run=2, summary="Legacy reason",
+                      decision_id="9", acknowledged_id="8"))
+    assert acked["group"] == "needs" and acked["can_acknowledge"]
+
+    (a, b), gh, jobs, pool = system
+    now = int(time.time())
+    with a.store.lock(7) as c:
+        a.store.save(c, dict(number=7, title="Change", body="A small change.", created_at=now,
+                             updated_at=now, ticket_url="https://test/7", status="no_pr",
+                             started_by="alex", run=3, ended_at=now, summary="Legacy declined.",
+                             messages=[], steps=[]))
+    a.sync()
+    legacy_ticket = a.state()["tickets"][0]
+    assert legacy_ticket["group"] == "needs" and legacy_ticket["decision_id"] == "run:3"
+    b.sync()
+    assert a.state()["tickets"][0]["decision_id"] == "run:3"
+    a.action("acknowledge", 7, {"id": "run:3"}, "alex")
+    assert b.state()["tickets"][0]["group"] == "done"
+
+    gh.entries = [dict(id=2000, user=dict(login=gh.login, type="Bot"),
+                       created_at="2026-01-01T00:01:00Z",
+                       body="<!-- tf:run:42:no_pr -->\nRestored decline.")]
+    with pool.connection() as c:
+        c.execute("DELETE FROM inbox WHERE number=7")
+    b.sync()
+    restored = a.state()["tickets"][0]
+    assert restored["status"] == "no_pr" and restored["group"] == "needs"
+    assert restored["decision_id"] == "42" and restored["summary"] == "Restored decline."
+    assert restored["can_acknowledge"] and not restored["can_retry"]
+
+
+@pytest.mark.parametrize("mode", ["changed", "merged", "closed"])
+def test_decline_pr_sync_preserves_unchanged_head_and_projects_other_states(system, mode):
+    (a, b), repo, jobs, pool = system
+    old = existing_pr(a, repo, jobs, pool)
+    key = finish_result(a, jobs, pool, "no_pr", "No further change needed.")
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "no_pr" and ticket["group"] == "needs"
+    assert ticket["pr_number"] == 9 and ticket["head_sha"] == old
+    decision = ticket["decision_id"]
+    assert decision == str(key[0])
+    a.action("acknowledge", 7, {"id": decision}, "alex")
+    b.sync()
+    unchanged = a.state()["tickets"][0]
+    assert unchanged["status"] == "no_pr" and unchanged["group"] == "done"
+    assert unchanged["decision_id"] == decision and unchanged["acknowledged"]
+    if mode == "changed":
+        repo.git("checkout", repo.branch)
+        repo.git("commit", "--allow-empty", "-m", "Changed head")
+        b.sync()
+        changed = a.state()["tickets"][0]
+        assert changed["status"] == "pr_open" and not changed["can_acknowledge"]
+    elif mode == "merged":
+        repo.merged = 1
+        b.sync()
+        merged = a.state()["tickets"][0]
+        assert merged["status"] == "merged" and merged["group"] == "done"
+    else:
+        original = repo.pull
+        repo.pull = lambda: dict(original(), state="closed")
+        b.sync()
+        closed = a.state()["tickets"][0]
+        assert closed["status"] == "closed" and closed["group"] == "done"
+
+
+def test_generic_dismiss_and_retry_do_not_clear_declines(system):
+    (a, b), gh, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, "no_pr", "Already done.")
+    ticket = a.state()["tickets"][0]
+    with pytest.raises(ValueError):
+        a.action("retry", 7, {}, "alex")
+    a.action("dismiss", None, {"tickets": [7]}, "alex")
+    after = a.state()["tickets"][0]
+    assert after["status"] == "no_pr" and after["group"] == "needs"
+    assert after["can_acknowledge"] and not after.get("dismissed")
 
 
 @pytest.mark.parametrize("reason", ["new_commit", "expired", "failed_checks"])

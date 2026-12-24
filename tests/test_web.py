@@ -69,6 +69,7 @@ def test_pages_sessions_and_logout(web):
     engine.state.return_value["now"] = 123
     assert other.get("/api/state", headers={"If-None-Match": state.headers["ETag"]}).status_code == 304
     assert other.post("/api/retry?t=8", data=dict(csrf=csrf), headers=ORIGIN).status_code == 403
+    assert other.post("/api/acknowledge?t=8", data=dict(csrf=csrf, id="7"), headers=ORIGIN).status_code == 403
     assert other.post("/logout", data=dict(csrf=csrf)).status_code == 403
     assert other.post("/logout", data=dict(csrf=csrf), headers=ORIGIN).status_code == 303
     assert client.get("/api/state").status_code == 401
@@ -99,14 +100,19 @@ def test_actions_and_audit(web):
     assert client.post("/api/retry?t=8", data=fields, headers={"Origin": "null"}).status_code == 403
     assert client.post("/api/close?t=8", headers=ORIGIN, data={"csrf": fields["csrf"]}).status_code == 400
     engine.action.assert_not_called()
-    for cmd in ("stop", "merge", "merge/cancel", "close", "reopen", "answer", "fix-conflict", "retry"):
+    for cmd in ("stop", "merge", "merge/cancel", "close", "reopen", "answer", "fix-conflict", "retry", "acknowledge"):
         response = client.post("/api/" + cmd + "?t=8", headers=ORIGIN, data=fields)
         assert response.json == {"ok": True, "queued": True}
         assert engine.action.call_args.args[:2] == (cmd.replace("merge/cancel", "cancel_merge").replace("-", "_"), 8)
+        if cmd == "acknowledge":
+            assert engine.action.call_args.args[2]["id"] == "a"
     assert client.post("/api/message", headers=ORIGIN, data=dict(fields, number=8)).json["ok"]
     assert engine.action.call_args.args[3] == "write" and engine.action.call_args.kwargs["token"] is None
     assert client.post("/tickets/8/run-ci", headers=ORIGIN, data=fields).json["ok"]
     assert engine.action.call_args.args[:2] == ("run_ci", 8)
+    assert client.post("/tickets/8/acknowledge", headers=ORIGIN, data=fields).json["ok"]
+    assert engine.action.call_args.args[:2] == ("acknowledge", 8)
+    assert engine.action.call_args.args[2]["id"] == "a"
     for path in ("/tickets/8/dismiss", "/api/dismiss", "/api/undismiss"):
         assert client.post(path, headers=ORIGIN, data=dict(fields, t="8,8,9")).json["ok"]
         assert engine.action.call_args.args[2]["tickets"] == ([8] if path.startswith("/tickets") else [8, 9])

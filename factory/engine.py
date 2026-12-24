@@ -2,7 +2,7 @@
 import hashlib
 import re
 import time
-from .domain import ACTIVE, epoch, project_pr, restore, thread, valid_model, view, workflow
+from .domain import ACTIVE, WAITING_LABEL, decline_id, epoch, is_decline, project_pr, restore, thread, valid_model, view, workflow
 
 
 def now():
@@ -239,7 +239,8 @@ class Engine:
                 self.store.put(c, "dirty", time.time())
                 self.store.put(c, "settings", {k: v for k, v in s.items() if not k.startswith("workflow")})
             elif cmd in ("dismiss", "undo"):
-                self.store.dismiss(c, fields["tickets"], cmd == "dismiss")
+                skip = (lambda ticket: is_decline(ticket)) if cmd == "dismiss" else None
+                self.store.dismiss(c, fields["tickets"], cmd == "dismiss", skip=skip)
             else:
                 t = self.store.ticket(c, number)
                 if not t:
@@ -272,6 +273,14 @@ class Engine:
                 self.cluster.delete(job["id"], job["attempt"])
             self.store.cancel(c, n)
             t.update(status="stopped", ended_at=now())
+        elif cmd == "acknowledge":
+            decision = decline_id(t)
+            submitted = str(fields.get("id", "")).strip()
+            if not decision:
+                raise ValueError("There is no declined decision to acknowledge.")
+            if not submitted or submitted != decision:
+                raise ValueError("This decision changed. Refresh before acknowledging.")
+            t["acknowledged_id"] = decision
         elif cmd == "retry" and view(t)["can_retry"]:
             self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
@@ -308,6 +317,8 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
+        t.pop("decision_id", None)
+        t.pop("acknowledged_id", None)
         t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
@@ -358,7 +369,7 @@ class Engine:
                     with self.store.lock(n) as c:
                         ticket = self.store.ticket(c, n)
                         if (ticket.get("pr_number") == pull["number"]
-                                and ticket["status"] in ("pr_open", "waiting_ci", "merging")):
+                                and ticket["status"] in ("pr_open", "waiting_ci", "merging", "no_pr")):
                             project_pr(ticket, pull)
                             ticket.pop("approval", None)
                             self.save(c, ticket)
@@ -396,7 +407,7 @@ class Engine:
                      created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"])
             if first:
                 t.update(started_by=actor, run=0, updated_at=epoch(issue["updated_at"]),
-                         status="no_pr", summary="Waiting for an authorized label.")
+                         status="no_pr", summary=WAITING_LABEL)
             if t["status"] in ACTIVE:
                 return
             comments = self.linear.comments(linear_id) if linear_id else (
@@ -416,7 +427,10 @@ class Engine:
                     for step in t.get("steps", []):
                         step["state"] = "done"
                     project_pr(t, pr)
-                if not recovered and not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
+                preserved_decline = (is_decline(t) and pr["state"] == "open"
+                                     and t.get("head_sha") == pr["head"]["sha"])
+                if not recovered and not preserved_decline and not (
+                        t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
                         and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
                     project_pr(t, pr)
                 replies = self.host.comments(pull["number"])
@@ -441,13 +455,17 @@ class Engine:
             bot = self.linear.login if linear_id else self.tracker.login
             t["messages"] = thread(issue, comments, bot)
             previous = restore(comments, bot)
-            if first and not pull:
-                if previous:
+            if first:
+                if previous and (not pull or (previous.get("status") == "no_pr" and pull["state"] == "open")):
                     t.update(previous)
-                elif importing:
-                    t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
-                elif actor.lower() in allowed and issue.get("label_id"):
-                    self.queue(c, t, actor)
+                elif not pull:
+                    if importing:
+                        t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
+                    elif actor.lower() in allowed and issue.get("label_id"):
+                        self.queue(c, t, actor)
+            if is_decline(t) and not t.get("decision_id"):
+                marker = previous.get("decision_id") if previous.get("status") == "no_pr" else ""
+                t["decision_id"] = marker or f"run:{t.get('run', 0)}"
             for comment in reversed(comments):
                 user = comment["user"]["login"]
                 text = comment.get("body") or ""
@@ -607,4 +625,9 @@ class Engine:
                 self.tracker.comment(n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
+            if status == "no_pr":
+                t["decision_id"] = str(job["id"])
+            else:
+                t.pop("decision_id", None)
+            t.pop("acknowledged_id", None)
         self.store.cancel(c, n)
