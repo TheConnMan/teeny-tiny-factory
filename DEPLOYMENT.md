@@ -43,7 +43,9 @@ done
 
 Create an [API key](https://openrouter.ai/settings/keys) with a credit limit and enter it at the `model-key` prompt. Set `TF_MODEL_UPSTREAM=https://openrouter.ai/api/v1` in the build example below. Choose a [model with tool support](https://openrouter.ai/models?supported_parameters=tools) and paste its full ID, for example `openai/gpt-4.1-mini`, into **Workflow → Default model**. Each step can use a different ID. Use the same provider endpoint for all steps.
 
-Cost estimates use one rate card for all models. Set `TF_PRICE_INPUT_PER_M`, `TF_PRICE_CACHED_INPUT_PER_M` and `TF_PRICE_OUTPUT_PER_M` on the engine to cover the most expensive model in use. The provider credit limit protects against differences from actual charges.
+For the official OpenRouter endpoint, the gate resolves each step's full model ID from the public OpenRouter catalog, caches prices for at most one hour and reserves budget against the highest applicable tier, cache rate and request fee. It asks OpenRouter for usage accounting and settles the provider's reported USD cost (plus upstream inference cost for BYOK keys); if cost is missing, it uses validated token usage and the selected rates. Reserved amounts are held against the spending cap while a request is pending but are not part of displayed or reported spend. Settled amounts are actual reported charges, including zero; an ambiguous failure keeps its reservation, and an overrun is recorded in full so later calls stay blocked. OpenRouter requests with missing, invalid or stale pricing are refused before the paid endpoint is called.
+
+Other endpoints keep one static rate card for all models. Set `TF_PRICE_INPUT_PER_M`, `TF_PRICE_CACHED_INPUT_PER_M` and `TF_PRICE_OUTPUT_PER_M` on the engine to cover the most expensive model in use. The provider credit limit protects against differences from actual charges.
 
 ### Build and install
 

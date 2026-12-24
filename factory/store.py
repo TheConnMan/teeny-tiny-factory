@@ -11,8 +11,10 @@ CREATE TABLE IF NOT EXISTS inbox(number bigint PRIMARY KEY, data jsonb NOT NULL)
 CREATE TABLE IF NOT EXISTS jobs(
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ticket bigint NOT NULL UNIQUE,
  grant_hash text UNIQUE, deadline bigint, task jsonb, source bytea, checkpoint jsonb,
- result jsonb, spent double precision DEFAULT 0, touched bigint, meta jsonb, attempt int DEFAULT 0);
+ result jsonb, spent double precision DEFAULT 0, reserved double precision DEFAULT 0,
+ touched bigint, meta jsonb, attempt int DEFAULT 0);
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS heartbeat bigint;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reserved double precision DEFAULT 0;
 CREATE INDEX IF NOT EXISTS active_tickets ON inbox ((data->>'updated_at'),number)
  WHERE data->>'status' IN ('running','queued','publishing');
 CREATE TABLE IF NOT EXISTS logs(seq bigserial PRIMARY KEY, ticket bigint, run bigint,
