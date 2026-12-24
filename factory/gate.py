@@ -182,7 +182,7 @@ def create_gate(db, config, providers=None):
     def lookup_price(model, provider, base, deadline):
         while True:
             with catalog_cond:
-                now = time.time()
+                now = time.monotonic()
                 data = catalog["data"]
                 fresh = data is not None and 0 <= now - catalog["at"] < PRICE_TTL
                 price = parse_price(data.get(model)) if fresh else None
@@ -208,7 +208,7 @@ def create_gate(db, config, providers=None):
                 fetched = None
             found = parse_price(fetched.get(model) if fetched is not None else None)
             with catalog_cond:
-                now = time.time()
+                now = time.monotonic()
                 catalog["busy"] = False
                 if fetched is not None:
                     catalog["data"] = fetched

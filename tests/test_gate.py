@@ -502,8 +502,8 @@ def test_openrouter_catalog_expiry_and_concurrent_cache_misses(pool, monkeypatch
 
     import factory.gate as module
 
-    clock = {"now": time.time()}
-    monkeypatch.setattr(module.time, "time", lambda: clock["now"])
+    clock = {"now": module.time.monotonic()}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
     task = {"default_model": CHEAP, "steps": [], "spend_limit_usd": 1}
     client, calls = _openrouter(
         pool, monkeypatch, task,
@@ -516,9 +516,6 @@ def test_openrouter_catalog_expiry_and_concurrent_cache_misses(pool, monkeypatch
     clock["now"] += 3601
     assert client.post(CHAT, json=request).status_code == 200
     assert len([call for call in calls if call[0] == "GET"]) == 2
-    monkeypatch.undo()
-    monkeypatch.setattr(module.time, "time", lambda: clock["now"])
-
     lock = threading.Lock()
     fetched = []
 
