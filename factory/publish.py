@@ -11,6 +11,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+class PublicationUnconfirmed(ValueError):
+    def __init__(self, sha, number):
+        super().__init__(
+            "Publication is unconfirmed: the commit was pushed, but GitHub did not confirm it in time."
+        )
+        self.sha, self.number = sha, number
+
+
 def _path(path):
     if (
         not isinstance(path, str)
@@ -319,8 +327,9 @@ class Publisher:
             _, merged, _, meta["conflict_files"] = _snapshot(git, meta)
             return _archive(git, merged), meta
 
-    def publish(self, number, branch, meta, files, title, body, auto_ci):
+    def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):
         gh = self.github
+        deadline = deadline if deadline is not None else meta.get("deadline") or time.time() + 2
         with self._repo(number, branch) as (git, directory, default, sha, remote):
             head, base = meta["head"], meta["base"]
             if (
@@ -380,7 +389,25 @@ class Publisher:
                 ref = "refs/heads/" + branch
                 git("push", f"--force-with-lease={ref}:{head}", self._url, f"{commit}:{ref}")
             if pull:
-                pr = gh._current(pull["number"], commit)
+                pr = None
+                for attempt in range(5):
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    current = gh._pull(pull["number"], timeout=min(10, remaining))
+                    if (not gh._owned(current) or current["number"] != pull["number"]
+                            or current["state"] != "open" or current["head"]["ref"] != branch
+                            or current["base"]["ref"] != default):
+                        raise ValueError("Unexpected published pull request.")
+                    if current["head"]["sha"] == commit:
+                        pr = current
+                        break
+                    if current["head"]["sha"] != remote:
+                        raise ValueError("Unexpected published pull request.")
+                    if attempt < 4:
+                        time.sleep(min(0.2, max(0, deadline - time.time())))
+                if pr is None:
+                    raise PublicationUnconfirmed(commit, pull["number"])
             else:
                 pr = gh._request(
                     "POST",

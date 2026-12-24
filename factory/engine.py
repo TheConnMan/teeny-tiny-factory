@@ -310,6 +310,7 @@ class Engine:
 
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
+        t.pop("unconfirmed", None)
         t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
@@ -409,8 +410,17 @@ class Engine:
                 imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
                 own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
                 owned = not t.get("dismissed") and (imported or (own_head and t["started_by"].lower() in allowed))
-                if not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
-                        and t.get("head_sha") == pr["head"]["sha"]):
+                recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and own_head
+                             and pr["state"] == "open")
+                if recovered:
+                    t.pop("unconfirmed", None)
+                    t.pop("errors", None)
+                    t.update(failure="", ended_at=t.get("ended_at") or now())
+                    for step in t.get("steps", []):
+                        step["state"] = "done"
+                    project_pr(t, pr)
+                if not recovered and not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
+                        and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
                     project_pr(t, pr)
                 replies = self.host.comments(pull["number"])
                 if linear_id:
@@ -481,6 +491,9 @@ class Engine:
 
     def fail(self, c, t, reason):
         self.store.cancel(c, t["number"])
+        for step in t.get("steps", []):
+            if step["state"] == "live":
+                step["state"] = "done"
         t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
 
     def advance(self, c, t):
@@ -553,9 +566,14 @@ class Engine:
                  ended_at=now(), updated_at=now())
         if status == "pr":
             closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("linear_id") else f"Closes #{n}"
-            pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
-                                        safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
-                                        job["task"]["auto_ci"])
+            try:
+                pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
+                                            safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
+                                            job["task"]["auto_ci"], job["deadline"])
+            except ValueError as exc:
+                if getattr(exc, "sha", None):
+                    t.update(head_sha=exc.sha, published_sha=exc.sha, pr_number=exc.number, unconfirmed=True)
+                raise
             project_pr(t, pr)
             t["published_sha"] = t["head_sha"]
             for step in t["steps"]:

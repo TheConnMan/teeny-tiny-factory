@@ -74,9 +74,14 @@ class Fake:
     def _owned(self, pull):
         return self.bot
 
-    def _current(self, number, sha):
+    def _pull(self, number, timeout=None):
         pull = self.pull()
-        assert number == 9 and sha == pull["head"]["sha"]
+        assert number == 9
+        return pull
+
+    def _current(self, number, sha):
+        pull = self._pull(number)
+        assert sha == pull["head"]["sha"]
         return pull
 
     def _pages(self, path, **params):

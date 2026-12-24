@@ -1680,7 +1680,8 @@ function computeTracker(t) {
   const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
   if (wfSteps.length) {
     wfSteps.forEach((wf, i) => {
-      const rs = String(wf.state || 'pending'), st = Number(wf.started_at || 0), en = Number(wf.ended_at || 0);
+      const state = String(wf.state || 'pending'), rs = state === 'live' && !running ? 'done' : state,
+        st = Number(wf.started_at || 0), en = Number(wf.ended_at || 0);
       steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''),
         ['live', 'done', 'failed', 'not_reported'].includes(rs) ? rs : 'pending',
         { live: 'accent', done: 'ok', failed: 'bad' }[rs] || 'muted',
