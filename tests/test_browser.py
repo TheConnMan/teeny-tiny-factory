@@ -674,7 +674,7 @@ def test_waiting_for_contact_shows_queued_shelf_detail_and_stop(system, tmp_path
             expect(page.locator('.composer-send[aria-label="Stop"]')).to_be_visible()
             gate = create_gate(pool, {}).test_client()
             assert gate.get("/task", headers={"Authorization": "Bearer " + grant}).status_code == 200
-            save_ticket(node, 7, summary="")
+            save_ticket(node, 7, summary="Worker connected.")
             expect(page.locator('.shelf[data-shelf="queued"] .row')).to_have_count(0, timeout=10000)
             expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_count(1, timeout=10000)
             expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_attribute("data-ticket", "7")
