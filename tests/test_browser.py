@@ -269,6 +269,8 @@ def test_pr_close_acts_on_first_click(system, tmp_path):
     repo.created = True
     node.sync()
     errors = []
+    closed = []
+    repo.close = lambda pr, sha: closed.append((pr, sha))
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
@@ -279,7 +281,7 @@ def test_pr_close_acts_on_first_click(system, tmp_path):
             expect(close).to_have_attribute("data-action", "close", timeout=10000)
             with page.expect_response("**/api/close?t=7") as response:
                 close.click()
-            assert response.value.json()["ok"] and repo.closed == 1
+            assert response.value.json()["ok"] and len(closed) == 1 and closed[0][0] == 9
             expect(page.locator('[data-focus="close-7"]')).to_have_count(0, timeout=10000)
             assert not errors
         finally:
