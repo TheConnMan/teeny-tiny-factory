@@ -2661,9 +2661,22 @@ impl Engine {
         }
         let expected_branch = format!("teeny-tiny/{}-{}", ticket, latest.id);
         if latest.branch != expected_branch {
-            return Err(EngineError::plain(
-                "This pull request was not opened by the factory for this ticket.",
-            ));
+            // A failed fix run copies the opening run's branch, so accept the
+            // branch of whichever earlier run opened this same PR.
+            let opener = self
+                .store
+                .runs_for_ticket(ticket)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| r.pr_number == latest.pr_number && !r.branch.is_empty());
+            let opener_ok = opener
+                .as_ref()
+                .is_some_and(|r| latest.branch == format!("teeny-tiny/{}-{}", ticket, r.id));
+            if !opener_ok {
+                return Err(EngineError::plain(
+                    "This pull request was not opened by the factory for this ticket.",
+                ));
+            }
         }
         let conflict = latest.mergeable == Some(false)
             && (latest.merge_state == "dirty"
@@ -4403,6 +4416,19 @@ mod tests {
         assert_eq!(t.pr_url, pr_url);
         assert!(t.merge_note.contains("Conflict markers"), "{}", t.merge_note);
         assert_eq!(t.head_sha, sha);
+
+        // Retrying the fix after that failure must be accepted again.
+        *f.forge.conflict_finish_error.lock().unwrap() = None;
+        *f.forge.conflict_prep.lock().unwrap() = Some(ConflictPrep {
+            clean: true,
+            new_sha: "second-fix-sha".into(),
+            conflict_files: vec![],
+            default_changes: vec![],
+        });
+        f.engine.fix_conflict(112, &sha).await.unwrap();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(112).unwrap();
+        assert_eq!(t.head_sha, "second-fix-sha");
     }
 
 }
