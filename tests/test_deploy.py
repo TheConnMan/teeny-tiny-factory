@@ -94,8 +94,9 @@ esac
     assert values["TF_PRICE_OUTPUT_PER_M"] == "2"
     env.update(TF_PRICE_INPUT_PER_M="3.5", TF_PRICE_CACHED_INPUT_PER_M="0.7", TF_PRICE_OUTPUT_PER_M="12")
     subprocess.run(["deploy/ship.sh"], env=env, check=True, timeout=10)
-    custom = yaml.safe_load((tmp_path / "rendered").read_text())
-    custom_app, = custom["spec"]["template"]["spec"]["containers"]
+    custom_resources = {(r["kind"], r["metadata"]["name"]): r for r in yaml.safe_load_all((tmp_path / "rendered").read_text())}
+    custom = custom_resources["Deployment", "factory"]["spec"]
+    custom_app, = custom["template"]["spec"]["containers"]
     custom_values = {item["name"]: item["value"] for item in custom_app["env"]}
     assert custom_values["TF_PRICE_INPUT_PER_M"] == "3.5"
     assert custom_values["TF_PRICE_CACHED_INPUT_PER_M"] == "0.7"
