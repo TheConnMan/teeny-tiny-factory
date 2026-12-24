@@ -4,8 +4,8 @@ use crate::ports::{
 };
 use crate::store::{RunRow, Store};
 use crate::view::{
-    Check, EngineError, Next, OutputEvent, OutputLine, Settings, SettingsInput, StageEntry, Ticket,
-    TimelineEntry,
+    Check, EngineError, Message, Next, OutputEvent, OutputLine, Settings, SettingsInput, StageEntry,
+    Ticket, TimelineEntry,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -80,6 +80,25 @@ fn first_sentence(s: &str) -> String {
         }
     }
     one_line(line)
+}
+
+fn neutralize_person_text(s: &str) -> String {
+    s.replace("<!--", "<!--\u{200b}").replace('@', "@\u{200b}")
+}
+
+fn strip_hidden_markers(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("<!-- tf:") {
+        out.push_str(&rest[..i]);
+        if let Some(j) = rest[i..].find("-->") {
+            rest = &rest[i + j + 3..];
+        } else {
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 fn merge_note_from(mergeable: Option<bool>, merge_state: &str) -> String {
@@ -608,6 +627,27 @@ impl Engine {
             "needs"
         };
         let timeline: Vec<TimelineEntry> = self.store.timeline_for_ticket(t.number)?;
+        let ordinals: HashMap<u64, u64> = runs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id, (i + 1) as u64))
+            .collect();
+        let mut messages = vec![Message {
+            at: t.created_at,
+            who: "ticket".into(),
+            name: t.author.clone(),
+            text: strip_hidden_markers(&t.body),
+            run: 0,
+        }];
+        for m in self.store.stored_messages(t.number)? {
+            messages.push(Message {
+                at: m.at,
+                who: m.who,
+                name: m.name,
+                text: strip_hidden_markers(&m.text),
+                run: ordinals.get(&m.run).copied().unwrap_or(m.run),
+            });
+        }
         let stages: Vec<StageEntry> = self.store.stages_for_run(latest.id)?;
         let mut models = Vec::new();
         for r in &runs {
@@ -739,6 +779,7 @@ impl Engine {
         let can_stop = active;
         let can_retry = !active && !t.dismissed && matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr");
         let can_dismiss = group == "needs" && !t.dismissed;
+        let can_answer = matches!(latest.state.as_str(), "question" | "no_pr" | "failed" | "stopped");
         let evidence = if latest.state == "no_pr" {
             let reason = latest.result_reason.trim();
             let ev = latest.evidence.trim();
@@ -795,11 +836,13 @@ impl Engine {
             can_stop,
             can_retry,
             can_dismiss,
+            can_answer,
             ci,
             ci_url,
             ci_note,
             can_run_ci,
             next,
+            messages,
         }))
     }
 
@@ -824,6 +867,7 @@ impl Engine {
                 self.maybe_ci(now);
             }
             self.retry_pending_failure_comments();
+            self.retry_pending_answer_comments();
             self.retry_pending_pr_lookups(now);
             self.wait_background().await;
             self.emit_diff(before);
@@ -1028,22 +1072,20 @@ impl Engine {
                         });
                         if let Some(c) = chosen {
                             let trigger = format!("answer:{}", c.id);
-                            if let Ok(Some(run_id)) = e.store.create_run(
+                            let id = format!("gh:{}", c.id);
+                            let safe = neutralize_person_text(c.body.trim());
+                            let _ = e.store.save_answer_run(
                                 ticket,
+                                &id,
                                 &trigger,
-                                "queued",
+                                &c.author,
+                                &safe,
+                                "github",
+                                false,
                                 now,
                                 &settings.planner_model,
                                 &settings.implementer_model,
-                            ) {
-                                let _ = e.store.add_timeline(
-                                    ticket,
-                                    run_id,
-                                    now,
-                                    &format!("Answer from @{} received.", c.author),
-                                );
-                                let _ = e.store.touch_ticket(ticket, now);
-                            }
+                            );
                         }
                         e.clear_ticket_error(ticket, now);
                         true
@@ -1154,18 +1196,82 @@ impl Engine {
         let Ok(Some(t)) = self.store.ticket(run.ticket) else {
             return;
         };
+        let settings = self.store.get_settings();
+        let all_runs = self.store.runs_for_ticket(run.ticket).unwrap_or_default();
+        let prev = all_runs.into_iter().filter(|r| r.id < run.id).last();
+        let no_pr_marker = prev
+            .as_ref()
+            .map(|p| format!("<!-- tf:run:{}:no_pr -->", p.id))
+            .unwrap_or_default();
+        let no_pr_floor = comments
+            .iter()
+            .filter(|c| c.is_bot && !no_pr_marker.is_empty() && c.body.contains(&no_pr_marker))
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0);
+        let prev_state = prev.as_ref().map(|p| p.state.clone()).unwrap_or_default();
+        let mut answer_comments = HashSet::new();
+        for c in &comments {
+            if c.is_bot || c.body.contains("<!-- tf:") || !is_allowed(&settings, &c.author) {
+                continue;
+            }
+            let qualifies = match prev_state.as_str() {
+                "no_pr" => c.id > no_pr_floor,
+                "question" => match prev.as_ref() {
+                    Some(p) if p.question_comment_id > 0 => c.id > p.question_comment_id,
+                    Some(p) => c.created_at > p.question_at,
+                    None => false,
+                },
+                "failed" | "stopped" => match prev.as_ref() {
+                    Some(p) if p.ended_at > 0 => c.created_at >= p.ended_at,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if qualifies {
+                let at = if c.created_at > 0 { c.created_at } else { now };
+                let safe = neutralize_person_text(c.body.trim());
+                let _ = self.store.record_github_answer(run.ticket, c.id, &c.author, &safe, run.id, at);
+                answer_comments.insert(c.id);
+            }
+        }
+        let mut entries: Vec<(i64, u64, TaskComment)> = Vec::new();
+        let mut order = 0u64;
+        for c in comments {
+            if c.body.contains("<!-- tf:answer:") {
+                continue;
+            }
+            let allowed = is_allowed(&settings, &c.author);
+            let is_answer = allowed && !c.is_bot && !c.body.contains("<!-- tf:") && answer_comments.contains(&c.id);
+            let author = if c.is_bot { "ours".to_string() } else { c.author };
+            let text = if c.is_bot || !allowed {
+                c.body
+            } else {
+                neutralize_person_text(&c.body)
+            };
+            entries.push((
+                if c.created_at > 0 { c.created_at } else { now },
+                order,
+                TaskComment { author, text, answer: is_answer, allowed: allowed && !c.is_bot },
+            ));
+            order += 1;
+        }
+        for (at, name, text) in self.store.app_answers(run.ticket).unwrap_or_default() {
+            entries.push((
+                at,
+                1_000_000 + order,
+                TaskComment { author: name, text, answer: true, allowed: true },
+            ));
+            order += 1;
+        }
+        entries.sort_by_key(|(at, order, _)| (*at, *order));
+        let task_comments = entries.into_iter().map(|(_, _, c)| c).collect();
         let task = Task {
             run: run.id,
             number: run.ticket,
             title: t.title.clone(),
             body: t.body.clone(),
-            comments: comments
-                .into_iter()
-                .map(|c| TaskComment {
-                    author: if c.is_bot { "ours".to_string() } else { c.author },
-                    text: c.body,
-                })
-                .collect(),
+            comments: task_comments,
             planner_model: run.planner_model.clone(),
             implementer_model: run.implementer_model.clone(),
             gate_url: self.gate_url.clone(),
@@ -1311,6 +1417,21 @@ impl Engine {
         }
     }
 
+    async fn ensure_marker_comment(
+        &self,
+        ticket: u64,
+        marker: &str,
+        body: &str,
+    ) -> Result<Comment, String> {
+        if let Some(c) = self.forge.find_comment(ticket, marker).await? {
+            if c.is_bot {
+                return Ok(c);
+            }
+        }
+        let full = cap_chars(&format!("{marker}\n{body}"), PR_BODY_MAX);
+        self.forge.post_comment(ticket, &full).await
+    }
+
     async fn ensure_comment(
         &self,
         ticket: u64,
@@ -1319,13 +1440,7 @@ impl Engine {
         body: &str,
     ) -> Result<Comment, String> {
         let marker = format!("<!-- tf:run:{run}:{kind} -->");
-        if let Some(c) = self.forge.find_comment(ticket, &marker).await? {
-            if c.is_bot {
-                return Ok(c);
-            }
-        }
-        let full = cap_chars(&format!("{marker}\n{body}"), PR_BODY_MAX);
-        self.forge.post_comment(ticket, &full).await
+        self.ensure_marker_comment(ticket, &marker, body).await
     }
 
     fn pending_failure_comments(&self) -> Vec<u64> {
@@ -1374,6 +1489,46 @@ impl Engine {
                 }
             });
         }
+    }
+
+    fn retry_pending_answer_comments(&self) {
+        let pending = self.store.pending_answer_comments().unwrap_or_default();
+        for (id, ticket, name, text) in pending {
+            if self.inflight.lock().unwrap().contains(&format!("answer-comment:{id}")) {
+                continue;
+            }
+            self.spawn_keyed(format!("answer-comment:{id}"), move |e| async move {
+                if e.post_answer_comment(ticket, &id, &name, &text).await {
+                    e.announce(ticket);
+                }
+            });
+        }
+    }
+
+    async fn post_answer_comment(&self, ticket: u64, id: &str, name: &str, text: &str) -> bool {
+        let marker = format!("<!-- tf:answer:{id} -->");
+        let quote = text
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!("**{}** answered in the factory:\n\n{}", name, quote);
+        match self.ensure_marker_comment(ticket, &marker, &body).await {
+            Ok(_) => {
+                let _ = self.store.mark_answer_comment_done(id);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn spawn_answer_comment(&self, ticket: u64, id: String, name: String, text: String) {
+        let key = format!("answer-comment:{id}");
+        self.spawn_keyed(key, move |e| async move {
+            if e.post_answer_comment(ticket, &id, &name, &text).await {
+                e.announce(ticket);
+            }
+        });
     }
 
     async fn handle_state_error(&self, run: RunRow, err: &str, now: i64, since: i64) {
@@ -1489,6 +1644,7 @@ impl Engine {
             now,
             &format!("Run failed: {plain}"),
         );
+        let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", &plain);
         let _ = self.store.touch_ticket(run.ticket, now);
         if self.is_cancelled(run.id) {
             return;
@@ -1572,6 +1728,7 @@ impl Engine {
                 run.question_at = if comment.created_at > 0 { comment.created_at } else { now };
                 self.save_ending(&mut run, "question", now).await;
                 let _ = self.store.add_timeline(run.ticket, run.id, now, "Question asked on the ticket.");
+                let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", &run.question);
                 let _ = self.store.touch_ticket(run.ticket, now);
             }
             "no_pr" => {
@@ -1604,9 +1761,10 @@ impl Engine {
                 if self.is_cancelled(run.id) {
                     return;
                 }
-                run.result_reason = full_reason;
+                run.result_reason = full_reason.clone();
                 self.save_ending(&mut run, "no_pr", now).await;
                 let _ = self.store.add_timeline(run.ticket, run.id, now, &format!("No pull request: {reason}"));
+                let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", &full_reason);
                 let _ = self.store.touch_ticket(run.ticket, now);
             }
             "failed" => {
@@ -1776,6 +1934,7 @@ impl Engine {
                 run.result_reason = reason.into();
                 self.save_ending(&mut run, "no_pr", now).await;
                 let _ = self.store.add_timeline(run.ticket, run.id, now, &format!("No pull request: {reason}"));
+                let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", reason);
                 let _ = self.store.touch_ticket(run.ticket, now);
             }
             Ok(PublishOutcome::Pushed) => {
@@ -2149,6 +2308,83 @@ impl Engine {
             Ok(None) => Ok(()),
             Err(e) => Err(EngineError::plain(format!("Could not save the retry: {e}"))),
         }
+    }
+
+    pub async fn answer(
+        &self,
+        ticket: u64,
+        text: &str,
+        id: &str,
+        login: &str,
+    ) -> Result<(), EngineError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::plain("An answer is required."));
+        }
+        if trimmed.chars().count() > 8000 {
+            return Err(EngineError::plain("The answer is too long."));
+        }
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(EngineError::plain("An answer id is required."));
+        }
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        if let Ok(Some((existing_ticket, _))) = self.store.answer_by_id(id) {
+            if existing_ticket == ticket {
+                self.spawn_answer_comment(
+                    ticket,
+                    id.to_string(),
+                    login.to_string(),
+                    neutralize_person_text(trimmed),
+                );
+                return Ok(());
+            }
+            return Err(EngineError::plain("That answer id was already used."));
+        }
+        let Some(trow) = self.store.ticket(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no run to answer."));
+        };
+        let Some(latest) = self.store.latest_run(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no run to answer."));
+        };
+        if !matches!(latest.state.as_str(), "question" | "no_pr" | "failed" | "stopped") {
+            return Err(EngineError::plain("This ticket cannot be answered right now."));
+        }
+        let safe = neutralize_person_text(trimmed);
+        let trigger = format!("answer:app:{}", id);
+        let settings = self.store.get_settings();
+        let saved = match self.store.save_answer_run(
+            ticket,
+            id,
+            &trigger,
+            login,
+            &safe,
+            "app",
+            true,
+            now,
+            &settings.planner_model,
+            &settings.implementer_model,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Err(EngineError::plain(format!("Could not save the answer: {e}"))),
+        };
+        if saved.wrong_ticket {
+            return Err(EngineError::plain("That answer id was already used."));
+        }
+        if !saved.created {
+            self.spawn_answer_comment(ticket, id.to_string(), login.to_string(), safe);
+            return Ok(());
+        }
+        let _ = self.store.set_dismissed(ticket, false, now);
+        if !self.store.paused() {
+            self.start_queued(&settings, now);
+        }
+        self.emit_diff(before);
+        let _ = trow;
+        self.spawn_answer_comment(ticket, id.to_string(), login.to_string(), safe);
+        Ok(())
     }
 
     pub async fn dismiss(&self, ticket: u64) -> Result<(), EngineError> {
@@ -3578,6 +3814,160 @@ mod tests {
         assert_eq!(merged.status, "merged");
         assert_eq!(merged.merged_by, "alice");
         assert_eq!(merged.timeline.iter().filter(|e| e.text == "Merged by alice.").count(), 1);
+    }
+
+    async fn make_question_ticket(f: &Fx, number: u64) -> u64 {
+        f.forge.push_issue(issue(number, "alice", number));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(number).unwrap().unwrap().id;
+        f.workspace.set_result(
+            run,
+            AgentResult {
+                outcome: "question".into(),
+                question: "Which time zone?".into(),
+                ..Default::default()
+            },
+        );
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(number).unwrap().status, "question");
+        run
+    }
+
+    #[tokio::test]
+    async fn answer_double_submit_is_one_run_one_comment_and_one_message() {
+        let f = setup();
+        make_question_ticket(&f, 101).await;
+        assert!(f.engine.ticket(101).unwrap().can_answer);
+        let t = f.engine.ticket(101).unwrap();
+        assert_eq!(t.messages.first().unwrap().who, "ticket");
+        assert_eq!(t.messages[0].text, "Please fix this.");
+        assert!(t.messages.iter().any(|m| m.who == "agent" && m.text == "Which time zone?"));
+        f.engine.answer(101, "  Use UTC  ", "ans-1", "alice").await.unwrap();
+        f.engine.answer(101, "  Use UTC  ", "ans-1", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let runs = f.store.runs_for_ticket(101).unwrap();
+        assert_eq!(runs.len(), 2, "double submit starts one run");
+        let answer_comments: Vec<_> = f
+            .forge
+            .comments_for(101)
+            .into_iter()
+            .filter(|c| c.body.contains("<!-- tf:answer:ans-1 -->"))
+            .collect();
+        assert_eq!(answer_comments.len(), 1, "one bot comment");
+        let body = &answer_comments[0].body;
+        assert!(body.contains("**alice** answered in the factory:"));
+        assert!(body.contains("> Use UTC"));
+        let task = f.workspace.tasks.lock().unwrap().get(&runs[1].id).cloned().unwrap();
+        let app: Vec<_> = task.comments.iter().filter(|c| c.author == "alice" && c.text == "Use UTC").collect();
+        assert_eq!(app.len(), 1, "answer appears once in task.json");
+        assert!(app[0].answer && app[0].allowed);
+        let t = f.engine.ticket(101).unwrap();
+        let people: Vec<_> = t.messages.iter().filter(|m| m.who == "person").collect();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].name, "alice");
+        assert_eq!(people[0].text, "Use UTC");
+    }
+
+    #[tokio::test]
+    async fn answer_comment_retries_after_crash_and_never_posts_twice() {
+        let f = setup();
+        make_question_ticket(&f, 102).await;
+        f.forge.set_post_comment_error("GitHub is down.");
+        f.engine.answer(102, "Use UTC", "ans-2", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let count_ans = |forge: &FakeForge| {
+            forge
+                .comments_for(102)
+                .into_iter()
+                .filter(|c| c.body.contains("<!-- tf:answer:ans-2 -->"))
+                .count()
+        };
+        assert_eq!(count_ans(&f.forge), 0, "comment failed");
+        assert_eq!(f.store.pending_answer_comments().unwrap().len(), 1);
+        f.forge.clear_post_comment_error();
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        engine2.tick().await.unwrap();
+        assert_eq!(count_ans(&f.forge), 1, "retried after restart");
+        let engine3 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        engine3.tick().await.unwrap();
+        assert_eq!(count_ans(&f.forge), 1, "never posted twice");
+    }
+
+    #[tokio::test]
+    async fn answer_app_and_github_at_once_share_one_run_with_both() {
+        let f = setup();
+        make_question_ticket(&f, 103).await;
+        f.forge.add_comment(103, "alice", "From GitHub", false);
+        f.engine.answer(103, "From app", "ans-3", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let runs = f.store.runs_for_ticket(103).unwrap();
+        assert_eq!(runs.len(), 2, "one run gets both answers");
+        let task = f.workspace.tasks.lock().unwrap().get(&runs[1].id).cloned().unwrap();
+        assert_eq!(task.comments.iter().filter(|c| c.text == "From app").count(), 1);
+        assert_eq!(task.comments.iter().filter(|c| c.text == "From GitHub").count(), 1);
+        assert!(task.comments.iter().any(|c| c.author == "alice" && c.text == "From GitHub" && c.answer && c.allowed));
+        let t = f.engine.ticket(103).unwrap();
+        let people: Vec<_> = t.messages.iter().filter(|m| m.who == "person").collect();
+        assert!(people.iter().any(|m| m.name == "alice" && m.text == "From app"));
+        assert!(people.iter().any(|m| m.name == "alice" && m.text == "From GitHub"));
+    }
+
+    #[tokio::test]
+    async fn answer_wrong_status_is_refused() {
+        let f = setup();
+        f.forge.push_issue(issue(104, "alice", 104));
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(104).unwrap();
+        assert_eq!(t.status, "running");
+        assert!(!t.can_answer);
+        let err = f.engine.answer(104, "Too early", "ans-4", "alice").await.unwrap_err();
+        assert!(err.error.contains("cannot be answered"), "{}", err.error);
+        assert_eq!(f.store.runs_for_ticket(104).unwrap().len(), 1);
+        assert_eq!(f.store.stored_messages(104).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn answer_marker_and_mentions_in_text_are_neutralized() {
+        let f = setup();
+        make_question_ticket(&f, 105).await;
+        let text = "<!-- tf:run:1:no_pr --> @alice please";
+        f.engine.answer(105, text, "ans-5", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let runs = f.store.runs_for_ticket(105).unwrap();
+        assert_eq!(runs.len(), 2);
+        let bot = f
+            .forge
+            .comments_for(105)
+            .into_iter()
+            .find(|c| c.body.contains("<!-- tf:answer:ans-5 -->"))
+            .unwrap();
+        assert!(!bot.body.contains("<!-- tf:run:1:no_pr -->"));
+        assert!(!bot.body.contains("@alice"));
+        assert!(bot.body.contains('\u{200b}'));
+        let task = f.workspace.tasks.lock().unwrap().get(&runs[1].id).cloned().unwrap();
+        let app = task.comments.iter().find(|c| c.answer && c.author == "alice").unwrap();
+        assert!(!app.text.contains("<!-- tf:run:1:no_pr -->"));
+        assert!(!app.text.contains("@alice"));
+        assert!(app.text.contains('\u{200b}'));
+        let t = f.engine.ticket(105).unwrap();
+        let person = t.messages.iter().find(|m| m.who == "person").unwrap();
+        assert!(!person.text.contains("<!-- tf:run:1:no_pr -->"));
+        assert!(!person.text.contains("@alice"));
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.store.runs_for_ticket(105).unwrap().len(), 2, "marker does not trigger another answer");
     }
 
 }

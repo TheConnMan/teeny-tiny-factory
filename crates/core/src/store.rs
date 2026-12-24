@@ -67,6 +67,23 @@ pub struct RunRow {
     pub check_passed: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct StoredMessage {
+    pub at: i64,
+    pub who: String,
+    pub name: String,
+    pub text: String,
+    pub run: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedAnswer {
+    pub run: u64,
+    pub created: bool,
+    pub pending_comment: bool,
+    pub wrong_ticket: bool,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -295,7 +312,15 @@ impl Store {
                run INTEGER NOT NULL, idx INTEGER NOT NULL, line TEXT NOT NULL,
                PRIMARY KEY (run, idx));
              CREATE TABLE IF NOT EXISTS dismiss_undo (
-               ticket INTEGER PRIMARY KEY, at INTEGER NOT NULL);",
+               ticket INTEGER PRIMARY KEY, at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS answers (
+               id TEXT PRIMARY KEY, ticket INTEGER NOT NULL, at INTEGER NOT NULL,
+               name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+               run INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'app',
+               comment_pending INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS messages (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, ticket INTEGER NOT NULL, run INTEGER NOT NULL,
+               at INTEGER NOT NULL, who TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL);",
         )?;
         for col in [
             "head_sha TEXT NOT NULL DEFAULT ''",
@@ -484,6 +509,214 @@ impl Store {
             c.execute(
                 "UPDATE tickets SET dismissed=?2 WHERE number=?1",
                 params![number, if d { 1 } else { 0 }],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn answer_by_id(&self, id: &str) -> rusqlite::Result<Option<(u64, u64)>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT ticket, run FROM answers WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
+    pub fn save_answer_run(
+        &self,
+        ticket: u64,
+        id: &str,
+        trigger: &str,
+        name: &str,
+        text: &str,
+        source: &str,
+        pending_comment: bool,
+        now: i64,
+        planner_model: &str,
+        implementer_model: &str,
+    ) -> rusqlite::Result<SavedAnswer> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            if let Some((existing_ticket, existing_run)) = tx
+                .query_row(
+                    "SELECT ticket, run FROM answers WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+                )
+                .optional()?
+            {
+                tx.commit()?;
+                return Ok(SavedAnswer {
+                    run: existing_run,
+                    created: false,
+                    pending_comment: false,
+                    wrong_ticket: existing_ticket != ticket,
+                });
+            }
+            let active: Option<u64> = tx
+                .query_row(
+                    "SELECT id FROM runs WHERE ticket=?1 AND state IN ('queued','running','publishing')
+                     AND trigger LIKE 'answer:%' ORDER BY id DESC LIMIT 1",
+                    params![ticket],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let run_id = match active {
+                Some(r) => r,
+                None => {
+                    let existing: Option<u64> = tx
+                        .query_row(
+                            "SELECT id FROM runs WHERE trigger=?1",
+                            params![trigger],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match existing {
+                        Some(r) => r,
+                        None => {
+                            tx.execute(
+                                "INSERT INTO runs(ticket,trigger,state,created_at,updated_at,planner_model,implementer_model)
+                                 VALUES(?1,?2,'queued',?3,?3,?4,?5)",
+                                params![ticket, trigger, now, planner_model, implementer_model],
+                            )?;
+                            tx.last_insert_rowid() as u64
+                        }
+                    }
+                }
+            };
+            tx.execute(
+                "INSERT INTO answers(id,ticket,at,name,text,run,source,comment_pending)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    id,
+                    ticket,
+                    now,
+                    name,
+                    text,
+                    run_id,
+                    source,
+                    if pending_comment { 1 } else { 0 }
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO messages(ticket,run,at,who,name,text) VALUES(?1,?2,?3,'person',?4,?5)",
+                params![ticket, run_id, now, name, text],
+            )?;
+            let timeline = if source == "github" {
+                format!("Answer from @{} received.", name)
+            } else {
+                format!("Answer from {} received.", name)
+            };
+            tx.execute(
+                "INSERT INTO timeline(ticket,run,at,text) VALUES(?1,?2,?3,?4)",
+                params![ticket, run_id, now, timeline],
+            )?;
+            tx.execute(
+                "UPDATE tickets SET updated_at = CASE WHEN updated_at > ?2 THEN updated_at ELSE ?2 END WHERE number=?1",
+                params![ticket, now],
+            )?;
+            tx.commit()?;
+            Ok(SavedAnswer {
+                run: run_id,
+                created: true,
+                pending_comment,
+                wrong_ticket: false,
+            })
+        })
+    }
+
+    pub fn record_github_answer(
+        &self,
+        ticket: u64,
+        comment_id: u64,
+        name: &str,
+        text: &str,
+        run: u64,
+        at: i64,
+    ) -> rusqlite::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let id = format!("gh:{comment_id}");
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO answers(id,ticket,at,name,text,run,source,comment_pending)
+                 VALUES(?1,?2,?3,?4,?5,?6,'github',0)",
+                params![id, ticket, at, name, text, run],
+            )?;
+            if n > 0 {
+                tx.execute(
+                    "INSERT INTO messages(ticket,run,at,who,name,text) VALUES(?1,?2,?3,'person',?4,?5)",
+                    params![ticket, run, at, name, text],
+                )?;
+            }
+            tx.commit()?;
+            Ok(n > 0)
+        })
+    }
+
+    pub fn add_message(
+        &self,
+        ticket: u64,
+        run: u64,
+        at: i64,
+        who: &str,
+        name: &str,
+        text: &str,
+    ) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO messages(ticket,run,at,who,name,text) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![ticket, run, at, who, name, text],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn stored_messages(&self, ticket: u64) -> rusqlite::Result<Vec<StoredMessage>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT at,who,name,text,run FROM messages WHERE ticket=?1 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![ticket], |r| {
+                Ok(StoredMessage {
+                    at: r.get(0)?,
+                    who: r.get(1)?,
+                    name: r.get(2)?,
+                    text: r.get(3)?,
+                    run: r.get(4)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub fn app_answers(&self, ticket: u64) -> rusqlite::Result<Vec<(i64, String, String)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT at,name,text FROM answers WHERE ticket=?1 AND source='app' ORDER BY at, rowid",
+            )?;
+            let rows = st.query_map(params![ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
+    pub fn pending_answer_comments(&self) -> rusqlite::Result<Vec<(String, u64, String, String)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id,ticket,name,text FROM answers WHERE comment_pending=1 ORDER BY at, rowid",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect()
+        })
+    }
+
+    pub fn mark_answer_comment_done(&self, id: &str) -> rusqlite::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE answers SET comment_pending=0 WHERE id=?1",
+                params![id],
             )?;
             Ok(())
         })

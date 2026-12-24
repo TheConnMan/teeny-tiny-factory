@@ -53,6 +53,15 @@ pub struct Check {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub at: i64,
+    pub who: String,
+    pub name: String,
+    pub text: String,
+    pub run: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Next {
     pub text: String,
     pub action: String,
@@ -96,11 +105,13 @@ pub struct Ticket {
     pub can_stop: bool,
     pub can_retry: bool,
     pub can_dismiss: bool,
+    pub can_answer: bool,
     pub ci: String,
     pub ci_url: String,
     pub ci_note: String,
     pub can_run_ci: bool,
     pub next: Next,
+    pub messages: Vec<Message>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

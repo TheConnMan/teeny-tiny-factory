@@ -65,6 +65,15 @@ pub trait Backend: Send + Sync {
     async fn merge(&self, _ticket: u64, _sha: String, _login: String) -> Result<(), UserError> {
         Err(UserError::new("Merging is not available."))
     }
+    async fn answer(
+        &self,
+        _ticket: u64,
+        _text: String,
+        _id: String,
+        _login: String,
+    ) -> Result<(), UserError> {
+        Err(UserError::new("Answering is not available."))
+    }
     async fn dismiss(&self, tickets: Vec<u64>, undo: bool) -> Result<(), UserError> {
         if undo {
             return Err(UserError::new("Undo is not available."));
@@ -330,6 +339,7 @@ impl Web {
             .route("/api/settings", get(api_settings_get).post(api_settings_post))
             .route("/api/stop", post(cmd_stop))
             .route("/api/merge", post(cmd_merge))
+            .route("/api/answer", post(cmd_answer))
             .route("/api/retry", post(cmd_retry))
             .route("/api/pause", post(cmd_pause))
             .route("/api/resume", post(cmd_resume))
@@ -734,6 +744,25 @@ async fn cmd_merge(
         return json_error(StatusCode::BAD_REQUEST, "A commit id is required.");
     }
     user_result(st.backend.merge(t as u64, sha, sess.username).await)
+}
+
+async fn cmd_answer(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(t) = q.get("t").and_then(|s| parse_ticket(s)) else {
+        return json_error(StatusCode::BAD_REQUEST, "A ticket number is required.");
+    };
+    let fields = parse_form(&body);
+    let sess = match check_post(&st, &headers, &fields) {
+        Ok(s) => s,
+        Err(res) => return res,
+    };
+    let text = fields.get("text").cloned().unwrap_or_default();
+    let id = fields.get("id").cloned().unwrap_or_default();
+    user_result(st.backend.answer(t as u64, text, id, sess.username).await)
 }
 
 async fn cmd_pause(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {

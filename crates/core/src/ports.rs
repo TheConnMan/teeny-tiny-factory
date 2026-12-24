@@ -107,6 +107,10 @@ pub enum JobStatus {
 pub struct TaskComment {
     pub author: String,
     pub text: String,
+    #[serde(default)]
+    pub answer: bool,
+    #[serde(default)]
+    pub allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

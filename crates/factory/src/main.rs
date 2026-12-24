@@ -818,6 +818,16 @@ impl Backend for BackendAdapter {
         self.engine.merge(ticket, &sha, &login).await.map_err(engine_err)
     }
 
+    async fn answer(
+        &self,
+        ticket: u64,
+        text: String,
+        id: String,
+        login: String,
+    ) -> Result<(), UserError> {
+        self.engine.answer(ticket, &text, &id, &login).await.map_err(engine_err)
+    }
+
     async fn output(&self, ticket: i64, after: i64) -> Vec<Value> {
         self.engine
             .output(ticket.max(0) as u64, after.max(0) as u64)
