@@ -528,8 +528,9 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
             spend_limit_usd: 5.0,
             max_concurrent: 2,
             people: vec![Person { github: "alice".into(), chat: "alice".into() }],
-            auto_update: false,
+            update_prs: "when_needed".into(),
             base_branch: "main".into(),
+            auto_ci: false,
         })
         .unwrap();
     let engine = Arc::new(
@@ -699,11 +700,12 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         .json()
         .await
         .unwrap();
-    assert_eq!(settings_body["auto_update"], false, "missing field keeps the current setting");
+    assert_eq!(settings_body["update_prs"], "when_needed", "missing field keeps the current setting");
+    assert_eq!(settings_body["auto_ci"], false);
     assert_eq!(settings_body["base_branch"], "main");
     assert_eq!(settings_body["workflow"], "", "no workflow file reads as empty");
     let mut bad_auto = form.clone();
-    bad_auto.push(("auto_update".to_string(), "maybe".to_string()));
+    bad_auto.push(("update_prs".to_string(), "sometimes".to_string()));
     let body: Value = c
         .post(format!("{base_for_spawn}/api/settings"))
         .header("cookie", &cookie)
@@ -716,9 +718,10 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         .await
         .unwrap();
     assert_eq!(body["ok"], false);
-    assert!(body["fields"]["auto_update"].is_string());
+    assert!(body["fields"]["update_prs"].is_string());
     let mut on_auto = form.clone();
-    on_auto.push(("auto_update".to_string(), "true".to_string()));
+    on_auto.push(("update_prs".to_string(), "always".to_string()));
+    on_auto.push(("auto_ci".to_string(), "true".to_string()));
     let body: Value = c
         .post(format!("{base_for_spawn}/api/settings"))
         .header("cookie", &cookie)
@@ -740,7 +743,23 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         .json()
         .await
         .unwrap();
-    assert_eq!(settings_body["auto_update"], true);
+    assert_eq!(settings_body["update_prs"], "always");
+    assert_eq!(settings_body["auto_ci"], true);
+    let mut bad_ci = form.clone();
+    bad_ci.push(("auto_ci".to_string(), "maybe".to_string()));
+    let body: Value = c
+        .post(format!("{base_for_spawn}/api/settings"))
+        .header("cookie", &cookie)
+        .header("origin", &base_for_spawn)
+        .form(&bad_ci)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["fields"]["auto_ci"].is_string());
     let body: Value = c
         .post(format!("{base_for_spawn}/api/settings"))
         .header("cookie", &cookie)
@@ -762,7 +781,22 @@ async fn buttons_work_over_http_with_fake_cluster_and_github_standin() {
         .json()
         .await
         .unwrap();
-    assert_eq!(settings_body["auto_update"], true, "missing field leaves true unchanged");
+    assert_eq!(settings_body["update_prs"], "always", "missing field leaves always unchanged");
+    assert_eq!(settings_body["auto_ci"], true, "missing field leaves true unchanged");
+    let mut off_ci = form.clone();
+    off_ci.push(("auto_ci".to_string(), "false".to_string()));
+    let body: Value = c
+        .post(format!("{base_for_spawn}/api/settings"))
+        .header("cookie", &cookie)
+        .header("origin", &base_for_spawn)
+        .form(&off_ci)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true);
     assert_eq!(post("/api/stop?t=3").await["ok"], true);
     assert_eq!(post("/api/retry?t=3").await["ok"], true);
     engine.tick().await.unwrap();

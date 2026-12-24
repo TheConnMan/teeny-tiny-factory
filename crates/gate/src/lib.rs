@@ -366,4 +366,50 @@ mod tests {
         assert_eq!(seen[2].1, "client-chosen-session");
     }
 
+    #[tokio::test]
+    async fn allowed_models_are_tied_to_each_run_token() {
+        let (base, _) = start_upstream(false, StatusCode::OK).await;
+        let ledger = Arc::new(MemoryLedger::new());
+        let old_token = ledger.issue_with_models(21, 5.0, &["old".to_string()]);
+        let new_token = ledger.issue_with_models(22, 5.0, &["new".to_string()]);
+        let gate = start_gate(config(base), ledger.clone()).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{gate}/v1/chat/completions"))
+            .bearer_auth(&new_token)
+            .json(&json!({"model": "new", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "the next run uses its new model");
+        let resp = client
+            .post(format!("{gate}/v1/chat/completions"))
+            .bearer_auth(&old_token)
+            .json(&json!({"model": "new", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "the old token cannot use the new model");
+        assert!(resp.text().await.unwrap().contains("not allowed"));
+        let resp = client
+            .post(format!("{gate}/v1/chat/completions"))
+            .bearer_auth(&old_token)
+            .json(&json!({"model": "old", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "the old token still uses its own model");
+        let listed: Value = client
+            .get(format!("{gate}/v1/models"))
+            .bearer_auth(&new_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["data"][0]["id"], "new");
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    }
+
 }

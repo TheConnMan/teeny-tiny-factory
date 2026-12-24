@@ -157,8 +157,9 @@ impl Config {
                 .iter()
                 .map(|g| Person { github: g.clone(), chat: String::new() })
                 .collect(),
-            auto_update: false,
+            update_prs: "when_needed".into(),
             base_branch: String::new(),
+            auto_ci: false,
         }
     }
 }
@@ -452,6 +453,7 @@ impl Forge for ForgeAdapter {
             state: info.state,
             url: info.url,
             note: info.note,
+            infra: info.infra,
         })
     }
 
@@ -551,6 +553,151 @@ impl Forge for ForgeAdapter {
             tf_github::PublishOutcome::Pushed { .. } => CorePublish::Pushed,
             tf_github::PublishOutcome::NoChanges => CorePublish::NoChanges,
         })
+    }
+
+    async fn publish_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        _base: &str,
+        message: &str,
+        auto_ci: bool,
+    ) -> PortResult<(CorePublish, bool)> {
+        let gh = self.gh(&self.configured_label())?;
+        let (out, skipped) = gh
+            .publish_with_ci(repo_dir, git_dir, branch, message, auto_ci)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            match out {
+                tf_github::PublishOutcome::Pushed { .. } => CorePublish::Pushed,
+                tf_github::PublishOutcome::NoChanges => CorePublish::NoChanges,
+            },
+            skipped,
+        ))
+    }
+
+    async fn publish_branch_update_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        old_sha: &str,
+        message: &str,
+        auto_ci: bool,
+    ) -> PortResult<(CorePublish, bool)> {
+        let gh = self.gh(&self.configured_label())?;
+        let (out, skipped) = gh
+            .publish_branch_update_with_ci(repo_dir, git_dir, branch, old_sha, message, auto_ci)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            match out {
+                tf_github::PublishOutcome::Pushed { .. } => CorePublish::Pushed,
+                tf_github::PublishOutcome::NoChanges => CorePublish::NoChanges,
+            },
+            skipped,
+        ))
+    }
+
+    async fn prepare_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> PortResult<(tf_core::ConflictPrep, bool)> {
+        let gh = self.gh(&self.configured_label())?;
+        let (prep, skipped) = gh
+            .prepare_conflict_with_ci(branch, sha, repo_dir, git_dir, auto_ci)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            tf_core::ConflictPrep {
+                clean: prep.clean,
+                new_sha: prep.new_sha,
+                conflict_files: prep.conflict_files,
+                default_changes: prep.default_changes,
+                default_sha: prep.default_sha,
+                up_to_date: prep.up_to_date,
+            },
+            skipped,
+        ))
+    }
+
+    async fn finish_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> PortResult<(tf_core::ConflictFinish, bool)> {
+        let gh = self.gh(&self.configured_label())?;
+        let (out, skipped) = gh
+            .finish_conflict_with_ci(branch, sha, message, repo_dir, git_dir, auto_ci)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            tf_core::ConflictFinish {
+                new_sha: out.new_sha,
+                default_sha: out.default_sha,
+                up_to_date: out.up_to_date,
+            },
+            skipped,
+        ))
+    }
+
+    async fn merge_default_into_branch_ci(
+        &self,
+        branch: &str,
+        expected_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> PortResult<(tf_core::UpdateMerge, bool)> {
+        let gh = self.gh(&self.configured_label())?;
+        let (out, skipped) = gh
+            .merge_default_into_branch_with_ci(branch, expected_sha, repo_dir, git_dir, auto_ci)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            tf_core::UpdateMerge {
+                clean: out.clean,
+                head_sha: out.head_sha,
+                new_sha: out.new_sha,
+                conflict_files: out.conflict_files,
+                default_changes: out.default_changes,
+                default_sha: out.default_sha,
+            },
+            skipped,
+        ))
+    }
+
+    async fn ci_failure(&self, head_sha: &str, branch: &str) -> PortResult<tf_core::CiFailure> {
+        let gh = self.gh(&self.configured_label())?;
+        let out = gh
+            .ci_failure(head_sha, branch)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tf_core::CiFailure {
+            failed_jobs: out.failed_jobs,
+            logs: out.logs,
+            note: out.note,
+        })
+    }
+
+    async fn ci_base_failures(&self) -> PortResult<Vec<String>> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.ci_base_failures().await.map_err(|e| e.to_string())
+    }
+
+    async fn ci_rerun(&self, head_sha: &str, branch: &str) -> PortResult<()> {
+        let gh = self.gh(&self.configured_label())?;
+        gh.ci_rerun(head_sha, branch).await.map_err(|e| e.to_string())
     }
 
     async fn default_head(&self) -> PortResult<String> {
@@ -736,11 +883,15 @@ struct GateAdapter {
 #[async_trait]
 impl Gate for GateAdapter {
     async fn issue(&self, run: u64, cap_usd: f64) -> PortResult<String> {
+        self.issue_with_models(run, cap_usd, &[]).await
+    }
+
+    async fn issue_with_models(&self, run: u64, cap_usd: f64, models: &[String]) -> PortResult<String> {
         let mut tokens = self.tokens.lock().unwrap();
         if let Some(t) = tokens.get(&run) {
             return Ok(t.clone());
         }
-        let token = self.ledger.issue(run as i64, cap_usd);
+        let token = self.ledger.issue_with_models(run as i64, cap_usd, models);
         tokens.insert(run, token.clone());
         Ok(token)
     }
@@ -944,16 +1095,28 @@ impl Backend for BackendAdapter {
             },
             None => cur.max_concurrent,
         };
-        let auto_update = match fields.get("auto_update") {
+        let update_prs = match fields.get("update_prs") {
+            Some(raw) => match raw.trim() {
+                "when_needed" | "always" => raw.trim().to_string(),
+                _ => {
+                    return Err(UserError::new(
+                        "The update_prs setting must be when_needed or always.",
+                    )
+                    .field("update_prs", "Enter when_needed or always."));
+                }
+            },
+            None => cur.update_prs.clone(),
+        };
+        let auto_ci = match fields.get("auto_ci") {
             Some(raw) => match raw.trim() {
                 "true" => true,
                 "false" => false,
                 _ => {
-                    return Err(UserError::new("The auto_update setting must be true or false.")
-                        .field("auto_update", "Enter true or false."));
+                    return Err(UserError::new("The auto_ci setting must be true or false.")
+                        .field("auto_ci", "Enter true or false."));
                 }
             },
-            None => cur.auto_update,
+            None => cur.auto_ci,
         };
         let input = SettingsInput {
             repo: get("repo", cur.repo.clone()),
@@ -964,7 +1127,8 @@ impl Backend for BackendAdapter {
             spend_limit_usd,
             max_concurrent,
             people,
-            auto_update,
+            update_prs,
+            auto_ci,
         };
         self.engine.update_settings(input).await.map_err(engine_err)
     }
@@ -1005,6 +1169,19 @@ impl Backend for BackendAdapter {
 
     async fn fix_conflict(&self, ticket: u64, sha: String) -> Result<(), UserError> {
         self.engine.fix_conflict(ticket, &sha).await.map_err(engine_err)
+    }
+
+    async fn message(
+        &self,
+        ticket: u64,
+        text: String,
+        id: String,
+        login: String,
+    ) -> Result<(), UserError> {
+        self.engine
+            .message(ticket, &text, &id, &login)
+            .await
+            .map_err(engine_err)
     }
 
     async fn output(&self, ticket: i64, after: i64) -> Vec<Value> {

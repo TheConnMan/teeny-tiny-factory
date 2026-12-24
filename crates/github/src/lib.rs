@@ -166,6 +166,14 @@ pub struct CiInfo {
     pub state: String,
     pub url: String,
     pub note: String,
+    pub infra: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CiFailure {
+    pub failed_jobs: Vec<String>,
+    pub logs: String,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,8 +540,8 @@ impl GitHub {
         Ok(items)
     }
 
-    async fn workflows_at(&self, token: &str, ref_name: &str) -> Result<(Option<bool>, String), Error> {
-        let cache_key = format!("workflows:{ref_name}");
+    async fn workflows_at(&self, token: &str, ref_name: &str, version: &str) -> Result<(Option<bool>, String), Error> {
+        let cache_key = format!("workflows:{ref_name}:{version}");
         if let Some((at, has, note)) = self.workflows_cache.lock().unwrap().get(&cache_key).cloned() {
             if unix_now() - at < 300 {
                 if note.is_empty() {
@@ -979,11 +987,12 @@ impl GitHub {
             format!("{}/checks", pr_url.trim_end_matches('/'))
         };
         let default = self.default_branch(&token).await?;
-        let (def_has, def_note) = self.workflows_at(&token, &default).await?;
+        let default_head = self.default_head().await.unwrap_or_default();
+        let (def_has, def_note) = self.workflows_at(&token, &default, &default_head).await?;
         let (head_has, head_note) = if branch.is_empty() || branch == default {
             (def_has, def_note.clone())
         } else {
-            self.workflows_at(&token, branch).await?
+            self.workflows_at(&token, branch, head_sha).await?
         };
         if !def_note.is_empty() || !head_note.is_empty() {
             let note = if !def_note.is_empty() { def_note } else { head_note };
@@ -992,6 +1001,7 @@ impl GitHub {
                 state: "unknown".into(),
                 url: checks_url,
                 note,
+                infra: false,
             });
         }
         let has_workflows = def_has.unwrap_or(false) || head_has.unwrap_or(false);
@@ -1001,6 +1011,7 @@ impl GitHub {
                 state: "no_ci".into(),
                 url: String::new(),
                 note: String::new(),
+                infra: false,
             });
         }
         let denial_key = format!("ci:{number}:{}", if head_sha.is_empty() { branch } else { head_sha });
@@ -1011,6 +1022,7 @@ impl GitHub {
                     state: "unknown".into(),
                     url: checks_url,
                     note,
+                infra: false,
                 });
             }
         }
@@ -1042,6 +1054,7 @@ impl GitHub {
                     state: "unknown".into(),
                     url: checks_url,
                     note: deny_note,
+                infra: false,
                 });
             }
             Err(Error::Api { status: 404, .. }) => Vec::new(),
@@ -1067,6 +1080,7 @@ impl GitHub {
                         state: "unknown".into(),
                         url: checks_url,
                         note: deny_note,
+                infra: false,
                     });
                 }
                 Err(Error::Api { status: 404, .. }) => {}
@@ -1075,6 +1089,8 @@ impl GitHub {
         }
         let mut any_running = false;
         let mut any_failed = false;
+        let mut any_failed_code = false;
+        let mut any_failed_infra = false;
         let mut any_passed = false;
         for item in runs.iter().chain(checks.iter()) {
             let status = item.get("status").and_then(as_str).unwrap_or("").to_ascii_lowercase();
@@ -1085,11 +1101,15 @@ impl GitHub {
                 .to_ascii_lowercase();
             if !status.is_empty() && status != "completed" {
                 any_running = true;
+            } else if matches!(conclusion.as_str(), "failure" | "timed_out") {
+                any_failed = true;
+                any_failed_code = true;
             } else if matches!(
                 conclusion.as_str(),
-                "failure" | "cancelled" | "timed_out" | "action_required" | "startup_failure" | "stale"
+                "cancelled" | "action_required" | "startup_failure" | "stale"
             ) {
                 any_failed = true;
+                any_failed_infra = true;
             } else if matches!(conclusion.as_str(), "success" | "skipped" | "neutral") {
                 any_passed = true;
             }
@@ -1108,7 +1128,252 @@ impl GitHub {
             state: state.into(),
             url: checks_url,
             note: String::new(),
+            infra: any_failed_infra && !any_failed_code,
         })
+    }
+
+    pub async fn ci_failure(&self, head_sha: &str, branch: &str) -> Result<CiFailure, Error> {
+        let token = self.installation_token().await?;
+        let runs_url = if !head_sha.is_empty() {
+            self.api_url(&format!(
+                "repos/{}/{}/actions/runs?head_sha={}&per_page=100&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                enc(head_sha)
+            ))
+        } else {
+            self.api_url(&format!(
+                "repos/{}/{}/actions/runs?branch={}&per_page=100&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                enc(branch)
+            ))
+        };
+        let note_403 = "The bot isn't allowed to read CI logs; look on GitHub.".to_string();
+        let runs = match self.get_paged_object(&runs_url, &token, "workflow_runs").await {
+            Ok(v) => v,
+            Err(Error::Api { status: 403, .. }) => {
+                return Ok(CiFailure {
+                    note: note_403,
+                    ..Default::default()
+                })
+            }
+            Err(Error::Api { status: 404, .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut failed_jobs: Vec<String> = Vec::new();
+        let mut logs_parts: Vec<String> = Vec::new();
+        for run in runs {
+            let status = run.get("status").and_then(as_str).unwrap_or("").to_ascii_lowercase();
+            let conclusion = run
+                .get("conclusion")
+                .and_then(as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !status.is_empty() && status != "completed" {
+                continue;
+            }
+            if matches!(conclusion.as_str(), "success" | "skipped" | "neutral" | "") {
+                continue;
+            }
+            let Some(run_id) = run.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let jobs_url = self.api_url(&format!(
+                "repos/{}/{}/actions/runs/{}/jobs?per_page=100&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                run_id
+            ));
+            let jobs = match self.get_paged_object(&jobs_url, &token, "jobs").await {
+                Ok(v) => v,
+                Err(Error::Api { status: 403, .. }) => {
+                    return Ok(CiFailure {
+                        note: note_403,
+                        ..Default::default()
+                    })
+                }
+                Err(Error::Api { status: 404, .. }) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            for job in jobs {
+                let jstatus = job.get("status").and_then(as_str).unwrap_or("").to_ascii_lowercase();
+                let jconclusion = job
+                    .get("conclusion")
+                    .and_then(as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !jstatus.is_empty() && jstatus != "completed" {
+                    continue;
+                }
+                if matches!(jconclusion.as_str(), "success" | "skipped" | "neutral" | "") {
+                    continue;
+                }
+                let name = job
+                    .get("name")
+                    .and_then(as_str)
+                    .unwrap_or("job")
+                    .to_string();
+                if !failed_jobs.contains(&name) {
+                    failed_jobs.push(name.clone());
+                }
+                if let Some(job_id) = job.get("id").and_then(|v| v.as_u64()) {
+                    let log_url = self.api_url(&format!(
+                        "repos/{}/{}/actions/jobs/{}/logs",
+                        enc(&self.owner),
+                        enc(&self.name),
+                        job_id
+                    ));
+                    match self.ci_log_text(&log_url, &token).await {
+                        Ok(text) => {
+                            let red = redact_ci_log(&text);
+                            let tail = tail_chars(&red, 4000);
+                            logs_parts.push(format!("Job {name}:\n{tail}"));
+                        }
+                        Err(Error::Api { status: 403, .. }) => {
+                            return Ok(CiFailure {
+                                note: note_403,
+                                ..Default::default()
+                            })
+                        }
+                        Err(Error::Api { status: 404, .. }) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        let joined = logs_parts.join("\n\n");
+        let logs = tail_chars(&joined, 16000);
+        Ok(CiFailure {
+            failed_jobs,
+            logs,
+            note: String::new(),
+        })
+    }
+
+    async fn ci_log_text(&self, url: &str, token: &str) -> Result<String, Error> {
+        let req = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "tiny-factory");
+        let resp = self.send_checked(req, &[token]).await?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|_| Error::Http("Could not read the CI log".into()))?;
+        let cap = bytes.len().min(262_144);
+        Ok(String::from_utf8_lossy(&bytes[..cap]).to_string())
+    }
+
+    pub async fn ci_base_failures(&self) -> Result<Vec<String>, Error> {
+        let token = self.installation_token().await?;
+        let default = self.default_branch(&token).await?;
+        let runs_url = self.api_url(&format!(
+            "repos/{}/{}/actions/runs?branch={}&per_page=5&page=1",
+            enc(&self.owner),
+            enc(&self.name),
+            enc(&default)
+        ));
+        let runs = match self.get_paged_object(&runs_url, &token, "workflow_runs").await {
+            Ok(v) => v,
+            Err(Error::Api { status: 403, .. }) => return Ok(Vec::new()),
+            Err(Error::Api { status: 404, .. }) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let Some(run) = runs.into_iter().find(|r| {
+            let status = r.get("status").and_then(as_str).unwrap_or("");
+            status == "completed"
+        }) else {
+            return Ok(Vec::new());
+        };
+        let conclusion = run
+            .get("conclusion")
+            .and_then(as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(conclusion.as_str(), "success" | "skipped" | "neutral" | "") {
+            return Ok(Vec::new());
+        }
+        let Some(run_id) = run.get("id").and_then(|v| v.as_u64()) else {
+            return Ok(Vec::new());
+        };
+        let jobs_url = self.api_url(&format!(
+            "repos/{}/{}/actions/runs/{}/jobs?per_page=100&page=1",
+            enc(&self.owner),
+            enc(&self.name),
+            run_id
+        ));
+        let jobs = match self.get_paged_object(&jobs_url, &token, "jobs").await {
+            Ok(v) => v,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut out = Vec::new();
+        for job in jobs {
+            let conclusion = job
+                .get("conclusion")
+                .and_then(as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(conclusion.as_str(), "success" | "skipped" | "neutral" | "") {
+                continue;
+            }
+            let name = job.get("name").and_then(as_str).unwrap_or("job").to_string();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn ci_rerun(&self, head_sha: &str, branch: &str) -> Result<(), Error> {
+        let token = self.installation_token().await?;
+        let runs_url = if !head_sha.is_empty() {
+            self.api_url(&format!(
+                "repos/{}/{}/actions/runs?head_sha={}&per_page=20&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                enc(head_sha)
+            ))
+        } else {
+            self.api_url(&format!(
+                "repos/{}/{}/actions/runs?branch={}&per_page=20&page=1",
+                enc(&self.owner),
+                enc(&self.name),
+                enc(branch)
+            ))
+        };
+        let runs = match self.get_paged_object(&runs_url, &token, "workflow_runs").await {
+            Ok(v) => v,
+            Err(Error::Api { status: 403, .. }) => {
+                return Err(Error::Refused(
+                    "The bot isn't allowed to rerun CI; look on GitHub.".into(),
+                ))
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(run) = runs.into_iter().find(|r| {
+            let conclusion = r
+                .get("conclusion")
+                .and_then(as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !matches!(conclusion.as_str(), "success" | "skipped" | "neutral" | "")
+        }) else {
+            return Err(Error::Refused("No CI run was found to rerun.".into()));
+        };
+        let Some(run_id) = run.get("id").and_then(|v| v.as_u64()) else {
+            return Err(Error::Refused("No CI run was found to rerun.".into()));
+        };
+        let url = self.api_url(&format!(
+            "repos/{}/{}/actions/runs/{}/rerun",
+            enc(&self.owner),
+            enc(&self.name),
+            run_id
+        ));
+        self.post_json(&url, &token, &json!({})).await?;
+        Ok(())
     }
 
     pub async fn checkout(&self, repo_dir: &Path, git_dir: &Path) -> Result<String, Error> {
@@ -1238,6 +1503,20 @@ impl GitHub {
         branch: &str,
         message: &str,
     ) -> Result<PublishOutcome, Error> {
+        Ok(self
+            .publish_with_ci(repo_dir, git_dir, branch, message, false)
+            .await?
+            .0)
+    }
+
+    pub async fn publish_with_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        message: &str,
+        auto_ci: bool,
+    ) -> Result<(PublishOutcome, bool), Error> {
         validate_branch(self, branch).await?;
         let head_ref = self
             .git(&git_base_args_with(Some(git_dir), None, &["symbolic-ref", "--short", "HEAD"]), None, None, &[], 30)
@@ -1300,7 +1579,7 @@ impl GitHub {
             }
         }
         if base_entries == new_entries {
-            return Ok(PublishOutcome::NoChanges);
+            return Ok((PublishOutcome::NoChanges, false));
         }
         self.git(
             &git_base_args_with(Some(git_dir), None, &["read-tree", "--empty"]),
@@ -1329,7 +1608,7 @@ impl GitHub {
             .await
             .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
         if new_tree == base_tree {
-            return Ok(PublishOutcome::NoChanges);
+            return Ok((PublishOutcome::NoChanges, false));
         }
         let branch_ref = format!("refs/heads/{}", branch);
         let existing = self
@@ -1373,10 +1652,11 @@ impl GitHub {
                 commit_sha = Some(existing_sha.to_string());
             }
         }
+        let skip_ci = !auto_ci || entries_touch_ci(&base_entries, &new_entries);
         let sha = match commit_sha {
             Some(sha) => sha,
             None => {
-                let full_message = ensure_skip_ci(message);
+                let full_message = apply_skip_ci(message, skip_ci);
                 let args = git_base_args_with(
                     Some(git_dir),
                     None,
@@ -1412,7 +1692,7 @@ impl GitHub {
             GIT_TIMEOUT,
         )
         .await?;
-        Ok(PublishOutcome::Pushed { sha })
+        Ok((PublishOutcome::Pushed { sha }, skip_ci))
     }
 
     async fn remote_branch_sha(&self, git_dir: &Path, token: &str, branch: &str) -> Result<String, Error> {
@@ -1446,7 +1726,8 @@ impl GitHub {
         parents: &[&str],
         message: &str,
         bot: &BotIdentity,
-    ) -> Result<String, Error> {
+        auto_ci: bool,
+    ) -> Result<(String, bool), Error> {
         clean_untrusted(repo_dir, repo_dir)?;
         let base_ls = self
             .git(
@@ -1550,7 +1831,8 @@ impl GitHub {
         }
         args.push(OsString::from("-F"));
         args.push(OsString::from("-"));
-        let full_message = ensure_skip_ci(message);
+        let skip_ci = !auto_ci || entries_touch_ci(&base_entries, &new_entries);
+        let full_message = apply_skip_ci(message, skip_ci);
         let env = [
             ("GIT_AUTHOR_NAME", bot.login.as_str()),
             ("GIT_AUTHOR_EMAIL", bot.email.as_str()),
@@ -1560,7 +1842,7 @@ impl GitHub {
         let out = self
             .git(&args, Some(full_message.as_bytes()), None, &env, 60)
             .await?;
-        Ok(String::from_utf8_lossy(&out).trim().to_string())
+        Ok((String::from_utf8_lossy(&out).trim().to_string(), skip_ci))
     }
 
     async fn push_conflict_branch(
@@ -1744,7 +2026,22 @@ impl GitHub {
         repo_dir: &Path,
         git_dir: &Path,
     ) -> Result<ConflictPrep, Error> {
-        self.prepare_conflict_inner(branch, sha, repo_dir, git_dir, true).await
+        Ok(self
+            .prepare_conflict_inner(branch, sha, repo_dir, git_dir, true, false)
+            .await?
+            .0)
+    }
+
+    pub async fn prepare_conflict_with_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(ConflictPrep, bool), Error> {
+        self.prepare_conflict_inner(branch, sha, repo_dir, git_dir, true, auto_ci)
+            .await
     }
 
     pub async fn prepare_update(
@@ -1754,7 +2051,10 @@ impl GitHub {
         repo_dir: &Path,
         git_dir: &Path,
     ) -> Result<ConflictPrep, Error> {
-        self.prepare_conflict_inner(branch, sha, repo_dir, git_dir, false).await
+        Ok(self
+            .prepare_conflict_inner(branch, sha, repo_dir, git_dir, false, false)
+            .await?
+            .0)
     }
 
     async fn prepare_conflict_inner(
@@ -1764,7 +2064,8 @@ impl GitHub {
         repo_dir: &Path,
         git_dir: &Path,
         push_clean: bool,
-    ) -> Result<ConflictPrep, Error> {
+        auto_ci: bool,
+    ) -> Result<(ConflictPrep, bool), Error> {
         validate_branch(self, branch).await?;
         let token = self.installation_token().await?;
         let _bot = self.bot_identity(&token).await?;
@@ -1854,14 +2155,17 @@ impl GitHub {
             )
             .await?;
         if ancestor.status.success() {
-            return Ok(ConflictPrep {
-                clean: true,
-                new_sha: sha.to_string(),
-                conflict_files: Vec::new(),
-                default_changes: Vec::new(),
-                default_sha,
-                up_to_date: true,
-            });
+            return Ok((
+                ConflictPrep {
+                    clean: true,
+                    new_sha: sha.to_string(),
+                    conflict_files: Vec::new(),
+                    default_changes: Vec::new(),
+                    default_sha,
+                    up_to_date: true,
+                },
+                false,
+            ));
         }
         self.git(
             &git_base_args_with(Some(git_dir), None, &["update-ref", &refspec, sha]),
@@ -1956,17 +2260,20 @@ impl GitHub {
             .await?;
         if merge_out.status.success() {
             if !push_clean {
-                return Ok(ConflictPrep {
-                    clean: true,
-                    new_sha: String::new(),
-                    conflict_files: Vec::new(),
-                    default_changes,
-                    default_sha,
-                    up_to_date: false,
-                });
+                return Ok((
+                    ConflictPrep {
+                        clean: true,
+                        new_sha: String::new(),
+                        conflict_files: Vec::new(),
+                        default_changes,
+                        default_sha,
+                        up_to_date: false,
+                    },
+                    false,
+                ));
             }
             let bot = _bot;
-            let new_sha = self
+            let (new_sha, skipped) = self
                 .commit_conflict_worktree(
                     repo_dir,
                     git_dir,
@@ -1974,6 +2281,7 @@ impl GitHub {
                     &[sha, &default_sha],
                     &format!("Merge {} into {}", default, branch),
                     &bot,
+                    auto_ci,
                 )
                 .await?;
             self.push_conflict_branch(git_dir, &token, branch, sha, &new_sha).await?;
@@ -1986,14 +2294,17 @@ impl GitHub {
                     30,
                 )
                 .await;
-            return Ok(ConflictPrep {
-                clean: true,
-                new_sha,
-                conflict_files: Vec::new(),
-                default_changes,
-                default_sha,
-                up_to_date: false,
-            });
+            return Ok((
+                ConflictPrep {
+                    clean: true,
+                    new_sha,
+                    conflict_files: Vec::new(),
+                    default_changes,
+                    default_sha,
+                    up_to_date: false,
+                },
+                skipped,
+            ));
         }
         let files_out = self
             .git(
@@ -2020,14 +2331,17 @@ impl GitHub {
             let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("merge failed");
             return Err(Error::Refused(format!("Could not merge the default branch: {}", line)));
         }
-        Ok(ConflictPrep {
-            clean: false,
-            new_sha: String::new(),
-            conflict_files,
-            default_changes,
-            default_sha,
-            up_to_date: false,
-        })
+        Ok((
+            ConflictPrep {
+                clean: false,
+                new_sha: String::new(),
+                conflict_files,
+                default_changes,
+                default_sha,
+                up_to_date: false,
+            },
+            false,
+        ))
     }
 
     pub async fn finish_conflict(
@@ -2038,6 +2352,21 @@ impl GitHub {
         repo_dir: &Path,
         git_dir: &Path,
     ) -> Result<ConflictFinish, Error> {
+        Ok(self
+            .finish_conflict_with_ci(branch, sha, message, repo_dir, git_dir, false)
+            .await?
+            .0)
+    }
+
+    pub async fn finish_conflict_with_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(ConflictFinish, bool), Error> {
         validate_branch(self, branch).await?;
         let token = self.installation_token().await?;
         let bot = self.bot_identity(&token).await?;
@@ -2060,21 +2389,24 @@ impl GitHub {
                     "The pull request branch could not be read".into(),
                 ));
             }
-            let prep = self
-                .prepare_conflict_inner(branch, &current_head, repo_dir, git_dir, true)
+            let (prep, skipped) = self
+                .prepare_conflict_inner(branch, &current_head, repo_dir, git_dir, true, auto_ci)
                 .await?;
             if prep.clean {
-                return Ok(ConflictFinish {
-                    new_sha: prep.new_sha,
-                    default_sha: prep.default_sha,
-                    up_to_date: prep.up_to_date,
-                });
+                return Ok((
+                    ConflictFinish {
+                        new_sha: prep.new_sha,
+                        default_sha: prep.default_sha,
+                        up_to_date: prep.up_to_date,
+                    },
+                    skipped,
+                ));
             }
             return Err(Error::Refused(
                 "The branch or default branch moved; the conflict was redone from the new heads".into(),
             ));
         }
-        let new_sha = self
+        let (new_sha, skipped) = self
             .commit_conflict_worktree(
                 repo_dir,
                 git_dir,
@@ -2082,6 +2414,7 @@ impl GitHub {
                 &[sha, &merge_head],
                 message,
                 &bot,
+                auto_ci,
             )
             .await?;
         self.push_conflict_branch(git_dir, &token, branch, sha, &new_sha).await?;
@@ -2095,7 +2428,14 @@ impl GitHub {
                 30,
             )
             .await;
-        Ok(ConflictFinish { new_sha, default_sha: merge_head, up_to_date: false })
+        Ok((
+            ConflictFinish {
+                new_sha,
+                default_sha: merge_head,
+                up_to_date: false,
+            },
+            skipped,
+        ))
     }
 
     async fn setup_git_remote(&self, git_dir: &Path) -> Result<(), Error> {
@@ -2188,10 +2528,24 @@ impl GitHub {
     pub async fn merge_default_into_branch(
         &self,
         branch: &str,
-        _expected_sha: &str,
+        expected_sha: &str,
         repo_dir: &Path,
         git_dir: &Path,
     ) -> Result<UpdateMerge, Error> {
+        Ok(self
+            .merge_default_into_branch_with_ci(branch, expected_sha, repo_dir, git_dir, false)
+            .await?
+            .0)
+    }
+
+    pub async fn merge_default_into_branch_with_ci(
+        &self,
+        branch: &str,
+        _expected_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(UpdateMerge, bool), Error> {
         validate_branch(self, branch).await?;
         let token = self.installation_token().await?;
         let bot = self.bot_identity(&token).await?;
@@ -2220,14 +2574,17 @@ impl GitHub {
                 )
                 .await?;
             if ancestor.status.success() {
-                return Ok(UpdateMerge {
-                    clean: true,
-                    head_sha: branch_sha.clone(),
-                    new_sha: branch_sha,
-                    conflict_files: Vec::new(),
-                    default_changes: Vec::new(),
-                    default_sha,
-                });
+                return Ok((
+                    UpdateMerge {
+                        clean: true,
+                        head_sha: branch_sha.clone(),
+                        new_sha: branch_sha,
+                        conflict_files: Vec::new(),
+                        default_changes: Vec::new(),
+                        default_sha,
+                    },
+                    false,
+                ));
             }
             let merge_base = self
                 .git(
@@ -2280,7 +2637,7 @@ impl GitHub {
                 .await?;
             if merge_out.status.success() {
                 let message = format!("Merge {} into {}", default, branch);
-                let new_sha = self
+                let (new_sha, skipped) = self
                     .commit_conflict_worktree(
                         repo_dir,
                         git_dir,
@@ -2288,6 +2645,7 @@ impl GitHub {
                         &[&branch_sha, &default_sha],
                         &message,
                         &bot,
+                        auto_ci,
                     )
                     .await?;
                 match self.push_conflict_branch(git_dir, &token, branch, &branch_sha, &new_sha).await {
@@ -2301,14 +2659,17 @@ impl GitHub {
                                 30,
                             )
                             .await;
-                        return Ok(UpdateMerge {
-                            clean: true,
-                            head_sha: branch_sha,
-                            new_sha,
-                            conflict_files: Vec::new(),
-                            default_changes,
-                            default_sha,
-                        });
+                        return Ok((
+                            UpdateMerge {
+                                clean: true,
+                                head_sha: branch_sha,
+                                new_sha,
+                                conflict_files: Vec::new(),
+                                default_changes,
+                                default_sha,
+                            },
+                            skipped,
+                        ));
                     }
                     Err(e) if Self::is_moved_branch_error(&e) => continue,
                     Err(e) => return Err(e),
@@ -2335,14 +2696,17 @@ impl GitHub {
                 .map(String::from)
                 .collect();
             if !conflict_files.is_empty() {
-                return Ok(UpdateMerge {
-                    clean: false,
-                    head_sha: branch_sha,
-                    new_sha: String::new(),
-                    conflict_files,
-                    default_changes,
-                    default_sha,
-                });
+                return Ok((
+                    UpdateMerge {
+                        clean: false,
+                        head_sha: branch_sha,
+                        new_sha: String::new(),
+                        conflict_files,
+                        default_changes,
+                        default_sha,
+                    },
+                    false,
+                ));
             }
             let stderr = String::from_utf8_lossy(&merge_out.stderr);
             let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("merge failed");
@@ -2379,6 +2743,21 @@ impl GitHub {
         old_sha: &str,
         message: &str,
     ) -> Result<PublishOutcome, Error> {
+        Ok(self
+            .publish_branch_update_with_ci(repo_dir, git_dir, branch, old_sha, message, false)
+            .await?
+            .0)
+    }
+
+    pub async fn publish_branch_update_with_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        old_sha: &str,
+        message: &str,
+        auto_ci: bool,
+    ) -> Result<(PublishOutcome, bool), Error> {
         validate_branch(self, branch).await?;
         let token = self.installation_token().await?;
         let bot = self.bot_identity(&token).await?;
@@ -2462,9 +2841,10 @@ impl GitHub {
             .await
             .map(|o| String::from_utf8_lossy(&o).trim().to_string())?;
         if new_tree == base_tree {
-            return Ok(PublishOutcome::NoChanges);
+            return Ok((PublishOutcome::NoChanges, false));
         }
-        let full_message = ensure_skip_ci(message);
+        let skip_ci = !auto_ci || entries_touch_ci(&base_entries, &new_entries);
+        let full_message = apply_skip_ci(message, skip_ci);
         let args = git_base_args_with(
             Some(git_dir),
             None,
@@ -2509,7 +2889,7 @@ impl GitHub {
                 30,
             )
             .await;
-        Ok(PublishOutcome::Pushed { sha: new_sha })
+        Ok((PublishOutcome::Pushed { sha: new_sha }, skip_ci))
     }
 
     pub async fn workflow_text(&self) -> Result<String, Error> {
@@ -2816,6 +3196,116 @@ async fn validate_branch(gh: &GitHub, branch: &str) -> Result<(), Error> {
         .await
         .map_err(|_| Error::Refused("The branch name is not valid".into()))?;
     Ok(())
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else {
+        chars[chars.len() - max..].iter().collect()
+    }
+}
+
+fn redact_ci_log(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut line = line.to_string();
+        let lower = line.to_ascii_lowercase();
+        for key in ["token", "secret", "password", "api_key", "apikey", "authorization"] {
+            let mut search = 0usize;
+            while let Some(pos) = lower[search..].find(key) {
+                let idx = search + pos;
+                let after = idx + key.len();
+                let rest = line[after..].trim_start();
+                let sep_len = line[after..].len() - rest.len();
+                if rest.starts_with('=') || rest.starts_with(':') {
+                    let val_start = after + sep_len + 1;
+                    let val_rest = line[val_start..].trim_start();
+                    let ws = line[val_start..].len() - val_rest.len();
+                    let start = val_start + ws;
+                    let end = line[start..]
+                        .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
+                        .map(|i| start + i)
+                        .unwrap_or(line.len());
+                    if end > start {
+                        line.replace_range(start..end, "[redacted]");
+                    }
+                }
+                search = (idx + key.len()).min(line.len());
+                if search >= line.len() {
+                    break;
+                }
+            }
+        }
+        // redact common token shapes
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+            while let Some(pos) = line.find(prefix) {
+                let end = line[pos..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map(|i| pos + i)
+                    .unwrap_or(line.len());
+                line.replace_range(pos..end, "[redacted]");
+            }
+        }
+        if let Some(pos) = line.find("Bearer ") {
+            let start = pos + "Bearer ".len();
+            let end = line[start..]
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .map(|i| start + i)
+                .unwrap_or(line.len());
+            if end > start {
+                line.replace_range(start..end, "[redacted]");
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn touches_ci_config(path: &str) -> bool {
+    path.starts_with(".github/")
+        || path.starts_with(".circleci/")
+        || path.starts_with(".buildkite/")
+        || path.starts_with(".gitlab/")
+        || path.starts_with(".woodpecker")
+        || matches!(
+            path,
+            ".gitlab-ci.yml"
+                | ".travis.yml"
+                | "azure-pipelines.yml"
+                | "appveyor.yml"
+                | "Jenkinsfile"
+                | "bitbucket-pipelines.yml"
+                | ".drone.yml"
+                | "cloudbuild.yaml"
+                | "cloudbuild.yml"
+        )
+}
+
+fn apply_skip_ci(message: &str, skip: bool) -> String {
+    if skip {
+        ensure_skip_ci(message)
+    } else {
+        let trimmed = message.trim_end();
+        if trimmed.is_empty() {
+            "Update\n".to_string()
+        } else {
+            format!("{trimmed}\n")
+        }
+    }
+}
+
+fn entries_touch_ci(
+    base: &HashMap<String, (String, String)>,
+    new: &HashMap<String, (String, String)>,
+) -> bool {
+    let mut paths: HashSet<&String> = base.keys().collect();
+    paths.extend(new.keys());
+    paths
+        .into_iter()
+        .any(|p| base.get(p) != new.get(p) && touches_ci_config(p))
 }
 
 fn ensure_skip_ci(message: &str) -> String {

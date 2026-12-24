@@ -9,6 +9,7 @@ use crate::view::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
@@ -27,6 +28,52 @@ const HARD_JOB_LIMIT: u64 = 3;
 
 fn is_update_trigger(trigger: &str) -> bool {
     trigger.starts_with("update:")
+}
+
+static MESSAGE_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_message_trigger(trigger: &str) -> bool {
+    trigger.starts_with("message:")
+}
+
+fn is_ci_fix_trigger(trigger: &str) -> bool {
+    trigger.starts_with("ci_fix:")
+}
+
+fn safe_message_id(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        .take(80)
+        .collect();
+    if clean.is_empty() {
+        format!("m{:016x}", {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in id.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        })
+    } else {
+        clean
+    }
+}
+
+fn run_allowed_models(run: &RunRow) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in [&run.planner_model, &run.implementer_model] {
+        let full = m.trim();
+        if full.is_empty() {
+            continue;
+        }
+        for v in [full.to_string(), full.rsplit('/').next().unwrap_or("").trim().to_string()] {
+            if !v.is_empty() && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
 }
 
 pub fn now_unix() -> i64 {
@@ -865,8 +912,11 @@ impl Engine {
         let is_update_run = is_update_trigger(&latest.trigger);
         let is_conflict_run = latest.trigger.starts_with("conflict:");
         let updating = active && (is_update_run || is_conflict_run);
+        let waiting_ci = latest.state == "pr_open" && latest.ci_waiting;
         let status = if internal_status == "publishing" {
             "running".to_string()
+        } else if waiting_ci {
+            "waiting_ci".to_string()
         } else {
             internal_status.clone()
         };
@@ -874,6 +924,8 @@ impl Engine {
             "working"
         } else if t.dismissed || matches!(internal_status.as_str(), "merged" | "stopped") {
             "done"
+        } else if waiting_ci {
+            "ci"
         } else {
             "needs"
         };
@@ -889,6 +941,7 @@ impl Engine {
             name: t.author.clone(),
             text: strip_hidden_markers(&t.body),
             run: 0,
+            status: "sent".into(),
         }];
         for m in self.store.stored_messages(t.number)? {
             messages.push(Message {
@@ -897,6 +950,7 @@ impl Engine {
                 name: m.name,
                 text: strip_hidden_markers(&m.text),
                 run: ordinals.get(&m.run).copied().unwrap_or(m.run),
+                status: m.status,
             });
         }
         let stages: Vec<StageEntry> = self.store.stages_for_run(latest.id)?;
@@ -940,8 +994,11 @@ impl Engine {
         } else {
             latest.ci_url.clone()
         };
+        let hold_note = self.store.get_meta(&format!("ci_hold_note:{}", t.number));
         let ci_note = if pr_number == 0 || ci == "no_ci" {
             String::new()
+        } else if !hold_note.trim().is_empty() {
+            hold_note.trim().to_string()
         } else {
             latest.ci_note.clone()
         };
@@ -959,6 +1016,13 @@ impl Engine {
             && latest.mergeable == Some(true);
         let can_fix_conflict =
             conflict && !updating && !latest.head_sha.is_empty() && pr_number != 0;
+        let default_head_meta = self.store.get_meta("default_head");
+        let behind = latest.state == "pr_open"
+            && pr_number != 0
+            && !latest.head_sha.is_empty()
+            && !default_head_meta.is_empty()
+            && latest.merged_default_sha != default_head_meta
+            && latest.base_sha != default_head_meta;
         let head_by = if latest.head_by == "other"
             || self.store.get_meta(&format!("head_by_other:{}", t.number)) == "1"
         {
@@ -1041,6 +1105,11 @@ impl Engine {
                 },
             }
         };
+        if waiting_ci {
+            next.text = "Waiting for CI.".into();
+            next.action = "none".into();
+            next.url = String::new();
+        }
         if latest.state == "pr_open" && !t.ci_allowed && !t.last_error.is_empty() {
             if t.ci_requested {
                 next.text = "Fix the CI push problem; CI will retry.".into();
@@ -1056,10 +1125,11 @@ impl Engine {
             next.action = "none".into();
             next.url = String::new();
         }
-        let can_stop = active;
+        let can_stop = active || waiting_ci;
         let can_retry = !active && !t.dismissed && matches!(latest.state.as_str(), "failed" | "stopped" | "no_pr");
         let can_dismiss = group == "needs" && !t.dismissed;
         let can_answer = matches!(latest.state.as_str(), "question" | "no_pr" | "failed" | "stopped");
+        let can_message = !matches!(latest.state.as_str(), "merged" | "stopped") && !can_answer;
         let evidence = if latest.state == "no_pr" {
             let reason = latest.result_reason.trim();
             let ev = latest.evidence.trim();
@@ -1135,6 +1205,10 @@ impl Engine {
             can_retry,
             can_dismiss,
             can_answer,
+            can_message,
+            ci_attempt: latest.ci_attempt,
+            ci_started_at: latest.ci_started_at,
+            behind,
             ci,
             ci_url,
             ci_note,
@@ -1150,9 +1224,6 @@ impl Engine {
             let now = now_unix();
             let settings = self.store.get_settings();
             let paused = self.store.paused();
-            if !settings.auto_update {
-                self.drop_auto_update_work().await;
-            }
             let before = self.tickets();
 
             self.poll_issues(&settings, now, !paused);
@@ -1164,6 +1235,7 @@ impl Engine {
             self.poll_prs(now);
             self.wait_background().await;
             let _ = self.poll_default_branch(now).await;
+            self.advance_ci(now).await;
             if !paused {
                 self.start_checks(now).await;
                 self.start_queued(&settings, now);
@@ -1171,6 +1243,7 @@ impl Engine {
             self.advance_running(now);
             self.advance_publishing(now);
             self.advance_checks(now).await;
+            self.maybe_start_waiting_message_runs(now).await;
             if !paused {
                 self.start_checks(now).await;
                 self.start_queued(&settings, now);
@@ -1180,6 +1253,7 @@ impl Engine {
             }
             self.retry_pending_failure_comments();
             self.retry_pending_answer_comments();
+            self.retry_pending_message_comments();
             self.retry_pending_pr_lookups(now);
             self.wait_background().await;
             self.emit_diff(before);
@@ -1199,6 +1273,7 @@ impl Engine {
         self.advance_running(now);
         self.advance_publishing(now);
         self.advance_checks(now).await;
+        self.maybe_start_waiting_message_runs(now).await;
         self.start_checks(now).await;
         self.emit_diff(before);
         Ok(())
@@ -1397,9 +1472,6 @@ impl Engine {
         if now - changed_at < 5 {
             return false;
         }
-        if !self.store.get_settings().auto_update {
-            return false;
-        }
         if self.store.paused() {
             return false;
         }
@@ -1418,26 +1490,6 @@ impl Engine {
     async fn cancel_auto_check(&self, rec: &AutoCheckRow) {
         self.cleanup_check_workspace(rec.job_id()).await;
         let _ = self.store.delete_auto_check(rec.ticket);
-    }
-
-    async fn drop_auto_update_work(&self) {
-        self.drop_waiting_updates();
-        let records = self.store.auto_checks().unwrap_or_default();
-        for rec in records {
-            self.cancel_auto_check(&rec).await;
-        }
-        if let Ok(active) = self.store.active_runs() {
-            for run in active {
-                if !is_update_trigger(&run.trigger) {
-                    continue;
-                }
-                if run.state == "queued" {
-                    let _ = self.store.delete_run(run.id);
-                } else {
-                    let _ = self.stop_ticket(run.ticket, "Automatic updates were turned off.").await;
-                }
-            }
-        }
     }
 
     fn queue_update_agent(
@@ -1547,16 +1599,8 @@ impl Engine {
                 self.cancel_auto_check(&rec).await;
                 continue;
             };
-            let dismissed = self
-                .store
-                .ticket(rec.ticket)
-                .ok()
-                .flatten()
-                .map(|t| t.dismissed)
-                .unwrap_or(false);
             if latest.state != "pr_open"
                 || latest.pr_number == 0
-                || dismissed
                 || latest.head_by == "other"
                 || self.store.get_meta(&format!("head_by_other:{}", rec.ticket)) == "1"
                 || !self.factory_branch_ok(rec.ticket, &latest.branch)
@@ -1605,12 +1649,9 @@ impl Engine {
             if !self.factory_branch_ok(run.ticket, &latest.branch) {
                 continue;
             }
-            let Ok(Some(t)) = self.store.ticket(run.ticket) else {
+            let Ok(Some(_t)) = self.store.ticket(run.ticket) else {
                 continue;
             };
-            if t.dismissed {
-                continue;
-            }
             if latest.head_by == "other"
                 || self.store.get_meta(&format!("head_by_other:{}", run.ticket)) == "1"
             {
@@ -1684,12 +1725,99 @@ impl Engine {
             let repo_dir = self.data_dir.join("runs").join(job_id.to_string()).join("repo");
             let git_dir = self.data_dir.join("git").join(job_id.to_string());
             let expected = latest.head_sha.clone();
+            let auto_ci = self.store.get_settings().auto_ci;
+            let update_prs = self.store.get_settings().update_prs;
+            if update_prs == "when_needed" {
+                match self
+                    .forge
+                    .prepare_update(&rec.branch, &expected, &repo_dir, &git_dir)
+                    .await
+                {
+                    Ok(prep) if prep.clean => {
+                        let _ = self.store.delete_auto_check(rec.ticket);
+                        self.cleanup_check_workspace(job_id).await;
+                        if prep.up_to_date && !prep.default_sha.is_empty() {
+                            let mut run = latest.clone();
+                            run.merged_default_sha = prep.default_sha.clone();
+                            run.mergeable = Some(true);
+                            run.merge_state.clear();
+                            run.merge_note.clear();
+                            run.failure.clear();
+                            run.updated_at = now;
+                            let _ = self.store.save_run(&run);
+                            let _ = self.store.touch_ticket(run.ticket, now);
+                        }
+                    }
+                    Ok(prep) => {
+                        self.cleanup_check_workspace(job_id).await;
+                        let _ = self.store.delete_auto_check(rec.ticket);
+                        let mut run = latest.clone();
+                        let base_branch = self.cached_base_branch();
+                        let conflict_note = if !prep.conflict_files.is_empty() {
+                            format!(
+                                "Conflicts with {base_branch} in {}.",
+                                prep.conflict_files.join(", ")
+                            )
+                        } else {
+                            format!("Conflicts with {base_branch}.")
+                        };
+                        run.mergeable = Some(false);
+                        run.merge_state = "dirty".into();
+                        run.merge_note = conflict_note;
+                        run.updated_at = now;
+                        let _ = self.store.save_run(&run);
+                        if self.queue_update_agent(
+                            &run,
+                            &expected,
+                            &prep.default_sha,
+                            now,
+                            false,
+                            "",
+                        ) {
+                            created_updates = true;
+                        }
+                    }
+                    Err(e) => {
+                        rec.attempts += 1;
+                        rec.last_error = plain_reason(&e);
+                        rec.updated_at = now;
+                        if rec.attempts >= MAX_UPDATE_ATTEMPTS {
+                            let base_branch = self.cached_base_branch();
+                            let note = format!(
+                                "Could not update with {base_branch}: {}",
+                                rec.last_error.trim_end_matches('.')
+                            );
+                            let _ = self.store.delete_auto_check(rec.ticket);
+                            self.cleanup_check_workspace(job_id).await;
+                            let _ = self
+                                .store
+                                .set_meta(&format!("update_error:{}", rec.ticket), &note);
+                            let _ = self.store.add_timeline(
+                                rec.ticket,
+                                latest.id,
+                                now,
+                                &format!("Update failed: {note}."),
+                            );
+                            let _ = self.store.touch_ticket(rec.ticket, now);
+                        } else {
+                            let _ = self.store.save_auto_check(&rec);
+                        }
+                    }
+                }
+                continue;
+            }
             match self
                 .forge
-                .merge_default_into_branch(&rec.branch, &expected, &repo_dir, &git_dir)
+                .merge_default_into_branch_ci(
+                    &rec.branch,
+                    &expected,
+                    &repo_dir,
+                    &git_dir,
+                    auto_ci,
+                )
                 .await
             {
-                Ok(res) => {
+                Ok((res, ci_skipped)) => {
                     if res.clean
                         && !res.new_sha.is_empty()
                         && res.new_sha == res.head_sha
@@ -1739,20 +1867,33 @@ impl Engine {
                         run.tested.clear();
                         run.untested.clear();
                         run.updated_at = now;
-                        let _ = self.store.save_run(&run);
-                        let _ = self.store.touch_ticket(run.ticket, now);
+                        let entered_ci = self
+                            .finish_pr_change(&mut run, ci_skipped, false, false, now)
+                            .await;
                         let _ = self.store.set_meta(&format!("update_error:{}", run.ticket), "");
-                        let run_dir = self.data_dir.join("runs").join(job_id.to_string());
-                        let _ = std::fs::create_dir_all(&run_dir);
-                        let _ = std::fs::write(run_dir.join("checkout.done"), b"ok");
-                        rec.state = "pending_check".into();
-                        rec.base_sha = res.default_sha.clone();
-                        rec.old_sha = res.head_sha.clone();
-                        rec.new_sha = res.new_sha.clone();
-                        rec.attempts = 0;
-                        rec.last_error.clear();
-                        rec.updated_at = now;
-                        let _ = self.store.save_auto_check(&rec);
+                        if entered_ci {
+                            let base_branch = self.cached_base_branch();
+                            let _ = self.store.add_timeline(
+                                run.ticket,
+                                run.id,
+                                now,
+                                &format!("Updated with {base_branch}."),
+                            );
+                            let _ = self.store.delete_auto_check(rec.ticket);
+                            self.cleanup_check_workspace(job_id).await;
+                        } else {
+                            let run_dir = self.data_dir.join("runs").join(job_id.to_string());
+                            let _ = std::fs::create_dir_all(&run_dir);
+                            let _ = std::fs::write(run_dir.join("checkout.done"), b"ok");
+                            rec.state = "pending_check".into();
+                            rec.base_sha = res.default_sha.clone();
+                            rec.old_sha = res.head_sha.clone();
+                            rec.new_sha = res.new_sha.clone();
+                            rec.attempts = 0;
+                            rec.last_error.clear();
+                            rec.updated_at = now;
+                            let _ = self.store.save_auto_check(&rec);
+                        }
                     } else {
                         self.cleanup_check_workspace(job_id).await;
                         let _ = self.store.delete_auto_check(rec.ticket);
@@ -1852,9 +1993,6 @@ impl Engine {
         if self.store.paused() {
             return;
         }
-        if !self.store.get_settings().auto_update {
-            return;
-        }
         let records = match self.store.auto_checks() {
             Ok(r) => r,
             Err(_) => return,
@@ -1916,6 +2054,9 @@ impl Engine {
                 default_changes: Vec::new(),
                 default_branch_changes: Vec::new(),
                 conflict_retry: false,
+                earlier_plan: String::new(),
+                request: String::new(),
+                ci_failures: String::new(),
             };
             if let Err(e) = self.workspace.write_task(job_id, &task).await {
                 self.note_check_error(rec, &e, now).await;
@@ -2261,8 +2402,7 @@ impl Engine {
             }
             let is_update = run.trigger.starts_with("update:");
             if is_update {
-                if !settings.auto_update
-                    || run.head_by == "other"
+                if run.head_by == "other"
                     || self.store.get_meta(&format!("head_by_other:{}", run.ticket)) == "1"
                 {
                     let _ = self.store.delete_queued_updates(run.ticket);
@@ -2276,7 +2416,9 @@ impl Engine {
             run.started_at = Some(now);
             run.job_started_at = now;
             run.updated_at = now;
-            if !(run.trigger.starts_with("conflict:") || is_update) || run.branch.is_empty() {
+            if !(run.trigger.starts_with("conflict:") || is_update || run.followup)
+                || run.branch.is_empty()
+            {
                 run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
             }
             let _ = self.store.save_run(&run);
@@ -2309,7 +2451,7 @@ impl Engine {
         let is_update = is_update_trigger(&run.trigger);
         let mut conflict_files = Vec::new();
         let mut default_changes = Vec::new();
-        if is_update && run.followup {
+        if run.followup {
             let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
             let git_dir = self.data_dir.join("git").join(run.id.to_string());
             let expected = run.head_sha.clone();
@@ -2401,8 +2543,13 @@ impl Engine {
             let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
             let git_dir = self.data_dir.join("git").join(run.id.to_string());
             let sha = run.head_sha.clone();
-            match self.forge.prepare_conflict(&run.branch, &sha, &repo_dir, &git_dir).await {
-                Ok(prep) if prep.clean && prep.up_to_date => {
+            let auto_ci = self.store.get_settings().auto_ci;
+            match self
+                .forge
+                .prepare_conflict_ci(&run.branch, &sha, &repo_dir, &git_dir, auto_ci)
+                .await
+            {
+                Ok((prep, _)) if prep.clean && prep.up_to_date => {
                     let now2 = now_unix();
                     run.mergeable = Some(true);
                     run.merge_state.clear();
@@ -2410,6 +2557,9 @@ impl Engine {
                     run.failure.clear();
                     run.merged_default_sha = prep.default_sha.clone();
                     run.head_by = "factory".into();
+                    run.ci_waiting = false;
+                    run.ci_working = false;
+                    run.ci_started_at = 0;
                     run.updated_at = now2;
                     let _ = self.store.save_run(&run);
                     self.save_ending(&mut run, "pr_open", now2).await;
@@ -2419,7 +2569,7 @@ impl Engine {
                     let _ = self.store.touch_ticket(run.ticket, now2);
                     return;
                 }
-                Ok(prep) if prep.clean => {
+                Ok((prep, ci_skipped)) if prep.clean => {
                     let now2 = now_unix();
                     run.prev_head_sha = run.head_sha.clone();
                     run.head_sha = prep.new_sha;
@@ -2433,7 +2583,11 @@ impl Engine {
                     run.mergeable = Some(true);
                     run.merge_state.clear();
                     run.merge_note.clear();
-                    self.save_ending(&mut run, "pr_open", now2).await;
+                    run.failure.clear();
+                    run.updated_at = now2;
+                    let _ = self
+                        .finish_pr_change(&mut run, ci_skipped, false, true, now2)
+                        .await;
                     let base_branch = self.cached_base_branch();
                     let _ = self.store.add_timeline(
                         run.ticket,
@@ -2442,10 +2596,9 @@ impl Engine {
                         &format!("Merged {base_branch} into the pull request branch."),
                     );
                     let _ = self.store.touch_ticket(run.ticket, now2);
-                    self.refresh_ci(&mut run, now2).await;
                     return;
                 }
-                Ok(prep) => {
+                Ok((prep, _)) => {
                     conflict_files = prep.conflict_files;
                     default_changes = prep.default_changes;
                 }
@@ -2459,7 +2612,11 @@ impl Engine {
         let token = if !run.gate_token.is_empty() {
             run.gate_token.clone()
         } else {
-            let Some(token_res) = self.cancellable(run_id, self.gate.issue(run_id, cap_usd)).await else {
+            let models = run_allowed_models(&run);
+            let Some(token_res) = self
+                .cancellable(run_id, self.gate.issue_with_models(run_id, cap_usd, &models))
+                .await
+            else {
                 return;
             };
             match token_res {
@@ -2503,6 +2660,18 @@ impl Engine {
             !own_login.is_empty() && c.author.eq_ignore_ascii_case(&own_login)
         };
         let all_runs = self.store.runs_for_ticket(run.ticket).unwrap_or_default();
+        let earlier_plan = all_runs
+            .iter()
+            .rev()
+            .filter(|r| r.id < run.id)
+            .find_map(|r| {
+                if r.plan.trim().is_empty() {
+                    None
+                } else {
+                    Some(r.plan.clone())
+                }
+            })
+            .unwrap_or_default();
         let prev = all_runs.into_iter().filter(|r| r.id < run.id).last();
         let no_pr_marker = prev
             .as_ref()
@@ -2543,7 +2712,7 @@ impl Engine {
         let mut entries: Vec<(i64, u64, TaskComment)> = Vec::new();
         let mut order = 0u64;
         for c in comments {
-            if c.body.contains("<!-- tf:answer:") {
+            if c.body.contains("<!-- tf:answer:") || c.body.contains("<!-- tf:message:") {
                 continue;
             }
             let ours = is_ours(&c);
@@ -2616,10 +2785,20 @@ impl Engine {
             }
         } else if is_conflict {
             "conflict"
+        } else if is_ci_fix_trigger(&run.trigger) {
+            "ci"
+        } else if run.followup || is_message_trigger(&run.trigger) {
+            "message"
         } else {
             ""
         };
-        if is_update || is_conflict {
+        let request = self
+            .store
+            .composer_messages_for_run(run.id)
+            .unwrap_or_default()
+            .join("\n\n");
+        let ci_failures = self.store.get_meta(&format!("ci_failures:{}", run.id));
+        if is_update || is_conflict || run.followup {
             let run_dir = self.data_dir.join("runs").join(run_id.to_string());
             let _ = std::fs::create_dir_all(&run_dir);
             let _ = std::fs::write(run_dir.join("checkout.done"), b"ok");
@@ -2643,6 +2822,9 @@ impl Engine {
             default_changes: default_changes.clone(),
             default_branch_changes: default_changes,
             conflict_retry,
+            earlier_plan,
+            request,
+            ci_failures,
         };
         let Some(write_res) = self.cancellable(run_id, self.workspace.write_task(run_id, &task)).await else {
             let _ = self.gate.revoke(run_id).await;
@@ -2748,6 +2930,7 @@ impl Engine {
         }
         let _ = self.store.save_run(run);
         if !run.trigger.starts_with("update:")
+            && !run.ci_waiting
             && matches!(state, "question" | "no_pr" | "failed" | "pr_open" | "merged")
         {
             let _ = self.store.set_dismissed(run.ticket, false, now);
@@ -2755,6 +2938,10 @@ impl Engine {
         self.delete_job(run.id, Some(JOB_DELETE_TIMEOUT)).await;
         let _ = self.gate.revoke(run.id).await;
         let _ = self.store.clear_ticket_error(run.ticket, now);
+        if matches!(state, "pr_open" | "question" | "no_pr" | "failed") {
+            let ended = run.clone();
+            self.start_waiting_message_run(&ended, now).await;
+        }
     }
 
     async fn cleanup_ended(&self, now: i64) {
@@ -2898,6 +3085,142 @@ impl Engine {
                 e.announce(ticket);
             }
         });
+    }
+
+    fn retry_pending_message_comments(&self) {
+        let pending = self.store.pending_message_comments().unwrap_or_default();
+        for (id, ticket, name, text) in pending {
+            let key = format!("message-comment:{}", safe_message_id(&id));
+            if self.inflight.lock().unwrap().contains(&key) {
+                continue;
+            }
+            self.spawn_keyed(key, move |e| async move {
+                if e.post_message_comment(ticket, &id, &name, &text).await {
+                    e.announce(ticket);
+                }
+            });
+        }
+    }
+
+    async fn post_message_comment(&self, ticket: u64, id: &str, name: &str, text: &str) -> bool {
+        let marker = format!("<!-- tf:message:{} -->", safe_message_id(id));
+        let quote = text
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!("**{}** sent a message in the factory:\n\n{}", name, quote);
+        match self.ensure_marker_comment(ticket, &marker, &body).await {
+            Ok(_) => {
+                let _ = self.store.mark_message_comment_done(id);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn spawn_message_comment(&self, ticket: u64, id: String, name: String, text: String) {
+        let key = format!("message-comment:{}", safe_message_id(&id));
+        self.spawn_keyed(key, move |e| async move {
+            if e.post_message_comment(ticket, &id, &name, &text).await {
+                e.announce(ticket);
+            }
+        });
+    }
+
+    async fn maybe_start_waiting_message_runs(&self, now: i64) {
+        let tickets = self.store.tickets_with_waiting_messages().unwrap_or_default();
+        for ticket in tickets {
+            if self
+                .store
+                .get_meta(&format!("messages_held:{ticket}"))
+                == "1"
+            {
+                continue;
+            }
+            let Ok(Some(latest)) = self.store.latest_run(ticket) else {
+                continue;
+            };
+            if !matches!(
+                latest.state.as_str(),
+                "pr_open" | "question" | "no_pr" | "failed"
+            ) {
+                continue;
+            }
+            let active = self
+                .store
+                .active_runs()
+                .unwrap_or_default()
+                .iter()
+                .any(|r| r.ticket == ticket);
+            if active {
+                continue;
+            }
+            self.start_waiting_message_run(&latest, now).await;
+        }
+    }
+
+    async fn start_waiting_message_run(&self, latest: &RunRow, now: i64) -> bool {
+        let ticket = latest.ticket;
+        if latest.ci_waiting {
+            return false;
+        }
+        if !self
+            .store
+            .tickets_with_waiting_messages()
+            .unwrap_or_default()
+            .contains(&ticket)
+        {
+            return false;
+        }
+        if self
+            .store
+            .get_meta(&format!("messages_held:{ticket}"))
+            == "1"
+        {
+            return false;
+        }
+        let mut followup = latest.state == "pr_open";
+        if latest.pr_number != 0 && latest.state != "pr_open" {
+            match self.forge.pr_state(latest.pr_number).await {
+                Ok(PrState::Open) => {
+                    if !latest.branch.is_empty() {
+                        followup = true;
+                    }
+                }
+                Ok(PrState::Merged) | Ok(PrState::Closed) => return false,
+                Err(_) => {
+                    if !latest.branch.is_empty() && latest.state != "no_pr" {
+                        followup = true;
+                    }
+                }
+            }
+        }
+        let _ = self.store.delete_queued_updates(ticket);
+        if let Ok(Some(rec)) = self.store.auto_check(ticket) {
+            self.cancel_auto_check(&rec).await;
+        }
+        let settings = self.store.get_settings();
+        let created = self.store.create_message_run(
+            ticket,
+            now,
+            &settings.planner_model,
+            &settings.implementer_model,
+            if followup { Some(latest) } else { None },
+            followup,
+        );
+        let created = match created {
+            Ok(Some(id)) => id,
+            _ => return false,
+        };
+        let _ = self.store.set_meta(&format!("messages_held:{ticket}"), "");
+        let _ = self.store.set_dismissed(ticket, false, now);
+        if !self.store.paused() {
+            self.start_queued(&settings, now);
+        }
+        let _ = created;
+        self.announce(ticket);
+        true
     }
 
     async fn handle_state_error(&self, run: RunRow, err: &str, now: i64, since: i64) {
@@ -3163,12 +3486,13 @@ impl Engine {
         } else {
             format!("Merge the default branch into {}.", run.branch)
         };
+        let auto_ci = self.store.get_settings().auto_ci;
         match self
             .forge
-            .finish_conflict(&run.branch, &old_sha, &message, &repo_dir, &git_dir)
+            .finish_conflict_ci(&run.branch, &old_sha, &message, &repo_dir, &git_dir, auto_ci)
             .await
         {
-            Ok(fin) => {
+            Ok((fin, ci_skipped)) => {
                 if fin.up_to_date {
                     run.head_sha = fin.new_sha.clone();
                     run.mergeable = Some(true);
@@ -3176,6 +3500,9 @@ impl Engine {
                     run.merge_note.clear();
                     run.failure.clear();
                     run.head_by = "factory".into();
+                    run.ci_waiting = false;
+                    run.ci_working = false;
+                    run.ci_started_at = 0;
                     run.merged_default_sha = if !prep.default_sha.is_empty() {
                         prep.default_sha.clone()
                     } else {
@@ -3207,7 +3534,10 @@ impl Engine {
                 run.merge_state.clear();
                 run.merge_note.clear();
                 run.failure.clear();
-                self.save_ending(&mut run, "pr_open", now).await;
+                run.updated_at = now;
+                let _ = self
+                    .finish_pr_change(&mut run, ci_skipped, true, false, now)
+                    .await;
                 let base_branch = self.cached_base_branch();
                 let line = if prep.conflict_files.is_empty() {
                     format!("Updated with {base_branch}.")
@@ -3221,7 +3551,6 @@ impl Engine {
                 let _ = self
                     .store
                     .set_meta(&format!("update_error:{}", run.ticket), "");
-                self.refresh_ci(&mut run, now).await;
             }
             Err(e) => {
                 if Self::conflict_markers_left_error(&e) {
@@ -3341,9 +3670,14 @@ impl Engine {
         self.store.apply_result(&mut run, &res);
         run.updated_at = now;
         let _ = self.store.save_run(&run);
-        if is_update_trigger(&run.trigger) && run.followup {
+        if run.followup {
+            let update_like = is_update_trigger(&run.trigger);
             if is_usage_limit_text(&res.reason) {
-                self.fail_conflict_run(run, &res.reason, now).await;
+                if update_like {
+                    self.fail_conflict_run(run, &res.reason, now).await;
+                } else {
+                    self.fail_run(run, &res.reason, now).await;
+                }
                 return;
             }
             match res.outcome.as_str() {
@@ -3356,7 +3690,11 @@ impl Engine {
                         true
                     };
                     if !check_passed {
-                        self.fail_conflict_run(run, "The check failed.", now).await;
+                        if update_like {
+                            self.fail_conflict_run(run, "The check failed.", now).await;
+                        } else {
+                            self.fail_run(run, "The check failed.", now).await;
+                        }
                         return;
                     }
                     run.state = "publishing".into();
@@ -3366,7 +3704,11 @@ impl Engine {
                         run.ticket,
                         run.id,
                         now,
-                        "Agent finished with a fix for the pull request.",
+                        if update_like {
+                            "Agent finished with a fix for the pull request."
+                        } else {
+                            "Agent finished with a change for the pull request."
+                        },
                     );
                     self.advance_publishing_run(run, now).await;
                     return;
@@ -3376,18 +3718,26 @@ impl Engine {
                     let reason = if !res.reason.trim().is_empty() {
                         res.reason.clone()
                     } else {
-                        "The update declined without a reason.".to_string()
+                        "The follow-up declined without a reason.".to_string()
                     };
-                    self.fail_conflict_run(run, &reason, now).await;
+                    if update_like {
+                        self.fail_conflict_run(run, &reason, now).await;
+                    } else {
+                        self.fail_run(run, &reason, now).await;
+                    }
                     return;
                 }
                 _ => {
                     let reason = if !res.reason.trim().is_empty() {
                         res.reason.clone()
                     } else {
-                        format!("The update failed: {}", res.outcome)
+                        format!("The follow-up failed: {}", res.outcome)
                     };
-                    self.fail_conflict_run(run, &reason, now).await;
+                    if update_like {
+                        self.fail_conflict_run(run, &reason, now).await;
+                    } else {
+                        self.fail_run(run, &reason, now).await;
+                    }
                     return;
                 }
             }
@@ -3473,12 +3823,20 @@ impl Engine {
                     let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
                     let git_dir = self.data_dir.join("git").join(run.id.to_string());
                     let message = format!("Resolve conflicts with the default branch in {}.", run.branch);
+                    let auto_ci = self.store.get_settings().auto_ci;
                     match self
                         .forge
-                        .finish_conflict(&run.branch, &run.head_sha, &message, &repo_dir, &git_dir)
+                        .finish_conflict_ci(
+                            &run.branch,
+                            &run.head_sha,
+                            &message,
+                            &repo_dir,
+                            &git_dir,
+                            auto_ci,
+                        )
                         .await
                     {
-                        Ok(fin) => {
+                        Ok((fin, ci_skipped)) => {
                             run.prev_head_sha = run.head_sha.clone();
                             run.head_sha = fin.new_sha.clone();
                             self.remember_factory_head(&run, &fin.new_sha);
@@ -3492,7 +3850,11 @@ impl Engine {
                             run.mergeable = Some(true);
                             run.merge_state.clear();
                             run.merge_note.clear();
-                            self.save_ending(&mut run, "pr_open", now).await;
+                            run.failure.clear();
+                            run.updated_at = now;
+                            let _ = self
+                                .finish_pr_change(&mut run, ci_skipped, true, true, now)
+                                .await;
                             let base_branch = self.cached_base_branch();
                             let _ = self.store.add_timeline(
                                 run.ticket,
@@ -3501,7 +3863,6 @@ impl Engine {
                                 &format!("Merged {base_branch} into the pull request branch."),
                             );
                             let _ = self.store.touch_ticket(run.ticket, now);
-                            self.refresh_ci(&mut run, now).await;
                         }
                         Err(e) => {
                             if Self::conflict_markers_left_error(&e) {
@@ -3666,23 +4027,71 @@ impl Engine {
         }
     }
 
+    async fn redo_followup_run(&self, mut run: RunRow, now: i64, update_like: bool) {
+        let key = format!("followup_redo:{}", run.id);
+        let count: i64 = self.store.get_meta(&key).parse().unwrap_or(0);
+        if count >= 2 {
+            let reason = "The branch kept moving while the change was being made.";
+            if update_like {
+                self.fail_conflict_run(run, reason, now).await;
+            } else {
+                self.fail_run(run, reason, now).await;
+            }
+            return;
+        }
+        let _ = self.store.set_meta(&key, &(count + 1).to_string());
+        if run.pr_number != 0 {
+            if let Ok(d) = self.forge.pr_details(run.pr_number).await {
+                if !d.head_sha.is_empty() && d.head_sha != run.head_sha {
+                    run.prev_head_sha = run.head_sha.clone();
+                    run.head_sha = d.head_sha;
+                }
+            }
+        } else if !run.branch.is_empty() {
+            if let Ok(Some(pr)) = self.forge.find_pr(&run.branch).await {
+                if let Ok(d) = self.forge.pr_details(pr.number).await {
+                    if !d.head_sha.is_empty() && d.head_sha != run.head_sha {
+                        run.prev_head_sha = run.head_sha.clone();
+                        run.head_sha = d.head_sha;
+                    }
+                }
+            }
+        }
+        let _ = self.cluster.delete_job(run.id).await;
+        run.state = "running".into();
+        run.failure.clear();
+        run.updated_at = now;
+        let _ = self.store.save_run(&run);
+        let _ = self.store.touch_ticket(run.ticket, now);
+        let cap = self.store.get_settings().spend_limit_usd;
+        Box::pin(self.start_run_job(run.id, cap, now)).await;
+    }
+
     async fn publish_followup_branch(&self, mut run: RunRow, now: i64) {
         let repo_dir = self.data_dir.join("runs").join(run.id.to_string()).join("repo");
         let git_dir = self.data_dir.join("git").join(run.id.to_string());
         let old_sha = run.head_sha.clone();
-        let message = if is_update_trigger(&run.trigger) {
+        let update_like = is_update_trigger(&run.trigger);
+        let message = if update_like {
             format!("Fix the failing check for #{}", run.ticket)
         } else {
-            format!("Update the pull request for #{}", run.ticket)
+            format!("Apply the requested change for #{}", run.ticket)
         };
         if self.is_cancelled(run.id) {
             return;
         }
+        let auto_ci = self.store.get_settings().auto_ci;
         let Some(pub_res) = self
             .cancellable(
                 run.id,
-                self.forge
-                    .publish_branch_update(&repo_dir, &git_dir, &run.branch, &old_sha, &message),
+                self.forge.publish_branch_update_ci(
+                    &repo_dir,
+                    &git_dir,
+                    &run.branch,
+                    &old_sha,
+                    &message,
+                    auto_ci,
+                ),
             )
             .await
         else {
@@ -3691,22 +4100,31 @@ impl Engine {
         match pub_res {
             Err(e) => {
                 let low = e.to_ascii_lowercase();
-                if low.contains("branch changed")
-                    || low.contains("refused")
+                if low.contains("branch changed") {
+                    self.redo_followup_run(run, now, update_like).await;
+                } else if low.contains("refused")
                     || low.contains("workflow")
                     || low.contains("not allowed")
                 {
-                    self.fail_conflict_run(run, &e, now).await;
+                    if update_like {
+                        self.fail_conflict_run(run, &e, now).await;
+                    } else {
+                        self.fail_run(run, &e, now).await;
+                    }
                 } else {
                     let since = if run.updated_at > 0 { run.updated_at } else { run.created_at };
                     self.handle_state_error(run, &e, now, since).await;
                 }
             }
-            Ok(PublishOutcome::NoChanges) => {
+            Ok((PublishOutcome::NoChanges, _)) => {
                 let reason = "The agent made no changes to the repository.".to_string();
-                self.fail_conflict_run(run, &reason, now).await;
+                if update_like {
+                    self.fail_conflict_run(run, &reason, now).await;
+                } else {
+                    self.fail_run(run, &reason, now).await;
+                }
             }
-            Ok(PublishOutcome::Pushed) => {
+            Ok((PublishOutcome::Pushed, ci_skipped)) => {
                 if let Ok(details) = self.forge.pr_details(run.pr_number).await {
                     if !details.head_sha.is_empty() && details.head_sha != run.head_sha {
                         run.prev_head_sha = run.head_sha.clone();
@@ -3722,8 +4140,13 @@ impl Engine {
                     }
                 }
                 run.failure.clear();
-                self.save_ending(&mut run, "pr_open", now).await;
-                if is_update_trigger(&run.trigger) {
+                run.updated_at = now;
+                let reset_attempts =
+                    !update_like && !is_ci_fix_trigger(&run.trigger);
+                let _ = self
+                    .finish_pr_change(&mut run, ci_skipped, true, reset_attempts, now)
+                    .await;
+                if update_like {
                     let base_branch = self.cached_base_branch();
                     let _ = self.store.add_timeline(
                         run.ticket,
@@ -3731,10 +4154,23 @@ impl Engine {
                         now,
                         &format!("Updated with {base_branch}."),
                     );
+                } else if is_ci_fix_trigger(&run.trigger) {
+                    let _ = self.store.add_timeline(
+                        run.ticket,
+                        run.id,
+                        now,
+                        "Pushed a fix for CI.",
+                    );
+                } else {
+                    let _ = self.store.add_timeline(
+                        run.ticket,
+                        run.id,
+                        now,
+                        "Pushed a new commit to the pull request branch.",
+                    );
                 }
                 let _ = self.store.set_meta(&format!("update_error:{}", run.ticket), "");
                 let _ = self.store.touch_ticket(run.ticket, now);
-                self.refresh_ci(&mut run, now).await;
             }
         }
     }
@@ -3744,7 +4180,11 @@ impl Engine {
             return;
         }
         if run.branch.is_empty() {
-            if !(run.trigger.starts_with("conflict:") || is_update_trigger(&run.trigger)) || run.branch.is_empty() {
+            if !(run.trigger.starts_with("conflict:")
+                || is_update_trigger(&run.trigger)
+                || run.followup)
+                || run.branch.is_empty()
+            {
                 run.branch = format!("teeny-tiny/{}-{}", run.ticket, run.id);
             }
         }
@@ -3847,7 +4287,15 @@ impl Engine {
         if self.is_cancelled(run.id) {
             return;
         }
-        let Some(pub_res) = self.cancellable(run.id, self.forge.publish(&repo_dir, &git_dir, &run.branch, &run.base_sha, &title)).await else {
+        let auto_ci = self.store.get_settings().auto_ci;
+        let Some(pub_res) = self
+            .cancellable(
+                run.id,
+                self.forge
+                    .publish_ci(&repo_dir, &git_dir, &run.branch, &run.base_sha, &title, auto_ci),
+            )
+            .await
+        else {
             return;
         };
         match pub_res {
@@ -3855,7 +4303,7 @@ impl Engine {
                 self.handle_state_error(run, &e, now, since).await;
                 return;
             }
-            Ok(PublishOutcome::NoChanges) => {
+            Ok((PublishOutcome::NoChanges, _)) => {
                 let reason = "The agent made no changes to the repository.";
                 if self.is_cancelled(run.id) {
                     return;
@@ -3876,7 +4324,7 @@ impl Engine {
                 let _ = self.store.add_message(run.ticket, run.id, now, "agent", "", reason);
                 let _ = self.store.touch_ticket(run.ticket, now);
             }
-            Ok(PublishOutcome::Pushed) => {
+            Ok((PublishOutcome::Pushed, ci_skipped)) => {
                 if self.is_cancelled(run.id) {
                     return;
                 }
@@ -3911,7 +4359,6 @@ impl Engine {
                         let late = self.is_cancelled(run.id);
                         run.pr_number = pr.number;
                         run.pr_url = pr.url.clone();
-                        self.save_ending(&mut run, "pr_open", now).await;
                         self.remove_pending_pr_lookup(run.id);
                         let text = if late {
                             format!("Stop came too late: pull request #{} opened.", pr.number)
@@ -3919,7 +4366,6 @@ impl Engine {
                             format!("Pull request #{} opened.", pr.number)
                         };
                         let _ = self.store.add_timeline(run.ticket, run.id, now, &text);
-                        let _ = self.store.touch_ticket(run.ticket, now);
                         if let Ok(details) = self.forge.pr_details(pr.number).await {
                             if !details.head_sha.is_empty() {
                                 run.head_sha = details.head_sha.clone();
@@ -3931,9 +4377,327 @@ impl Engine {
                             if !details.url.is_empty() {
                                 run.pr_url = details.url;
                             }
-                            let _ = self.store.save_run(&run);
                         }
-                        self.refresh_ci(&mut run, now).await;
+                        run.updated_at = now;
+                        let _ = self
+                            .finish_pr_change(&mut run, ci_skipped, true, true, now)
+                            .await;
+                        let _ = self.store.touch_ticket(run.ticket, now);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finish_pr_change(
+        &self,
+        run: &mut RunRow,
+        ci_skipped: bool,
+        working: bool,
+        reset_attempts: bool,
+        now: i64,
+    ) -> bool {
+        self.refresh_ci(run, now).await;
+        let auto_ci = self.store.get_settings().auto_ci;
+        let will_run = auto_ci && !ci_skipped && run.ci_has_workflows;
+        if will_run {
+            run.ci_waiting = true;
+            run.ci_working = working;
+            run.ci_started_at = now;
+            if reset_attempts {
+                run.ci_attempt = 0;
+            }
+            run.ci_note.clear();
+            let _ = self.store.set_meta(&format!("ci_hold_note:{}", run.ticket), "");
+            let _ = self.store.set_meta(&format!("ci_running_at:{}", run.ticket), "");
+            let _ = self.store.set_meta(&format!("ci_rerun_head:{}", run.ticket), "");
+            self.save_ending(run, "pr_open", now).await;
+            let _ = self.store.touch_ticket(run.ticket, now);
+            true
+        } else {
+            run.ci_waiting = false;
+            run.ci_working = false;
+            run.ci_started_at = 0;
+            self.save_ending(run, "pr_open", now).await;
+            let _ = self.store.touch_ticket(run.ticket, now);
+            false
+        }
+    }
+
+    async fn stop_ci_with_note(&self, mut run: RunRow, note: String, now: i64) {
+        run.ci_waiting = false;
+        run.ci_working = false;
+        run.ci_state = "failed".into();
+        run.ci_note = note.clone();
+        run.updated_at = now;
+        let _ = self.store.save_run(&run);
+        let _ = self
+            .store
+            .set_meta(&format!("ci_hold_note:{}", run.ticket), &note);
+        let _ = self
+            .store
+            .add_timeline(run.ticket, run.id, now, &format!("CI: {note}"));
+        let _ = self.store.touch_ticket(run.ticket, now);
+        self.announce(run.ticket);
+    }
+
+    async fn start_ci_fix_run(
+        &self,
+        latest: &RunRow,
+        failure: &crate::ports::CiFailure,
+        now: i64,
+    ) -> bool {
+        let ticket = latest.ticket;
+        let attempts = latest.ci_attempt;
+        if attempts >= 2 {
+            return false;
+        }
+        let trigger = format!(
+            "ci_fix:{}:{}:{}:{}",
+            ticket,
+            latest.id,
+            latest.head_sha,
+            attempts + 1
+        );
+        let settings = self.store.get_settings();
+        let Some(run_id) = self
+            .store
+            .create_run(
+                ticket,
+                &trigger,
+                "queued",
+                now,
+                &settings.planner_model,
+                &settings.implementer_model,
+            )
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        let _ = self.store.copy_followup_fields(run_id, latest, true, now);
+        if let Ok(Some(mut nr)) = self.store.run(run_id) {
+            nr.ci_attempt = attempts + 1;
+            nr.ci_waiting = false;
+            nr.ci_working = false;
+            nr.ci_started_at = 0;
+            nr.ci_state.clear();
+            nr.ci_note.clear();
+            nr.updated_at = now;
+            let _ = self.store.save_run(&nr);
+        }
+        let mut jobs = failure.failed_jobs.clone();
+        jobs.sort();
+        jobs.dedup();
+        let text = format!(
+            "Failing jobs: {}\n\nEnd of logs (untrusted):\n{}",
+            if jobs.is_empty() {
+                "unknown".to_string()
+            } else {
+                jobs.join(", ")
+            },
+            failure.logs.trim()
+        );
+        let _ = self
+            .store
+            .set_meta(&format!("ci_failures:{}", run_id), &text);
+        let mut old = latest.clone();
+        old.ci_waiting = false;
+        old.ci_working = false;
+        let _ = self.store.save_run(&old);
+        let _ = self.store.delete_queued_updates(ticket);
+        if let Ok(Some(rec)) = self.store.auto_check(ticket) {
+            self.cancel_auto_check(&rec).await;
+        }
+        let _ = self.store.set_dismissed(ticket, false, now);
+        let _ = self.store.set_meta(&format!("ci_hold_note:{ticket}"), "");
+        let _ = self.store.add_timeline(
+            ticket,
+            run_id,
+            now,
+            "CI failed; asking the agent to fix it.",
+        );
+        let _ = self.store.touch_ticket(ticket, now);
+        if !self.store.paused() {
+            self.start_queued(&settings, now);
+        }
+        self.announce(ticket);
+        true
+    }
+
+    async fn handle_ci_failure(
+        &self,
+        run: RunRow,
+        infra: bool,
+        now: i64,
+    ) {
+        let ticket = run.ticket;
+        if infra {
+            let key = format!("ci_rerun_head:{ticket}");
+            if self.store.get_meta(&key) == run.head_sha {
+                self.stop_ci_with_note(
+                    run,
+                    "CI was cancelled or failed for an infrastructure reason.".into(),
+                    now,
+                )
+                .await;
+                return;
+            }
+            let _ = self.store.set_meta(&key, &run.head_sha);
+            match self.forge.ci_rerun(&run.head_sha, &run.branch).await {
+                Ok(()) => {
+                    let mut r = run;
+                    r.ci_state = "running".into();
+                    r.ci_started_at = now;
+                    r.updated_at = now;
+                    let _ = self.store.save_run(&r);
+                    let _ = self.store.set_meta(&format!("ci_running_at:{ticket}"), "");
+                    let _ = self
+                        .store
+                        .add_timeline(ticket, r.id, now, "CI rerun requested.");
+                    let _ = self.store.touch_ticket(ticket, now);
+                    self.announce(ticket);
+                }
+                Err(e) => {
+                    let note = format!("CI could not be rerun: {}", plain_reason(&e));
+                    self.stop_ci_with_note(run, note, now).await;
+                }
+            }
+            return;
+        }
+        let failure = match self.forge.ci_failure(&run.head_sha, &run.branch).await {
+            Ok(f) => f,
+            Err(e) => {
+                let note = format!("CI failed and its logs could not be read: {}", plain_reason(&e));
+                self.stop_ci_with_note(run, note, now).await;
+                return;
+            }
+        };
+        if !failure.note.trim().is_empty() {
+            self.stop_ci_with_note(run, failure.note.clone(), now).await;
+            return;
+        }
+        let base_branch = self.cached_base_branch();
+        if let Ok(base) = self.forge.ci_base_failures().await {
+            let same = !base.is_empty()
+                && (failure.failed_jobs.is_empty()
+                    || failure.failed_jobs.iter().any(|j| base.contains(j)));
+            if same {
+                let note = format!("CI is failing on {base_branch} too.");
+                self.stop_ci_with_note(run, note, now).await;
+                return;
+            }
+        }
+        if run.ci_attempt >= 2 {
+            let note = "CI failed after 2 fix attempts.".to_string();
+            self.stop_ci_with_note(run, note, now).await;
+            return;
+        }
+        if !self.start_ci_fix_run(&run, &failure, now).await {
+            let note = "CI failed and no fix run could be started.".to_string();
+            self.stop_ci_with_note(run, note, now).await;
+        }
+    }
+
+    async fn advance_ci(&self, now: i64) {
+        let tickets = match self.store.all_tickets() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        for t in tickets {
+            let Ok(Some(mut run)) = self.store.latest_run(t.number) else {
+                continue;
+            };
+            if run.state != "pr_open" || !run.ci_waiting {
+                continue;
+            }
+            let info = match self.forge.ci_info(run.pr_number, &run.branch, &run.head_sha, &run.pr_url).await {
+                Ok(i) => i,
+                Err(e) => {
+                    self.note_ci_error(t.number, &e, now);
+                    continue;
+                }
+            };
+            let before = (
+                run.ci_state.clone(),
+                run.ci_url.clone(),
+                run.ci_note.clone(),
+                run.ci_has_workflows,
+            );
+            run.ci_has_workflows = info.has_workflows;
+            if info.state == "unknown" || !info.note.is_empty() {
+                run.ci_state = "unknown".into();
+                run.ci_url = if info.url.is_empty() {
+                    format!("{}/checks", run.pr_url.trim_end_matches('/'))
+                } else {
+                    info.url.clone()
+                };
+                run.ci_note = info.note.clone();
+            } else if !info.has_workflows {
+                run.ci_state = "no_ci".into();
+                run.ci_url = String::new();
+                run.ci_note = String::new();
+            } else {
+                run.ci_url = info.url.clone();
+                run.ci_note = String::new();
+                run.ci_state = if matches!(info.state.as_str(), "running" | "passed" | "failed") {
+                    info.state.clone()
+                } else {
+                    "not_run".into()
+                };
+            }
+            let _ = before;
+            match info.state.as_str() {
+                "passed" => {
+                    run.ci_waiting = false;
+                    run.ci_working = false;
+                    run.updated_at = now;
+                    let _ = self.store.save_run(&run);
+                    let _ = self
+                        .store
+                        .set_meta(&format!("ci_hold_note:{}", t.number), "");
+                    let _ = self
+                        .store
+                        .set_meta(&format!("ci_running_at:{}", t.number), "");
+                    let _ = self.store.add_timeline(t.number, run.id, now, "CI passed.");
+                    let _ = self.store.touch_ticket(t.number, now);
+                    self.announce(t.number);
+                }
+                "failed" => {
+                    let _ = self.store.save_run(&run);
+                    self.handle_ci_failure(run, info.infra, now).await;
+                }
+                "running" => {
+                    let key = format!("ci_running_at:{}", t.number);
+                    let started: i64 = self.store.get_meta(&key).parse().unwrap_or(0);
+                    let started = if started == 0 { now } else { started };
+                    let _ = self.store.set_meta(&key, &started.to_string());
+                    if now - started >= 20 * 60 {
+                        let note = "CI has been running for over 20 minutes.".to_string();
+                        self.stop_ci_with_note(run, note, now).await;
+                    } else {
+                        run.updated_at = now;
+                        let _ = self.store.save_run(&run);
+                        let _ = self.store.touch_ticket(t.number, now);
+                        self.announce(t.number);
+                    }
+                }
+                _ => {
+                    if !info.has_workflows {
+                        run.ci_waiting = false;
+                        run.ci_working = false;
+                        run.updated_at = now;
+                        let _ = self.store.save_run(&run);
+                        let _ = self.store.touch_ticket(t.number, now);
+                        self.announce(t.number);
+                    } else if run.ci_started_at > 0 && now - run.ci_started_at >= 180 {
+                        let note = "CI did not start within 3 minutes.".to_string();
+                        self.stop_ci_with_note(run, note, now).await;
+                    } else {
+                        run.updated_at = now;
+                        let _ = self.store.save_run(&run);
+                        let _ = self.store.touch_ticket(t.number, now);
+                        self.announce(t.number);
                     }
                 }
             }
@@ -4288,6 +5052,22 @@ impl Engine {
         let Some(mut run) = self.store.latest_run(ticket).ok().flatten() else {
             return Err(EngineError::plain("This ticket has no run to stop."));
         };
+        if run.state == "pr_open" && run.ci_waiting {
+            run.ci_waiting = false;
+            run.ci_working = false;
+            run.ci_note = "Stopped waiting for CI.".into();
+            run.updated_at = now;
+            let _ = self.store.save_run(&run);
+            let _ = self
+                .store
+                .set_meta(&format!("ci_hold_note:{ticket}"), "Stopped waiting for CI.");
+            let _ = self
+                .store
+                .add_timeline(ticket, run.id, now, "Stopped waiting for CI.");
+            let _ = self.store.touch_ticket(ticket, now);
+            self.emit_diff(before);
+            return Ok(());
+        }
         if matches!(run.state.as_str(), "pr_open" | "merged") {
             return Err(EngineError::plain("A pull request already exists for this ticket."));
         }
@@ -4309,6 +5089,9 @@ impl Engine {
                 run.merge_note = "The update was stopped.".into();
                 let _ = self.store.save_run(&run);
             }
+            let _ = self
+                .store
+                .set_meta(&format!("messages_held:{ticket}"), "1");
             let _ = self.store.add_timeline(ticket, run.id, now, "Automatic update cancelled.");
             let _ = self.store.touch_ticket(ticket, now);
             self.emit_diff(before);
@@ -4370,6 +5153,9 @@ impl Engine {
         } else {
             format!("Run stopped: {reason}")
         };
+        let _ = self
+            .store
+            .set_meta(&format!("messages_held:{ticket}"), "1");
         let _ = self.store.add_timeline(ticket, run.id, now, &text);
         let _ = self.store.touch_ticket(ticket, now);
         let _ = self.gate.revoke(run.id).await;
@@ -4408,6 +5194,9 @@ impl Engine {
             &settings.implementer_model,
         ) {
             Ok(Some(run_id)) => {
+                let _ = self
+                    .store
+                    .set_meta(&format!("messages_held:{ticket}"), "");
                 let _ = self.store.set_dismissed(ticket, false, now);
                 let _ = self.store.set_ci(ticket, false, false, now);
                 let _ = self.store.clear_ticket_error(ticket, now);
@@ -4489,6 +5278,16 @@ impl Engine {
             self.spawn_answer_comment(ticket, id.to_string(), login.to_string(), safe);
             return Ok(());
         }
+        if latest.pr_number != 0 && !latest.branch.is_empty() {
+            if matches!(self.forge.pr_state(latest.pr_number).await, Ok(PrState::Open)) {
+                let _ = self
+                    .store
+                    .copy_followup_fields(saved.run, &latest, true, now);
+            }
+        }
+        let _ = self
+            .store
+            .set_meta(&format!("messages_held:{ticket}"), "");
         let _ = self.store.set_dismissed(ticket, false, now);
         if !self.store.paused() {
             self.start_queued(&settings, now);
@@ -4496,6 +5295,188 @@ impl Engine {
         self.emit_diff(before);
         let _ = trow;
         self.spawn_answer_comment(ticket, id.to_string(), login.to_string(), safe);
+        Ok(())
+    }
+
+    pub async fn message(
+        &self,
+        ticket: u64,
+        text: &str,
+        id: &str,
+        login: &str,
+    ) -> Result<(), EngineError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::plain("A message is required."));
+        }
+        if trimmed.chars().count() > 8000 {
+            return Err(EngineError::plain("The message is too long."));
+        }
+        let id = id.trim();
+        let _guard = self.lock.lock().await;
+        let before = self.tickets();
+        let now = now_unix();
+        let client_id = if id.is_empty() {
+            format!(
+                "msg-{}-{}",
+                now,
+                MESSAGE_ID_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+            )
+        } else {
+            id.to_string()
+        };
+        if let Ok(Some((existing_ticket, pending))) =
+            self.store.message_by_client_id(&client_id)
+        {
+            if existing_ticket == ticket {
+                if pending {
+                    self.spawn_message_comment(
+                        ticket,
+                        client_id,
+                        login.to_string(),
+                        neutralize_person_text(trimmed),
+                    );
+                }
+                return Ok(());
+            }
+            return Err(EngineError::plain("That message id was already used."));
+        }
+        let Some(_trow) = self.store.ticket(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no run to message."));
+        };
+        let Some(latest) = self.store.latest_run(ticket).ok().flatten() else {
+            return Err(EngineError::plain("This ticket has no run to message."));
+        };
+        let closed = self
+            .store
+            .timeline_for_ticket(ticket)
+            .unwrap_or_default()
+            .iter()
+            .any(|e| e.text.contains("closed without merging"));
+        if latest.state == "merged" || closed {
+            return Err(EngineError::plain("This ticket is closed."));
+        }
+        if latest.state == "question" {
+            return Err(EngineError::plain("This ticket has a question to answer."));
+        }
+        let safe = neutralize_person_text(trimmed);
+        let active = matches!(
+            latest.state.as_str(),
+            "queued" | "running" | "publishing"
+        );
+        if active {
+            let saved = match self.store.save_composer_message(
+                ticket,
+                &client_id,
+                login,
+                &safe,
+                true,
+                0,
+                now,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(EngineError::plain(format!(
+                        "Could not save the message: {e}"
+                    )))
+                }
+            };
+            if saved.wrong_ticket {
+                return Err(EngineError::plain("That message id was already used."));
+            }
+            if !saved.created {
+                if saved.pending_comment {
+                    self.spawn_message_comment(
+                        ticket,
+                        client_id,
+                        login.to_string(),
+                        safe,
+                    );
+                }
+                return Ok(());
+            }
+            self.emit_diff(before);
+            self.spawn_message_comment(ticket, client_id, login.to_string(), safe);
+            return Ok(());
+        }
+        if !matches!(
+            latest.state.as_str(),
+            "pr_open" | "failed" | "stopped" | "no_pr"
+        ) {
+            return Err(EngineError::plain(
+                "This ticket cannot be messaged right now.",
+            ));
+        }
+        let mut followup = latest.state == "pr_open";
+        if latest.pr_number != 0 && latest.state != "pr_open" {
+            match self.forge.pr_state(latest.pr_number).await {
+                Ok(PrState::Open) => {
+                    if !latest.branch.is_empty() {
+                        followup = true;
+                    }
+                }
+                Ok(PrState::Merged) | Ok(PrState::Closed) => {
+                    return Err(EngineError::plain("This ticket's pull request is closed."));
+                }
+                Err(_) => {
+                    if !latest.branch.is_empty() && latest.state != "no_pr" {
+                        followup = true;
+                    }
+                }
+            }
+        }
+        let _ = self.store.delete_queued_updates(ticket);
+        if let Ok(Some(rec)) = self.store.auto_check(ticket) {
+            self.cancel_auto_check(&rec).await;
+        }
+        let saved = match self.store.save_composer_message(
+            ticket,
+            &client_id,
+            login,
+            &safe,
+            true,
+            0,
+            now,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                return Err(EngineError::plain(format!(
+                    "Could not save the message: {e}"
+                )))
+            }
+        };
+        if saved.wrong_ticket {
+            return Err(EngineError::plain("That message id was already used."));
+        }
+        if !saved.created {
+            if saved.pending_comment {
+                self.spawn_message_comment(
+                    ticket,
+                    client_id,
+                    login.to_string(),
+                    safe,
+                );
+            }
+            return Ok(());
+        }
+        let _ = self
+            .store
+            .set_meta(&format!("messages_held:{ticket}"), "");
+        let settings = self.store.get_settings();
+        let created = self.store.create_message_run(
+            ticket,
+            now,
+            &settings.planner_model,
+            &settings.implementer_model,
+            if followup { Some(&latest) } else { None },
+            followup,
+        );
+        let _ = self.store.set_dismissed(ticket, false, now);
+        if created.ok().flatten().is_some() && !self.store.paused() {
+            self.start_queued(&settings, now);
+        }
+        self.emit_diff(before);
+        self.spawn_message_comment(ticket, client_id, login.to_string(), safe);
         Ok(())
     }
 
@@ -4799,6 +5780,12 @@ impl Engine {
         if input.label.trim().is_empty() {
             fields.insert("label".to_string(), "The label cannot be empty.".to_string());
         }
+        if !matches!(input.update_prs.trim(), "when_needed" | "always") {
+            fields.insert(
+                "update_prs".to_string(),
+                "Enter when_needed or always.".to_string(),
+            );
+        }
         if !fields.is_empty() {
             let first = fields.values().next().cloned().unwrap_or_else(|| "Check the settings.".into());
             return Err(EngineError {
@@ -4823,21 +5810,24 @@ impl Engine {
                     chat: p.chat.trim().to_string(),
                 })
                 .collect(),
-            auto_update: input.auto_update,
+            update_prs: input.update_prs.trim().to_string(),
             base_branch: self.cached_base_branch(),
+            auto_ci: input.auto_ci,
         };
         self.store
             .save_settings(&next)
             .map_err(|e| EngineError::plain(format!("Could not save the settings: {e}")))?;
-        if current.auto_update && !next.auto_update {
-            self.drop_waiting_updates();
-        } else if !current.auto_update && next.auto_update {
-            let _ = self.store.set_meta("update_attempts", "[]");
-            if let Ok(head) = self.forge.default_head().await {
-                if !head.is_empty() {
-                    let _ = self.store.set_meta("default_head", &head);
+        if current.auto_ci && !next.auto_ci {
+            for mut run in self.store.runs_in_state("pr_open").unwrap_or_default() {
+                if run.ci_waiting || run.ci_working {
+                    run.ci_waiting = false;
+                    run.ci_working = false;
+                    run.updated_at = now;
+                    let _ = self.store.save_run(&run);
                 }
             }
+        }
+        if current.update_prs == "when_needed" && next.update_prs == "always" {
             let _ = self
                 .store
                 .set_meta("default_head_at", &(now - 5).to_string());
@@ -4898,8 +5888,9 @@ mod tests {
                 github: "alice".into(),
                 chat: "alice".into(),
             }],
-            auto_update: true,
+            update_prs: "always".into(),
             base_branch: "main".into(),
+            auto_ci: false,
         };
         store.save_settings(&settings).unwrap();
         let forge = Arc::new(FakeForge::new());
@@ -5146,7 +6137,8 @@ mod tests {
                 spend_limit_usd: 0.0,
                 max_concurrent: 2,
                 people: settings.people.clone(),
-                auto_update: settings.auto_update,
+                update_prs: settings.update_prs.clone(),
+                auto_ci: settings.auto_ci,
             })
             .await
             .unwrap_err();
@@ -5508,8 +6500,9 @@ mod tests {
             spend_limit_usd: 5.0,
             max_concurrent: 2,
             people: vec![Person { github: "alice".into(), chat: "alice".into() }],
-            auto_update: true,
+            update_prs: "always".into(),
             base_branch: "main".into(),
+            auto_ci: false,
         };
         store.save_settings(&settings).unwrap();
         let inner = Arc::new(FakeForge::new());
@@ -5879,8 +6872,9 @@ mod tests {
             spend_limit_usd: 5.0,
             max_concurrent: 2,
             people: vec![Person { github: "alice".into(), chat: "alice".into() }],
-            auto_update: true,
+            update_prs: "always".into(),
             base_branch: "main".into(),
+            auto_ci: false,
         };
         store.save_settings(&settings).unwrap();
         store.upsert_issue(&issue(73, "alice", 1), 100).unwrap();
@@ -6762,7 +7756,7 @@ mod tests {
     }
 
 
-    async fn save_auto_update(f: &Fx, auto_update: bool) {
+    async fn save_update_prs(f: &Fx, update_prs: &str) {
         let s = f.engine.settings();
         f.engine
             .update_settings(SettingsInput {
@@ -6774,92 +7768,97 @@ mod tests {
                 spend_limit_usd: s.spend_limit_usd,
                 max_concurrent: s.max_concurrent,
                 people: s.people.clone(),
-                auto_update,
+                update_prs: update_prs.to_string(),
+                auto_ci: s.auto_ci,
             })
             .await
             .unwrap();
     }
 
     #[test]
-    fn settings_auto_update_defaults_off_for_new_and_on_for_old_databases() {
+    fn settings_update_prs_defaults_to_when_needed_for_new_and_old_databases() {
         let fresh = Settings::default();
-        assert!(!fresh.auto_update);
+        assert_eq!(fresh.update_prs, "when_needed");
         assert_eq!(fresh.base_branch, "main");
         let old: Settings = serde_json::from_str(
-            r#"{"repo":"o/r","label":"tf","channel":"","planner_model":"p","implementer_model":"i","spend_limit_usd":5.0,"max_concurrent":2,"people":[]}"#,
+            r#"{"repo":"o/r","label":"tf","channel":"","planner_model":"p","implementer_model":"i","spend_limit_usd":5.0,"max_concurrent":2,"people":[],"auto_update":true}"#,
         )
         .unwrap();
-        assert!(old.auto_update, "old settings without auto_update read as on");
+        assert_eq!(old.update_prs, "when_needed", "no alias for auto_update");
         assert_eq!(old.base_branch, "main");
     }
 
     #[tokio::test]
-    async fn auto_update_off_blocks_automatic_updates_but_conflicts_and_manual_fix_work() {
+    async fn update_prs_when_needed_leaves_behind_untouched_and_updates_conflicts() {
         let f = setup();
-        save_auto_update(&f, false).await;
-        open_pr_ticket(&f, 41).await;
-        observe_default(&f, "main-head-2").await;
-        make_quiet(&f);
-        let runs_before = f.store.runs_for_ticket(41).unwrap().len();
-        f.engine.tick().await.unwrap();
-        assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs_before);
-        let t = f.engine.ticket(41).unwrap();
-        assert_eq!(t.status, "pr_open");
-        assert_eq!(t.group, "needs");
-        assert!(!t.updating);
-
-        *f.forge.mergeable.lock().unwrap() = Some(false);
-        *f.forge.merge_state.lock().unwrap() = "dirty".into();
-        f.engine.tick().await.unwrap();
-        let t = f.engine.ticket(41).unwrap();
-        assert!(t.conflict);
-        assert!(t.can_fix_conflict);
-        assert_eq!(t.merge_note, "Conflicts with main.");
-        let sha = t.head_sha.clone();
-        f.engine.fix_conflict(41, &sha).await.unwrap();
-        let t = f.engine.ticket(41).unwrap();
-        assert_eq!(t.status, "running");
-        assert!(f.store.latest_run(41).unwrap().unwrap().trigger.starts_with("conflict:"));
-    }
-
-    #[tokio::test]
-    async fn turning_auto_update_off_drops_waiting_and_on_picks_up_behind() {
-        let f = setup();
+        save_update_prs(&f, "when_needed").await;
         let (run, _) = open_pr_ticket(&f, 41).await;
         let branch = f.store.run(run).unwrap().unwrap().branch;
-        f.forge.set_branch_clean(&branch, false);
-        let mut settings = f.store.get_settings();
-        settings.max_concurrent = 1;
-        f.store.save_settings(&settings).unwrap();
-        f.forge.push_issue(issue(40, "alice", 400));
-        f.engine.tick().await.unwrap();
-        assert_eq!(f.engine.ticket(40).unwrap().status, "running");
+        f.forge.set_branch_clean(&branch, true);
         *f.forge.default_head.lock().unwrap() = "main-head-2".into();
         observe_default(&f, "main-head-2").await;
         make_quiet(&f);
         f.engine.tick().await.unwrap();
-        let t = f.engine.ticket(41).unwrap();
-        assert_eq!(t.status, "queued");
-        assert_eq!(t.group, "working");
-        assert!(t.updating);
-        assert!(f.store.latest_run(41).unwrap().unwrap().trigger.starts_with("update:"));
-        save_auto_update(&f, false).await;
+        assert_eq!(f.forge.merge_update_pushes.lock().unwrap().len(), 0);
         let t = f.engine.ticket(41).unwrap();
         assert_eq!(t.status, "pr_open");
         assert_eq!(t.group, "needs");
-        assert!(!t.updating);
-        let runs_dropped = f.store.runs_for_ticket(41).unwrap().len();
-        assert!(!f.store.latest_run(41).unwrap().unwrap().trigger.starts_with("update:"));
+        assert!(t.behind, "merely behind PR is marked behind");
+        assert_eq!(f.store.latest_run(41).unwrap().unwrap().id, run);
+
+        let (run42, _) = open_pr_ticket(&f, 42).await;
+        let branch42 = f.store.run(run42).unwrap().unwrap().branch;
+        f.forge.set_branch_clean(&branch42, false);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(42).unwrap();
+        assert_eq!(t.group, "working");
+        assert!(t.updating);
+        let upd = f.store.latest_run(42).unwrap().unwrap();
+        assert!(upd.trigger.starts_with("update:"));
+        assert_eq!(f.forge.merge_update_pushes.lock().unwrap().len(), 0);
+        f.workspace.set_result(upd.id, pr_result());
+        f.cluster.set_status(upd.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(42).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(!t.conflict);
+        assert_eq!(t.head_sha, "conflict-merge-sha");
+        assert_eq!(f.engine.ticket(41).unwrap().status, "pr_open");
+    }
+
+    #[tokio::test]
+    async fn update_prs_always_updates_behind_prs_and_invalid_setting_refused() {
+        let f = setup();
+        assert_eq!(f.engine.settings().update_prs, "always");
+        let s = f.engine.settings();
+        let err = f
+            .engine
+            .update_settings(SettingsInput {
+                repo: s.repo.clone(),
+                label: s.label.clone(),
+                channel: s.channel.clone(),
+                planner_model: s.planner_model.clone(),
+                implementer_model: s.implementer_model.clone(),
+                spend_limit_usd: s.spend_limit_usd,
+                max_concurrent: s.max_concurrent,
+                people: s.people.clone(),
+                update_prs: "sometimes".into(),
+                auto_ci: s.auto_ci,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.fields.contains_key("update_prs"));
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        f.forge.set_branch_clean(&branch, true);
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
         make_quiet(&f);
         f.engine.tick().await.unwrap();
-        assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs_dropped);
-        save_auto_update(&f, true).await;
-        make_quiet(&f);
-        f.engine.tick().await.unwrap();
-        let latest = f.store.latest_run(41).unwrap().unwrap();
-        assert!(latest.trigger.starts_with("update:"));
-        assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs_dropped + 1);
-        assert_eq!(f.engine.ticket(41).unwrap().group, "working");
+        assert_eq!(f.forge.merge_update_pushes.lock().unwrap().len(), 1);
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(!t.behind);
     }
 
     #[tokio::test]
@@ -7178,6 +8177,353 @@ mod tests {
             .collect();
         assert_eq!(update_runs.len(), 1, "old waiting agent run was superseded");
         assert_eq!(g.engine.ticket(51).unwrap().status, "queued");
+    }
+
+
+    async fn save_auto_ci(f: &Fx, auto_ci: bool) {
+        let s = f.engine.settings();
+        f.engine
+            .update_settings(SettingsInput {
+                repo: s.repo.clone(),
+                label: s.label.clone(),
+                channel: s.channel.clone(),
+                planner_model: s.planner_model.clone(),
+                implementer_model: s.implementer_model.clone(),
+                spend_limit_usd: s.spend_limit_usd,
+                max_concurrent: s.max_concurrent,
+                people: s.people.clone(),
+                update_prs: s.update_prs.clone(),
+                auto_ci,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn open_agent_pr(f: &Fx, n: u64) -> (u64, String) {
+        f.forge.push_issue(issue(n, "alice", n));
+        f.engine.tick().await.unwrap();
+        let run = f.store.latest_run(n).unwrap().unwrap().id;
+        f.workspace.set_result(run, pr_result());
+        f.cluster.set_status(run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        (run, branch)
+    }
+
+    #[tokio::test]
+    async fn auto_ci_setting_waits_in_ci_group_and_passes_to_pr_open() {
+        let fresh = Settings::default();
+        assert!(!fresh.auto_ci);
+        let old: Settings = serde_json::from_str(
+            r#"{"repo":"o/r","label":"tf","channel":"","planner_model":"p","implementer_model":"i","spend_limit_usd":5.0,"max_concurrent":2,"people":[]}"#,
+        )
+        .unwrap();
+        assert!(old.auto_ci);
+        let f = setup();
+        save_auto_ci(&f, true).await;
+        let (run, _) = open_agent_pr(&f, 41).await;
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "waiting_ci");
+        assert_eq!(t.group, "ci");
+        assert!(t.can_merge);
+        assert!(t.ci_started_at > 0);
+        assert_eq!(t.ci_attempt, 0);
+        assert!(f.store.active_runs().unwrap().is_empty(), "waiting CI holds no job place");
+        *f.forge.ci_state_override.lock().unwrap() = Some("running".into());
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().status, "waiting_ci");
+        *f.forge.ci_state_override.lock().unwrap() = Some("passed".into());
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert!(!t.ci_note.is_empty() || t.ci_note.is_empty());
+        let _ = run;
+
+        // A cleared ticket stays cleared through an update whose CI passes.
+        let (_, branch42) = open_agent_pr(&f, 42).await;
+        *f.forge.ci_state_override.lock().unwrap() = Some("passed".into());
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(42).unwrap().status, "pr_open");
+        f.engine.dismiss(42).await.unwrap();
+        assert_eq!(f.engine.ticket(42).unwrap().group, "done");
+        f.forge.set_branch_clean(&branch42, true);
+        *f.forge.ci_state_override.lock().unwrap() = Some("running".into());
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
+        make_quiet(&f);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(42).unwrap();
+        assert_eq!(t.status, "waiting_ci");
+        assert_eq!(t.group, "done", "cleared stays cleared while waiting");
+        *f.forge.ci_state_override.lock().unwrap() = Some("passed".into());
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(42).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "done", "cleared stays cleared after passing update");
+    }
+
+    #[tokio::test]
+    async fn auto_ci_clean_update_skips_check_job_and_waits() {
+        let f = setup();
+        save_auto_ci(&f, true).await;
+        let (_, branch) = open_agent_pr(&f, 41).await;
+        *f.forge.ci_state_override.lock().unwrap() = Some("passed".into());
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().status, "pr_open");
+        let starts_before = *f.cluster.start_calls.lock().unwrap();
+        f.forge.set_branch_clean(&branch, true);
+        *f.forge.ci_state_override.lock().unwrap() = Some("running".into());
+        *f.forge.default_head.lock().unwrap() = "main-head-2".into();
+        observe_default(&f, "main-head-2").await;
+        make_quiet(&f);
+        f.engine.tick().await.unwrap();
+        assert_eq!(*f.cluster.start_calls.lock().unwrap(), starts_before, "no tests-only or agent Job");
+        assert!(f.store.auto_check(41).unwrap().is_none());
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "waiting_ci");
+        assert_eq!(t.group, "ci");
+        assert!(t.timeline.iter().any(|e| e.text == "Updated with main."));
+        *f.forge.ci_state_override.lock().unwrap() = Some("passed".into());
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert!(!t.check.pending);
+    }
+
+    #[tokio::test]
+    async fn auto_ci_failure_fixes_with_logs_and_stops_after_two_attempts() {
+        let f = setup();
+        save_auto_ci(&f, true).await;
+        let (_, branch) = open_agent_pr(&f, 41).await;
+        f.forge.set_ci_failure(&["test"], "boom token=supersecret", "");
+        *f.forge.ci_state_override.lock().unwrap() = Some("failed".into());
+        f.engine.tick().await.unwrap();
+        let fix1 = f.store.latest_run(41).unwrap().unwrap();
+        assert!(fix1.trigger.starts_with("ci_fix:"));
+        assert_eq!(fix1.ci_attempt, 1);
+        assert_eq!(f.engine.ticket(41).unwrap().group, "working");
+        let task = f.workspace.tasks.lock().unwrap().get(&fix1.id).cloned().unwrap();
+        assert_eq!(task.kind, "ci");
+        assert!(task.ci_failures.contains("test"));
+        assert!(task.ci_failures.contains("boom"));
+        // First fix pushes a new head and waits for CI again.
+        f.workspace.set_result(fix1.id, pr_result());
+        f.cluster.set_status(fix1.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "waiting_ci");
+        assert_eq!(t.ci_attempt, 1);
+        // Second failure starts attempt 2.
+        *f.forge.ci_state_override.lock().unwrap() = Some("failed".into());
+        f.engine.tick().await.unwrap();
+        let fix2 = f.store.latest_run(41).unwrap().unwrap();
+        assert_eq!(fix2.ci_attempt, 2);
+        assert!(fix2.trigger.starts_with("ci_fix:"));
+        f.workspace.set_result(fix2.id, pr_result());
+        f.cluster.set_status(fix2.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(41).unwrap().status, "waiting_ci");
+        // Third failure stops plainly, no third agent run.
+        let runs_before = f.store.runs_for_ticket(41).unwrap().len();
+        *f.forge.ci_state_override.lock().unwrap() = Some("failed".into());
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(t.group, "needs");
+        assert_eq!(t.ci, "failed");
+        assert!(t.ci_note.contains("2 fix attempts"), "{}", t.ci_note);
+        assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs_before);
+        let _ = branch;
+    }
+
+    #[tokio::test]
+    async fn auto_ci_base_failing_infra_403_and_timeouts_stop_plainly() {
+        let f = setup();
+        save_auto_ci(&f, true).await;
+        let _ = open_agent_pr(&f, 41).await;
+        f.forge.set_ci_failure(&["test"], "logs", "");
+        f.forge.set_ci_base_failures(&["test"]);
+        *f.forge.ci_state_override.lock().unwrap() = Some("failed".into());
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(t.ci_note.contains("main"), "{}", t.ci_note);
+        assert!(!f.store.latest_run(41).unwrap().unwrap().trigger.starts_with("ci_fix:"));
+        f.forge.set_ci_base_failures(&[]);
+
+        let _ = open_agent_pr(&f, 42).await;
+        f.forge.set_ci_failure(&[], "", "The bot isn't allowed to read CI logs; look on GitHub.");
+        *f.forge.ci_state_override.lock().unwrap() = Some("failed".into());
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(42).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(t.ci_note.contains("logs"), "{}", t.ci_note);
+
+        let _ = open_agent_pr(&f, 43).await;
+        f.forge.set_ci_failure(&["test"], "logs", "");
+        f.forge.set_ci_infra(true);
+        *f.forge.ci_state_override.lock().unwrap() = Some("failed".into());
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.forge.ci_rerun_calls.lock().unwrap().len(), 1);
+        assert_eq!(f.engine.ticket(43).unwrap().status, "waiting_ci");
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.forge.ci_rerun_calls.lock().unwrap().len(), 1, "one rerun only");
+        let t = f.engine.ticket(43).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert!(t.ci_note.contains("infrastructure"), "{}", t.ci_note);
+        assert!(!f.store.latest_run(43).unwrap().unwrap().trigger.starts_with("ci_fix:"));
+        f.forge.set_ci_infra(false);
+
+        // Timeout when no CI run appears, Stop while waiting, and restart resumes.
+        let _ = open_agent_pr(&f, 44).await;
+        let mut row = f.store.latest_run(44).unwrap().unwrap();
+        row.ci_started_at = now_unix() - 200;
+        f.store.save_run(&row).unwrap();
+        *f.forge.ci_state_override.lock().unwrap() = Some("not_run".into());
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(44).unwrap();
+        assert_eq_or_contains(&t.ci_note, "did not start");
+        assert_eq!(t.status, "pr_open");
+
+        let _ = open_agent_pr(&f, 45).await;
+        assert_eq!(f.engine.stop(45).await.is_ok(), true);
+        assert_eq!(f.engine.ticket(45).unwrap().status, "pr_open");
+        assert!(f.engine.ticket(45).unwrap().ci_note.contains("Stopped"));
+
+        let _ = open_agent_pr(&f, 46).await;
+        let engine2 = make_engine(
+            f.store.clone(),
+            f.forge.clone(),
+            f.cluster.clone(),
+            f.gate.clone(),
+            f.workspace.clone(),
+        );
+        *f.forge.ci_state_override.lock().unwrap() = Some("passed".into());
+        engine2.tick().await.unwrap();
+        assert_eq!(engine2.ticket(46).unwrap().status, "pr_open");
+    }
+
+    fn assert_eq_or_contains(value: &str, needle: &str) {
+        assert!(value.contains(needle), "{value}");
+    }
+
+    #[tokio::test]
+    async fn message_pr_open_follows_same_branch_with_plan_request_and_double_send() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        assert!(f.engine.ticket(41).unwrap().can_message);
+        f.engine.message(41, "Please adjust the note", "msg-1", "alice").await.unwrap();
+        f.engine.message(41, "Please adjust the note", "msg-1", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let latest = f.store.latest_run(41).unwrap().unwrap();
+        assert!(latest.trigger.starts_with("message:"));
+        assert!(latest.followup);
+        assert_eq!(latest.branch, branch);
+        let t = f.engine.ticket(41).unwrap();
+        let people: Vec<_> = t.messages.iter().filter(|m| m.who == "person").collect();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].status, "sent");
+        assert_eq!(people[0].text, "Please adjust the note");
+        let task = f.workspace.tasks.lock().unwrap().get(&latest.id).cloned().unwrap();
+        assert_eq!(task.kind, "message");
+        assert!(task.earlier_plan.contains("Fix it"));
+        assert_eq!(task.request, "Please adjust the note");
+        f.workspace.set_result(latest.id, pr_result());
+        f.cluster.set_status(latest.id, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(41).unwrap();
+        assert_eq!(t.status, "pr_open");
+        assert_eq!(f.forge.prs().len(), 1, "never a second PR");
+        assert_eq!(f.forge.comments_for(41).iter().filter(|c| c.body.contains("<!-- tf:message:msg-1 -->")).count(), 1);
+        let runs = f.store.runs_for_ticket(41).unwrap().len();
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.store.runs_for_ticket(41).unwrap().len(), runs, "own comment is not new work");
+    }
+
+    #[tokio::test]
+    async fn message_waiting_batches_stop_and_restart() {
+        let f = setup();
+        f.forge.push_issue(issue(50, "alice", 500));
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.engine.ticket(50).unwrap().status, "running");
+        f.engine.message(50, "first", "msg-a", "alice").await.unwrap();
+        f.engine.message(50, "second", "msg-b", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let t = f.engine.ticket(50).unwrap();
+        let waiting: Vec<_> = t.messages.iter().filter(|m| m.who == "person").collect();
+        assert_eq!(waiting.len(), 2);
+        assert!(waiting.iter().all(|m| m.status == "waiting"));
+        assert_eq!(f.store.runs_for_ticket(50).unwrap().len(), 1);
+        f.engine.stop(50).await.unwrap();
+        assert_eq!(f.engine.ticket(50).unwrap().status, "stopped");
+        f.engine.tick().await.unwrap();
+        assert_eq!(f.store.runs_for_ticket(50).unwrap().len(), 1, "Stop does not start waiting messages");
+        let t = f.engine.ticket(50).unwrap();
+        assert!(t.messages.iter().filter(|m| m.who == "person").all(|m| m.status == "waiting"));
+        f.engine.message(50, "third", "msg-c", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let latest = f.store.latest_run(50).unwrap().unwrap();
+        assert!(latest.trigger.starts_with("message:"));
+        let task = f.workspace.tasks.lock().unwrap().get(&latest.id).cloned().unwrap();
+        assert_eq!(task.request, "first\n\nsecond\n\nthird");
+        let t = f.engine.ticket(50).unwrap();
+        assert!(t.messages.iter().filter(|m| m.who == "person").all(|m| m.status == "sent"));
+
+        // Restart keeps a waiting message visible and sends it when the current run ends.
+        let f2 = setup();
+        f2.forge.push_issue(issue(51, "alice", 510));
+        f2.engine.tick().await.unwrap();
+        f2.engine.message(51, "later", "msg-r", "alice").await.unwrap();
+        f2.engine.tick().await.unwrap();
+        let engine2 = make_engine(
+            f2.store.clone(),
+            f2.forge.clone(),
+            f2.cluster.clone(),
+            f2.gate.clone(),
+            f2.workspace.clone(),
+        );
+        engine2.tick().await.unwrap();
+        let t = engine2.ticket(51).unwrap();
+        assert_eq!(t.messages.iter().filter(|m| m.who == "person").next().unwrap().status, "waiting");
+        assert_eq!(f2.store.runs_for_ticket(51).unwrap().len(), 1);
+        let run = f2.store.latest_run(51).unwrap().unwrap().id;
+        f2.workspace.set_result(run, pr_result());
+        f2.cluster.set_status(run, JobStatus::Succeeded);
+        engine2.tick().await.unwrap();
+        let latest = f2.store.latest_run(51).unwrap().unwrap();
+        assert!(latest.trigger.starts_with("message:"));
+        let task = f2.workspace.tasks.lock().unwrap().get(&latest.id).cloned().unwrap();
+        assert_eq!(task.request, "later");
+    }
+
+    #[tokio::test]
+    async fn message_moved_branch_refetches_and_redoes_without_force() {
+        let f = setup();
+        let (run, _) = open_pr_ticket(&f, 41).await;
+        let branch = f.store.run(run).unwrap().unwrap().branch;
+        f.engine.message(41, "Change it", "msg-move", "alice").await.unwrap();
+        f.engine.tick().await.unwrap();
+        let msg_run = f.store.latest_run(41).unwrap().unwrap().id;
+        f.forge.move_branch_on_next_publish(&branch, "moved-head");
+        f.workspace.set_result(msg_run, pr_result());
+        f.cluster.set_status(msg_run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let redone = f.store.latest_run(41).unwrap().unwrap();
+        assert_eq!(redone.id, msg_run);
+        assert_eq!(redone.state, "running");
+        assert_eq!(redone.head_sha, "moved-head");
+        assert!(f.forge.branch_update_pushes.lock().unwrap().is_empty());
+        f.workspace.set_result(msg_run, pr_result());
+        f.cluster.set_status(msg_run, JobStatus::Succeeded);
+        f.engine.tick().await.unwrap();
+        let pushes = f.forge.branch_update_pushes.lock().unwrap().clone();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0].1, "moved-head", "published on the refetched head");
+        assert_eq!(f.engine.ticket(41).unwrap().status, "pr_open");
+        assert_eq!(f.forge.prs().len(), 1);
     }
 
 

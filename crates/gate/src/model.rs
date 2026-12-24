@@ -102,12 +102,15 @@ async fn models(State(state): State<Arc<GateState>>, headers: HeaderMap) -> Resp
     let Some(token) = bearer(&headers) else {
         return plain(StatusCode::UNAUTHORIZED, "Missing or invalid run token.");
     };
-    if state.ledger.resolve(&token).is_none() {
+    let Some(grant) = state.ledger.resolve(&token) else {
         return plain(StatusCode::UNAUTHORIZED, "Run token is invalid or revoked.");
-    }
-    let data: Vec<Value> = state
-        .config
-        .allowed_models
+    };
+    let allowed = if grant.allowed_models.is_empty() {
+        &state.config.allowed_models
+    } else {
+        &grant.allowed_models
+    };
+    let data: Vec<Value> = allowed
         .iter()
         .map(|m| json!({"id": m, "object": "model", "owned_by": "gate"}))
         .collect();
@@ -225,6 +228,9 @@ async fn chat(
     let Some(token) = bearer(&headers) else {
         return plain(StatusCode::UNAUTHORIZED, "Missing or invalid run token.");
     };
+    let Some(token_grant) = state.ledger.resolve(&token) else {
+        return plain(StatusCode::UNAUTHORIZED, "Run token is invalid or revoked.");
+    };
     let Some(mut req_body) = serde_json::from_slice::<Value>(&body).ok() else {
         return plain(StatusCode::BAD_REQUEST, "Request body must be JSON.");
     };
@@ -232,7 +238,12 @@ async fn chat(
         return plain(StatusCode::BAD_REQUEST, "Request body must be a JSON object.");
     };
     let model = obj.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string();
-    if !state.config.allowed_models.iter().any(|m| m == &model) {
+    let allowed = if token_grant.allowed_models.is_empty() {
+        &state.config.allowed_models
+    } else {
+        &token_grant.allowed_models
+    };
+    if !allowed.iter().any(|m| m == &model) {
         return plain(StatusCode::BAD_REQUEST, "Model is not allowed for this run.");
     }
     let ceiling = state.config.max_tokens as u64;

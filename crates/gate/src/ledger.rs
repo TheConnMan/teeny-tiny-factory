@@ -10,6 +10,7 @@ pub struct Grant {
     pub cap_usd: f64,
     pub spent_usd: f64,
     pub reserved_usd: f64,
+    pub allowed_models: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,7 +20,10 @@ pub enum ReserveError {
 }
 
 pub trait Ledger: Send + Sync {
-    fn issue(&self, run: i64, cap_usd: f64) -> String;
+    fn issue(&self, run: i64, cap_usd: f64) -> String {
+        self.issue_with_models(run, cap_usd, &[])
+    }
+    fn issue_with_models(&self, run: i64, cap_usd: f64, allowed_models: &[String]) -> String;
     fn spent(&self, run: i64) -> f64;
     fn revoke(&self, run: i64);
     fn resolve(&self, token: &str) -> Option<Grant>;
@@ -49,6 +53,7 @@ struct MemRow {
     cap_usd: f64,
     spent_usd: f64,
     reserved_usd: f64,
+    allowed_models: Vec<String>,
 }
 
 #[derive(Default)]
@@ -64,7 +69,7 @@ impl MemoryLedger {
 }
 
 impl Ledger for MemoryLedger {
-    fn issue(&self, run: i64, cap_usd: f64) -> String {
+    fn issue_with_models(&self, run: i64, cap_usd: f64, allowed_models: &[String]) -> String {
         let token = new_token();
         let hash = hash_token(&token);
         let mut rows = self.rows.lock().unwrap();
@@ -74,6 +79,7 @@ impl Ledger for MemoryLedger {
             cap_usd,
             spent_usd: 0.0,
             reserved_usd: 0.0,
+            allowed_models: Vec::new(),
         });
         if let Some(old) = row.token_hash.take() {
             tokens.remove(&old);
@@ -81,6 +87,7 @@ impl Ledger for MemoryLedger {
         tokens.insert(hash.clone(), run);
         row.token_hash = Some(hash);
         row.cap_usd = cap_usd;
+        row.allowed_models = allowed_models.to_vec();
         token
     }
 
@@ -109,6 +116,7 @@ impl Ledger for MemoryLedger {
             cap_usd: row.cap_usd,
             spent_usd: row.spent_usd,
             reserved_usd: row.reserved_usd,
+            allowed_models: row.allowed_models.clone(),
         })
     }
 
@@ -123,6 +131,7 @@ impl Ledger for MemoryLedger {
             cap_usd: row.cap_usd,
             spent_usd: row.spent_usd,
             reserved_usd: row.reserved_usd,
+            allowed_models: row.allowed_models.clone(),
         };
         if !cap_ok(&grant, amount) {
             return Err(ReserveError::CapReached);
@@ -133,6 +142,7 @@ impl Ledger for MemoryLedger {
             cap_usd: row.cap_usd,
             spent_usd: row.spent_usd,
             reserved_usd: row.reserved_usd,
+            allowed_models: row.allowed_models.clone(),
         })
     }
 
@@ -158,23 +168,29 @@ impl SqliteLedger {
                 token_hash TEXT UNIQUE,
                 cap_usd REAL NOT NULL,
                 spent_usd REAL NOT NULL DEFAULT 0,
-                reserved_usd REAL NOT NULL DEFAULT 0
+                reserved_usd REAL NOT NULL DEFAULT 0,
+                allowed_models TEXT NOT NULL DEFAULT '[]'
             );",
         )?;
+        let _ = conn.execute(
+            "ALTER TABLE tf_gate_runs ADD COLUMN allowed_models TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
         Ok(Self { conn: Mutex::new(conn) })
     }
 }
 
 impl Ledger for SqliteLedger {
-    fn issue(&self, run: i64, cap_usd: f64) -> String {
+    fn issue_with_models(&self, run: i64, cap_usd: f64, allowed_models: &[String]) -> String {
         let token = new_token();
         let hash = hash_token(&token);
+        let models = serde_json::to_string(allowed_models).unwrap_or_else(|_| "[]".into());
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO tf_gate_runs(run, token_hash, cap_usd, spent_usd, reserved_usd)
-             VALUES(?1, ?2, ?3, 0, 0)
-             ON CONFLICT(run) DO UPDATE SET token_hash = excluded.token_hash, cap_usd = excluded.cap_usd",
-            params![run, hash, cap_usd],
+            "INSERT INTO tf_gate_runs(run, token_hash, cap_usd, spent_usd, reserved_usd, allowed_models)
+             VALUES(?1, ?2, ?3, 0, 0, ?4)
+             ON CONFLICT(run) DO UPDATE SET token_hash = excluded.token_hash, cap_usd = excluded.cap_usd, allowed_models = excluded.allowed_models",
+            params![run, hash, cap_usd, models],
         )
         .expect("issue token");
         token
@@ -202,14 +218,16 @@ impl Ledger for SqliteLedger {
         let hash = hash_token(token);
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT run, cap_usd, spent_usd, reserved_usd FROM tf_gate_runs WHERE token_hash = ?1",
+            "SELECT run, cap_usd, spent_usd, reserved_usd, allowed_models FROM tf_gate_runs WHERE token_hash = ?1",
             params![hash],
             |r| {
+                let models: String = r.get(4)?;
                 Ok(Grant {
                     run: r.get(0)?,
                     cap_usd: r.get(1)?,
                     spent_usd: r.get(2)?,
                     reserved_usd: r.get(3)?,
+                    allowed_models: serde_json::from_str(&models).unwrap_or_default(),
                 })
             },
         )
@@ -221,14 +239,16 @@ impl Ledger for SqliteLedger {
         let conn = self.conn.lock().unwrap();
         let grant = conn
             .query_row(
-                "SELECT run, cap_usd, spent_usd, reserved_usd FROM tf_gate_runs WHERE token_hash = ?1",
+                "SELECT run, cap_usd, spent_usd, reserved_usd, allowed_models FROM tf_gate_runs WHERE token_hash = ?1",
                 params![hash],
                 |r| {
+                    let models: String = r.get(4)?;
                     Ok(Grant {
                         run: r.get(0)?,
                         cap_usd: r.get(1)?,
                         spent_usd: r.get(2)?,
                         reserved_usd: r.get(3)?,
+                        allowed_models: serde_json::from_str(&models).unwrap_or_default(),
                     })
                 },
             )

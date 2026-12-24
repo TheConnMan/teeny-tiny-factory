@@ -7,7 +7,7 @@ pub struct Person {
     pub chat: String,
 }
 
-fn default_auto_update_existing() -> bool {
+fn default_auto_ci_existing() -> bool {
     true
 }
 
@@ -25,10 +25,16 @@ pub struct Settings {
     pub spend_limit_usd: f64,
     pub max_concurrent: usize,
     pub people: Vec<Person>,
-    #[serde(default = "default_auto_update_existing")]
-    pub auto_update: bool,
+    #[serde(default = "default_update_prs")]
+    pub update_prs: String,
     #[serde(default = "default_base_branch")]
     pub base_branch: String,
+    #[serde(default = "default_auto_ci_existing")]
+    pub auto_ci: bool,
+}
+
+fn default_update_prs() -> String {
+    "when_needed".into()
 }
 
 impl Default for Settings {
@@ -42,8 +48,9 @@ impl Default for Settings {
             spend_limit_usd: 5.0,
             max_concurrent: 3,
             people: Vec::new(),
-            auto_update: false,
+            update_prs: default_update_prs(),
             base_branch: default_base_branch(),
+            auto_ci: false,
         }
     }
 }
@@ -77,6 +84,7 @@ pub struct Message {
     pub name: String,
     pub text: String,
     pub run: u64,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +136,10 @@ pub struct Ticket {
     pub can_retry: bool,
     pub can_dismiss: bool,
     pub can_answer: bool,
+    pub can_message: bool,
+    pub ci_attempt: i64,
+    pub ci_started_at: i64,
+    pub behind: bool,
     pub ci: String,
     pub ci_url: String,
     pub ci_note: String,
@@ -160,7 +172,8 @@ pub struct SettingsInput {
     pub spend_limit_usd: f64,
     pub max_concurrent: usize,
     pub people: Vec<Person>,
-    pub auto_update: bool,
+    pub update_prs: String,
+    pub auto_ci: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

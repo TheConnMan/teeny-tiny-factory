@@ -56,6 +56,13 @@ pub struct FakeForge {
     pub branch_heads: Mutex<HashMap<String, String>>,
     pub branch_update_pushes: Mutex<Vec<(String, String, String)>>,
     pub checkout_branch_calls: Mutex<Vec<(String, String)>>,
+    pub ci_failure_info: Mutex<Option<crate::ports::CiFailure>>,
+    pub ci_base_failure_names: Mutex<Vec<String>>,
+    pub ci_rerun_calls: Mutex<Vec<(String, String)>>,
+    pub ci_infra: AtomicBool,
+    pub ci_skipped: AtomicBool,
+    pub last_auto_ci: Mutex<Option<bool>>,
+    pub branch_moved_once: Mutex<HashMap<String, String>>,
     merge_counter: AtomicU64,
 }
 
@@ -176,6 +183,34 @@ impl FakeForge {
 
     pub fn branch_head(&self, branch: &str) -> Option<String> {
         self.branch_heads.lock().unwrap().get(branch).cloned()
+    }
+
+    pub fn set_ci_failure(&self, failed_jobs: &[&str], logs: &str, note: &str) {
+        *self.ci_failure_info.lock().unwrap() = Some(crate::ports::CiFailure {
+            failed_jobs: failed_jobs.iter().map(|s| s.to_string()).collect(),
+            logs: logs.to_string(),
+            note: note.to_string(),
+        });
+    }
+
+    pub fn set_ci_base_failures(&self, jobs: &[&str]) {
+        *self.ci_base_failure_names.lock().unwrap() =
+            jobs.iter().map(|s| s.to_string()).collect();
+    }
+
+    pub fn set_ci_infra(&self, infra: bool) {
+        self.ci_infra.store(infra, Ordering::SeqCst);
+    }
+
+    pub fn set_ci_skipped(&self, skipped: bool) {
+        self.ci_skipped.store(skipped, Ordering::SeqCst);
+    }
+
+    pub fn move_branch_on_next_publish(&self, branch: &str, new_sha: &str) {
+        self.branch_moved_once
+            .lock()
+            .unwrap()
+            .insert(branch.to_string(), new_sha.to_string());
     }
 }
 
@@ -374,6 +409,7 @@ impl Forge for FakeForge {
                 state,
                 url: format!("{}/checks", pr_url.trim_end_matches('/')),
                 note: String::new(),
+                infra: self.ci_infra.load(Ordering::SeqCst),
             });
         }
         let has = self.ci_has_workflows.load(Ordering::SeqCst);
@@ -389,6 +425,7 @@ impl Forge for FakeForge {
             state,
             url: if has { format!("{}/checks", pr_url.trim_end_matches('/')) } else { String::new() },
             note: String::new(),
+            infra: false,
         })
     }
 
@@ -424,6 +461,20 @@ impl Forge for FakeForge {
             .lock()
             .unwrap()
             .push((branch.to_string(), sha.to_string()));
+        if let Some(&clean) = self.branch_clean.lock().unwrap().get(branch) {
+            return Ok(ConflictPrep {
+                clean,
+                new_sha: String::new(),
+                conflict_files: if clean {
+                    Vec::new()
+                } else {
+                    vec!["README.md".into()]
+                },
+                default_changes: vec!["Main change".into()],
+                default_sha: self.default_head.lock().unwrap().clone(),
+                up_to_date: false,
+            });
+        }
         Ok(self.conflict_prep.lock().unwrap().clone().unwrap_or(ConflictPrep {
             clean: false,
             new_sha: String::new(),
@@ -622,6 +673,13 @@ impl Forge for FakeForge {
                 .clone()
                 .unwrap_or_else(|| "The push failed.".into()));
         }
+        if let Some(moved) = self.branch_moved_once.lock().unwrap().remove(branch) {
+            self.branch_heads
+                .lock()
+                .unwrap()
+                .insert(branch.to_string(), moved);
+            return Err("The branch changed since you looked. Review it again.".into());
+        }
         match self
             .publish_outcome
             .lock()
@@ -646,6 +704,101 @@ impl Forge for FakeForge {
                 Ok(PublishOutcome::Pushed)
             }
         }
+    }
+
+    async fn publish_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        base: &str,
+        message: &str,
+        auto_ci: bool,
+    ) -> Result<(PublishOutcome, bool), String> {
+        *self.last_auto_ci.lock().unwrap() = Some(auto_ci);
+        let out = self.publish(repo_dir, git_dir, branch, base, message).await?;
+        Ok((out, self.ci_skipped.load(Ordering::SeqCst)))
+    }
+
+    async fn publish_branch_update_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        old_sha: &str,
+        message: &str,
+        auto_ci: bool,
+    ) -> Result<(PublishOutcome, bool), String> {
+        *self.last_auto_ci.lock().unwrap() = Some(auto_ci);
+        let out = self
+            .publish_branch_update(repo_dir, git_dir, branch, old_sha, message)
+            .await?;
+        Ok((out, self.ci_skipped.load(Ordering::SeqCst)))
+    }
+
+    async fn prepare_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(ConflictPrep, bool), String> {
+        *self.last_auto_ci.lock().unwrap() = Some(auto_ci);
+        let prep = self.prepare_conflict(branch, sha, repo_dir, git_dir).await?;
+        Ok((prep, self.ci_skipped.load(Ordering::SeqCst)))
+    }
+
+    async fn finish_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(ConflictFinish, bool), String> {
+        *self.last_auto_ci.lock().unwrap() = Some(auto_ci);
+        let out = self
+            .finish_conflict(branch, sha, message, repo_dir, git_dir)
+            .await?;
+        Ok((out, self.ci_skipped.load(Ordering::SeqCst)))
+    }
+
+    async fn merge_default_into_branch_ci(
+        &self,
+        branch: &str,
+        expected_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        auto_ci: bool,
+    ) -> Result<(crate::ports::UpdateMerge, bool), String> {
+        *self.last_auto_ci.lock().unwrap() = Some(auto_ci);
+        let out = self
+            .merge_default_into_branch(branch, expected_sha, repo_dir, git_dir)
+            .await?;
+        Ok((out, self.ci_skipped.load(Ordering::SeqCst)))
+    }
+
+    async fn ci_failure(&self, _head_sha: &str, _branch: &str) -> Result<crate::ports::CiFailure, String> {
+        Ok(self
+            .ci_failure_info
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default())
+    }
+
+    async fn ci_base_failures(&self) -> Result<Vec<String>, String> {
+        Ok(self.ci_base_failure_names.lock().unwrap().clone())
+    }
+
+    async fn ci_rerun(&self, head_sha: &str, branch: &str) -> Result<(), String> {
+        self.ci_rerun_calls
+            .lock()
+            .unwrap()
+            .push((head_sha.to_string(), branch.to_string()));
+        Ok(())
     }
 
     async fn run_ci(&self, branch: &str) -> Result<(), String> {

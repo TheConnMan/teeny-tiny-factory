@@ -109,6 +109,15 @@ pub struct CiInfo {
     pub state: String,
     pub url: String,
     pub note: String,
+    #[serde(default)]
+    pub infra: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CiFailure {
+    pub failed_jobs: Vec<String>,
+    pub logs: String,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -174,6 +183,12 @@ pub struct Task {
     pub default_branch_changes: Vec<String>,
     #[serde(default)]
     pub conflict_retry: bool,
+    #[serde(default)]
+    pub earlier_plan: String,
+    #[serde(default)]
+    pub request: String,
+    #[serde(default)]
+    pub ci_failures: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -338,6 +353,81 @@ pub trait Forge: Send + Sync {
     async fn workflow_text(&self) -> PortResult<String> {
         Ok(String::new())
     }
+    async fn ci_failure(&self, _head_sha: &str, _branch: &str) -> PortResult<CiFailure> {
+        Ok(CiFailure::default())
+    }
+    async fn ci_base_failures(&self) -> PortResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn ci_rerun(&self, _head_sha: &str, _branch: &str) -> PortResult<()> {
+        Err("Rerunning CI is not available.".into())
+    }
+    /// CI-aware commit variants; the bool result is true when CI was skipped by the guard.
+    async fn publish_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        base: &str,
+        message: &str,
+        _auto_ci: bool,
+    ) -> PortResult<(PublishOutcome, bool)> {
+        Ok((self.publish(repo_dir, git_dir, branch, base, message).await?, false))
+    }
+    async fn publish_branch_update_ci(
+        &self,
+        repo_dir: &Path,
+        git_dir: &Path,
+        branch: &str,
+        old_sha: &str,
+        message: &str,
+        _auto_ci: bool,
+    ) -> PortResult<(PublishOutcome, bool)> {
+        Ok((
+            self.publish_branch_update(repo_dir, git_dir, branch, old_sha, message)
+                .await?,
+            false,
+        ))
+    }
+    async fn prepare_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        _auto_ci: bool,
+    ) -> PortResult<(ConflictPrep, bool)> {
+        Ok((self.prepare_conflict(branch, sha, repo_dir, git_dir).await?, false))
+    }
+    async fn finish_conflict_ci(
+        &self,
+        branch: &str,
+        sha: &str,
+        message: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        _auto_ci: bool,
+    ) -> PortResult<(ConflictFinish, bool)> {
+        Ok((
+            self.finish_conflict(branch, sha, message, repo_dir, git_dir)
+                .await?,
+            false,
+        ))
+    }
+    async fn merge_default_into_branch_ci(
+        &self,
+        branch: &str,
+        expected_sha: &str,
+        repo_dir: &Path,
+        git_dir: &Path,
+        _auto_ci: bool,
+    ) -> PortResult<(UpdateMerge, bool)> {
+        Ok((
+            self.merge_default_into_branch(branch, expected_sha, repo_dir, git_dir)
+                .await?,
+            false,
+        ))
+    }
 }
 
 #[async_trait]
@@ -354,6 +444,15 @@ pub trait Cluster: Send + Sync {
 pub trait Gate: Send + Sync {
     /// Returns a per-run token; same run returns the same token.
     async fn issue(&self, run: u64, cap_usd: f64) -> PortResult<String>;
+    /// Returns a per-run token tied to exactly the models this run was started with.
+    async fn issue_with_models(
+        &self,
+        run: u64,
+        cap_usd: f64,
+        _models: &[String],
+    ) -> PortResult<String> {
+        self.issue(run, cap_usd).await
+    }
     async fn spent(&self, run: u64) -> PortResult<f64>;
     async fn revoke(&self, run: u64) -> PortResult<()>;
 }
