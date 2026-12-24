@@ -612,6 +612,7 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
     (tmp_path / "admin-login").write_text("alex:sample")
     repo.workflow = lambda: "check: true-command"
     node.sync()
+    save_ticket(node, 7, status="stopped")
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -664,8 +665,14 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
     providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32), lambda _: "")
-    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *a, **k: [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))])
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
     errors = []
     with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()

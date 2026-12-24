@@ -3,17 +3,14 @@
 import base64
 import hashlib
 import http.client
-import ipaddress
 import json
 import math
 import re
 import socket
 import ssl
 import time
-from urllib.parse import urlsplit
 
 import httpx
-from cryptography.fernet import Fernet
 from flask import Flask, Response, abort, g, request
 from psycopg.types.json import Jsonb
 from werkzeug.exceptions import HTTPException
@@ -62,50 +59,6 @@ def model_id(raw):
     return value[4:] if value.startswith("cpa/") else value
 
 
-def public_ip(value):
-    try:
-        ip = ipaddress.ip_address(value)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        return ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local
-                                     or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
-    except ValueError:
-        return False
-
-
-def public_url(raw):
-    if not isinstance(raw, str) or not raw or len(raw) > 2048 or any(c.isspace() for c in raw) or "\\" in raw:
-        abort(502)
-    if "@" in raw or "?" in raw or "#" in raw:
-        abort(502)
-    try:
-        parsed = urlsplit(raw)
-        port = parsed.port or 443
-    except ValueError:
-        abort(502)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-            or parsed.password is not None or parsed.query or parsed.fragment or not 1 <= port <= 65535):
-        abort(502)
-    return parsed.hostname.lower(), port, (parsed.path.rstrip("/") + "/chat/completions")
-
-
-def public_ips(host, port):
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        abort(502)
-    ips = []
-    for info in infos:
-        ip = info[4][0]
-        if not public_ip(ip):
-            abort(502)
-        if ip not in ips:
-            ips.append(ip)
-    if not ips:
-        abort(502)
-    return ips
-
-
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host, port, ip, timeout):
         super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
@@ -116,14 +69,11 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
 
 
-def create_gate(db, config):
+def create_gate(db, config, providers=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
     key = config.get("TF_MODEL_KEY", "")
     base = config.get("TF_MODEL_UPSTREAM", "").rstrip("/")
-    provider_key = config.get("TF_PROVIDER_KEY") or config.get("TF_WORKER_SECRET", "")
-    box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
-        b"factory/providers/v1\0" + provider_key.encode()).digest())) if len(provider_key) >= 32 else None
     ceiling = int(config.get("TF_MODEL_MAX_TOKENS", 16384))
     prices = [
         float(config.get(f"TF_PRICE_{name}_PER_M", default))
@@ -142,16 +92,7 @@ def create_gate(db, config):
         return {"error": "Request rejected"}, exc.code if isinstance(exc, HTTPException) else 500
 
     def model_provider():
-        if not box:
-            return None
-        with db.connection() as conn:
-            if not conn.execute("SELECT to_regclass('provider_settings') AS t").fetchone()["t"]:
-                return None
-            row = conn.execute("SELECT payload FROM provider_settings").fetchone()
-        if not row or not row["payload"]:
-            return None
-        values = json.loads(box.decrypt(row["payload"])).get("model")
-        return values if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key", "model")) else None
+        return providers.model() if providers else None
 
     @app.before_request
     def authorize():
@@ -159,13 +100,13 @@ def create_gate(db, config):
         if scheme.lower() != "bearer" or not token or len(token) > 512:
             abort(401)
         g.digest = hashlib.sha256(token.encode()).hexdigest()
-        g.provider = model_provider()
-        g.secrets = sorted(filter(None, (key, token, g.provider["key"] if g.provider else "")), key=len, reverse=True)
         fields = "source" if request.endpoint == "source" else "task, checkpoint, deadline"
         with db.connection() as conn:
             g.job = conn.execute(f"SELECT {fields} FROM jobs WHERE {LIVE}", (g.digest,)).fetchone()
         if not g.job:
             abort(401)
+        g.provider = model_provider()
+        g.secrets = sorted(filter(None, (key, token, g.provider["key"] if g.provider else "")), key=len, reverse=True)
 
     def write(change, params=(), condition="", extra=(), conflict=409, log=None):
         with db.connection() as conn, conn.transaction():
@@ -306,7 +247,7 @@ def create_gate(db, config):
         reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
         write(", task=task-'budget_blocked', spent=spent+%s", (reserve,), "AND spent+%s<=%s", (reserve, cap), 402)
         try:
-            raw = upstream_public(up_base, up_key, encoded, g.job["deadline"]) if provider else upstream(
+            raw = upstream_public(providers, up_base, up_key, encoded, g.job["deadline"]) if provider else upstream(
                 up_base, up_key, encoded, g.job["deadline"])
             if stream:
                 chunks = [
@@ -365,9 +306,12 @@ def upstream(base, key, encoded, deadline):
         return bytes(raw)
 
 
-def upstream_public(base, key, encoded, deadline):
-    host, port, path = public_url(base)
-    ips = public_ips(host, port)
+def upstream_public(provider, base, key, encoded, deadline):
+    try:
+        host, port, path = provider.model_target(base)
+        ips = provider.model_addresses(host, port)
+    except provider.invalid:
+        abort(502)
     end = min(time.time() + 120, deadline)
     remaining = end - time.time()
     if remaining <= 0:
@@ -391,7 +335,7 @@ def upstream_public(base, key, encoded, deadline):
             abort(502)
         conn.request("POST", path, body=encoded, headers=headers)
         response = conn.getresponse()
-        if not response.is_success:
+        if not 200 <= response.status < 300:
             abort(429 if response.status == 429 else 502)
         raw = bytearray()
         while True:

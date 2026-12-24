@@ -86,9 +86,14 @@ class Providers:
                 singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea)""")
             c.execute("INSERT INTO provider_settings VALUES(true,0,NULL) ON CONFLICT DO NOTHING")
 
-    def read(self):
-        with self.pool.connection() as c:
+    def read(self, c=None):
+        if c is None:
+            with self.pool.connection() as c:
+                row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
+        else:
             row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
+        if not row:
+            return 0, {}
         changes = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
         return row["version"], changes
 
@@ -104,11 +109,21 @@ class Providers:
                 result[name]["key_present"] = bool(values.get("key"))
         return result
 
-    def model(self):
-        values = (self.defaults | self.read()[1]).get("model")
-        if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key", "model")):
-            return dict(values)
-        return None
+    def model_config(self, c=None):
+        version, changes = self.read(c)
+        values = (self.defaults | changes).get("model")
+        model = dict(values) if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key", "model")) else None
+        return version, model
+
+    def model(self, c=None):
+        return self.model_config(c)[1]
+
+    def model_target(self, raw):
+        base, host, port = model_url(raw)
+        return host, port, urlsplit(base).path.rstrip("/") + "/chat/completions"
+
+    def model_addresses(self, host, port):
+        return model_addresses(host, port)
 
     def update(self, form):
         name, action = form.get("provider"), form.get("action")
@@ -155,9 +170,7 @@ class Providers:
             raise InvalidSetup("Set a shared provider encryption key before setup.")
         with self.pool.connection() as c, c.transaction():
             c.execute("SELECT pg_advisory_xact_lock(-5)")
-            row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
-            version = row["version"]
-            changes = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
+            version, changes = self.read(c)
             if str(version) != str(form.get("version")):
                 raise InvalidSetup("Settings changed. Reload Admin before saving.")
             old = (self.defaults | changes).get("model") or {}

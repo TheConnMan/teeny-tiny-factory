@@ -154,7 +154,7 @@ def main():
 
     for step, delay in ((sync, 2), (tick, 1), (prune, 3600), (listen, 2), (deliver, 1)):
         Thread(target=loop, args=(step, delay), daemon=True).start()
-    gate = create_gate(pool, config)
+    gate = create_gate(pool, config, providers)
     Thread(target=serve, args=(gate,), kwargs=dict(port=8081, threads=12), daemon=True).start()
     serve(app, port=8080, threads=144, connection_limit=512, expose_tracebacks=False)
 

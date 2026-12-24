@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import http.client
+import io
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -186,20 +188,18 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
 
     seen = []
 
-    class Response:
+    class RawSocket:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def makefile(self, *args, **kwargs):
+            return io.BufferedReader(io.BytesIO(self.raw))
+
+    class Connection:
         status = 200
         body = json.dumps({"choices": [{"message": {"content": "saved-provider-key"}}],
                            "usage": {"prompt_tokens": 2, "completion_tokens": 1}}).encode()
 
-        @property
-        def is_success(self):
-            return self.status < 400
-
-        def read1(self, _n):
-            chunk, self.body = self.body, b""
-            return chunk
-
-    class Connection:
         def __init__(self, host, port, ip, timeout):
             self.host, self.port, self.ip, self.sock = host, port, ip, None
 
@@ -210,7 +210,12 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
             seen.append((method, path, body, headers))
 
         def getresponse(self):
-            return Response()
+            # Parse real HTTP bytes with the same parser used by production responses.
+            raw = (f"HTTP/1.1 {self.status} Status\r\nContent-Length: {len(self.body)}\r\n\r\n".encode()
+                   + self.body)
+            response = http.client.HTTPResponse(RawSocket(raw))
+            response.begin()
+            return response
 
         def close(self):
             pass
@@ -218,7 +223,7 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     monkeypatch.setattr(module, "PinnedHTTPSConnection", Connection)
     config = dict(TF_PROVIDER_KEY="provider-secret-" * 3, TF_MODEL_KEY=KEY,
                   TF_MODEL_UPSTREAM="https://legacy.invalid/v1")
-    gate = create_gate(pool, config).test_client()
+    gate = create_gate(pool, config, providers).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
     reply = gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1"))
     assert reply.status_code == 200 and b"saved-provider-key" not in reply.data
@@ -241,9 +246,13 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     with pool.connection() as c:
         assert c.execute("SELECT body FROM logs ORDER BY seq DESC LIMIT 1").fetchone()["body"] == "[redacted]"
 
-    Response.status = 302
+    Connection.status = 302
     assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 502
-    Response.status = 200
+    Connection.status = 429
+    assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 429
+    Connection.status = 503
+    assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 502
+    Connection.status = 200
     seen.clear()
     monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, *a, **k: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))])
@@ -251,7 +260,7 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     assert not seen
     # The legacy path remains on the deployment endpoint without validation.
     with pool.connection() as c:
-        c.execute("TRUNCATE provider_settings")
+        c.execute("UPDATE provider_settings SET version=0,payload=NULL")
     monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(
         200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))
     assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 200

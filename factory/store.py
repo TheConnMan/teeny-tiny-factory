@@ -43,10 +43,12 @@ class Store:
                 raise BlockingIOError
             yield c
 
-    def get(self, key, default=None):
-        with self.pool.connection() as c:
-            row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
-            return row["value"] if row else default
+    def get(self, key, default=None, c=None):
+        if c is None:
+            with self.pool.connection() as c:
+                return self.get(key, default, c)
+        row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
+        return row["value"] if row else default
 
     def put(self, c, key, value):
         c.execute("INSERT INTO meta VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -125,11 +127,13 @@ class Store:
         return c.execute("""SELECT number FROM inbox
             WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
 
-    def active(self):
-        with self.pool.connection() as c:
-            return [r["number"] for r in c.execute(
-                "SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
-                "ORDER BY (data->>'status'='queued'),data->>'updated_at',number LIMIT 32")]
+    def active(self, c=None):
+        sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
+               "ORDER BY (data->>'status'='queued'),data->>'updated_at',number LIMIT 32")
+        if c is None:
+            with self.pool.connection() as c:
+                return [r["number"] for r in c.execute(sql)]
+        return [r["number"] for r in c.execute(sql)]
 
     def prune(self, c, before):
         c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")

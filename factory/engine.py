@@ -143,26 +143,27 @@ class Engine:
             self.save(c, t)
             return n
 
-    def label_options(self):
+    def label_options(self, c=None):
         source = "linear" if self.ticket_source == "linear" else "github"
         tracker = self.linear if source == "linear" else self.tracker
         if not tracker:
             raise ValueError("Connect the ticket source first.")
-        return dict(source=source, labels=tracker.labels(), selected=self.settings()["labels"])
+        return dict(source=source, labels=tracker.labels(), selected=self.settings(c)["labels"])
 
-    def settings(self):
-        saved = self.store.get("settings", {})
+    def settings(self, c=None):
+        saved = self.store.get("settings", {}, c=c)
         settings = {k: saved.get(k, v) for k, v in self.defaults.items()}
         settings["labels"] = saved.get("start_labels", {}).get(self.ticket_source, self.defaults["labels"])
         custom = saved.get("custom_steps")
         settings["workflow_custom"] = custom is not None
-        settings["workflow"] = self.store.get("workflow", "")
+        settings["workflow"] = self.store.get("workflow", "", c=c)
         provider = getattr(self, "providers", None)
-        model = provider.model() if provider else None
+        version, model = provider.model_config(c) if provider else (None, None)
         settings["model_provider"] = bool(model)
         if model:
             settings["default_model"] = model["model"]
-        settings["workflow_revision"] = hashlib.sha256(repr((settings["workflow"], custom, settings["default_model"])).encode()).hexdigest()
+        settings["workflow_revision"] = hashlib.sha256(repr((
+            settings["workflow"], custom, settings["default_model"], version if model else None)).encode()).hexdigest()
         try:
             plan = workflow(settings["workflow"], custom)
             settings["workflow_steps"] = plan["steps"][:-1]
@@ -180,11 +181,12 @@ class Engine:
             if cmd in ("pause", "resume"):
                 self.store.put(c, "paused", cmd == "pause")
             elif cmd == "settings":
-                s = self.settings()
+                self.store.model_lock(c)
+                s = self.settings(c)
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
                 if not 1 <= maximum <= 3:
                     raise ValueError("Choose one to three concurrent agents.")
-                custom = self.store.get("settings", {}).get("custom_steps")
+                custom = self.store.get("settings", {}, c=c).get("custom_steps")
                 if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")
                 if "workflow_edit" in fields:
@@ -194,27 +196,23 @@ class Engine:
                     elif not isinstance(custom, list):
                         raise ValueError("Provide a list of workflow steps.")
                     workflow(s["workflow"], custom)
-                provider = getattr(self, "providers", None)
-                model = provider.model() if provider else None
                 requested = fields.get("default_model", s["default_model"]).strip()
-                if model and requested != model["model"]:
+                if s["model_provider"] and requested != s["default_model"]:
                     raise ValueError("The default model is set in Connections → Model.")
                 new_steps = workflow(s["workflow"], custom)["steps"][:-1] if (custom is not None or s["workflow_custom"]) else []
                 model_changed = requested != s["default_model"] or (
                     "workflow_edit" in fields and [x.get("model", "") for x in new_steps] != [x.get("model", "") for x in s["workflow_steps"]])
-                if model_changed:
-                    self.store.model_lock(c)
-                    if self.store.active():
-                        raise ValueError("Wait for active runs to finish before changing models.")
+                if model_changed and self.store.active(c):
+                    raise ValueError("Wait for active runs to finish before changing models.")
                 s["custom_steps"] = custom
                 for key in ("default_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
                 if not valid_model(s["default_model"]):
                     raise ValueError("Enter a default model name.")
-                s["start_labels"] = self.store.get("settings", {}).get("start_labels", {})
+                s["start_labels"] = self.store.get("settings", {}, c=c).get("start_labels", {})
                 if "labels" in fields:
-                    options, labels = self.label_options(), fields["labels"]
+                    options, labels = self.label_options(c), fields["labels"]
                     if (fields.get("label_source") != options["source"] or not isinstance(labels, list)
                             or not labels or not all(isinstance(v, str) and v in options["labels"] for v in labels)):
                         raise ValueError("Choose labels from the current ticket source.")
@@ -493,7 +491,7 @@ class Engine:
             if self.store.get("paused"):
                 return
             self.store.model_lock(c)
-            s = self.settings()
+            s = self.settings(c)
             if "workflow_error" in s:
                 raise ValueError(s["workflow_error"])
             plan = workflow(s["workflow"])

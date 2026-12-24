@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 
 import pgserver
 import pytest
@@ -320,6 +320,7 @@ def test_workflow_model_overrides_are_snapshotted(system):
     (a, b), repo, _, pool = system
     repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
     a.sync()
+    a.action("stop", 7, {}, "alex")
     revision = a.settings()["workflow_revision"]
     steps = [dict(name="Plan", do="Read", read_only=True),
              dict(name="Plan review", do="Review", read_only=True, model="cpa/review"),
@@ -334,17 +335,120 @@ def test_workflow_model_overrides_are_snapshotted(system):
     with pytest.raises(ValueError, match="changed"):
         save(steps)
     assert b.settings()["workflow_custom"]
+    a.action("retry", 7, {}, "alex")
     b.tick()
-    save("reset", b.settings()["workflow_revision"])
-    assert not a.settings()["workflow_custom"]
-    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     b.tick()
     with pool.connection() as c:
         task = a.store.job(c, 7)["task"]
-        assert task["default_model"] == "cpa/base"
-        assert task["steps"][1]["model"] == "cpa/review"
-        assert task["timeout"] == 7200 and task["check"] == "test -f README.md"
+    assert task["default_model"] == "cpa/base"
+    assert task["steps"][1]["model"] == "cpa/review"
+    assert task["timeout"] == 7200 and task["check"] == "test -f README.md"
+    with pytest.raises(ValueError, match="active"):
+        save("reset", a.settings()["workflow_revision"])
+    assert a.settings()["workflow_custom"]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Plan review", "Implement"]
+    with pool.connection() as c:
+        assert a.store.job(c, 7)["task"] == task
+    a.action("stop", 7, {}, "alex")
+    save("reset", a.settings()["workflow_revision"])
+    assert not a.settings()["workflow_custom"]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     assert a.state()["tickets"][0]["models"] == ["cpa/base", "cpa/review"]
+
+
+def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, monkeypatch):
+    import socket
+
+    from factory.providers import InvalidSetup, Providers
+
+    (a, b), repo, _, pool = system
+    original_resolve = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original_resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    first = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    second = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    a.providers, b.providers = first, second
+    version, _ = first.read()
+    first.update(dict(provider="model", action="connect", version=str(version),
+                      base_url="https://provider.test/v1", key="old-key", model="openai/gpt-4.1"))
+    repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
+    a.sync()
+    a.action("stop", 7, {}, "alex")
+    steps = [dict(name="Plan", do="Read", read_only=True),
+             dict(name="Implement", do="Build", model="anthropic/claude-3.5-sonnet")]
+    a.action("settings", None, dict(workflow_edit=steps, workflow_revision=a.settings()["workflow_revision"],
+                                    default_model="openai/gpt-4.1"), "alex")
+    stale_revision = a.settings()["workflow_revision"]
+    a.action("retry", 7, {}, "alex")
+    version, _ = first.read()
+    entered, release = Event(), Event()
+    original_settings = b.settings
+
+    def paused(c=None):
+        if c is not None:
+            entered.set()
+            assert release.wait(5)
+        return original_settings(c)
+
+    b.settings = paused
+    claim_errors = []
+
+    def claim():
+        try:
+            b.tick()
+        except Exception as exc:
+            claim_errors.append(exc)
+
+    claim_thread = Thread(target=claim, daemon=True)
+    claim_thread.start()
+    assert entered.wait(5)
+    saving, saved = Event(), Event()
+    save_errors = []
+
+    def save():
+        saving.set()
+        try:
+            first.update(dict(provider="model", action="save", version=str(version),
+                              base_url="https://provider.test/v1", key="new-key", model="openai/gpt-4.1"))
+        except Exception as exc:
+            save_errors.append(exc)
+        finally:
+            saved.set()
+
+    save_thread = Thread(target=save, daemon=True)
+    save_thread.start()
+    assert saving.wait(5)
+    assert not saved.wait(0.2)
+    release.set()
+    claim_thread.join(5)
+    save_thread.join(5)
+    assert not claim_thread.is_alive() and not save_thread.is_alive()
+    assert not claim_errors
+    assert len(save_errors) == 1 and isinstance(save_errors[0], InvalidSetup)
+    assert "active" in str(save_errors[0])
+    with pool.connection() as c:
+        ticket = b.store.ticket(c, 7)
+    assert ticket["status"] == "running"
+    assert ticket["task"]["default_model"] == "openai/gpt-4.1"
+    assert ticket["task"]["steps"][1]["model"] == "anthropic/claude-3.5-sonnet"
+    assert ticket["models"] == ["openai/gpt-4.1", "anthropic/claude-3.5-sonnet"]
+    assert second.read()[0] == version and second.model()["key"] == "old-key"
+    a.action("stop", 7, {}, "alex")
+    first.update(dict(provider="model", action="save", version=str(version),
+                      base_url="https://provider.test/v1", key="rotated-key", model="openai/gpt-4.1"))
+    assert second.model()["key"] == "rotated-key" and second.read()[0] == version + 1
+    with pytest.raises(ValueError, match="changed"):
+        a.action("settings", None, dict(workflow_edit="reset", workflow_revision=stale_revision,
+                                        default_model="openai/gpt-4.1"), "alex")
+    assert a.settings()["workflow_custom"]
+    a.action("settings", None, dict(workflow_edit="reset", workflow_revision=a.settings()["workflow_revision"],
+                                    default_model="openai/gpt-4.1"), "alex")
+    assert not a.settings()["workflow_custom"]
 
 
 def test_multi_label_and_bounded_repair(system):

@@ -269,7 +269,7 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
         dict(base_url="https://private.test/v1", key="fresh-key"),
     ]
     for case in bad_cases:
-        bad = dict(payload, version="1", key="fresh-key", csrf=csrf, **case)
+        bad = {**payload, "version": "1", "key": "fresh-key", "csrf": csrf, **case}
         result = client.post(url, headers=ORIGIN, data=bad)
         assert result.status_code == 400 and b"saved-model-key" not in result.data
     stale = client.post(url, headers=ORIGIN, data=dict(payload, version="0", csrf=csrf))
@@ -289,7 +289,9 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     assert b"rotated-model-key" not in client.get(url).data
     with pool.connection() as conn:
         conn.execute("""INSERT INTO inbox(number,data) VALUES (9,'{"number":9,"status":"queued"}'::jsonb)""")
-    active = client.post(url, headers=ORIGIN, data=dict(changed, csrf=csrf, version="3", key="next-key"))
+    active_fields = dict(changed, csrf=csrf, version="3")
+    active_fields["key"] = "next-key"
+    active = client.post(url, headers=ORIGIN, data=active_fields)
     assert active.status_code == 400 and "active" in active.json["error"]
     assert second.read()[0] == 3
     with pool.connection() as conn:
