@@ -2,11 +2,11 @@
 
 const KEYS = {
   mode: 'ttf.mode.v1',
-  shelfW: 'ttf.shelf.working', shelfM: 'ttf.shelf.merging', shelfC: 'ttf.shelf.ci',
+  shelfQ: 'ttf.shelf.queued', shelfW: 'ttf.shelf.working', shelfM: 'ttf.shelf.merging', shelfC: 'ttf.shelf.ci',
   sidebarW: 'ttf.sidebar.w', sidebarH: 'ttf.sidebar.hidden',
   folds: 'ttf.folds.v1', tab: 'ttf.tab.v2', mine: 'ttf.mine.v1', workOpen: 'ttf.workopen.v1'
 };
-const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
+const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
@@ -50,7 +50,7 @@ const ICONS = {
   users: ['M6 7.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z', 'M2.2 13c0-2 1.7-3.4 3.8-3.4s3.8 1.4 3.8 3.4', 'M10.4 7a1.8 1.8 0 1 0 0-3.6', 'M10.8 9.8c1.8.2 3 1.5 3 3.2']
 };
 
-const GROUPS = ['needs', 'review', 'merging', 'ci', 'working', 'done'];
+const GROUPS = ['needs', 'review', 'merging', 'ci', 'queued', 'working', 'done'];
 const STATUS_WORD = {
   queued: 'queued', running: 'running', question: 'question', no_pr: 'no pr',
   pr_open: 'pr open', waiting_ci: 'waiting for CI', merged: 'merged',
@@ -74,7 +74,7 @@ const S = {
   detailOpen: false, pending: new Set(), pausePending: false, saving: false,
   adminDirty: false, adminTab: 'settings', evals: { loading: false, data: null, error: '' },
   returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
-  shelves: { review: true, merging: true, ci: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
+  shelves: { review: true, merging: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
@@ -566,7 +566,7 @@ function ciEffective(t) {
   return { raw, state, checkPending, waiting, label };
 }
 
-const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'ci'
+const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'ci' : t?.status === 'queued' ? 'queued'
   : t?.group === 'needs' && t.status === 'pr_open' && !hasMergeConflict(t) && t.ci !== 'failed' ? 'review' : (t?.group || 'needs'));
 
 function groupRows(tickets, key) {
@@ -589,7 +589,6 @@ function counts(tickets) {
     const g = displayGroup(t);
     if (c[g] !== undefined) c[g]++;
     if (t.status === 'running') c.running++;
-    if (t.status === 'queued') c.queued++;
     if (isWaitingCi(t)) c.waiting++;
   }
   return c;
@@ -1061,7 +1060,7 @@ function announceChange(prev, next) {
   const a = counts(prev.tickets), b = counts(next.tickets);
   if (GROUPS.some((g) => a[g] !== b[g]) || prev.paused !== next.paused) {
     const paused = next.paused ? ' New work is paused.' : '';
-    setSr(`Inbox updated. ${b.needs} need you, ${b.merging} merging, ${b.ci} waiting on CI, ${b.working} working, ${b.done} done.${paused}`);
+    setSr(`Inbox updated. ${b.needs} need you, ${b.merging} merging, ${b.ci} waiting on CI, ${b.queued} queued, ${b.working} working, ${b.done} done.${paused}`);
   }
 }
 
@@ -2488,7 +2487,7 @@ function renderInbox(opts = {}) {
     const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
     const defs = [
       ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
-      ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
+      ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
     ];
     patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
       const rows = groupRows(all, key);
@@ -2666,7 +2665,7 @@ function setFilter(f) {
   if (f in S.shelves) { S.shelves[f] = true; saveShelfState(); }
   updateNav();
   renderInbox({ preserve: true, resetList: true, resetDetail: true });
-  setSr('Showing ' + ({ merging: 'Merging', ci: 'Waiting on CI', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
+  setSr('Showing ' + ({ merging: 'Merging', ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
 }
 
 function navigateInbox() {

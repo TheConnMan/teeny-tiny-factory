@@ -55,10 +55,11 @@ class Engine:
         if t.get("run", 0) == 0 and t.get("status") != "queued" and not thread_ts:
             return
         run = t.get("run", 0) + 1 if t.get("status") == "queued" else max(t.get("run", 0), 1)
-        steps = [dict(name=s["name"], state=s["state"]) for s in t.get("steps", [])]
+        waiting = t["status"] == "running" and not self.store.contacts(c).get(n, True)
+        steps = [dict(name=s["name"], state="pending" if waiting and s["state"] == "live" else s["state"]) for s in t.get("steps", [])]
         activity = ""
-        if t["status"] == "queued":
-            activity = "Paused" if self.store.get("paused") else "Waiting for worker slot"
+        if t["status"] == "queued" or waiting:
+            activity = "Waiting for worker contact." if waiting else "Paused" if self.store.get("paused") else "Waiting for worker slot"
         elif t["status"] in ("running", "publishing"):
             activity = self.store.activity(c, n)
             if not activity:
@@ -66,7 +67,7 @@ class Engine:
                 activity = f"Working on {live}" if live else "Starting worker"
         payload = dict(
             ticket=n, reference=t.get("identifier", f"#{n}"), title=t.get("title", ""),
-            status=t["status"], run=run, steps=steps, activity=activity,
+            status="queued" if waiting else t["status"], run=run, steps=steps, activity=activity,
             summary=t.get("summary", ""), question=t.get("question", ""), failure=t.get("failure", ""),
             ticket_url=t.get("ticket_url", ""), pr_number=t.get("pr_number"), pr_url=t.get("pr_url", ""),
             ci=t.get("ci", "none"), ci_url=t.get("ci_url", ""), cost_usd=round(float(t.get("cost_usd") or 0), 4),
@@ -172,9 +173,10 @@ class Engine:
         return settings
 
     def state(self):
+        contacts = self.store.contacts()
         return dict(repo=self.repo, now=now(), base_branch=self.store.get("base", "main"),
                     paused=self.store.get("paused", False), sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.linear and self.store.get("linear_delayed")),
-                    tickets=[view(t) for t in self.store.tickets()])
+                    tickets=[view(t, t.get("status") == "running" and not contacts.get(t["number"], True)) for t in self.store.tickets()])
 
     def action(self, cmd, number, fields, login, token=None):
         with self.store.lock(number or 0) as c:
@@ -537,16 +539,17 @@ class Engine:
             self.store.prepare(c, n, source, meta, task, t["started_at"] + task["timeout"])
             return
         t["cost_usd"] = job["spent"]
-        if now() >= job["deadline"] or now() - job["touched"] > 1800:
+        contacted = job["contacted"]
+        if now() >= job["deadline"] or contacted and now() - job["touched"] > 1800:
             self.cluster.delete(job["id"], job["attempt"])
             return self.fail(c, t, "The agent reached its time or idle limit.")
         index = job["progress"] or 0
         for i, step in enumerate(t["steps"]):
-            step["state"] = "done" if i < index else "live" if i == index else "pending"
+            step["state"] = "done" if i < index else "live" if i == index and contacted else "pending"
         attempt = job["attempt"]
         status = self.cluster.status(job["id"], attempt) if attempt else "missing"
         if status == "running":
-            if now() - (job["heartbeat"] or job["touched"]) <= 180:
+            if not contacted or now() - (job["heartbeat"] or contacted) <= 180:
                 return
             self.cluster.delete(job["id"], attempt)
         if status == "missing" and attempt:

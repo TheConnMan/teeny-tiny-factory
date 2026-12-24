@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS jobs(
  grant_hash text UNIQUE, deadline bigint, task jsonb, source bytea, checkpoint jsonb,
  result jsonb, spent double precision DEFAULT 0, touched bigint, meta jsonb, attempt int DEFAULT 0);
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS heartbeat bigint;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS contacted bigint;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reserved double precision DEFAULT 0;
 CREATE INDEX IF NOT EXISTS active_tickets ON inbox ((data->>'updated_at'),number)
  WHERE data->>'status' IN ('running','queued','publishing');
@@ -114,7 +115,7 @@ class Store:
         return job
 
     def job(self, c, n):
-        return c.execute("""SELECT id,attempt,deadline,touched,heartbeat,spent,reserved,meta,result,task,source IS NOT NULL AS prepared,
+        return c.execute("""SELECT id,attempt,deadline,touched,heartbeat,contacted,spent,reserved,meta,result,task,source IS NOT NULL AS prepared,
                          checkpoint->'index' AS progress FROM jobs WHERE ticket=%s FOR UPDATE""", (n,)).fetchone()
 
     def prepare(self, c, n, source, meta, task, deadline):
@@ -122,7 +123,13 @@ class Store:
                   (source, Jsonb(meta), Jsonb(task), deadline, n))
 
     def attempt(self, c, n, digest, ts):
-        c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=%s WHERE ticket=%s", (digest, ts, n))
+        c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=NULL,contacted=NULL WHERE ticket=%s", (digest, n))
+
+    def contacts(self, c=None):
+        if c is None:
+            with self.pool.connection() as c:
+                return self.contacts(c)
+        return {r["ticket"]: r["contacted"] for r in c.execute("SELECT ticket,contacted FROM jobs")}
 
     def pending_reviews(self, c):
         return c.execute("""SELECT number FROM inbox

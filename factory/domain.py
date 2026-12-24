@@ -85,14 +85,16 @@ def project_pr(t, pr):
              mergeable=pr.get("mergeable") is True, status=status)
 
 
-def view(t):
-    status = t["status"]
-    active = status in ACTIVE
+def view(t, waiting=False):
+    status = "queued" if waiting else t["status"]
+    active = t["status"] in ACTIVE
     opened = status in ("pr_open", "waiting_ci")
     done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
-    group = "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
+    group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
     public = {k: v for k, v in t.items() if k not in ("task", "approval", "sent", "last_comment", "linear_id")}
+    if waiting:
+        public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
     return dict(public, group=group, status="running" if status == "publishing" else status,
                 can_answer=status == "question", can_stop=active, can_close=opened,
                 can_reopen=status == "closed", can_dismiss=group == "needs",

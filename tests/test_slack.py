@@ -346,18 +346,24 @@ def test_socket_mode_mention_single_updated_card_restart_and_reply(slack_env):
         run1_ts = api.posts[0]["ts"]
         assert "Queued" in _blocks_text(api.posts[0]["blocks"])
 
-        # Advance job: claim -> prepare -> launch -> checkpoint + live activity log
+        # Advance job: claim -> prepare -> launch stays Queued until worker contact.
         for _ in range(4):
             node_a.tick()
         assert store_a.deliver_slack(bot) is True
         assert len(api.posts) == 1  # No extra routine post!
         assert api.updates[-1]["ts"] == run1_ts
-        assert "`[>]` *Plan*" in _blocks_text(api.updates[-1]["blocks"])
+        waiting_text = _blocks_text(api.updates[-1]["blocks"])
+        assert "Queued" in waiting_text and "Waiting for worker contact." in waiting_text
+        assert "`[>]` *Plan*" not in waiting_text
 
         key = next(iter(jobs.started))
         gate = create_gate(pool, {})
         worker = gate.test_client()
         worker.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+        assert worker.get("/task").status_code == 200
+        node_a.tick()
+        assert store_a.deliver_slack(bot) is True
+        assert "`[>]` *Plan*" in _blocks_text(api.updates[-1]["blocks"])
         assert worker.post("/checkpoint", json=dict(index=1, summary="Plan complete", files={})).status_code == 200
         assert worker.post("/log", json=dict(kind="agent", text="Editing auth.py timeout")).status_code == 200
         node_a.tick()
