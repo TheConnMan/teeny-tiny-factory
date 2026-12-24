@@ -300,3 +300,16 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert ticket["status"] == "merged" and ticket["group"] == "done"
     assert not ticket["can_merge"] and ticket["messages"][0]["text"] == "A small change."
     assert not jobs.started and gh.merged == 1
+
+
+def test_workflow_model_overrides_are_snapshotted(system):
+    (node, _), repo, _, pool = system
+    repo.workflow = lambda: "planner_model: cpa/review\nimplementer_model: cpa/build"
+    node.sync()
+    node.tick()
+    node.tick()
+    with pool.connection() as c:
+        task = node.store.job(c, 7)["task"]
+        assert (task["planner_model"], task["implementer_model"]) == ("cpa/review", "cpa/build")
+    assert node.settings()["planner_model"] != "cpa/review"
+    assert node.state()["tickets"][0]["models"] == ["cpa/review", "cpa/build"]

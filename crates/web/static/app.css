@@ -739,18 +739,6 @@ dialog.quick-overlay{
 .merge-row-ico{display:inline-flex;align-items:center;justify-content:center;color:var(--fg-2)}
 .queue-ring{flex:none;width:9px;height:9px;animation:spin 1.3s linear infinite}
 .merge-btn .merge-cancel-x{position:absolute;right:8px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;color:currentColor;opacity:.75;pointer-events:none}
-.choice-group{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;width:100%}
-.choice-card{position:relative;display:flex;align-items:flex-start;gap:9px;min-height:44px;padding:10px 12px;border:1px solid var(--line-strong);border-radius:var(--radius-md);background:var(--bg);cursor:pointer;min-width:0}
-.choice-card:has(.choice-input:checked){border-color:var(--accent);background:color-mix(in srgb,var(--accent) 6%,var(--bg))}
-.choice-card:has(.choice-input:disabled){opacity:.62;cursor:not-allowed}
-.choice-input{position:absolute;left:0;top:50%;width:1px;height:1px;margin:0;opacity:0}
-.choice-radio{position:relative;flex:none;width:14px;height:14px;margin-top:2px;border-radius:50%;border:1.5px solid var(--line-strong);background:var(--bg)}
-.choice-input:checked + .choice-radio{border-color:var(--accent)}
-.choice-input:checked + .choice-radio::after{content:"";position:absolute;inset:2px;border-radius:50%;background:var(--accent)}
-.choice-input:focus-visible + .choice-radio{outline:2px solid var(--accent);outline-offset:2px}
-.choice-text{display:flex;flex-direction:column;gap:3px;min-width:0}
-.choice-label{font-size:var(--fs-btn);font-weight:500;line-height:1.25;color:var(--fg)}
-.choice-hint{font-size:var(--fs-small);line-height:1.35;color:var(--muted)}
 :root .status-ico[data-state="merging"]{color:var(--accent)}
 .merge-btn.merging-btn .ico{width:13px;height:13px}
 .merge-btn.merging-btn .merge-cancel-x{right:4px}
@@ -803,7 +791,6 @@ dialog.quick-overlay{
   .composer-send{width:36px;height:36px;min-height:36px}
   .composer-error{margin-bottom:6px}
   .composer-action.answer-gh-link{width:auto;height:auto;min-height:36px;padding:0 6px}
-  .choice-group{grid-template-columns:1fr}
   .side-icon-btn{width:44px;height:44px;min-height:44px}
   .shelf-list{max-height:min(33vh,220px)}
 }
@@ -1028,3 +1015,74 @@ dialog.quick-overlay{
 }
 .provider-members {width:100%; display:grid; gap:8px}
 .provider-members .in {flex:1 1 155px; min-width:0}
+
+/* ---------- admin scrolling, spacing and readability ---------- */
+.admin-wrap{flex:1; min-height:0; width:100%; max-width:900px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:22px 24px 60px}
+.admin-wrap .form-sec{padding:22px 0 26px}
+.admin-wrap .form-sec:first-child{padding-top:6px}
+.admin-wrap .form-sec-head{gap:6px 12px; margin-bottom:16px}
+.admin-wrap .form-sec-head .sec-label{font-size:16px; line-height:1.3}
+.admin-wrap .form-sec-head p{font-size:13px; line-height:1.5}
+.admin-wrap .form-grid{gap:20px 24px}
+.admin-wrap .field label,.admin-wrap .col-label{font-size:13px; line-height:1.35; margin-bottom:7px; color:var(--fg)}
+.admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .people-foot .hint{font-size:12.5px; line-height:1.5; margin-top:7px; color:var(--muted)}
+.admin-wrap .in{min-height:42px; padding:9px 11px; font-size:var(--fs-base); line-height:1.45}
+.admin-wrap .input-wrap .prefix{left:11px}
+.admin-wrap .input-wrap .in.has-prefix{padding-left:26px}
+.admin-wrap .fixed-value{min-height:42px; padding:9px 11px}
+.admin-wrap .field-error{font-size:12.5px; line-height:1.45; margin-top:7px}
+.admin-wrap .people{gap:10px}
+.admin-wrap .person-head span{font-size:12px; line-height:1.3}
+.admin-wrap .person-head,.admin-wrap .person{grid-template-columns:minmax(0,1fr) 36px; gap:10px}
+.admin-wrap .people-foot{margin-top:14px; gap:12px}
+.admin-wrap .switch-field{gap:2px}
+.admin-wrap .switch-row{display:flex; align-items:center; gap:12px; min-height:34px; font-size:var(--fs-base); line-height:1.4}
+.admin-wrap .switch-text{font-size:var(--fs-base); line-height:1.4}
+.admin-wrap .switch-field > .hint{margin-top:8px; max-width:62ch}
+.admin-wrap .providers{font-size:var(--fs-base); line-height:1.55; padding-top:8px}
+.admin-wrap .providers .provider-row{gap:10px; padding:12px 0}
+.admin-wrap .providers .provider-row span{font-size:12.5px}
+.admin-wrap .providers .provider-card{padding:0 0 4px}
+.admin-wrap .providers .provider-form{gap:14px; padding:8px 0 18px}
+.admin-wrap .providers .provider-form label{font-size:13px; line-height:1.35}
+.admin-wrap .providers .provider-actions{gap:10px}
+.admin-wrap .providers .btn.sm{min-height:34px}
+.admin-wrap .form-foot{margin-top:8px; padding:18px 0 4px; gap:14px}
+.admin-wrap .form-foot .save-state{font-size:12.5px; line-height:1.45}
+.admin-wrap .form-foot .btn{min-height:38px}
+.wf-layout{display:grid; grid-template-columns:minmax(0,1.15fr) minmax(240px,.85fr); gap:24px; align-items:start; margin-top:14px}
+.wf-steps-pane,.wf-models{min-width:0}
+.wf-subtitle{margin:0 0 4px; font:600 13px/1.35 var(--font-data); color:var(--fg); letter-spacing:.01em}
+.wf-subhint{margin:0 0 8px; color:var(--muted); font-size:12.5px; line-height:1.5}
+.wf-models{display:flex; flex-direction:column; gap:16px; padding:14px 16px 16px; border:1px solid var(--line); border-radius:var(--radius-md); background:color-mix(in srgb,var(--fg) 2%,transparent)}
+.wf-models .wf-subtitle{margin:0}
+.wf-model-head{display:flex; align-items:baseline; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:7px}
+.admin-wrap .wf-model-head label{margin:0}
+.wf-model-source{font-size:11px; line-height:1.4; color:var(--muted); white-space:nowrap}
+.wf-model-source.is-override{color:var(--accent); font-weight:500}
+.admin-wrap .wf-model-field .hint{margin-top:7px}
+.admin-wrap .wf-model-field .in[readonly]{background:color-mix(in srgb,var(--fg) 4%,var(--bg)); border-color:var(--line); color:var(--fg-2); cursor:default}
+.admin-wrap .wf-model-field .in[readonly]:focus-visible{border-color:var(--line-strong); box-shadow:none}
+.wf-help{margin:0 0 12px; font-size:12.5px; line-height:1.5; color:var(--muted)}
+.wf-steps{margin:8px 0 0; gap:4px}
+.wf-step-fold > summary,.wf-step-static{padding:11px 2px; gap:10px}
+.wf-step-num{font-size:12.5px}
+.wf-step-name{font-size:13.5px; line-height:1.4}
+.wf-step-do{margin:0 0 12px 23px; font-size:13px; line-height:1.55}
+.wf-tag{font-size:11px; padding:2px 7px}
+.wf-unused{margin-top:12px; font-size:12.5px; line-height:1.5}
+.wf-raw{margin-top:14px; padding-top:10px}
+.wf-raw > summary{font-size:12.5px; line-height:1.4}
+@media (max-width:859px){
+  .admin-wrap{padding:16px 14px 44px}
+  .admin-wrap .form-sec{padding:18px 0 22px}
+  .admin-wrap .form-grid{gap:18px}
+  .admin-wrap .in{min-height:44px}
+  .admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .people-foot .hint,.wf-subhint,.wf-help{font-size:13px}
+  .admin-wrap .person-head,.admin-wrap .person{grid-template-columns:minmax(0,1fr) 44px}
+  .admin-wrap .switch-row{min-height:44px}
+  .admin-wrap .providers .btn.sm{min-height:42px}
+  .admin-wrap .form-foot .btn{min-height:44px}
+  .wf-layout{grid-template-columns:1fr; gap:20px}
+  .wf-models{padding:14px}
+}

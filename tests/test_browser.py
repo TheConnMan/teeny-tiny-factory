@@ -371,3 +371,37 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         expect(card).to_contain_text("Not set up")
         assert not errors
         browser.close()
+
+
+def test_admin_scroll_and_workflow_controls(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.workflow = lambda: "planner_model: cpa/review\ncheck: true-command"
+    node.sync()
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 960, errors)
+            page.goto(origin + "/admin")
+            pane = page.locator(".admin-wrap")
+            pane.hover()
+            page.mouse.wheel(0, 3000)
+            expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
+            workflow = pane.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            expect(workflow.locator("#f-planner_model")).to_have_value("cpa/review")
+            expect(workflow.locator("#f-planner_model")).to_have_attribute("readonly", "")
+            expect(workflow.locator("#f-implementer_model")).to_be_editable()
+            assert pane.locator(".choice-radio").count() == 0
+            assert pane.locator(".switch-row").evaluate("el => getComputedStyle(el).display") == "flex"
+            for width in [960, 360]:
+                page.set_viewport_size(dict(width=width, height=620))
+                pane.hover()
+                page.mouse.wheel(0, -3000)
+                expect(page.locator(".providers")).to_be_in_viewport()
+                page.mouse.wheel(0, 3000)
+                expect(page.locator(".form-foot")).to_be_in_viewport()
+                fits(page)
+            assert not errors
+        finally:
+            browser.close()

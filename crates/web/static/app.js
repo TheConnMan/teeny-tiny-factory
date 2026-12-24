@@ -3282,14 +3282,12 @@ async function loadSettings() {
 
 const ADMIN_FIELDS = [
   { name: 'label', label: 'Label that starts work', hint: 'Adding this label to a ticket starts a run.', wide: true },
-  { name: 'planner_model', label: 'Planner model', hint: 'Reads the ticket, plans the change and asks any question.' },
-  { name: 'implementer_model', label: 'Implementer model', hint: 'Writes the patch and runs the checks.' },
   { name: 'spend_limit_usd', label: 'Spending limit per ticket', prefix: '$', inputmode: 'decimal', hint: 'A run stops at this limit. It must be above zero.', num: true },
   { name: 'max_concurrent', label: 'Tickets at once', inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.', num: true }
 ];
+const WORKFLOW_MODELS = ['planner_model', 'implementer_model'];
 const ADMIN_SECS = [
   ['Repository', 'Where work starts and where results land.', ['label'], true],
-  ['Models', 'Two levels, each on the work it suits.', ['planner_model', 'implementer_model']],
   ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
 ];
 const comingSoon = (ok) => (ok ? null : 'Coming in a few minutes');
@@ -3318,32 +3316,69 @@ const personRow = (p, i) => h('div.person',
   h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
+function workflowModelField(name, label, hint, set, overrides) {
+  const override = typeof overrides[name] === 'string' ? overrides[name].trim() : '';
+  const overridden = !!override;
+  const id = 'f-' + name;
+  const value = overridden ? override : (set[name] == null ? '' : String(set[name]));
+  return h('div.field.wf-model-field',
+    h('div.wf-model-head',
+      h('label', { for: id, text: label }),
+      h('span.wf-model-source', { class: overridden ? 'is-override' : null, text: overridden ? 'tiny-factory.yaml' : 'default setting' })),
+    h('div.input-wrap', h('input.in', {
+      id, name, type: 'text', value, autocomplete: 'off', spellcheck: 'false',
+      readonly: overridden, 'aria-describedby': id + '-hint'
+    })),
+    h('p.hint', {
+      id: id + '-hint',
+      text: overridden
+        ? 'Workflow override from tiny-factory.yaml. Change it in the file.'
+        : hint + ' Used when tiny-factory.yaml does not override it.'
+    }));
+}
+
 function buildWorkflowSection(set) {
   const wfText = typeof set.workflow === 'string' ? set.workflow : '';
   const steps = Array.isArray(set.workflow_steps) ? set.workflow_steps.filter((s) => s && typeof s === 'object') : [];
   const wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
   const unused = Array.isArray(set.workflow_unused) ? set.workflow_unused.filter((k) => typeof k === 'string' && k.trim()) : [];
+  const overrides = set.workflow_models && typeof set.workflow_models === 'object' && !Array.isArray(set.workflow_models)
+    ? set.workflow_models : {};
   const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
   const base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
-  return h('section.form-sec',
+  const stepList = steps.length > 0 ? h('ol.wf-steps',
+    ...steps.map((st, i) => {
+      const doText = typeof st.do === 'string' && st.do.trim();
+      return h('li.wf-step', h('details.wf-step-fold',
+        h('summary',
+          h('span.wf-step-num', { text: `${i + 1}.` }), h('span.wf-step-name', { text: String(st.name || st.key || 'Step') }),
+          st.read_only && h('span.wf-tag', { text: 'read only' })),
+        h('p.wf-step-do', { class: doText ? null : 'wf-step-do-empty', text: doText || 'No details.' })));
+    }),
+    h('li.wf-step.wf-step-check', h('div.wf-step-static',
+      h('span.wf-step-num', { text: `${steps.length + 1}.` }), h('span.wf-step-name', { text: 'Check' }),
+      h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }))))
+    : (!wfText && h('p.wf-empty', { text: 'No tiny-factory.yaml file yet. The built-in steps are Plan, Implement, Check.' }));
+  return h('section.form-sec.wf-sec',
     h('div.form-sec-head', h('h2.sec-label', { text: 'Workflow' }),
       repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn',
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use the file as it is on the default branch. Runs already started keep theirs.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }),
-    steps.length > 0 ? h('ol.wf-steps',
-      ...steps.map((st, i) => {
-        const doText = typeof st.do === 'string' && st.do.trim();
-        return h('li.wf-step', h('details.wf-step-fold',
-          h('summary',
-            h('span.wf-step-num', { text: `${i + 1}.` }), h('span.wf-step-name', { text: String(st.name || st.key || 'Step') }),
-            st.read_only && h('span.wf-tag', { text: 'read only' })),
-          h('p.wf-step-do', { class: doText ? null : 'wf-step-do-empty', text: doText || 'No details.' })));
-      }),
-      h('li.wf-step.wf-step-check', h('div.wf-step-static',
-        h('span.wf-step-num', { text: `${steps.length + 1}.` }), h('span.wf-step-name', { text: 'Check' }),
-        h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }))))
-      : (!wfText && h('p.wf-empty', { text: 'No tiny-factory.yaml file yet. The built-in steps are Plan, Implement, Check.' })),
+    h('div.wf-layout',
+      h('div.wf-steps-pane',
+        h('h3.wf-subtitle', { text: 'Steps' }),
+        h('p.wf-subhint', { text: 'Read-only steps use the planner model. Steps that edit files use the implementer model.' }),
+        stepList),
+      h('div.wf-models',
+        h('h3.wf-subtitle', { text: 'Models' }),
+        ...WORKFLOW_MODELS.map((name) => workflowModelField(
+          name,
+          name === 'planner_model' ? 'Planner model' : 'Implementer model',
+          name === 'planner_model'
+            ? 'Reads the ticket, plans the change and asks any question.'
+            : 'Writes the patch and runs the checks.',
+          set, overrides)))),
     unused.length > 0 && h('p.wf-unused', { text: unused.map((k) => `${k} is not used yet`).join(', ') }),
     wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
       h('div.code-box', h('pre', { text: wfText }))));
@@ -3503,11 +3538,7 @@ function providerSetup() {
 
 function buildAdminView() {
   const set = S.settings;
-  const branch = baseBranch();
-  const hasUpd = Object.hasOwn(set, 'update_prs');
   const hasCi = Object.hasOwn(set, 'auto_ci');
-  const curUpd = hasUpd ? (set.update_prs === 'always' ? 'always' : 'when_needed')
-    : (set.auto_update === false ? 'when_needed' : 'always');
   const ciOn = hasCi ? set.auto_ci === true : true;
   const ciInput = h('input.switch-input', {
     type: 'checkbox', role: 'switch', id: 'f-auto_ci', name: 'auto_ci',
@@ -3528,10 +3559,6 @@ function buildAdminView() {
   const sec = (title, desc, body) => h('section.form-sec',
     h('div.form-sec-head', h('h2.sec-label', { text: title }), h('p', { text: desc })), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
-  const updOpts = [
-    ['when_needed', 'Only when needed', 'GitHub merges branches that are behind. Conflicts wait for your click.'],
-    ['always', 'Always', 'Keep every open PR updated with main. Runs CI each time.']
-  ];
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
@@ -3539,27 +3566,14 @@ function buildAdminView() {
         h('span.col-label', { text: 'Repo' }), h('div.fixed-value', { 'data-admin-repo': '', text: set.repo }),
         h('p.hint', { text: 'Set at install.' })),
       ...names.map((n) => adminField(byName[n], set[n]))))),
-    sec('Pull requests', 'How open pull requests stay current.', h('div.form-grid',
-      h('div.field.wide.update-prs-field',
-        h('span.col-label', { text: 'Keep open PRs up to date with ' + branch }),
-        h('div.choice-group', { role: 'radiogroup', 'aria-label': 'Keep open PRs up to date with ' + branch },
-          ...updOpts.map(([val, label, hint]) => {
-            const inp = h('input.choice-input', {
-              type: 'radio', name: 'update_prs', id: 'f-update_prs-' + val, value: val,
-              checked: curUpd === val, disabled: !hasUpd, title: comingSoon(hasUpd)
-            });
-            inp.addEventListener('change', () => setAdminDirty(true));
-            return h('label.choice-card', { for: 'f-update_prs-' + val, title: comingSoon(hasUpd) },
-              inp, h('span.choice-radio', { 'aria-hidden': 'true' }),
-              h('span.choice-text', h('span.choice-label', { text: label }), h('span.choice-hint', { text: hint })));
-          }))),
+    sec('Pull requests', 'What happens when a run publishes a pull request.', h('div.form-grid',
       h('div.field.wide.switch-field',
         h('label.switch-row', { for: 'f-auto_ci', title: comingSoon(hasCi) },
           ciInput, h('span.switch-track', { 'aria-hidden': 'true' }, h('span.switch-thumb')),
-          h('span.switch-text', { text: 'Run CI and fix failures' })),
+          h('span.switch-text', { text: 'Request CI on publication' })),
         h('p.hint', {
           id: 'f-auto_ci-hint',
-          text: 'Start CI by itself, wait for it, and send the agent back in if it fails. CI runs code the agent wrote, so leave this off if CI can reach secrets.'
+          text: 'Lets GitHub run CI when the pull request is published. Changes to workflow files or .github skip CI either way, so leave this off if CI can reach secrets.'
         })))),
     sec('People', 'Only these people can start or answer work.', [
       h('div.people',
@@ -3645,17 +3659,20 @@ async function onSaveSettings(e) {
     .map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() }))
     .filter((p) => p.github || p.chat);
   const set = S.settings || {};
-  const hasUpd = Object.hasOwn(set, 'update_prs');
   const hasCi = Object.hasOwn(set, 'auto_ci');
-  const updVal = val('update_prs') === 'always' ? 'always' : 'when_needed';
-  const ciVal = fd.has('auto_ci') || !!form.elements.auto_ci?.checked;
+  const ciVal = !!form.elements.auto_ci?.checked;
+  const overrides = set.workflow_models && typeof set.workflow_models === 'object' && !Array.isArray(set.workflow_models)
+    ? set.workflow_models : {};
+  const modelValue = (name) => {
+    const override = typeof overrides[name] === 'string' ? overrides[name].trim() : '';
+    return override ? String(set[name] ?? '') : val(name);
+  };
   const params = new URLSearchParams({
     csrf: S.data?.csrf || '', repo: set.repo || '', channel: form.elements.channel ? val('channel') : (set.channel || ''),
     people: people.map((p) => `${p.github}, ${p.chat}`).join('\n')
   });
   for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name));
-  if (hasUpd) params.set('update_prs', updVal);
-  else if (Object.hasOwn(set, 'auto_update')) params.set('auto_update', set.auto_update ? 'true' : 'false');
+  for (const name of WORKFLOW_MODELS) params.set(name, modelValue(name));
   if (hasCi) params.set('auto_ci', ciVal ? 'true' : 'false');
 
   const res = await postAction('/api/settings', params);
@@ -3665,9 +3682,10 @@ async function onSaveSettings(e) {
   if (res?.ok) {
     const next = {
       ...set, repo: set.repo || '', channel: params.get('channel'), people,
-      ...(hasUpd && { update_prs: updVal }), ...(hasCi && { auto_ci: ciVal })
+      ...(hasCi && { auto_ci: ciVal })
     };
     for (const f of ADMIN_FIELDS) next[f.name] = f.num ? Number(val(f.name)) : val(f.name);
+    for (const name of WORKFLOW_MODELS) next[name] = modelValue(name);
     S.settings = next;
     setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
     setSr('Settings saved.');

@@ -24,6 +24,10 @@ Open Admin and choose Connections. Set up GitHub for the configured repository, 
 
 Back up the shared `provider-key` separately from PostgreSQL. Without that optional key the factory uses the shared worker secret for encryption. Keep the same key across upgrades and restores. Changing it without re-encrypting the saved settings prevents startup.
 
+## Workflow models
+
+In Admin, Workflow sets the defaults for read-only planning and implementation. To pin either model in the repository, set `planner_model` or `implementer_model` at the top level of `tiny-factory.yaml` on the default branch. Read-only steps use the planner. Editing steps and check repairs use the implementer. Both names must be available through the configured model endpoint. Runs keep the model choices they started with.
+
 ## Events and integrations
 
 The dedicated listener on port 8083 accepts signed POST requests up to 4 MiB. Linear timestamps must be within 60 seconds of server time. Route it from pods labeled `factory-access=hooks`. Keep the UI and worker ports private. For GitHub, register `/hooks/github` on the configured repository with JSON payloads and the same secret. Subscribe to issues, issue comments, pull requests, check runs, workflow runs and pushes. A successful ping returns 202. Verify that `meta.synced` advances past `meta.dirty`. The listener verifies signatures and repository identity, deduplicates identical payloads for a day and requests a fresh read. It never runs instructions from a delivery. Worker coordination still checks PostgreSQL every second.

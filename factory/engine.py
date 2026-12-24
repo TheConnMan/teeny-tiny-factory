@@ -25,7 +25,7 @@ class Engine:
         model = config.get("TF_MODEL", "cpa/fw-deepseek-v4.1-flash-ultrafast")
         self.defaults = dict(repo=self.repo, label=config.get("TF_LABEL", "teeny-tiny"),
                              max_concurrent=3, spend_limit_usd=5, auto_ci=True,
-                             planner_model=model, implementer_model=model, update_prs="when_needed",
+                             planner_model=model, implementer_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
         self.scripted = config.get("TF_SCRIPTED") == "true"
@@ -142,9 +142,12 @@ class Engine:
 
     def settings(self):
         settings = self.store.get("settings", self.defaults).copy()
+        settings.pop("update_prs", None)
         settings["workflow"] = self.store.get("workflow", "")
         try:
-            settings["workflow_steps"] = workflow(settings["workflow"])["steps"][:-1]
+            plan = workflow(settings["workflow"])
+            settings["workflow_models"] = plan["models"]
+            settings["workflow_steps"] = plan["steps"][:-1]
         except ValueError as e:
             settings["workflow_error"] = str(e)
         return settings
@@ -163,11 +166,11 @@ class Engine:
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
                 if not 1 <= maximum <= 3:
                     raise ValueError("Choose one to three concurrent agents.")
-                for key in ("label", "planner_model", "implementer_model", "update_prs", "channel"):
+                for key in ("label", "planner_model", "implementer_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
-                if not s["label"] or "," in s["label"] or s["update_prs"] not in ("when_needed", "always"):
-                    raise ValueError("Check the label and update policy.")
+                if not s["label"] or "," in s["label"]:
+                    raise ValueError("Choose one label without commas.")
                 if "people" in fields:
                     s["people"] = [dict(github=row.partition(",")[0].strip(), chat=row.partition(",")[2].strip())
                                    for row in fields["people"].splitlines() if row.strip()]
@@ -407,6 +410,7 @@ class Engine:
                 return
             s = self.settings()
             plan = workflow(s["workflow"])
+            s.update(plan.pop("models"))
             job_id = self.store.claim(c, n, s["max_concurrent"], now())
             if not job_id:
                 return

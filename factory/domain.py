@@ -14,7 +14,11 @@ DEFAULT_STEPS = [
 def workflow(text):
     try:
         data = yaml.safe_load(text) or {}
-        if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "workflow", "image"}:
+        roles = {"planner_model", "implementer_model"}
+        if not isinstance(data, dict) or set(data) - roles - {"check", "setup", "timeout", "workflow", "image"}:
+            raise ValueError
+        models = {role: data[role] for role in roles if role in data}
+        if not all(isinstance(m, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)?", m) for m in models.values()):
             raise ValueError
         timeout = re.fullmatch(r"(\d+)\s*([smh])", str(data.get("timeout", "30m")).strip().lower())
         seconds = int(timeout[1]) * {"s": 1, "m": 60, "h": 3600}[timeout[2]]
@@ -32,10 +36,10 @@ def workflow(text):
                 raise ValueError
             steps.append({**item, "name": name.strip(), "key": f"s{i}", "state": "pending"})
         steps.append(dict(key="check", name="Check", state="pending", do="", read_only=False))
-        return dict(steps=steps, timeout=seconds, setup=data.get("setup", "").strip(),
+        return dict(models=models, steps=steps, timeout=seconds, setup=data.get("setup", "").strip(),
                     check=data.get("check", "").strip())
     except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        raise ValueError("Check tiny-factory.yaml step names, commands and timeout (1s to 24h).") from None
+        raise ValueError("Check tiny-factory.yaml models, step names, commands and timeout (1s to 24h).") from None
 
 
 def epoch(text):
