@@ -1,6 +1,6 @@
-# Teeny Tiny Factory
+# Tiny Factory
 
-**Turns a ticket into a tested pull request. You decide what ships. All under 10k lines of app code.**
+**Turns a ticket into a tested pull request. You decide what ships. Under 10,000 lines of production code.**
 
 ![A labeled ticket moves through planning, code and checks in the factory inbox. A reviewer confirms the merge in the inbox.](docs/workflow.gif)
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Teeny Tiny Factory web forward
+Description=Tiny Factory web forward
 After=network.target
 
 [Service]

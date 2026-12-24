@@ -1,6 +1,6 @@
 *
 !factory/*.py
-!crates/web/static/*
+!web/static/*
 !requirements.txt
 !deploy/Dockerfile
 !deploy/agent/Dockerfile

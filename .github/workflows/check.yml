@@ -15,7 +15,7 @@ jobs:
           python-version: '3.12'
       - run: python3 deploy/check-size.py
       - run: python3 deploy/check-boundaries.py
-      - run: node --check crates/web/static/app.js && node --check crates/web/static/mode.js
+      - run: node --check web/static/app.js && node --check web/static/mode.js
       - run: python3 -m pip install -r requirements.txt -r tests/requirements.txt
       - run: python3 -m playwright install --with-deps chromium --only-shell
       - run: python3 -m pytest -q

@@ -11,7 +11,7 @@ python3 -m pip install -r requirements.txt -r tests/requirements.txt
 python3 -m playwright install chromium --only-shell
 python3 deploy/check-size.py
 python3 deploy/check-boundaries.py
-node --check crates/web/static/app.js && node --check crates/web/static/mode.js
+node --check web/static/app.js && node --check web/static/mode.js
 python3 -m pytest -q
 ```
 

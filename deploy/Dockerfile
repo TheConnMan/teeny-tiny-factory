@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY factory/ factory/
-COPY crates/web/static/ crates/web/static/
+COPY web/static/ web/static/
 USER 1000:1000
 EXPOSE 8080 8081
 ENTRYPOINT ["python3", "-B", "-m", "factory.main"]

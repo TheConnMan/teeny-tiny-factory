@@ -1,0 +1,81 @@
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+concurrency: release-${{ github.ref }}
+jobs:
+  binaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r requirements.txt pyinstaller==6.22.3
+      - run: |
+          echo 'from factory.main import main; main()' > engine.py
+          pyinstaller --onefile --name tiny-factory-engine-linux-amd64 --add-data web/static:web/static --collect-all psycopg_binary engine.py
+          pyinstaller --onefile --name tiny-factory-worker-linux-amd64 factory/worker.py
+          cd dist
+          ./tiny-factory-worker-linux-amd64 2>&1 | grep -F 'TF_INTERNAL and TF_GRANT must be set'
+          ./tiny-factory-engine-linux-amd64 2>&1 | grep -F "KeyError: 'TF_DATABASE_URL'"
+          sha256sum tiny-factory-* > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: dist/*
+  images:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y buildah
+          for part in engine worker; do
+            file=deploy/Dockerfile
+            if [ "$part" = worker ]; then file=deploy/agent/Dockerfile; fi
+            sudo buildah bud --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "localhost/$part" -f "$file" .
+          done
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | sudo buildah login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          for part in engine worker; do
+            image="ghcr.io/$GITHUB_REPOSITORY-$part"
+            sudo buildah push --digestfile "$part.digest" "localhost/$part" "docker://$image:$GITHUB_REF_NAME"
+            echo "$image@$(cat "$part.digest")" >> images.txt
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: images.txt
+  publish:
+    needs: images
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes tiny-factory-* SHA256SUMS images.txt

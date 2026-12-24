@@ -731,7 +731,7 @@ def test_factory_eval_case(case, pg_server, tmp_path, monkeypatch):
 
 
 def test_catalog_matches_decision_cases():
-    catalog = json.loads((WORKER_PATH.parents[1] / "crates/web/static/evals.json").read_text())
+    catalog = json.loads((WORKER_PATH.parents[1] / "web/static/evals.json").read_text())
     assert catalog["cases"] == [
         dict(name=c["name"], category=c["category"],
              criteria=[f"{k.replace('_', ' ')} = {v}" for k, v in c["criteria"].items()])

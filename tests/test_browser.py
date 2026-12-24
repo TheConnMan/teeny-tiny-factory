@@ -586,7 +586,7 @@ def test_admin_evals_catalog_and_draft_state(system, tmp_path):
             expect(page.locator("[data-evals-panel] code").first).to_have_text(
                 "python3 -m pytest -q tests/test_evals.py")
             link = page.get_by_role("link", name="GitHub Actions · Check")
-            expect(link).to_have_attribute("href", "https://github.com/TheConnMan/teeny-tiny-factory/actions/workflows/check.yml")
+            expect(link).to_have_attribute("href", "https://github.com/curie-eng/tiny-factory/actions/workflows/check.yml")
             assert len(requests) == 1 and requests[0].endswith("/static/evals.json")
             expect(page.locator("[data-evals-panel]")).to_contain_text("not a pass or fail result")
 

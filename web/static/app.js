@@ -1,4 +1,4 @@
-/* Teeny Tiny Factory app · plain module, no library, no outside requests */
+/* Tiny Factory app · plain module, no library, no outside requests */
 
 const KEYS = {
   mode: 'ttf.mode.v1',
@@ -1071,9 +1071,9 @@ const updateNav = () => $$('[data-go="admin"]').forEach((a) => {
 
 const updateDocTitle = () => {
   const t = S.selected != null ? findTicket(S.selected) : null;
-  setIf(document, 'title', S.route === 'admin' ? 'Admin · Teeny Tiny Factory'
-    : (S.detailOpen && t) ? `${ticketRef(t)} ${t.title || ''} · Teeny Tiny Factory`
-    : 'Decision inbox · Teeny Tiny Factory');
+  setIf(document, 'title', S.route === 'admin' ? 'Admin · Tiny Factory'
+    : (S.detailOpen && t) ? `${ticketRef(t)} ${t.title || ''} · Tiny Factory`
+    : 'Decision inbox · Tiny Factory');
 };
 
 function announceChange(prev, next) {
@@ -3452,7 +3452,7 @@ function buildWorkflowSection(set) {
 function providerSetup() {
   const repo = S.settings.repo;
   const manifest = JSON.stringify({
-    display_information: { name: 'Teeny Tiny Factory' },
+    display_information: { name: 'Tiny Factory' },
     features: { bot_user: { display_name: 'Factory', always_online: true } },
     oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
       'channels:history', 'groups:history', 'reactions:read'] } },
@@ -3726,7 +3726,7 @@ function evalsBody() {
     btn('button.btn.sm', { 'data-evals-retry': '' }, icon('retry', 14), h('span', { text: 'Try again' }))];
   const data = S.evals.data;
   if (!data || !Array.isArray(data.cases)) return [h('p.evals-status', { text: 'No eval cases loaded.' })];
-  const repo = 'TheConnMan/teeny-tiny-factory';
+  const repo = 'curie-eng/tiny-factory';
   const byCat = new Map();
   for (const item of data.cases) {
     const cat = String(item?.category || 'uncategorized');

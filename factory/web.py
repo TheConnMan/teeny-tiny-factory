@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet
 from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-STATIC = Path(__file__).resolve().parents[1] / "crates/web/static"
+STATIC = Path(__file__).resolve().parents[1] / "web/static"
 COOKIE = "tf_session"
 OAUTH = "tf_github_state"
 FLAGS = dict(secure=True, httponly=True, samesite="Lax")
