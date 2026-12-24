@@ -77,6 +77,20 @@ class Engine:
                   or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
         self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, self.slack_coalesce)
 
+    def _comment_reply(self, t, number, login, text, identity, token=None):
+        if t.get("linear_id"):
+            if not self.linear:
+                raise ValueError("Linear is disconnected.")
+            marker = f"<!-- tf:local:{identity} -->"
+            reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(text)}", marker)
+        else:
+            marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
+            body = text if token else f"local:{safe(login)}\n{safe(text)}"
+            reply = self.tracker.comment(t.get("pr_number") or number, body, marker, token)
+        t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
+        t["sent"] = (t.get("sent", []) + [identity])[-100:]
+        t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
+
     def handle_slack(self, msg):
         settings = self.settings()
         allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
@@ -104,17 +118,9 @@ class Engine:
                     self.change(c, t, cmd, {"id": event_key, "text": text}, login, None)
                 elif t["status"] not in ("merged", "closed", "merging"):
                     identity = hashlib.sha256(f"{login}:{ticket_num}:{event_key}".encode()).hexdigest()
-                    marker = f"<!-- tf:local:{identity} -->"
-                    if t.get("linear_id"):
-                        if not self.linear:
-                            return None
-                        reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(text)}", marker)
-                    else:
-                        reply = self.tracker.comment(t.get("pr_number") or ticket_num,
-                                                     f"local:{safe(login)}\n{safe(text)}", marker, None)
-                    t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
-                    t["sent"] = (t.get("sent", []) + [identity])[-100:]
-                    t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
+                    if t.get("linear_id") and not self.linear:
+                        return None
+                    self._comment_reply(t, ticket_num, login, text, identity)
                 t["updated_at"] = now()
                 self.save(c, t)
                 return ticket_num
@@ -258,18 +264,7 @@ class Engine:
                 return
             if not view(t)["can_" + cmd]:
                 raise ValueError("Refresh the ticket before replying.")
-            marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
-            text = body if token else f"local:{safe(login)}\n{safe(body)}"
-            if t.get("linear_id"):
-                if not self.linear:
-                    raise ValueError("Linear is disconnected.")
-                marker = f"<!-- tf:local:{identity} -->"
-                reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(body)}", marker)
-            else:
-                reply = self.tracker.comment(pr or n, text, marker, token)
-            t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=body))
-            t["sent"] = (t.get("sent", []) + [identity])[-100:]
-            t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
+            self._comment_reply(t, n, login, body, identity, token)
             self.queue(c, t, login, body, "message" if cmd == "message" else "work")
         elif cmd == "stop" and t["status"] in ACTIVE:
             job = self.store.job(c, n)
