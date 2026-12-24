@@ -2,5 +2,9 @@
 !factory/*.py
 !web/static/*
 !requirements.txt
+!tests/
+tests/*
+!tests/requirements.txt
 !deploy/Dockerfile
 !deploy/agent/Dockerfile
+!deploy/agent/Dockerfile.self-test
