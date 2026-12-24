@@ -139,25 +139,31 @@ class Engine:
                          started_by=login, run=0, updated_at=now(), status="no_pr", summary="",
                          messages=thread(issue, [], self.tracker.login))
             self.store.bind_slack_thread(c, channel, thread_ts or ts, n)
-            self.queue(t, login, text)
+            self.queue(c, t, login, text)
             self.save(c, t)
             return n
 
-    def label_options(self):
+    def label_options(self, c=None):
         source = "linear" if self.ticket_source == "linear" else "github"
         tracker = self.linear if source == "linear" else self.tracker
         if not tracker:
             raise ValueError("Connect the ticket source first.")
-        return dict(source=source, labels=tracker.labels(), selected=self.settings()["labels"])
+        return dict(source=source, labels=tracker.labels(), selected=self.settings(c)["labels"])
 
-    def settings(self):
-        saved = self.store.get("settings", {})
+    def settings(self, c=None):
+        saved = self.store.get("settings", {}, c=c)
         settings = {k: saved.get(k, v) for k, v in self.defaults.items()}
         settings["labels"] = saved.get("start_labels", {}).get(self.ticket_source, self.defaults["labels"])
         custom = saved.get("custom_steps")
         settings["workflow_custom"] = custom is not None
-        settings["workflow"] = self.store.get("workflow", "")
-        settings["workflow_revision"] = hashlib.sha256(repr((settings["workflow"], custom, settings["default_model"])).encode()).hexdigest()
+        settings["workflow"] = self.store.get("workflow", "", c=c)
+        provider = getattr(self, "providers", None)
+        version, model = provider.model_config(c) if provider else (None, None)
+        settings["model_provider"] = bool(model)
+        if model:
+            settings["default_model"] = model["model"]
+        settings["workflow_revision"] = hashlib.sha256(repr((
+            settings["workflow"], custom, settings["default_model"], version if model else None)).encode()).hexdigest()
         try:
             plan = workflow(settings["workflow"], custom)
             settings["workflow_steps"] = plan["steps"][:-1]
@@ -175,11 +181,12 @@ class Engine:
             if cmd in ("pause", "resume"):
                 self.store.put(c, "paused", cmd == "pause")
             elif cmd == "settings":
-                s = self.settings()
+                self.store.model_lock(c)
+                s = self.settings(c)
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
                 if not 1 <= maximum <= 3:
                     raise ValueError("Choose one to three concurrent agents.")
-                custom = self.store.get("settings", {}).get("custom_steps")
+                custom = self.store.get("settings", {}, c=c).get("custom_steps")
                 if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")
                 if "workflow_edit" in fields:
@@ -189,15 +196,23 @@ class Engine:
                     elif not isinstance(custom, list):
                         raise ValueError("Provide a list of workflow steps.")
                     workflow(s["workflow"], custom)
+                requested = fields.get("default_model", s["default_model"]).strip()
+                if s["model_provider"] and requested != s["default_model"]:
+                    raise ValueError("The default model is set in Connections → Model.")
+                new_steps = workflow(s["workflow"], custom)["steps"][:-1] if (custom is not None or s["workflow_custom"]) else []
+                model_changed = requested != s["default_model"] or (
+                    "workflow_edit" in fields and [x.get("model", "") for x in new_steps] != [x.get("model", "") for x in s["workflow_steps"]])
+                if model_changed and self.store.active(c):
+                    raise ValueError("Wait for active runs to finish before changing models.")
                 s["custom_steps"] = custom
                 for key in ("default_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
                 if not valid_model(s["default_model"]):
                     raise ValueError("Enter a default model name.")
-                s["start_labels"] = self.store.get("settings", {}).get("start_labels", {})
+                s["start_labels"] = self.store.get("settings", {}, c=c).get("start_labels", {})
                 if "labels" in fields:
-                    options, labels = self.label_options(), fields["labels"]
+                    options, labels = self.label_options(c), fields["labels"]
                     if (fields.get("label_source") != options["source"] or not isinstance(labels, list)
                             or not labels or not all(isinstance(v, str) and v in options["labels"] for v in labels)):
                         raise ValueError("Choose labels from the current ticket source.")
@@ -253,7 +268,7 @@ class Engine:
             t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=body))
             t["sent"] = (t.get("sent", []) + [identity])[-100:]
             t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
-            self.queue(t, login, body, "message" if cmd == "message" else "work")
+            self.queue(c, t, login, body, "message" if cmd == "message" else "work")
         elif cmd == "stop" and t["status"] in ACTIVE:
             job = self.store.job(c, n)
             if job:
@@ -261,7 +276,7 @@ class Engine:
             self.store.cancel(c, n)
             t.update(status="stopped", ended_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
-            self.queue(t, login, t.get("request", ""), t.get("kind", "work"))
+            self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
             t.pop("approval")
             t.update(status="waiting_ci")
@@ -287,14 +302,14 @@ class Engine:
                 self.host.merge(pr, sha)
                 t.update(status="merged", merged_by=login)
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
-                self.queue(t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
+                self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
             else:
                 raise ValueError("Check the current pull request before continuing.")
         else:
             raise ValueError("This action is no longer available.")
 
-    @staticmethod
-    def queue(t, actor, request="", kind="work"):
+    def queue(self, c, t, actor, request="", kind="work"):
+        self.store.model_lock(c)
         t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
@@ -421,7 +436,7 @@ class Engine:
                 elif importing:
                     t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
                 elif actor.lower() in allowed and issue.get("label_id"):
-                    self.queue(t, actor)
+                    self.queue(c, t, actor)
             for comment in reversed(comments):
                 user = comment["user"]["login"]
                 text = comment.get("body") or ""
@@ -432,7 +447,7 @@ class Engine:
                 if (user.lower() in allowed and comment["user"].get("type") == "User"
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
                         and view(t)["can_message"] and not first):
-                    self.queue(t, user, text)
+                    self.queue(c, t, user, text)
                     break
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused"):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
@@ -442,7 +457,7 @@ class Engine:
                     request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
                                "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
                                + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(t, actor if imported else t["started_by"], request, kind)
+                    self.queue(c, t, actor if imported else t["started_by"], request, kind)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 
@@ -475,7 +490,8 @@ class Engine:
         if t["status"] == "queued":
             if self.store.get("paused"):
                 return
-            s = self.settings()
+            self.store.model_lock(c)
+            s = self.settings(c)
             if "workflow_error" in s:
                 raise ValueError(s["workflow_error"])
             plan = workflow(s["workflow"])
