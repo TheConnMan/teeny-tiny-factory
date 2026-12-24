@@ -72,7 +72,8 @@ const MOBILE_MQ = '(max-width: 859px)';
 const S = {
   data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
   detailOpen: false, pending: new Set(), pausePending: false, saving: false,
-  adminDirty: false, returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
+  adminDirty: false, adminTab: 'settings', evals: { loading: false, data: null, error: '' },
+  returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
   shelves: { review: true, merging: true, ci: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
@@ -1726,7 +1727,7 @@ function computeTracker(t) {
       steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''),
         ['live', 'done', 'failed', 'not_reported'].includes(rs) ? rs : 'pending',
         { live: 'accent', done: 'ok', failed: 'bad' }[rs] || 'muted',
-        { liveSince: rs === 'live' ? (st || null) : null, sub: (rs === 'done' || rs === 'failed') && st && en > st ? fmtDuration(en - st) : '' }));
+        { liveSince: rs === 'live' ? (st || null) : null, sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : (rs === 'done' || rs === 'failed') && st && en > st ? fmtDuration(en - st) : '' }));
     });
   } else {
     const labels = { planning: updating ? 'Merging main' : 'Planning', working: 'Coding', checking: 'Checking' };
@@ -3646,15 +3647,59 @@ function providerSetup() {
   return root;
 }
 
+const preciseCost = (v) => '$' + v.toFixed(v < 0.01 ? 4 : 3);
+const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued','publishing'].includes(t.status);
+function analyticsCharts() {
+  const tickets = S.data?.tickets || [];
+  const runs = tickets.filter((t) => t.run > 0);
+  const steps = new Map();
+  for (const t of runs.filter(settledCost)) for (const step of t.steps || []) {
+    if (!Number.isFinite(step.cost_usd)) continue;
+    const row = steps.get(step.name) || { sum: 0, count: 0 };
+    row.sum += step.cost_usd;
+    row.count++;
+    steps.set(step.name, row);
+  }
+  function chart(title, pairs, format = String) {
+    const max = Math.max(0.000001, ...pairs.map(([, v]) => v));
+    return h('section.chart', h('h3', title), !pairs.length && h('p.hint', 'No samples yet'),
+      ...pairs.map(([label, value]) => h('div.bar', h('span', { text: label, title: label }),
+        h('progress', { max, value, 'aria-label': label }), h('span', format(value)))));
+  }
+  function counts(rows, key, labels = []) {
+    const bins = new Map(labels.map((k) => [k, 0]));
+    for (const row of rows) {
+      const k = key(row);
+      if (!labels.length || bins.has(k)) bins.set(k, (bins.get(k) || 0) + 1);
+    }
+    return [...bins];
+  }
+  const day = (seconds) => new Date(seconds * 1000).toISOString().slice(5, 10);
+  const days = Array.from({length: 7}, (_, i) => day(nowSec() - (6 - i) * 86400));
+  const duration = (t) => t.ended_at - t.started_at;
+  const bucket = (n, limits, labels) => labels[limits.filter((v) => n >= v).length];
+  const times = ['< 1m', '1–5m', '5–15m', '15m+'], prices = ['< $0.05', '$0.05–0.25', '$0.25–1', '$1+'];
+  return [
+    chart('Avg spend per step · samples', [...steps].map(([name, r]) => [name + ' · ' + r.count, r.sum / r.count]), preciseCost),
+    chart('Latest starts · UTC', counts(runs.filter((t) => t.started_at >= (Math.floor(nowSec()/86400)-6)*86400), (t) => day(t.started_at), days)),
+    chart('Ticket status', counts(tickets, (t) => t.status.replaceAll('_', ' '))),
+    chart('PR checks', counts(tickets.filter((t) => t.pr_number), (t) => t.ci || 'none')),
+    chart('Runs per ticket', counts(runs, (t) => t.run >= 3 ? '3+' : String(t.run), ['1','2','3+'])),
+    chart('Run duration', counts(runs.filter((t) => t.started_at && duration(t) >= 0), (t) => bucket(duration(t), [60,300,900], times), times)),
+    chart('Estimated task spend', counts(tickets.filter(settledCost), (t) => bucket(t.cost_usd, [0.05,0.25,1], prices), prices))
+  ];
+}
 function analyticsMetrics() {
   const tickets = S.data?.tickets || [];
-  const costs = tickets.map((t) => t.cost_usd).filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const costs = tickets.filter(settledCost).map((t) => t.cost_usd);
+  const sum = costs.reduce((a, b) => a + b, 0);
   return {
     ran: tickets.filter((t) => Number(t.run) > 0).length,
     prs: tickets.filter((t) => t.pr_number || t.pr_url).length,
     merged: tickets.filter((t) => t.status === 'merged').length,
     failed: tickets.filter((t) => t.status === 'failed').length,
-    spend: costs.length ? fmtCost(costs.reduce((a, b) => a + b, 0)) : 'None recorded'
+    average: costs.length ? preciseCost(sum / costs.length) : 'No data',
+    spend: costs.length ? fmtCost(sum) : 'None recorded'
   };
 }
 function buildAnalyticsSection() {
@@ -3662,19 +3707,78 @@ function buildAnalyticsSection() {
   const cell = (key, label, title) => h('div.field',
     h('span.col-label', { text: label }),
     h('div.fixed-value', { 'data-metric': key, title, text: m[key] }));
-  return h('details.form-sec.analytics', { 'data-analytics-panel': '' },
-    h('summary.analytics-summary', h('span.sec-label', icon('cost', 15), h('span', { text: 'Analytics' })),
-      h('span.analytics-scope', { text: 'Current tickets · spend covers the latest recorded run per ticket' })),
+  return h('section.form-sec.analytics', { 'data-analytics-panel': '' },
+    adminSecHead('Analytics', 'Current tickets · spend covers the latest recorded run per ticket, excluding active runs.'),
     h('div.form-grid.analytics-grid',
       cell('ran', 'Tickets run', 'Tickets with at least one run'),
       cell('prs', 'PRs', 'Tickets with a pull request'),
       cell('merged', 'Merged', 'Tickets with merged status'),
       cell('failed', 'Failures', 'Tickets currently failed'),
-      cell('spend', 'Est. spend', 'Estimated cost of the latest run on each ticket')));
+      cell('spend', 'Est. spend', 'Estimated cost of the latest finished run on each ticket'),
+      cell('average', 'Avg / task', 'Mean of finished tickets with a recorded cost')),
+    h('div.charts', ...analyticsCharts()));
+}
+
+const EVAL_CMD = 'python3 -m pytest -q tests/test_evals.py';
+function evalsBody() {
+  if (S.evals.loading) return [h('p.evals-status', { role: 'status', text: 'Loading eval catalog…' })];
+  if (S.evals.error) return [h('p.evals-error', { role: 'alert', text: 'Could not load the eval catalog. ' + S.evals.error }),
+    btn('button.btn.sm', { 'data-evals-retry': '' }, icon('retry', 14), h('span', { text: 'Try again' }))];
+  const data = S.evals.data;
+  if (!data || !Array.isArray(data.cases)) return [h('p.evals-status', { text: 'No eval cases loaded.' })];
+  const repo = 'TheConnMan/teeny-tiny-factory';
+  const byCat = new Map();
+  for (const item of data.cases) {
+    const cat = String(item?.category || 'uncategorized');
+    if (!byCat.has(cat)) byCat.set(cat, []);
+    byCat.get(cat).push(item);
+  }
+  const groups = [...byCat.entries()].map(([cat, cases]) => h('section.evals-group', { 'data-evals-group': cat },
+    h('h3.evals-cat', { text: cat }),
+    h('ul.evals-cases', ...cases.map((item) => h('li.evals-case', { 'data-evals-case': String(item?.name || '') },
+      h('div.evals-name', { text: String(item?.name || '') }),
+      h('ul.evals-criteria', ...(Array.isArray(item?.criteria) ? item.criteria : []).map((c) => h('li', { text: String(c) }))))))));
+  return [
+    h('p.evals-help', { text: 'These offline tests check factory behavior using scripted inputs. Each case shows expected behavior, not a pass or fail result. Run the command below from the factory repo or open CI. Model quality is not scored.' }),
+    h('div.evals-run',
+      h('div.code-box', h('pre', h('code', { text: EVAL_CMD }))),
+      h('p', repo ? extLink(`https://github.com/${repo}/actions/workflows/check.yml`, 'a.text-link',
+        icon('external', 14), h('span', { text: 'GitHub Actions · Check' })) : h('span', { text: 'Public GitHub Actions · Check' })),
+      h('p.evals-revision', 'Revision ', h('code', { text: String(data.revision || 'unknown') }))),
+    ...groups
+  ];
+}
+function syncEvalsPanel() { const slot = $('[data-evals-panel]'); if (slot) slot.replaceChildren(...evalsBody()); }
+async function loadEvals(force = false) {
+  if (S.evals.loading || (S.evals.data && !force)) return;
+  S.evals.loading = true; S.evals.error = '';
+  syncEvalsPanel();
+  try {
+    const { status, data } = await fetchJson('/static/evals.json');
+    if (status === 401) return;
+    if (!data || !Array.isArray(data.cases)) throw Error('Unexpected response.');
+    S.evals.data = data;
+  } catch (err) { S.evals.error = err?.message || 'The server did not answer.'; }
+  finally { S.evals.loading = false; syncEvalsPanel(); }
+}
+function selectAdminTab(name, focus) {
+  if (!['settings', 'analytics', 'evals'].includes(name)) return;
+  if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
+  S.adminTab = name;
+  $$('[data-admin-tab]').forEach((b) => {
+    const on = b.dataset.adminTab === name;
+    b.setAttribute('aria-selected', String(on));
+    b.tabIndex = on ? 0 : -1;
+    if (on && focus) b.focus({ preventScroll: true });
+  });
+  $$('[data-admin-panel]').forEach((p) => { p.hidden = p.dataset.adminPanel !== name; });
+  if (name === 'analytics') updateAnalytics();
+  if (name === 'evals' && !S.evals.data && !S.evals.loading) loadEvals();
 }
 function updateAnalytics() {
   const panel = $('[data-analytics-panel]');
-  if (!panel) return;
+  if (!panel || S.adminTab !== 'analytics') return;
+  $('.charts', panel).replaceChildren(...analyticsCharts());
   const m = analyticsMetrics();
   for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
 }
@@ -3721,7 +3825,6 @@ function buildAdminView() {
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
     buildWorkflowSection(set),
-    buildAnalyticsSection(),
     h('div.form-foot',
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
@@ -3738,6 +3841,11 @@ function renderAdmin() {
   $('.main-pane')?.classList.add('is-admin');
   $('#app')?.classList.remove('detail-open');
   $('#app')?.classList.add('view-admin');
+  const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics'], ['evals', 'Evals']];
+  const panel = (key, ...body) => h('div.admin-panel', {
+    id: 'admin-panel-' + key, role: 'tabpanel', 'aria-labelledby': 'admin-tab-' + key,
+    'data-admin-panel': key, hidden: S.adminTab !== key
+  }, ...body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
@@ -3749,11 +3857,20 @@ function renderAdmin() {
       h('div.thread-actions.admin-actions',
         h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
           icon('check'), h('span.js-save-label', { text: 'Save changes' }))))),
+    h('div.admin-tabs-wrap', h('div.tab-bar.admin-tabbar', { role: 'tablist', 'aria-label': 'Admin sections' },
+      ...tabDefs.map(([key, label]) => btn('button.tab-btn', {
+        role: 'tab', id: 'admin-tab-' + key, 'aria-controls': 'admin-panel-' + key,
+        'aria-selected': String(S.adminTab === key), tabindex: S.adminTab === key ? '0' : '-1',
+        'data-admin-tab': key, 'data-focus': 'admin-tab-' + key
+      }, h('span', { text: label }))))),
     h('div.discard-bar', { role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
       h('span.discard-text', { text: 'Discard changes?' }),
       btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
-    h('div.admin-wrap', providerSetup(), buildAdminView()))
+    h('div.admin-wrap',
+      panel('settings', providerSetup(), buildAdminView()),
+      panel('analytics', buildAnalyticsSection()),
+      panel('evals', h('section.form-sec.evals', { 'data-evals-panel': '' }, ...evalsBody()))))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
   const scroll = $('.admin-wrap', old)?.scrollTop || 0;
@@ -3906,7 +4023,9 @@ const CLICK_ROUTES = [
     storeSetJson(KEYS.workOpen, S.workOpen);
     applyWorkOpen(n, run, open);
   }],
-  ['.tab-bar [role="tab"]', (e, el) => { e.preventDefault(); selectThreadTab(el.dataset.tab, false); }],
+  ['[data-admin-tab]', (e, el) => { e.preventDefault(); selectAdminTab(el.dataset.adminTab, false); }],
+  ['[data-evals-retry]', (e) => { e.preventDefault(); loadEvals(true); }],
+  ['.tab-bar [data-tab]', (e, el) => { e.preventDefault(); selectThreadTab(el.dataset.tab, false); }],
   ['[data-mine]', (e, el) => {
     e.preventDefault();
     S.mineOnly = el.dataset.mine === 'mine';
@@ -3963,11 +4082,18 @@ function bindEvents() {
     const t = e.target;
     const mod = e.ctrlKey || e.metaKey;
     const inField = !!t?.closest?.('input, textarea, select, [contenteditable="true"]');
-    const tabEl = t?.closest?.('.tab-bar [role="tab"]');
+    const tabEl = t?.closest?.('.tab-bar [data-tab]');
     if (tabEl && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
-      const all = $$('.tab-bar [role="tab"]');
+      const all = $$('.tab-bar [data-tab]');
       const idx = cycleIndex(all.length, all.indexOf(tabEl), e.key);
       if (all[idx]) { e.preventDefault(); selectThreadTab(all[idx].dataset.tab, true); }
+      return;
+    }
+    const adminTabEl = t?.closest?.('[data-admin-tab]');
+    if (adminTabEl && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+      const all = $$('[data-admin-tab]');
+      const idx = cycleIndex(all.length, all.indexOf(adminTabEl), e.key);
+      if (all[idx]) { e.preventDefault(); selectAdminTab(all[idx].dataset.adminTab, true); }
       return;
     }
     if (mod && !e.altKey && (e.key === 'k' || e.key === 'K')) {

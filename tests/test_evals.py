@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import subprocess
 import sys
@@ -727,3 +728,12 @@ def test_factory_eval_case(case, pg_server, tmp_path, monkeypatch):
         if observed.get(key) != expected
     ]
     assert not failed, f"{case['name']} ({case['category']}) failed pass criteria:\n" + "\n".join(failed)
+
+
+def test_catalog_matches_decision_cases():
+    catalog = json.loads((WORKER_PATH.parents[1] / "crates/web/static/evals.json").read_text())
+    assert catalog["cases"] == [
+        dict(name=c["name"], category=c["category"],
+             criteria=[f"{k.replace('_', ' ')} = {v}" for k, v in c["criteria"].items()])
+        for c in CASES
+    ]

@@ -118,7 +118,11 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
     gate = create_gate(pool, {})
     old = gate.test_client()
     old.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.012")
     assert old.post("/checkpoint", json=dict(index=1, summary="Plan", files={})).status_code == 200
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.037")
     jobs.image = "worker:v2"
     jobs.started[key] = "ended"
     b.tick()
@@ -139,6 +143,8 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
         server.server_close()
     race(nodes, lambda e: e.tick())
     assert gh.created
+    costs = [step["cost_usd"] for step in a.state()["tickets"][0]["steps"]]
+    assert costs == pytest.approx([0.012, 0.025, 0])
     assert gh.git("show", gh.branch + ":README.md").count("Scripted agent run") == 1
     assert any("Resumed" in row["text"] for row in a.output(7, 0))
     with pool.connection() as c:

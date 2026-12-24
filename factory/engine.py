@@ -484,7 +484,7 @@ class Engine:
             job_id = self.store.claim(c, n, s["max_concurrent"], now())
             if not job_id:
                 return
-            t.update(status="running", started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
+            t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
@@ -493,6 +493,10 @@ class Engine:
         job = self.store.job(c, n)
         if not job:
             return self.fail(c, t, "The job record is missing.")
+        totals = {"0": 0, **(job["task"] or {}).get("step_totals", {})}
+        for i, step in enumerate(t["steps"]):
+            if str(i) in totals and str(i + 1) in totals:
+                step["cost_usd"] = max(0, totals[str(i + 1)] - totals[str(i)])
         if job["result"]:
             self.finish(c, t, job)
             return

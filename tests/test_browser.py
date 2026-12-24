@@ -1,5 +1,6 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
 from contextlib import contextmanager
+import json
 from threading import Thread
 import time
 
@@ -505,7 +506,7 @@ def test_admin_analytics_readout(system, tmp_path):
         {"number": 43, "title": "Open PR", "status": "pr_open", "run": 1, "updated_at": now + 4},
     ])
     save_ticket(node, 40, run=2, pr_number=90, pr_url="https://example.test/pr/90", cost_usd=1.25)
-    save_ticket(node, 41, run=1, cost_usd=0.5)
+    save_ticket(node, 41, run=1, cost_usd=0.5, steps=[dict(name="Plan", state="done", cost_usd=0.005)])
     save_ticket(node, 43, run=1, pr_number=91, pr_url="https://example.test/pr/91", cost_usd=2)
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
@@ -513,20 +514,94 @@ def test_admin_analytics_readout(system, tmp_path):
         try:
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/admin")
+            expect(page.get_by_role("tab", name="Settings")).to_have_attribute("aria-selected", "true")
             panel = page.locator("[data-analytics-panel]")
-            expect(panel).to_have_count(1)
-            assert not panel.evaluate("el => el.open")
-            expect(panel.locator(".analytics-grid")).to_be_hidden()
-            panel.locator("summary").click()
-            expect(panel).to_have_js_property("open", True)
+            expect(panel).to_be_hidden()
+            page.get_by_role("tab", name="Analytics").click()
+            expect(page.get_by_role("tab", name="Analytics")).to_have_attribute("aria-selected", "true")
+            expect(panel).to_be_visible()
+            expect(panel.locator(".analytics-grid")).to_be_visible()
+            expect(panel.locator("details")).to_have_count(0)
             expect(panel.locator('[data-metric="ran"]')).to_have_text("3")
             expect(panel.locator('[data-metric="prs"]')).to_have_text("2")
             expect(panel.locator('[data-metric="merged"]')).to_have_text("1")
             expect(panel.locator('[data-metric="failed"]')).to_have_text("1")
+            expect(panel.locator(".chart")).to_have_count(7)
+            expect(panel.locator(".chart").first).to_contain_text("$0.0050")
+            expect(panel.locator('[data-metric="average"]')).to_have_text("$1.250")
             expect(panel.locator('[data-metric="spend"]')).to_have_text("$3.75")
-            expect(panel.locator(".analytics-scope")).to_contain_text("latest recorded run per ticket")
+            expect(panel).to_contain_text("latest recorded run per ticket")
             page.set_viewport_size({"width": 360, "height": 700})
             fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_evals_catalog_and_draft_state(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    payload = {
+        "cases": [
+            {"name": "authorized_label_queues", "category": "intake",
+             "criteria": ["status: queued", "jobs_started: 0"]},
+            {"name": "unauthorized_label_ignored", "category": "safety",
+             "criteria": ["status: no_pr", "summary: Waiting for an authorized label."]},
+            {"name": "merge_rejects_stale_sha", "category": "safety",
+             "criteria": ["merged: 0", "error: The branch changed."]},
+        ],
+        "revision": "abc1234",
+    }
+    requests = []
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+
+            def evals(route):
+                requests.append(route.request.url)
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+            page.route("**/static/evals.json", evals)
+            page.goto(origin + "/admin")
+            page.locator("#f-spend_limit_usd").fill("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            expect(page.locator(".admin-save")).to_be_visible()
+
+            page.get_by_role("tab", name="Analytics").click()
+            expect(page.locator("[data-analytics-panel]")).to_be_visible()
+            expect(page.locator("#settings-form")).to_be_hidden()
+
+            page.get_by_role("tab", name="Evals").click()
+            expect(page.get_by_role("tab", name="Evals")).to_have_attribute("aria-selected", "true")
+            expect(page.locator("[data-evals-group=intake]")).to_contain_text("authorized_label_queues")
+            safety = page.locator("[data-evals-group=safety]")
+            expect(safety.locator("[data-evals-case]")).to_have_count(2)
+            expect(safety).to_contain_text("unauthorized_label_ignored")
+            expect(safety).to_contain_text("merge_rejects_stale_sha")
+            expect(safety).to_contain_text("status: no_pr")
+            expect(safety).to_contain_text("merged: 0")
+            expect(page.locator("[data-evals-panel]")).to_contain_text("abc1234")
+            expect(page.locator("[data-evals-panel] code").first).to_have_text(
+                "python3 -m pytest -q tests/test_evals.py")
+            link = page.get_by_role("link", name="GitHub Actions · Check")
+            expect(link).to_have_attribute("href", "https://github.com/TheConnMan/teeny-tiny-factory/actions/workflows/check.yml")
+            assert len(requests) == 1 and requests[0].endswith("/static/evals.json")
+            expect(page.locator("[data-evals-panel]")).to_contain_text("not a pass or fail result")
+
+            page.get_by_role("tab", name="Settings").click()
+            expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            expect(page.locator(".admin-save")).to_be_visible()
+
+            page.set_viewport_size({"width": 360, "height": 700})
+            fits(page)
+            page.get_by_role("tab", name="Analytics").click()
+            fits(page)
+            page.get_by_role("tab", name="Evals").click()
+            fits(page)
+            expect(page.locator("[data-evals-panel]")).to_be_visible()
             assert not errors
         finally:
             browser.close()
