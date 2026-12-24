@@ -51,3 +51,7 @@ Today a person authorizes work with a label, an addressed comment or an inbox ac
 4. Runs can last up to 24 hours and resume from completed checkpoints within the original deadline.
 5. Every action belongs to a real person or to an agent run.
 6. The entire product fits in 10,000 physical production source lines, including the frontend, comments and blank lines. This ceiling is permanent. Tests, CI, documentation, fonts, dependency lists and development checks are separate. Run `python3 deploy/check-size.py` to check the budget. Each new dependency, service, table or pane has to earn its place, and we delete as readily as we add.
+
+## One GitHub App for independent installations
+
+Today each self-hosted factory uses a dedicated GitHub App. Our goal is for an operator to install one public Tiny Factory app, choose repositories and link a server without copying private keys. A shared service would hold the signing key, verify ownership, issue short-lived access scoped to each installation and route signed events to the right server. Before offering this, prove that two independent installations cannot read or act on each other's repositories and that revoking either one leaves the other running.

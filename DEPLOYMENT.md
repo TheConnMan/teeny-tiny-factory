@@ -182,3 +182,11 @@ The audit table keeps the last 10,000 actions. Finished job logs expire after se
 ## Development
 
 Follow the [test setup](TESTING.md#local-suite) for Python, Chromium and the isolated database. Run `python3 deploy/check-size.py` before adding a dependency or feature. The permanent ceiling is 10,000 physical production lines, including the UI and deployment code.
+
+## Let the factory work on itself
+
+1. Install a dedicated GitHub App on the factory repository only. In Admin, open Connections, choose Code, enter the numeric App ID and upload the private key. Test and connect. GitHub sign-in is separate and optional.
+2. In People, confirm the authorized maintainer. Keep the release registry and publishing credentials out of the worker. Set a spending limit and check the provider configuration before enabling work.
+3. Create the `teeny-tiny` label in GitHub and select it as the only start label. Wait for the first sync before applying it to an issue. Use a narrowly scoped issue with observable acceptance criteria.
+4. The standard worker receives a source snapshot without Git history, browser binaries or the full test environment. Use offline checks there. The Check workflow runs the size and architecture checks, browser tests and full suite on the proposed commit.
+5. Review the diff and the results for that commit. Require the GitHub Actions `test` check on main. A person approves the merge. Publishing a version is a separate maintainer decision.
