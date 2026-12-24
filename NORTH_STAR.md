@@ -44,4 +44,4 @@ Auto-merge and starting work on its own are where this is going. Neither is buil
 3. It runs on several nodes. Losing a copy of the service, an agent or a node loses no ticket and repeats nothing.
 4. Runs can last many hours and resume where they stopped.
 5. Every action belongs to a real person or to an agent run.
-6. It stays small. Each new dependency, service, table or pane has to earn its place, and we delete as readily as we add.
+6. The entire product fits in 10,000 physical production source lines, including the frontend, comments and blank lines. This ceiling is permanent. Tests and development tools are separate. Run `python3 deploy/check-size.py` to check the budget. Each new dependency, service, table or pane has to earn its place, and we delete as readily as we add.
