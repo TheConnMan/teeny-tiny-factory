@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -46,6 +47,25 @@ def redact(text: str, grant: str) -> str:
 def cut(text: str, limit: int, grant: str = "") -> str:
     one = " ".join(redact(text, grant).split())
     return one if len(one) <= limit else one[:limit] + "..."
+
+
+_PROSE_COMMAND = re.compile(
+    r"^(?:please\s+)?(?:"
+    r"(?:run|execute|use|invoke|try)(?:\s|:|$)|"
+    r"(?:command|shell|bash|test\s+command|here|this|below|the\s+command\s+is|this\s+command\s+is)\s*[:=]|"
+    r"here(?:'s|\s+is)\b|you\s+(?:should|can|may)\b|please\s+\w+|to\s+(?:run|test|check|verify)\b"
+    r")",
+    re.I,
+)
+
+
+def check_command(raw: str) -> str:
+    cmd = raw.strip()
+    if not cmd:
+        return ""
+    if cmd.startswith(("```", "~~~", "`")) or _PROSE_COMMAND.match(cmd):
+        raise RuntimeError(f"Planner test_command must be executable shell only, not prose: {cut(cmd, 120)!r}")
+    return cmd
 
 
 def is_excluded(rel: str) -> bool:
@@ -164,8 +184,11 @@ class Client:
             except Exception:
                 pass
 
-    def checkpoint(self, index: int, summary: str, files: dict[str, str | None]) -> None:
-        self.req("POST", "/checkpoint", {"index": index, "summary": redact(summary, self.grant), "files": files})
+    def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "", test_command: str = "") -> None:
+        self.req("POST", "/checkpoint", {
+            "index": index, "summary": redact(summary, self.grant), "files": files,
+            "plan": redact(plan, self.grant), "test_command": redact(test_command, self.grant),
+        })
 
     def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None) -> int:
         self.req("POST", "/result", {
@@ -371,11 +394,19 @@ def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str,
 
 def execute_task(client: Client, work_dir: Path) -> int:
     task = json.loads(client.req("GET", "/task").decode("utf-8"))
+    kind, check_cmd, steps = (task.get("kind") or "").strip(), (task.get("check") or "").strip(), task.get("steps") or DEFAULT_STEPS
+    is_check = lambda s: s.get("key") == "check" or (s.get("name", "").strip().lower() == "check" and not s.get("do", "").strip())
     repo, home, tested = work_dir / "repo", Path(os.environ.get("HOME") or str(work_dir / "home")), []
     unpack_source(client.req("GET", "/source"), repo)
     baseline = scan_repo(repo)
     cp = task.get("checkpoint") if isinstance(task.get("checkpoint"), dict) else None
     start_index, summary = (int(cp.get("index") or 0), str(cp.get("summary") or "")) if cp else (0, "")
+    check_key = next((k for k in ("test_command", "check_command", "check") if cp and k in cp), None)
+    cp_has_check = check_key is not None
+    plan = str(cp.get("plan") or summary or "") if cp else ""
+    planner_cmd = str(cp.get(check_key) or "") if check_key else ""
+    if cp and start_index > 0 and not check_cmd and not cp_has_check:
+        raise RuntimeError("Checkpoint is missing the selected check command; cannot safely resume.")
     if cp and isinstance(cp.get("files"), dict):
         for rel, encoded in cp["files"].items():
             path = safe_rel_path(repo, rel)
@@ -400,6 +431,13 @@ def execute_task(client: Client, work_dir: Path) -> int:
 
     current_diff = lambda: diff_files(baseline, scan_repo(repo), setup_before, setup_after)
 
+    def finish_early(early: tuple[str, str, str]) -> int:
+        pending = current_diff()
+        if pending:
+            paths = ", ".join(sorted(pending))
+            return client.result("failed", summary=f"Unpublished edits in {paths}; {early[0]} cannot accept them. The change was not published.", tested=tested)
+        return client.result(early[0], summary=early[1], question=early[2], tested=tested)
+
     def run_check(cmd: str, ticket: str = "", repair: bool = False, label: str = "Check") -> tuple[str, str, str] | None:
         if not cmd:
             return None
@@ -410,16 +448,19 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 tested.append(f"ran `{cmd}`: passed")
                 return None
             if not repair or attempt == 2:
-                raise RuntimeError(f"{label} failed: `{cut(cmd, 80)}`: {cut(output, 300, client.grant)}")
+                raise RuntimeError(f"{label} failed: `{cut(cmd, 300)}`: {cut(output, 600, client.grant)}")
             client.log("say", f"Tests failed, asking implementer to repair ({attempt + 1}/2).")
-            prompt = f"The test command `{cmd}` failed. Fix it and reply with JSON (outcome, summary, question, reason, tested).\n\nOutput:\n{output[-4000:]}\n\nTicket:\n{ticket}"
+            prompt = (
+                f"The test command `{cmd}` failed. Fix the cause and reply with JSON (outcome, summary, question, reason, tested). "
+                f"Current-run edits are pending changes relative to the base; keep them.\n"
+                f"Prior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\n"
+                f"Output:\n{output[-4000:]}\n\nTicket:\n{ticket}"
+            )
             ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer")
             if early := _check_early(ans, "outcome", "pr", "implementer"):
                 return early
         return None
 
-    kind, check_cmd, steps = (task.get("kind") or "").strip(), (task.get("check") or "").strip(), task.get("steps") or DEFAULT_STEPS
-    is_check = lambda s: s.get("key") == "check" or (s.get("name", "").strip().lower() == "check" and not s.get("do", "").strip())
     if kind == "check":
         run_check(check_cmd)
         return client.result("pr", summary="Check passed." if check_cmd else "No check command configured.", tested=tested)
@@ -427,9 +468,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
     if task.get("scripted"):
         marker = f"{task.get('body') or ''}\n{task.get('request') or ''}".lower()
         if "scripted: question" in marker:
-            return client.result("question", summary="Scripted run asked one question.", question=f"Should ticket #{task.get('number', 0)} be handled as requested?", tested=tested)
+            return finish_early(("question", "Scripted run asked one question.", f"Should ticket #{task.get('number', 0)} be handled as requested?"))
         if "scripted: no_pr" in marker:
-            return client.result("no_pr", summary="Scripted run declined to open a PR.", tested=tested)
+            return finish_early(("no_pr", "Scripted run declined to open a PR.", ""))
         if kind == "conflict":
             targets = list(task.get("conflict_files") or []) or [r for r, d in scan_repo(repo).items() if b"<<<<<<< " in d and b">>>>>>> " in d]
             for rel in sorted(targets):
@@ -443,9 +484,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
             step = steps[i]
             if is_check(step):
                 run_check(check_cmd)
-                summary = "Scripted check passed."
+                summary = "Scripted check passed." if check_cmd else "No check command configured."
             elif step.get("read_only"):
-                summary = f"Scripted plan from {step.get('name', 'Plan')}."
+                summary = plan = f"Scripted plan from {step.get('name', 'Plan')}."
                 client.log("plan", summary)
             else:
                 mds = sorted(p for p in repo.glob("*.md") if p.is_file() and not p.is_symlink())
@@ -458,7 +499,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 summary = f"Scripted edit applied to {edited}."
                 client.log("edit", f"Edited {edited}")
                 tested.append(f"scripted edit applied to {edited}")
-            client.checkpoint(i + 1, summary, current_diff())
+            client.checkpoint(i + 1, summary, current_diff(), plan, check_cmd)
         return client.result("pr", summary=f"Scripted change to {edited}.", files=current_diff(), tested=tested)
 
     cfg_path = write_opencode_config(home, client.base_url, client.grant, [task["default_model"], *(s.get("model", "") for s in steps)])
@@ -468,24 +509,25 @@ def execute_task(client: Client, work_dir: Path) -> int:
             ticket += f"\n\nRequest:\n{task['request']}"
         if kind == "conflict" and task.get("conflict_files"):
             ticket += f"\n\nConflicting files: {', '.join(task['conflict_files'])}"
-        plan, planner_cmd, saw_check = summary, "", any(is_check(s) for s in steps[:start_index])
+        saw_check = any(is_check(s) for s in steps[:start_index])
         for i in range(start_index, len(steps)):
             step = steps[i]
             if is_check(step):
                 saw_check = True
-                if early := run_check(check_cmd or planner_cmd, ticket, repair=True):
-                    return client.result(early[0], summary=early[1], question=early[2], tested=tested)
-                summary = "Tests passed."
+                cmd = check_cmd or planner_cmd
+                if early := run_check(cmd, ticket, repair=True):
+                    return finish_early(early)
+                summary = "Tests passed." if cmd else "No check command configured."
             elif step.get("read_only"):
                 before = scan_repo(repo)
-                prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason."
+                prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
                 ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner")
                 if scan_repo(repo) != before or any(p.is_symlink() for p in repo.rglob("*")):
                     restore_repo(repo, before)
                     client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
                 if early := _check_early(ans, "decision", "build", "planner"):
-                    return client.result(early[0], summary=early[1], question=early[2], tested=tested)
-                plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), str(ans.get("test_command") or planner_cmd).strip()
+                    return finish_early(early)
+                plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), check_command(str(ans.get("test_command") or planner_cmd))
             else:
                 later = [s["name"] for s in steps[i+1:] if not is_check(s) and not s.get("read_only")]
                 outcome = "continue" if later else "pr"
@@ -497,11 +539,11 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 if isinstance(ans.get("tested"), list):
                     tested.extend(str(x) for x in ans["tested"])
                 if early := _check_early(ans, "outcome", outcome, "implementer"):
-                    return client.result(early[0], summary=early[1], question=early[2], tested=tested)
+                    return finish_early(early)
                 summary = str(ans.get("summary") or summary)
-            client.checkpoint(i + 1, summary, current_diff())
+            client.checkpoint(i + 1, summary, current_diff(), plan, planner_cmd)
         if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
-            return client.result(early[0], summary=early[1], question=early[2], tested=tested)
+            return finish_early(early)
         final_files = current_diff()
         if not final_files:
             if kind == "message":
