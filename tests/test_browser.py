@@ -931,3 +931,55 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
             assert not errors
         finally:
             browser.close()
+
+
+def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    import httpx
+
+    from factory.gate import create_gate
+
+    (node, _), _, jobs, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    node.sync()
+    for _ in range(4):
+        node.tick()
+    job_id, attempt = next(iter(jobs.started))
+    grant = jobs.token(job_id, attempt)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.184, reserved=0.006")
+    node.tick()
+
+    def fake_stream(method, url, **kwargs):
+        if method == "GET":
+            return nullcontext(httpx.Response(200, json={"data": [{
+                "id": "openai/gpt-4.1-mini",
+                "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
+        return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    gate = create_gate(pool, {"TF_MODEL_KEY": "gate-key",
+                              "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            expect(page.locator(".det-meta-cost")).to_contain_text("$0.18")
+            assert gate.post("/v1/chat/completions", json={
+                "model": "openai/gpt-4.1-mini",
+                "messages": [{"role": "user", "content": "settle"}],
+                "max_tokens": 1000,
+            }).status_code == 200
+            node.tick()
+            state = page.request.get(origin + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 7)
+            assert abs(ticket["cost_usd"] - 0.1841) < 1e-9
+            page.reload()
+            expect(page.locator(".det-meta-cost")).to_contain_text("$0.18")
+            assert not errors
+        finally:
+            browser.close()

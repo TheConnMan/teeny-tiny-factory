@@ -510,3 +510,49 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     b.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     assert a.state()["tickets"][0]["kind"] == "conflict"
+
+
+def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
+    from contextlib import nullcontext
+
+    import httpx
+
+    nodes, _, jobs, pool = system
+    node = nodes[0]
+    node.sync()
+    for _ in range(4):
+        node.tick()
+    job_id, attempt = next(iter(jobs.started))
+    grant = jobs.token(job_id, attempt)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.184, reserved=0.006")
+    node.tick()
+    ticket = node.state()["tickets"][0]
+    assert ticket["cost_usd"] == pytest.approx(0.184)
+    assert f"${ticket['cost_usd']:.2f}" == "$0.18"
+
+    def fake_stream(method, url, **kwargs):
+        if method == "GET":
+            return nullcontext(httpx.Response(200, json={"data": [{
+                "id": "openai/gpt-4.1-mini",
+                "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
+        return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    gate = create_gate(pool, {"TF_MODEL_KEY": "gate-key",
+                              "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant
+    reply = gate.post("/v1/chat/completions", json={
+        "model": "openai/gpt-4.1-mini",
+        "messages": [{"role": "user", "content": "settle"}],
+        "max_tokens": 1000,
+    })
+    assert reply.status_code == 200
+    with pool.connection() as c:
+        row = c.execute("SELECT spent,reserved FROM jobs").fetchone()
+    assert row["spent"] == pytest.approx(0.1841)
+    assert row["reserved"] == pytest.approx(0.006)
+    node.tick()
+    ticket = node.state()["tickets"][0]
+    assert ticket["cost_usd"] == pytest.approx(0.1841)
+    assert f"${ticket['cost_usd']:.2f}" == "$0.18"

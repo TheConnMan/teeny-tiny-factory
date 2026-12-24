@@ -273,6 +273,8 @@ CATALOG = {"data": [
     {"id": PLAN, "pricing": {
         "prompt": "0.000002", "completion": "0.00001",
         "input_cache_read": "0.0000001", "input_cache_write": "0.0000025",
+        "input_cache_write_1h": "0.000006", "internal_reasoning": "0.000018",
+        "web_search": "0.01",
         "overrides": [{"min_prompt_tokens": 272000, "prompt": "0.000004",
                        "completion": "0.000015", "input_cache_read": "0.0000002",
                        "input_cache_write": "0.000005"}]}},
@@ -323,8 +325,8 @@ def test_openrouter_price_bounds_cover_tiers_fees_and_features():
     from factory.gate import parse_price, reserve_for
 
     plan = parse_price(CATALOG["data"][0]["pricing"])
-    assert reserve_for(plan, 100, 10) == pytest.approx(100 * 0.0000025 + 10 * 0.00001)
-    assert reserve_for(plan, 272000, 10) == pytest.approx(272000 * 0.000005 + 10 * 0.000015)
+    assert reserve_for(plan, 100, 10) == pytest.approx(100 * 0.000006 + 10 * 0.000018)
+    assert reserve_for(plan, 272000, 10) == pytest.approx(272000 * 0.000006 + 10 * 0.000018)
     fee = parse_price({"prompt": "0.1", "completion": "0.2", "request": "0.3"})
     assert reserve_for(fee, 10, 2) == pytest.approx(10 * 0.1 + 2 * 0.2 + 0.3)
     missing_cache = parse_price({"prompt": "0.1", "completion": "0.2"})
@@ -332,10 +334,40 @@ def test_openrouter_price_bounds_cover_tiers_fees_and_features():
     for invalid in (
         {"prompt": "0.1"},
         {"prompt": "0.1", "completion": "0.2", "input_cache_read": "-1"},
-        {"prompt": "0.1", "completion": "0.2", "web_search": "0.01"},
+        {"prompt": "0.1", "completion": "0.2", "input_cache_write_1h": "-1"},
+        {"prompt": "0.1", "completion": "0.2", "internal_reasoning": "nan"},
+        {"prompt": "0.1", "completion": "0.2", "unexpected": "0.01"},
         {"prompt": "nan", "completion": "0.2"},
     ):
         assert parse_price(invalid) is None
+
+
+def test_openrouter_optional_catalog_rates_and_rejects_unpriced_request_features(pool, monkeypatch):
+    task = {"default_model": PLAN, "steps": [], "spend_limit_usd": 1}
+    client, calls = _openrouter(
+        pool, monkeypatch, task,
+        complete=lambda payload: httpx.Response(200, json={"choices": [], "usage": {"cost": 0}}),
+    )
+    base = {"model": PLAN, "messages": [{"role": "user", "content": "hi"}]}
+    for extra in (
+        {"web_search_options": {"search_context_size": "high"}},
+        {"web_search_options": {}},
+        {"plugins": [{"id": "web"}]},
+        {"transforms": ["middle-out"]},
+        {"models": [CHEAP]},
+        {"route": "fallback"},
+        {"modalities": ["text", "image"]},
+        {"tools": [{"type": "web_search"}]},
+        {"messages": [{"role": "user", "content": [{"type": "input_audio"}]}]},
+        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]},
+    ):
+        assert client.post(CHAT, json=dict(base, **extra)).status_code == 400
+    assert calls == []
+    assert client.post(CHAT, json=base).status_code == 200
+    assert [call[0] for call in calls] == ["GET", "POST"]
+    assert json.loads(calls[1][2]["content"])["usage"] == {"include": True}
+    tool = {"type": "function", "function": {"name": "read"}}
+    assert client.post(CHAT, json=dict(base, tools=[tool])).status_code == 200
 
 
 def test_openrouter_selects_live_price_per_model_and_requests_usage(pool, monkeypatch):
@@ -375,7 +407,7 @@ def test_openrouter_refuses_unpriceable_and_throttles_failed_lookups(pool, monke
     assert len([call for call in calls if call[0] == "GET"]) == 1
     assert not any(call[0] == "POST" for call in calls)
 
-    bad = {"data": [{"id": PLAN, "pricing": {"prompt": "0.000002", "completion": "0.00001", "web_search": "0.01"}}]}
+    bad = {"data": [{"id": PLAN, "pricing": {"prompt": "0.000002"}}]}
     client, calls = _openrouter(pool, monkeypatch, {"default_model": PLAN, "steps": [], "spend_limit_usd": 1},
                                 catalog=bad)
     assert client.post(CHAT, json={"model": PLAN, "messages": [{"role": "user", "content": "hi"}]}).status_code == 422
@@ -519,12 +551,20 @@ def test_openrouter_pending_reservations_stay_out_of_spent(pool, monkeypatch):
     catalog = {"data": [{"id": "test/model", "pricing": {
         "prompt": "0", "completion": "0.000006", "input_cache_read": "0",
         "input_cache_write": "0", "request": "0"}}]}
-    barrier = threading.Barrier(2)
+    state = {"arrived": 0}
+    cond = threading.Condition()
 
     def complete(payload):
-        barrier.wait(timeout=5)
         content = payload["messages"][0]["content"]
+        with cond:
+            state["arrived"] += 1
+            cond.notify_all()
+            if not cond.wait_for(lambda: state["arrived"] == 2, timeout=5):
+                raise TimeoutError
         if content == "fail":
+            with cond:
+                if not cond.wait_for(lambda: state.get("settled"), timeout=5):
+                    raise TimeoutError
             return httpx.Response(503)
         return httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}})
 
@@ -538,8 +578,20 @@ def test_openrouter_pending_reservations_stay_out_of_spent(pool, monkeypatch):
                                         "messages": [{"role": "user", "content": content}]}).status_code
 
     with ThreadPoolExecutor(2) as executor:
-        statuses = sorted(executor.map(call, ("ok", "fail")))
-    assert statuses == [200, 502]
+        futures = {content: executor.submit(call, content) for content in ("ok", "fail")}
+        with cond:
+            if not cond.wait_for(lambda: state["arrived"] == 2, timeout=5):
+                raise TimeoutError
+        assert futures["ok"].result(timeout=5) == 200
+        with pool.connection() as c:
+            row = c.execute("SELECT spent,reserved FROM jobs").fetchone()
+        assert row["spent"] == pytest.approx(0.184)
+        assert row["reserved"] == pytest.approx(0.006)
+        assert f"${row['spent']:.2f}" == "$0.18"
+        with cond:
+            state["settled"] = True
+            cond.notify_all()
+        assert futures["fail"].result(timeout=5) == 502
     with pool.connection() as c:
         row = c.execute("SELECT spent,reserved FROM jobs").fetchone()
     assert row["spent"] == pytest.approx(0.184)

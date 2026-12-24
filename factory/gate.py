@@ -21,15 +21,12 @@ LIVE = f"grant_hash=%s AND result IS NULL AND deadline>{NOW}"
 MAX_BODY = 4 * 1024 * 1024
 PRICE_TTL, PRICE_RETRY = 3600, 60
 PRICE_KEYS = {"prompt", "completion", "input_cache_read", "input_cache_write", "request",
-              "overrides", "discount", "min_prompt_tokens"}
+              "overrides", "discount", "min_prompt_tokens", "input_cache_write_1h", "internal_reasoning"}
+OPTIONAL_PRICE_KEYS = {"web_search", "image", "image_output", "image_token", "audio", "audio_output", "input_audio_cache"}
 
 
 class SpendLimit(HTTPException):
     code = 402
-
-
-class PriceUnavailable(HTTPException):
-    code = 422
 
 
 def _rate(value, default=None):
@@ -47,12 +44,13 @@ def _rate(value, default=None):
 
 
 def _tier(raw, base=None):
-    if not isinstance(raw, dict) or any(k not in PRICE_KEYS and _rate(v) != 0 for k, v in raw.items()):
+    if not isinstance(raw, dict) or any(k not in PRICE_KEYS and _rate(v, 0.0) and k not in OPTIONAL_PRICE_KEYS
+                                        for k, v in raw.items()):
         raise ValueError
     prompt = _rate(raw.get("prompt"), base[0] if base else None)
-    completion = _rate(raw.get("completion"), base[1] if base else None)
+    completion = max(_rate(raw.get("completion"), base[1] if base else None), _rate(raw.get("internal_reasoning"), 0.0))
     read = _rate(raw.get("input_cache_read"), prompt)
-    write = _rate(raw.get("input_cache_write"), prompt)
+    write = max(_rate(raw.get("input_cache_write"), prompt), _rate(raw.get("input_cache_write_1h"), 0.0))
     fee = _rate(raw.get("request"), base[4] if base else 0.0)
     return (prompt, completion, read, write, fee)
 
@@ -170,10 +168,6 @@ def create_gate(db, config, providers=None):
     def budget_blocked(exc):
         write(""", task=jsonb_set(task,'{budget_blocked}','true')""")
         return {"error": "Spending limit reached."}, 402
-
-    @app.errorhandler(PriceUnavailable)
-    def unpriceable(exc):
-        return {"error": "Live OpenRouter pricing is unavailable for this model. Check the model ID or try again later."}, 422
 
     @app.errorhandler(Exception)
     def error(exc):
@@ -342,6 +336,12 @@ def create_gate(db, config, providers=None):
                 abort(400)
             if "audio" in message or "attachments" in message:
                 abort(400)
+        if openrouter and (
+                any(k in data and data[k] not in (None, False, []) for k in ("plugins", "web_search_options", "transforms", "models", "route"))
+                or "modalities" in data and data["modalities"] != ["text"]
+                or data.get("tools") is not None and (not isinstance(data["tools"], list)
+                    or any(not isinstance(t, dict) or t.get("type") != "function" for t in data["tools"]))):
+            abort(400)
         tokens = data.get("max_completion_tokens", data.get("max_tokens", ceiling))
         if type(tokens) is not int or tokens <= 0 or data.get("n", 1) != 1:
             abort(400)
@@ -377,7 +377,7 @@ def create_gate(db, config, providers=None):
         # Reserve conservatively. Ambiguous failures retain the reservation.
         price = lookup_price(model, provider, up_base, g.job["deadline"]) if openrouter else None
         if openrouter and price is None:
-            raise PriceUnavailable
+            return {"error": "Live OpenRouter pricing is unavailable for this model. Check the model ID or try again later."}, 422
         if price is not None:
             reserve = reserve_for(price, len(encoded) + 16, tokens)
         else:
