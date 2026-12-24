@@ -229,3 +229,58 @@ def test_declined_work_is_done_and_retryable():
     declined = view({"number": 96, "status": "no_pr"})
     assert declined["group"] == "done"
     assert declined["can_retry"] and not declined["can_dismiss"]
+
+
+@pytest.mark.parametrize("reason", ["new_commit", "expired", "failed_checks"])
+def test_waiting_approval_cannot_survive_invalidating_event(system, reason, monkeypatch):
+    (a, b), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    checks = "running"
+    gh.pr = lambda n: dict(gh.pull(), ci=checks, mergeable=True)
+    a.sync()
+    a.action("merge", 7, {"sha": gh.pull()["head"]["sha"]}, "alex")
+    checks = "passed"
+    if reason == "new_commit":
+        gh.git("checkout", gh.branch)
+        gh.git("commit", "--allow-empty", "-m", "Unreviewed")
+    elif reason == "expired":
+        import time
+        monkeypatch.setattr("factory.engine.now", lambda: int(time.time()) + 86401)
+    else:
+        checks = "failed"
+    b.sync()
+    checks = "passed"
+    a.sync()
+    assert gh.merged == 0
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+
+
+@pytest.mark.parametrize("limit", ["deadline", "idle", "replacements"])
+def test_run_limits_are_terminal_across_replicas(system, limit):
+    (a, b), _, jobs, pool = system
+    a.sync()
+    for _ in range(4):
+        a.tick()
+    if limit == "replacements":
+        for attempt in range(1, 5):
+            key = max(jobs.started)
+            assert key[1] == attempt
+            jobs.started[key] = "ended"
+            b.tick()
+            a.tick()
+        assert len(jobs.started) == 4
+    else:
+        with pool.connection() as c:
+            if limit == "idle":
+                c.execute("UPDATE jobs SET touched=touched-1801")
+            else:
+                c.execute("UPDATE jobs SET deadline=0")
+        b.tick()
+        assert not jobs.started
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "failed" and ticket["failure"]
+    with pool.connection() as c:
+        assert not a.store.job(c, 7)

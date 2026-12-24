@@ -2,6 +2,8 @@
 
 Label a GitHub issue to get a pull request, a question or a reason why the work stopped. The shared inbox shows comments and worker progress. Merging requires an explicit decision on a particular commit.
 
+Start with the [north star](NORTH_STAR.md), [architecture](ARCHITECTURE.md), [installation and recovery guide](DEPLOYMENT.md) or [local tests and failure drills](TESTING.md).
+
 ## Run it
 
 Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforcement. Build both images from the root with the Dockerfiles in deploy and deploy/agent. Give the factory its own database and namespace. Two engine replicas serve the web app and coordinate work through PostgreSQL. Each agent runs in a separate Job without a Kubernetes service account token.
@@ -11,18 +13,18 @@ Create a Secret named `factory` with these keys.
 1. `app.json` with the GitHub App id and `app.pem` with its signing key. Install the app on the selected repository with access to issues, pull requests, contents, checks and Actions.
 2. `database-url` with the PostgreSQL connection string, `worker-secret` with at least 32 random bytes encoded as text, and `model-key` for the model endpoint. Keep the same worker secret on all replicas.
 3. `admin-login` containing one username and password separated by a colon. Optional `team-logins` has one username, role and password per line separated by colons. Roles are admin, member and viewer. Restart the replicas after changes.
-4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Signed-in GitHub members can post as themselves. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
+4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`. Allowed GitHub users sign in as members and can post as themselves. Use a local admin account for settings. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
 5. Optional `webhook-secret` for signed requests at `/hooks/github`. When all enabled trackers have signing secrets, the engine reconciles every five minutes as a fallback. Otherwise it checks every 90 seconds. A cold import reads label histories and pull request checks, so large repositories need GitHub API headroom.
 
 Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS, TF_ORIGINS and TF_MODEL_UPSTREAM for `deploy/ship.sh`. Use an owner/repository pair, comma-separated login and HTTPS origin lists, and an OpenAI-compatible base URL including the API version. Route HTTPS to port 8080 from pods labeled `factory-access=web` in the same namespace. Keep port 8081 private to the workers. Check `/ready` before routing requests.
 
 ## Events and integrations
 
-The dedicated listener on port 8083 accepts signed POST requests only. Route it from pods labeled `factory-access=hooks`. Keep the UI and worker ports private. For GitHub, register `/hooks/github` on the configured repository with JSON payloads and the same secret. Subscribe to issues, issue comments, pull requests, check runs, workflow runs and pushes. A successful ping returns 202. Verify that `meta.synced` advances past `meta.dirty`. The listener verifies signatures and repository identity, deduplicates identical payloads for a day and requests a fresh read. It never runs instructions from a delivery. Worker coordination still checks PostgreSQL every second.
+The dedicated listener on port 8083 accepts signed POST requests up to 4 MiB. Linear timestamps must be within 60 seconds of server time. Route it from pods labeled `factory-access=hooks`. Keep the UI and worker ports private. For GitHub, register `/hooks/github` on the configured repository with JSON payloads and the same secret. Subscribe to issues, issue comments, pull requests, check runs, workflow runs and pushes. A successful ping returns 202. Verify that `meta.synced` advances past `meta.dirty`. The listener verifies signatures and repository identity, deduplicates identical payloads for a day and requests a fresh read. It never runs instructions from a delivery. Worker coordination still checks PostgreSQL every second.
 
 Linear is optional and adds a single team alongside GitHub issues. Set TF_LINEAR_TEAM to the team key and mount `linear-key` for a dedicated account and `linear-users.json` mapping immutable Linear member UUIDs to allowed GitHub logins. An empty object disables automatic starts from Linear. Add `linear-webhook-secret` and register `/hooks/linear` for issues and comments to enable signed refreshes. Keep the signing key unique to this integration. Restart both replicas after changing secrets.
 
-Existing Linear tickets import without starting work. Apply the configured label as a mapped member for new work. Address follow-up comments to `@factory`. Replies from the inbox use the dedicated Linear account and include the sender's name. Code, PR comments, checks and merges stay on GitHub. The PR includes the Linear identifier and URL. Linear's own GitHub integration controls any automatic issue closure. Use only a team whose issue content is approved for the destination repository.
+Existing Linear tickets import without starting work. Apply the configured label as a mapped member for new work. Start follow-up comments with `@factory`. Replies from the inbox use the dedicated Linear account and include the sender's name. Code, PR comments, checks and merges stay on GitHub. The PR includes the Linear identifier and URL. Linear's own GitHub integration controls any automatic issue closure. Use only a team whose issue content is approved for the destination repository.
 
 For Slack, mount `slack-webhook` containing an incoming webhook URL bound to the desired channel. Set TF_PUBLIC_URL to the team inbox origin. Notifications include only a ticket reference, outcome and inbox link. They cover questions, failures, declined work, PR readiness, failed checks and merges. Pending deliveries survive restarts. Failed sends back off for up to six attempts. A crash after Slack accepts a message can cause a duplicate. There are no inbound Slack commands.
 
@@ -36,4 +38,4 @@ The audit table keeps the last 10,000 actions. Finished job logs expire after se
 
 ## Development
 
-Install requirements.txt plus pytest and pgserver. Run `python3 -m pytest -q`, `python3 deploy/check-boundaries.py` and `python3 deploy/check-size.py`. The permanent ceiling is 10,000 physical production lines, including the UI and deployment code.
+Follow the [test setup](TESTING.md#local-suite) for Python, Chromium and the isolated database. Run `python3 deploy/check-size.py` before adding a dependency or feature. The permanent ceiling is 10,000 physical production lines, including the UI and deployment code.

@@ -4,20 +4,26 @@
 
 The number to watch is decisions a person makes per merged pull request. If it isn't falling, we are building toil.
 
+## What ships today
+
+An authorized label can start a run. A person must approve the exact commit to merge. GitHub hosts the code. Linear tickets and outbound Slack alerts are optional. The permanent size limit applies now. The autonomy ladder and lossless recovery below are goals.
+
+Count a decision when someone answers a blocking question, chooses a retry or decides a review. For a consistent comparison, follow each week's merged PRs back to their tickets, count those decisions once across both interfaces and divide by merged PRs. Report stopped and declined tickets alongside that ratio so dropping difficult work cannot look like progress. This is a manual measure today.
+
 ## What we own and what we don't
 
-GitHub is the backing store. It could equally be Linear, Bitbucket or another tracker or code host.
+The tracker and code host are the record of published work.
 
 1. The tracker and code host own tickets, comments, questions, answers, pull requests, code, reviews, CI results, labels, assignees and epics.
 2. We own metadata and telemetry: which worker holds which ticket, run progress, live logs, cost, settings, logins, and the record of how often the agents were right.
-3. Any copy we keep of the first list is a cache. Wipe our database and the inbox must come back from GitHub, with no duplicate pull request and no repeated work.
+3. Our copy of published work is a cache. We aim to reconstruct it without duplicate work. Today a fresh import can recover visible tickets and PRs. Unpublished changes and checkpoints require a [database backup](DEPLOYMENT.md#recover).
 
 Every pane shows something from GitHub or shows what an agent did. A pane that does neither gets cut.
 
 1. Chat is the ticket's and pull request's comments, both ways. Only an agent's finished replies become comments; its live output stays on our screen.
 2. Tests is the CI results and logs.
 3. Changes, Merge and Close are the pull request.
-4. An agent acts on a GitHub comment only when it is addressed.
+4. To request another run on GitHub, an allowed person starts a comment with the app's @mention.
 
 People can answer from GitHub or from our screen and get the same result.
 
@@ -35,13 +41,13 @@ The first three have proof outside the agent. For the last two a person has alre
 
 Each kind of work earns this from its record: we note whether we would have merged, a person decides as usual, and enough agreement in a row lets it through. One revert puts it back. Passing CI is never enough by itself. The factory starts work on its own only in kinds already trusted to merge.
 
-Auto-merge and starting work on its own are where this is going. Neither is built yet, and until then nothing merges without a person's click.
+Today a person authorizes work with a label, an addressed comment or an inbox action. The factory cannot select its own tickets or approve its own merges. It can wait for checks after someone clicks Merge.
 
-## How it is built
+## Design commitments
 
 1. Hexagonal. The domain imports no framework and does no IO. Tickets and code hosting are separate ports, and every port to the outside has a fake, so a new integration is one new adapter.
-2. It never loses work. Updates, conflict fixes and merges keep both sides' changes, tests included.
-3. It runs on several nodes. Losing a copy of the service, an agent or a node loses no ticket and repeats nothing.
-4. Runs can last many hours and resume where they stopped.
+2. We aim to preserve every edit. Updates, conflict fixes and merges keep both sides' changes, tests included.
+3. We aim to survive node loss without repeating work. Today replicas share PostgreSQL and an interrupted step can repeat. See [failure boundaries](ARCHITECTURE.md#failure-boundaries).
+4. Runs can last up to 24 hours and resume from completed checkpoints within the original deadline.
 5. Every action belongs to a real person or to an agent run.
-6. The entire product fits in 10,000 physical production source lines, including the frontend, comments and blank lines. This ceiling is permanent. Tests and development tools are separate. Run `python3 deploy/check-size.py` to check the budget. Each new dependency, service, table or pane has to earn its place, and we delete as readily as we add.
+6. The entire product fits in 10,000 physical production source lines, including the frontend, comments and blank lines. This ceiling is permanent. Tests, CI, documentation, fonts, dependency lists and development checks are separate. Run `python3 deploy/check-size.py` to check the budget. Each new dependency, service, table or pane has to earn its place, and we delete as readily as we add.
