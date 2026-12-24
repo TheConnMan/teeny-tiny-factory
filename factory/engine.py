@@ -59,7 +59,7 @@ class Engine:
         steps = [dict(name=s["name"], state="pending" if waiting and s["state"] == "live" else s["state"]) for s in t.get("steps", [])]
         activity = ""
         if t["status"] == "queued" or waiting:
-            activity = "Waiting for worker contact." if waiting else "Paused" if self.store.get("paused") else "Waiting for worker slot"
+            activity = "Waiting for worker contact." if waiting else "Paused" if self.store.get("paused", c=c) else "Waiting for worker slot"
         elif t["status"] in ("running", "publishing"):
             activity = self.store.activity(c, n)
             if not activity:
@@ -345,7 +345,7 @@ class Engine:
                 n = issue["number"]
                 try:
                     self.refresh(issue, pulls.get(n), settings, importing)
-                except BlockingIOError:
+                except Exception:
                     continue
             # GitHub can close the linked issue as part of an external merge.
             visible = {issue["number"] for issue in issues}
@@ -362,7 +362,7 @@ class Engine:
                             project_pr(ticket, pull)
                             ticket.pop("approval", None)
                             self.save(c, ticket)
-                except BlockingIOError:
+                except Exception:
                     continue
             if self.linear and self.ticket_source != "github":
                 initial = not self.store.get("linear_synced")
@@ -370,7 +370,7 @@ class Engine:
                     for issue in matching(self.linear):
                         try:
                             self.refresh(issue, pulls.get(issue["number"]), settings, initial)
-                        except BlockingIOError:
+                        except Exception:
                             continue
                 except RuntimeError:
                     self.store.put(sync, "linear_delayed", True)
@@ -429,8 +429,12 @@ class Engine:
                 elif (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
                       and now() - approval["at"] < 86400 and not t["conflict"]):
                     if t["ci"] == "passed" and view(t)["can_merge"]:
-                        self.host.merge(t["pr_number"], t["head_sha"])
-                        t.update(status="merged", merged_by=approval["actor"])
+                        try:
+                            self.host.merge(t["pr_number"], t["head_sha"])
+                        except (ValueError, RuntimeError) as exc:
+                            self.fail(c, t, f"Merge refused: {exc}")
+                        else:
+                            t.update(status="merged", merged_by=approval["actor"])
                     elif t["status"] == "waiting_ci":
                         t.update(status="merging", approval=approval)
             comments.sort(key=lambda x: x["id"])
@@ -456,7 +460,7 @@ class Engine:
                         and view(t)["can_message"] and not first):
                     self.queue(c, t, user, text)
                     break
-            if pull and owned and t["status"] == "pr_open" and not self.store.get("paused"):
+            if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
                 enabled = settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]
                 if kind and enabled and t.get("auto_repair") != t["pr_number"]:
@@ -478,12 +482,16 @@ class Engine:
                     try:
                         self.advance(c, t)
                         t.pop("errors", None)
-                    except (RuntimeError, ValueError) as exc:
+                    except Exception as exc:
                         t["errors"] = t.get("errors", 0) + 1
-                        if isinstance(exc, ValueError) or t["errors"] >= 5:
-                            self.fail(c, t, str(exc) if isinstance(exc, ValueError) else "Agent service unavailable.")
+                        if isinstance(exc, RuntimeError) and t["errors"] < 5:
+                            pass
+                        elif isinstance(exc, RuntimeError):
+                            self.fail(c, t, "Agent service unavailable.")
+                        else:
+                            self.fail(c, t, str(exc) or "Agent service failed.")
                     self.save(c, t)
-            except BlockingIOError:
+            except Exception:
                 continue
 
     def fail(self, c, t, reason):
@@ -498,7 +506,7 @@ class Engine:
         if t.get("linear_id") and not self.linear:
             raise ValueError("Linear is disconnected.")
         if t["status"] == "queued":
-            if self.store.get("paused"):
+            if self.store.get("paused", c=c):
                 return
             self.store.model_lock(c)
             s = self.settings(c)
@@ -519,6 +527,15 @@ class Engine:
         job = self.store.job(c, n)
         if not job:
             return self.fail(c, t, "The job record is missing.")
+        deadline = job["deadline"]
+        if deadline is None:
+            task = job["task"] or t.get("task") or {}
+            starts = [v for v in (t.get("started_at"), job["touched"]) if v is not None]
+            deadline = (min(starts) if starts else now()) + (task.get("timeout") or 0)
+        job["deadline"] = deadline
+        if now() >= deadline:
+            self.cluster.delete(job["id"], job["attempt"])
+            return self.fail(c, t, "The agent reached its time or idle limit.")
         totals = {"0": 0, **(job["task"] or {}).get("step_totals", {})}
         for i, step in enumerate(t["steps"]):
             if str(i) in totals and str(i + 1) in totals:
@@ -527,15 +544,16 @@ class Engine:
             self.finish(c, t, job)
             return
         if not job["prepared"]:
-            source, meta = self.publisher.prepare(n, t["branch"], t.get("head_sha", ""), t["kind"] == "conflict")
+            source, meta = self.publisher.prepare(n, t["branch"], t.get("head_sha", ""),
+                                                 t["kind"] == "conflict", deadline=deadline)
             meta["repair_ci"] = t["kind"] == "ci"
             task = t.pop("task")
             task["conflict_files"] = meta["conflict_files"]
-            self.store.prepare(c, n, source, meta, task, t["started_at"] + task["timeout"])
+            self.store.prepare(c, n, source, meta, task, deadline)
             return
         t["cost_usd"] = job["spent"]
         contacted = job["contacted"]
-        if now() >= job["deadline"] or contacted and now() - max(job["touched"], contacted) > 1800:
+        if contacted and now() - max(job["touched"], contacted) > 1800:
             self.cluster.delete(job["id"], job["attempt"])
             return self.fail(c, t, "The agent reached its time or idle limit.")
         index = job["progress"] or 0
