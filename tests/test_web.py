@@ -129,9 +129,12 @@ def test_settings_and_stream(web):
     client, node, engine, *_ = web
     csrf = login(client)
     assert client.get("/api/settings").json == engine.settings.return_value
-    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("spend_limit_usd", "inf")):
+    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("max_concurrent", "-1"), ("spend_limit_usd", "inf")):
         result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, key: value})
         assert key in result.json["fields"]
+    for value in ("4", "10", "20"):
+        result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "max_concurrent": value})
+        assert result.json["ok"]
     for route in ("settings", "pause", "resume"):
         assert client.post("/api/" + route, headers=ORIGIN, data=dict(csrf=csrf)).json["ok"]
         engine.action.assert_called_with(route, None, {}, "root", token=None)
