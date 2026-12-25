@@ -496,6 +496,88 @@ def test_deferred_merge_can_be_cancelled(system, tmp_path):
             browser.close()
 
 
+
+def test_running_conflict_row_shows_live_indicator(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 81, "title": "Running conflict", "status": "running", "updated_at": now + 5},
+        {"number": 82, "title": "Queued conflict", "status": "queued", "updated_at": now + 4},
+        {"number": 83, "title": "Open conflict", "status": "pr_open", "updated_at": now + 3},
+        {"number": 84, "title": "Queued CI", "status": "queued", "updated_at": now + 2},
+        {"number": 85, "title": "Running CI", "status": "running", "updated_at": now + 1},
+    ])
+    save_ticket(node, 81, conflict=True, ci="passed", additions=3, deletions=1)
+    save_ticket(node, 82, conflict=True, ci="passed", additions=3, deletions=1)
+    save_ticket(node, 83, conflict=True, ci="passed", mergeable=False)
+    save_ticket(node, 84, conflict=False, ci="failed")
+    save_ticket(node, 85, conflict=False, ci="failed")
+
+    def assert_row_fits(row):
+        layout = row.evaluate("""el => {
+          const link = el.querySelector('.row-link');
+          const sub = el.querySelector('.row-subline');
+          const live = el.querySelector('.row-live-state.is-live');
+          const lr = link.getBoundingClientRect();
+          const rr = live.getBoundingClientRect();
+          return {
+            link: link.scrollWidth <= link.clientWidth + 1,
+            subline: sub.scrollWidth <= sub.clientWidth + 1,
+            inside: rr.left >= lr.left - 1 && rr.right <= lr.right + 1,
+          };
+        }""")
+        assert all(layout.values()), layout
+
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/81")
+            working = page.locator('.shelf[data-shelf="working"]')
+            conflict_row = working.locator('.row[data-ticket="81"]')
+            expect(conflict_row).to_have_count(1)
+            indicator = conflict_row.locator(".row-live-state.is-live")
+            expect(indicator).to_be_visible()
+            expect(indicator).to_have_text("Fixing conflict")
+            assert conflict_row.locator(".row-ico .is-spinning").count() == 0
+            icon_style = conflict_row.locator(".row-ico svg").evaluate(
+                "el => { const s = getComputedStyle(el); return [s.animationName, s.transform]; }")
+            assert icon_style == ["none", "none"], icon_style
+            dot = indicator.evaluate(
+                "el => { const s = getComputedStyle(el, '::before'); return [s.content, s.width, s.animationName]; }")
+            assert dot[0] not in ("none", "normal") and dot[1] == "6px" and dot[2] == "pulse", dot
+            assert_row_fits(conflict_row)
+
+            for number in (82, 83, 84):
+                row = page.locator(f'.sidebar .row[data-ticket="{number}"]')
+                expect(row).to_have_count(1)
+                expect(row.locator(".row-live-state.is-live")).to_have_count(0)
+
+            ci_row = working.locator('.row[data-ticket="85"]')
+            expect(ci_row).to_have_count(1)
+            expect(ci_row.locator(".row-live-state.is-live")).to_be_visible()
+            expect(ci_row.locator(".row-live-state")).to_have_text("Fixing CI")
+            assert_row_fits(ci_row)
+
+            page.emulate_media(reduced_motion="reduce")
+            expect(indicator).to_be_visible()
+            assert indicator.evaluate("el => getComputedStyle(el, '::before').animationName") == "none"
+            assert_row_fits(conflict_row)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/")
+            fits(phone)
+            phone_row = phone.locator('.sidebar .row[data-ticket="81"]')
+            expect(phone_row.locator(".row-live-state.is-live")).to_be_visible()
+            assert_row_fits(phone_row)
+            fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_ticket_markdown_on_phone(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")

@@ -1730,10 +1730,12 @@ function buildRow(t) {
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
   S.rowSections.set(t.number, group);
   const st = liveStatus(t);
-  const liveState = st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
+  const live = t.status === 'running' && (st.conflict || st.fixing);
+  const liveState = (t.status === 'running' && st.conflict) ? 'Fixing conflict'
+    : st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
     : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
   const c = changeCounts(t);
-  const left = liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
+  const left = liveState ? h('span.row-live-state', { class: live ? 'is-live' : null, 'data-key': 'live', title: liveState, text: liveState })
     : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
     : c ? countsNode(t, 'row-counts', 'counts')
     : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
