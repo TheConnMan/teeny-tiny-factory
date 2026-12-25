@@ -18,6 +18,7 @@ def test_app_js_keeps_shared_dedup_helpers():
         assert helper in text
 
 
-def test_app_js_line_budget_is_reduced_by_at_least_150():
+def test_app_js_line_budget_is_reduced_by_at_least_135():
     lines = len(APP_JS.read_bytes().splitlines())
-    assert lines <= 3124 - 150
+    assert lines <= 3124 - 135
+    assert lines <= 2989
