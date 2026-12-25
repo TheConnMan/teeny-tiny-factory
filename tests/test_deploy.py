@@ -1,6 +1,7 @@
 """Capture the deployment contract without talking to a cluster."""
 import fnmatch
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -71,6 +72,9 @@ esac
     bad = subprocess.run(["deploy/ship.sh"], env=dict(env, TF_REPO="org/repo\ninvalid"),
                          capture_output=True, timeout=10)
     assert bad.returncode and b"Invalid REPO" in bad.stderr
+    missing = subprocess.run(["deploy/ship.sh"], env={k: v for k, v in env.items() if k != "TF_REPO"},
+                             capture_output=True, timeout=10)
+    assert missing.returncode and b"TF_REPO: parameter not set" in missing.stderr
     assert not (tmp_path / "ready").exists()
     subprocess.run(["deploy/ship.sh"], env=env, check=True, timeout=10)
     assert (tmp_path / "ready").exists()
@@ -217,13 +221,30 @@ def test_engine_image_declares_version_build_arg_and_env():
     assert steps.index("ARG TF_VERSION=dev") < steps.index("ENV TF_VERSION=${TF_VERSION}")
 
 
+def test_docs_layout_and_local_markdown_links_resolve():
+    guides = ("ARCHITECTURE.md", "DEPLOYMENT.md", "NORTH_STAR.md", "TESTING.md", "WORKERS.md")
+    assert sorted(path.name for path in ROOT.glob("*.md")) == ["README.md"]
+    for name in guides:
+        assert (ROOT / "docs" / name).is_file()
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for name in guides:
+        assert f"docs/{name}" in readme
+    for path in (ROOT / "README.md", *(ROOT / "docs" / name for name in guides)):
+        for target in re.findall(r"\]\(([^)]+)\)", path.read_text(encoding="utf-8")):
+            if "://" in target or target.startswith("#"):
+                continue
+            assert (path.parent / target.split("#", 1)[0]).exists(), (
+                f"{path.relative_to(ROOT)} links to missing {target}"
+            )
+
+
 def test_worker_guide_documents_base_contract_and_offline_recipes():
-    guide = (ROOT / "WORKERS.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs/WORKERS.md").read_text(encoding="utf-8")
     for keyword in ("ghcr.io/curie-eng/tiny-factory-worker", "USER agent", "--network=none",
                     "Go", "Rust", "Node", "Python"):
         assert keyword in guide
-    assert "WORKERS.md" in (ROOT / "README.md").read_text(encoding="utf-8")
-    deployment = (ROOT / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "docs/WORKERS.md" in (ROOT / "README.md").read_text(encoding="utf-8")
+    deployment = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     assert "WORKERS.md" in deployment
     assert "ghcr.io/curie-eng/tiny-factory-engine" in deployment
     assert "ghcr.io/curie-eng/tiny-factory-worker" in deployment
@@ -285,3 +306,86 @@ def test_size_budget_exempts_self_test_dockerfile_only(tmp_path, monkeypatch):
                         lambda *args, **kwargs: "\0".join(counted + [""]).encode())
     totals = module.count(tmp_path)
     assert totals["deploy"] == expected
+
+
+def test_check_size_without_git_matches_git(tmp_path):
+    import importlib.util
+    import shutil
+    import sys
+
+    copied = tmp_path / "repo"
+    shutil.copytree(ROOT, copied, ignore=shutil.ignore_patterns(
+        ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        "node_modules", ".venv", "*.egg-info"))
+    original = subprocess.run([sys.executable, str(ROOT / "deploy/check-size.py")],
+                              cwd=ROOT, capture_output=True, text=True, timeout=10)
+    isolated = subprocess.run([sys.executable, str(copied / "deploy/check-size.py")],
+                              cwd=copied, capture_output=True, text=True, timeout=10)
+    assert original.returncode == 0, original.stdout + original.stderr
+    assert isolated.returncode == 0, isolated.stdout + isolated.stderr
+    assert isolated.stdout == original.stdout
+
+    spec = importlib.util.spec_from_file_location("check_size", ROOT / "deploy/check-size.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    mini = tmp_path / "mini"
+    (mini / "factory").mkdir(parents=True)
+    (mini / ".gitignore").write_text("*.py\n!keep.py\nignored_dir/\ntarget/\n", encoding="utf-8")
+    (mini / "keep.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    for rel in ("ignored.py", "ignored_dir/hidden.py", "node_modules/dep.py",
+                "__pycache__/cache.py", "target/out.py", "factory/mod.pyc",
+                ".DS_Store", ".coverage"):
+        path = mini / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x = 1\n", encoding="utf-8")
+    totals = module.count(mini)
+    assert totals["backend"] == 2
+    assert totals.total() == 2
+
+
+def test_line_packing_detects_minified_sources(tmp_path):
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("check_size", ROOT / "deploy/check-size.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.line_packing_violations(ROOT) == []
+
+    (tmp_path / "factory").mkdir()
+    (tmp_path / "web/static").mkdir(parents=True)
+    (tmp_path / "factory/bad.py").write_text(
+        "value = 1\n"
+        "x = '" + "a" * 160 + "'; y = 2\n"
+        "a = 1; b = 2; c = 3\n", encoding="utf-8")
+    (tmp_path / "web/static/bad.js").write_text(
+        "const ok = 1;\n"
+        "const a = '" + "x" * 230 + "'; const b = 2;\n", encoding="utf-8")
+    (tmp_path / "web/static/bad.css").write_text(
+        ".a{color:red}\n"
+        ".a{color:red}.b{color:blue}.c{color:green}.d{color:black}\n"
+        ".a{color:red} .b{content:'" + "x" * 360 + "'}\n", encoding="utf-8")
+    (tmp_path / "web/static/allowed.js").write_text(
+        "for (let i = 0; i < 10; i++) { doThing('" + "x" * 220 + "') }\n"
+        "const path = '" + ("M1 1;L2 2;" * 30) + "';\n"
+        "const tpl = `" + ("a;b;" * 80) + "`;\n", encoding="utf-8")
+    (tmp_path / "web/static/allowed.css").write_text(
+        "@keyframes spin{0%{opacity:0}25%{opacity:.25}50%{opacity:.5}100%{opacity:1}}\n"
+        ".icon{background:url(data:image/svg+xml;utf8,<svg>{}{}{}</svg>)}\n"
+        ".icon{content:\"}.a{}.b{}.c{}\"}\n", encoding="utf-8")
+
+    assert module.line_packing_violations(tmp_path) == [
+        "factory/bad.py:2",
+        "factory/bad.py:3",
+        "web/static/bad.css:2",
+        "web/static/bad.css:3",
+        "web/static/bad.js:2",
+    ]
+    script = tmp_path / "deploy/check-size.py"
+    script.parent.mkdir()
+    script.write_text((ROOT / "deploy/check-size.py").read_text(encoding="utf-8"), encoding="utf-8")
+    run = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=10)
+    assert run.returncode != 0
+    for violation in ("factory/bad.py:2", "web/static/bad.js:2", "web/static/bad.css:2"):
+        assert violation in run.stdout
