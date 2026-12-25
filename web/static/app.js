@@ -955,6 +955,7 @@ function updateChrome() {
   if (!d) return;
   $$('[data-repo]').forEach((el) => setIf(el, 'textContent', d.repo || ''));
   if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
+  setIf($('.side-version'), 'textContent', d.version || 'dev');
   $$('input[name="csrf"]').forEach((el) => setIf(el, 'value', d.csrf || ''));
   updateNav();
   const pill = $('.pill');
