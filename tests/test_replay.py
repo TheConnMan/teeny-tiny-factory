@@ -187,7 +187,7 @@ def test_replay_quoted_json_uses_final_decision(pg_server, tmp_path):
         ws.tick()
         ticket = ws.ticket()
         assert ticket["status"] == "pr_open"
-        assert ticket["summary"] == "Tests passed."
+        assert ticket["summary"] == "Updated README greeting."
         assert ws.gh.created
         assert "Updated" in ws.gh.git("show", ws.gh.branch + ":README.md")
 
@@ -257,7 +257,7 @@ def test_replay_question_then_answer_publishes(pg_server, tmp_path):
         assert proc2.returncode == 0, proc2.stderr
         ws.tick()
         assert ws.ticket()["status"] == "pr_open"
-        assert ws.ticket()["summary"] == "Tests passed."
+        assert ws.ticket()["summary"] == "Documented port 8080."
         assert ws.gh.git("show", ws.gh.branch + ":README.md") == "port 8080"
 
 
@@ -387,7 +387,7 @@ def test_replay_github_review_followup_updates_pr(pg_server, tmp_path):
         ws.tick()
         ticket = ws.ticket()
         assert ticket["status"] == "pr_open"
-        assert ticket["summary"] == "Tests passed."
+        assert ticket["summary"] == "Revised README per review comments."
         assert ws.gh.git("show", ws.gh.branch + ":README.md") == "revised"
         sha = ws.gh.pull()["head"]["sha"]
         assert len(ws.gh.comment_calls) == 1

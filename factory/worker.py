@@ -401,6 +401,11 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
         "alternative in the question field. Ask for one decision in under 80 words.\n\n" + prompt
     )
     key = "decision" if role == "planner" else "verdict" if role == "reviewer" else "outcome"
+    allowed = {
+        "decision": ("build", "question", "no_pr"),
+        "outcome": ("pr", "question", "no_pr", "continue"),
+        "verdict": ("approve", "revise", "escalate"),
+    }[key]
     cfg_path = None
     try:
         cfg_path = write_opencode_config(home, getattr(client, "base_url", ""), client.grant, [model])
@@ -428,11 +433,19 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
             if not state["saw_stop"]:
                 raise RuntimeError("opencode ended without a final stop step")
             parsed = extract_json("\n".join(texts), key)
-            if parsed is not None and key in parsed:
+            val = str(parsed.get(key) or "").strip().lower().replace("-", "_") if isinstance(parsed, dict) else ""
+            if isinstance(parsed, dict) and key in parsed and val in allowed:
+                parsed[key] = val
                 return parsed
+            issue = "malformed JSON" if not isinstance(parsed, dict) or key not in parsed else f"invalid {key} {parsed.get(key)!r}"
             if attempt == 0:
-                client.log("say", f"{role} returned malformed JSON, asking for repair.")
-                cur_prompt = f"Return ONLY the JSON object for this {role} response:\n" + "\n".join(texts)[-12000:]
+                client.log("say", f"{role} returned {issue}, asking for repair.")
+                cur_prompt = (
+                    f"Return ONLY the JSON object for this {role} response with {key} set to one of "
+                    f"{'|'.join(allowed)}:\n" + "\n".join(texts)[-12000:]
+                )
+            else:
+                raise RuntimeError(f"model returned {issue} from {role}")
         raise RuntimeError(f"model returned malformed JSON from {role}")
     finally:
         if cfg_path:
@@ -546,7 +559,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 raise RuntimeError(f"{label} failed: `{cut(cmd, 300)}`: {cut(output, 600, client.grant)}")
             client.log("say", f"Tests failed, asking implementer to repair ({attempt + 1}/2).")
             prompt = (
-                f"The test command `{cmd}` failed. Fix the cause and reply with JSON (outcome, summary, question, reason, tested). "
+                f"The test command `{cmd}` failed. Fix the cause and reply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested. "
                 f"Current-run edits are pending changes relative to the base; keep them.\n"
                 f"Prior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\n"
                 f"Output:\n{output[-4000:]}\n\nTicket:\n{ticket}"
@@ -667,6 +680,43 @@ def execute_task(client: Client, work_dir: Path) -> int:
             except ValueError as exc:
                 raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
 
+        def finalize() -> int:
+            nonlocal summary
+            final_files = current_diff()
+            if not final_files:
+                if kind == "message":
+                    return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
+                raise RuntimeError("Implementer reported a PR but changed no files.")
+            impact, reasons = impact_for(final_files)
+            review = run_review(final_files) if review_step else None
+            if review:
+                if review["verdict"] == "revise":
+                    client.log("say", "Reviewer requested revision; asking implementer to repair once.")
+                    findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
+                    prompt = (
+                        "The PR reviewer requested changes. Fix the findings and reply with JSON: "
+                        "outcome (pr|question|no_pr), summary, question, reason, tested. Current-run edits are pending changes relative to the base; keep them.\n"
+                        f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
+                    )
+                    ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
+                    if isinstance(ans.get("tested"), list):
+                        tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
+                    if early := _check_early(ans, "outcome", "pr", "implementer"):
+                        return finish_early(early)
+                    summary = str(ans.get("summary") or summary)
+                    if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
+                        return finish_early(early)
+                    final_files = current_diff()
+                    if not final_files:
+                        raise RuntimeError("Implementer reported a PR but changed no files.")
+                    impact, reasons = impact_for(final_files)
+                    review = run_review(final_files)
+                if IMPACT_ORDER[review["impact"]] > IMPACT_ORDER[impact]:
+                    reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
+                impact = max(impact, review["impact"], key=IMPACT_ORDER.get)
+            extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
+            return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
+
         if kind == "conflict":
             targets = list(task.get("conflict_files") or []) or [r for r, d in scan_repo(repo).items() if b"<<<<<<< " in d and b">>>>>>> " in d]
             if targets:
@@ -683,7 +733,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 summary = str(ans.get("summary") or summary)
             if early := run_check(check_cmd, ticket, repair=True, label="Conflict check"):
                 return finish_early(early)
-            return client.result("pr", summary=summary or f"Resolved conflicts in {', '.join(targets)}.", files=current_diff(), tested=tested)
+            if not summary.strip():
+                summary = f"Resolved conflicts in {', '.join(targets)}."
+            return finalize()
         saw_check = any(is_check(s) for s in steps[:start_index])
         for i in range(start_index, len(steps)):
             step = steps[i]
@@ -694,7 +746,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 cmd = check_cmd or planner_cmd
                 if early := run_check(cmd, ticket, repair=True):
                     return finish_early(early)
-                summary = "Tests passed." if cmd else "No check command configured."
+                if not summary.strip():
+                    summary = "Tests passed." if cmd else "No check command configured."
             elif step.get("read_only"):
                 prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper. test_command must run the repository's full relevant test and lint suite; never narrow it to a single -k test filter or omit tests."
                 ans = call_readonly(step, prompt, "planner", step.get("model") or task["default_model"])
@@ -709,6 +762,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 prior = f"Prior work in this run: {summary}. Edits already made here count toward this PR, not the base."
                 if cp and start_index > 0:
                     prior += " Partial edits from the previous failed run were restored; continue from them and finish cleanly."
+                prior += ' If prior-step edits on disk already satisfy the plan, return outcome: "pr" (or "continue" if later edit steps remain), never "no_pr".'
                 prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
                 ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", deadline=deadline)
                 if isinstance(ans.get("tested"), list):
@@ -720,40 +774,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             client.checkpoint(i + 1, summary, current_diff(), plan, planner_cmd)
         if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
             return finish_early(early)
-        final_files = current_diff()
-        if not final_files:
-            if kind == "message":
-                return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
-            raise RuntimeError("Implementer reported a PR but changed no files.")
-        impact, reasons = impact_for(final_files)
-        review = run_review(final_files) if review_step else None
-        if review:
-            if review["verdict"] == "revise":
-                client.log("say", "Reviewer requested revision; asking implementer to repair once.")
-                findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
-                prompt = (
-                    "The PR reviewer requested changes. Fix the findings and reply with JSON "
-                    "(outcome, summary, question, reason, tested). Current-run edits are pending changes relative to the base; keep them.\n"
-                    f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
-                )
-                ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
-                if isinstance(ans.get("tested"), list):
-                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
-                if early := _check_early(ans, "outcome", "pr", "implementer"):
-                    return finish_early(early)
-                summary = str(ans.get("summary") or summary)
-                if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
-                    return finish_early(early)
-                final_files = current_diff()
-                if not final_files:
-                    raise RuntimeError("Implementer reported a PR but changed no files.")
-                impact, reasons = impact_for(final_files)
-                review = run_review(final_files)
-            if IMPACT_ORDER[review["impact"]] > IMPACT_ORDER[impact]:
-                reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
-            impact = max(impact, review["impact"], key=IMPACT_ORDER.get)
-        extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
-        return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
+        return finalize()
     except Exception:
         checkpoint_partial()
         raise
