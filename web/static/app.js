@@ -570,7 +570,13 @@ function renderQuick() {
   setQuickActive(S.quick.active);
 }
 
-function chooseQuick(idx) {
+async function chooseQuick(idx) {
+  if (!S.data) {
+    if (!await loadState({ initial: true }) || !S.data) return;
+    if (!quickDialog.open) return;
+    renderQuick();
+    idx = S.quick.active;
+  }
   const it = S.quick.items[idx];
   if (!it || it.kind === 'notice') return;
   quickDialog.close();
@@ -732,7 +738,19 @@ async function loadState(opts = {}) {
     if (etag) S.etag = etag;
     const prev = S.data;
     const prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
+    const prevCleared = new Map((prev?.tickets || [])
+      .filter((t) => t.summary === 'Cleared by you.')
+      .map((t) => [t.number, t]));
+    for (const t of json.tickets) {
+      const p = prevCleared.get(t.number);
+      if (!p || (!t.dismissed && Number(t.updated_at) > Number(p.updated_at))) continue;
+      Object.assign(t, {
+        summary: p.summary, summary_html: p.summary_html, group: p.group,
+        can_dismiss: p.can_dismiss, updated_at: p.updated_at
+      });
+    }
     S.data = json;
+    if (quickDialog.open) renderQuick();
     const nowSel = S.selected != null ? findTicket(S.selected) : null;
     if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') {
       S.focusAnswerPending = nowSel.number;
