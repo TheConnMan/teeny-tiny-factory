@@ -47,6 +47,17 @@ def login(client, name="root"):
     return client.get("/api/state").json["csrf"]
 
 
+def test_app_css_consolidation_budget():
+    css = (STATIC / "app.css").read_text()
+    lines = css.splitlines()
+    assert len(lines) <= 686
+    assert css.count("{") == css.count("}") and css.count("(") == css.count(")")
+    assert max(map(len, lines)) <= 1000
+    assert "--state-running:" in css and ":is(" in css
+    for root in (".providers{", ".admin-wrap{", ".wf-editor{", ".wf-sec{"):
+        assert root in css
+
+
 def test_pages_sessions_and_logout(web):
     client, node, engine, pool, _ = web
     assert client.get("/healthz").data == b"ok\n"
