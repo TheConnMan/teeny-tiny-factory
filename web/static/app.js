@@ -1,9 +1,7 @@
 /* Tiny Factory app · plain module, no library, no outside requests */
 
 const KEYS = {
-  mode: 'ttf.mode.v1',
   shelfQ: 'ttf.shelf.queued', shelfW: 'ttf.shelf.working', shelfC: 'ttf.shelf.ci',
-  sidebarW: 'ttf.sidebar.w', sidebarH: 'ttf.sidebar.hidden',
   folds: 'ttf.folds.v1', tab: 'ttf.tab.v2', mine: 'ttf.mine.v1', workOpen: 'ttf.workopen.v1'
 };
 const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['ci', KEYS.shelfC]];
@@ -90,7 +88,6 @@ const storeJson = (k) => {
   } catch { return {}; }
 };
 const storeSetJson = (k, v) => storeSet(k, JSON.stringify(v || {}));
-const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const isMobile = () => matchMedia(MOBILE_MQ).matches;
 const isViewer = () => S.data?.role === 'viewer';
 const nowSec = () => Date.now() / 1000 + S.clockOffset;
@@ -100,6 +97,12 @@ const cloneTicket = (t) => (t ? JSON.parse(JSON.stringify(t)) : null);
 const stripAnsi = (s) => String(s ?? '').replace( /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g, '' );
 const workKey = (n, run) => `${n}:${run}`;
 const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true }); };
+function showInbox(opts = {}) {
+  if (!S.data) return;
+  renderInbox({ preserve: true, ...opts });
+  updateNav();
+  updateDocTitle();
+}
 const setMineOnly = (on) => {
   S.mineOnly = !!on;
   storeSet(KEYS.mine, S.mineOnly ? '1' : '0');
@@ -121,11 +124,6 @@ const cycleIndex = (len, cur, key) => {
   const d = (key === 'ArrowDown' || key === 'ArrowRight') ? 1 : -1;
   return (cur < 0 ? 0 : cur + d + len) % len;
 };
-
-function animateEl(el, frames, opts) {
-  if (!el || reducedMotion() || typeof el.animate !== 'function') return null;
-  try { return el.animate(frames, opts); } catch { return null; }
-}
 
 function appendKids(el, kids) {
   for (const kid of kids) {
@@ -637,7 +635,6 @@ function initShellUI() {
   }, { passive: true });
 }
 
-const getWorkOpen = (t, run) => S.workOpen[workKey(t.number, run)] === true;
 const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
   $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
@@ -675,8 +672,7 @@ function updateChrome() {
   const pause = $('[data-action="pause"]');
   if (pause) {
     setIf(pause, 'disabled', S.pausePending);
-    const label = d.paused ? 'Resume' : 'Pause';
-    const state = d.paused ? 'resume' : 'pause';
+    const label = d.paused ? 'Resume' : 'Pause', state = d.paused ? 'resume' : 'pause';
     setIf(pause, 'title', label);
     setAttrIf(pause, 'aria-label', label);
     if (pause.dataset.state !== state) {
@@ -752,9 +748,7 @@ async function loadState(opts = {}) {
     S.data = json;
     if (quickDialog.open) renderQuick();
     const nowSel = S.selected != null ? findTicket(S.selected) : null;
-    if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') {
-      S.focusAnswerPending = nowSel.number;
-    }
+    if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') S.focusAnswerPending = nowSel.number;
     if (typeof json.now === 'number') S.clockOffset = json.now - Date.now() / 1000;
     if (prev && !opts.initial) announceChange(prev, json);
     updateChrome();
@@ -935,12 +929,9 @@ function buildStepItems(lines, live) {
     if (!group) return;
     const g = group;
     group = null;
-    if (g.lines.length === 1) {
-      out.push({ type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) });
-    } else {
-      const label = g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`;
-      out.push({ type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind, label, lines: g.lines });
-    }
+    if (g.lines.length === 1) out.push({ type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) });
+    else out.push({ type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind,
+      label: g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`, lines: g.lines });
   };
   for (const ln of nonraw) {
     const kind = String(ln.kind || '');
@@ -977,16 +968,13 @@ function renderStepList(box, t, run, lines, live) {
       const paras = String(it.text || '').split(/\n{2,}/).map((x) => x.trim()).filter(Boolean);
       frag.appendChild(h('div.live-step.live-say', { class: newest || null, 'data-key': it.key, 'data-kind': it.kind },
         h('div.step-text', ...(paras.length ? paras : ['']).map((p) => h('p.step-p', { text: p })))));
-    } else if (it.type === 'action') { frag.appendChild(stepActionEl(it, it.key, newest));
-    } else {
+    } else if (it.type === 'action') frag.appendChild(stepActionEl(it, it.key, newest));
+    else {
       const fold = `${workKey(t.number, run)}:${it.key}`;
       frag.appendChild(h('details.live-step-group', {
         class: newest || null, 'data-key': it.key, 'data-kind': it.kind, 'data-fold': fold, open: !!S.foldState[fold]
-      },
-        h('summary',
-          h('span.step-ico', { 'aria-hidden': 'true' }, icon(it.kind === 'read' ? 'read' : 'run', 12)),
-          h('span.step-text', { text: it.label }),
-          h('span.step-group-chevron', { 'aria-hidden': 'true' }, icon('chevronRight', 10))),
+      }, h('summary', h('span.step-ico', { 'aria-hidden': 'true' }, icon(it.kind === 'read' ? 'read' : 'run', 12)),
+          h('span.step-text', { text: it.label }), h('span.step-group-chevron', { 'aria-hidden': 'true' }, icon('chevronRight', 10))),
         h('div.live-step-group-body', ...it.lines.map((ln) => stepActionEl(stepActionText(ln), 'step-' + ln.seq)))));
     }
   }
@@ -1011,25 +999,6 @@ function syncLivePanel(panel, t, run, lines, initial) {
     vp.scrollTop = (isCur && wasBottom) ? vp.scrollHeight : oldTop;
     if (isCur) out.scrollTop = vp.scrollTop;
   }
-}
-
-function buildLivePanel(t, run, lines) {
-  if (S.output.ticket !== t.number) return null;
-  const r = run == null ? Number(t.run) : Number(run);
-  const runLines = Array.isArray(lines) ? lines : runOutputLines(t, r);
-  if (!(isActiveTicket(t) && r === Number(t.run)) && !runLines.length) return null;
-  const panel = h('section.live-panel.work-live', {
-    'data-live-panel': '', 'data-run': String(r),
-    'data-stream-state': S.output.streamState, 'aria-label': 'Steps'
-  },
-    h('div.live-cap', { hidden: true },
-      h('span.mark', { 'data-state': 'stopped' }, h('span.mark-g'), h('span.mark-w', { text: 'cap' })),
-      h('span', { text: 'Output cap reached. The rest was left out.' })),
-    h('div.live-viewport', { 'data-live-viewport': '' },
-      h('div.live-steps')),
-    btn('button.btn.quiet.sm.live-new', { 'data-action': 'live-newest', hidden: true }, h('span', { text: 'New lines' })));
-  syncLivePanel(panel, t, r, runLines, true);
-  return panel;
 }
 
 function updateLivePanelDom() {
@@ -1105,21 +1074,29 @@ function workLineLabel(t, run, isCur, steps, bounds) {
 }
 
 function buildWorkLine(t, run) {
-  const isCur = Number(run) === Number(t.run);
-  const st = runStats(t).get(Number(run));
-  const open = getWorkOpen(t, run, isCur);
+  const r = Number(run);
+  const isCur = r === Number(t.run);
+  const st = runStats(t).get(r);
+  const open = S.workOpen[workKey(t.number, r)] === true;
   const bodyId = `work-body-${t.number}-${run}`;
-  const panel = buildLivePanel(t, run, runOutputLines(t, run));
-  return h('section.work-line', {
-    class: [isCur && t.status === 'running' && 'is-running', open && 'is-open'],
-    'data-work-line': '', 'data-work-run': String(run), 'data-ticket': String(t.number)
-  },
-    h('div.work-head',
-      btn('button.work-toggle', { 'aria-expanded': String(open), 'aria-controls': bodyId, 'data-focus': 'work-' + run },
+  let panel = null;
+  if (S.output.ticket === t.number) {
+    const runLines = runOutputLines(t, r);
+    if ((isActiveTicket(t) && isCur) || runLines.length) {
+      panel = h('section.live-panel.work-live', { 'data-live-panel': '', 'data-run': String(r), 'data-stream-state': S.output.streamState, 'aria-label': 'Steps' },
+        h('div.live-cap', { hidden: true }, h('span.mark', { 'data-state': 'stopped' }, h('span.mark-g'), h('span.mark-w', { text: 'cap' })),
+          h('span', { text: 'Output cap reached. The rest was left out.' })),
+        h('div.live-viewport', { 'data-live-viewport': '' }, h('div.live-steps')),
+        btn('button.btn.quiet.sm.live-new', { 'data-action': 'live-newest', hidden: true }, h('span', { text: 'New lines' })));
+      syncLivePanel(panel, t, r, runLines, true);
+    }
+  }
+  return h('section.work-line', { class: [isCur && t.status === 'running' && 'is-running', open && 'is-open'],
+    'data-work-line': '', 'data-work-run': String(run), 'data-ticket': String(t.number) },
+    h('div.work-head', btn('button.work-toggle', { 'aria-expanded': String(open), 'aria-controls': bodyId, 'data-focus': 'work-' + run },
         h('span.work-chevron', { 'aria-hidden': 'true' }, icon('chevronRight', 12)),
         h('span.work-label', { text: workLineLabel(t, run, isCur, st?.steps || 0, st) }))),
-    h('div.work-body', { id: bodyId, hidden: !open },
-      panel || h('div.live-empty', { text: 'No output was kept for this run.' })));
+    h('div.work-body', { id: bodyId, hidden: !open }, panel || h('div.live-empty', { text: 'No output was kept for this run.' })));
 }
 
 const TRACKER_ENDS = {
@@ -1152,6 +1129,17 @@ function computeTracker(t) {
         sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
   });
   const noPrEnd = ['question', 'no_pr'].includes(status) || (['failed', 'stopped'].includes(status) && !hasPr);
+  const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
+  const prDone = hasPr || ['pr_open', 'waiting_ci', 'merged', 'closed'].includes(status) || fixingCi;
+  if (!noPrEnd) steps.push(status === 'pr_open' && hasMergeConflict(t)
+    ? step('pr', 'Conflicts', 'conflict', 'warn', { end: 'conflict' })
+    : step('pr', 'PR open', prDone ? 'done' : 'pending', prDone ? 'ok' : 'muted', { title: prDone && ended ? 'PR open ' + fmtTime(ended) : null, end: prDone ? 'ok' : '' }));
+  const ciSpec = noCi ? ['No CI', 'off', 'muted'] : noPrEnd ? ['CI', 'not_reached', 'muted']
+    : fixingCi ? ['Fixing CI', 'live', 'accent', { liveSince: startedAt || null }]
+    : (status === 'waiting_ci' || status === 'merging' || ci.state === 'running') ? ['Waiting on CI', 'live', 'accent']
+    : ci.state === 'passed' ? ['CI passed', 'done', 'ok'] : ci.state === 'failed' ? ['CI failed', 'failed', 'bad']
+    : ['CI', 'pending', 'muted'];
+  if (!noPrEnd && !noCi && !active) steps.push(step('ci', ...ciSpec));
   if (noPrEnd) {
     const [lab, st, tone, end] = TRACKER_ENDS[status] || ['Result', 'done', 'muted', ''];
     steps.push(step('ending', lab, st, tone, { sub: ended ? fmtTime(ended) : '', end }));
@@ -1161,7 +1149,6 @@ function computeTracker(t) {
       sub: (closed || merged) && ended ? fmtTime(ended) : '', end: closed ? 'closed' : merged ? 'ok' : ''
     }));
   }
-  const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
   const workDone = !noPrEnd && !fixingCi && (status === 'pr_open' || status === 'merged') && !hasMergeConflict(t)
     && !(Array.isArray(t.steps) && t.steps.some((s) => s?.state === 'failed'))
     && ci.state !== 'failed' && (noCi || ci.state === 'passed');
@@ -1199,14 +1186,15 @@ function buildPrTrack(t) {
 }
 
 function buildTracker(t) {
-  const info = computeTracker(t);
-  const liveIdx = info.steps.findIndex((s) => s.state === 'live'), focusIdx = liveIdx >= 0 ? liveIdx : info.steps.length - 1;
+  const info = computeTracker(t), prev = S.trackerPrev[t.number] || {}, liveIdx = info.steps.findIndex((s) => s.state === 'live');
+  const focusIdx = liveIdx >= 0 ? liveIdx : info.steps.length - 1;
   const timeOf = (st) => (st.state === 'live' && st.liveSince ? fmtDuration(Math.max(0, nowSec() - st.liveSince)) : st.sub || '');
   const list = h('ol.tracker-steps', { 'data-count': String(info.steps.length) },
     info.steps.map((st, idx) => {
       const tm = timeOf(st), full = st.title || (st.label + (tm ? ' ' + tm : ''));
+      const newly = prev[st.key] && prev[st.key] !== 'live' && st.state === 'live';
       return h('li.tracker-step', {
-        class: idx === focusIdx ? 'is-focus-label' : null,
+        class: [idx === focusIdx && 'is-focus-label', newly && 'is-newly-live'],
         'data-key': 'tracker-' + st.key, 'data-step': st.key, 'data-state': st.state,
         'data-tone': st.tone, 'data-end': st.end || null, 'aria-current': st.state === 'live' ? 'step' : null
       }, h('span.tracker-seg', { 'aria-hidden': 'true' }),
@@ -1240,6 +1228,18 @@ const tickLive = () => {
 
 const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
 const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
+const composerInput = (n) => $(`.answer-input[data-focus="answer-${n}"]`);
+function syncComposerDraft(n, text, { focus = false, clear = false } = {}) {
+  if (clear) {
+    if (getDraft(n) !== text) return;
+    setDraft(n, '');
+  } else setDraft(n, text);
+  const box = composerInput(n);
+  if (!box || (clear && box.value !== text)) return;
+  box.value = clear ? '' : text;
+  autosizeAnswer(box);
+  if (focus) box.focus({ preventScroll: true });
+}
 const removeAnswerErrorNode = () => $('.answer-error')?.remove();
 
 const impactBadge = (t, cls = '') => t.impact && h('span.impact-badge' + cls, { 'data-key': 'impact', 'data-impact': t.impact, title: 'Impact: ' + t.impact, text: t.impact });
@@ -1301,11 +1301,8 @@ function buildMetaLine(t) {
   const link = (url, ico, text, title) => (url
     ? extLink(url, 'a.det-meta-item.det-meta-link', { title }, icon(ico, 12), h('span', { text }))
     : h('span.det-meta-item', { title }, icon(ico, 12), h('span', { text })));
-  const prUrl = safeUrl(t.pr_url);
-  const tUrl = safeUrl(t.ticket_url);
-  const models = Array.isArray(t.models) ? t.models : [];
-  const costTitle = models.length
-    ? `${models.length === 1 ? 'Model' : 'Models'}: ${models.join(', ')}` : 'Model: none recorded';
+  const prUrl = safeUrl(t.pr_url), tUrl = safeUrl(t.ticket_url), models = Array.isArray(t.models) ? t.models : [];
+  const costTitle = models.length ? `${models.length === 1 ? 'Model' : 'Models'}: ${models.join(', ')}` : 'Model: none recorded';
   const total = Number.isFinite(t.total_cost_usd) ? t.total_cost_usd : t.cost_usd;
   const runCost = Number.isFinite(t.cost_usd) ? t.cost_usd : (Number(t.run) > 0 ? 0 : null), pending = Number.isFinite(t.pending_cost_usd) ? t.pending_cost_usd : 0;
   return h('div.det-meta', { 'aria-label': 'Ticket summary' },
@@ -1325,23 +1322,17 @@ function buildThreadMessage(m) {
   const who = m.who === 'person' ? 'person' : m.who === 'agent' ? 'agent' : 'ticket';
   const text = who === 'agent' ? stripStaleConflict(m.text || '') : (m.text || '');
   if (who === 'agent' && !text) return null;
-  const whoText = who === 'person' ? ((!m.name || m.name === S.data?.comment_author) ? 'You' : m.name.replace(/^local:/, ''))
-    : (m.name || (who === 'agent' ? 'Agent' : 'Ticket'));
+  const whoText = who === 'person' ? ((!m.name || m.name === S.data?.comment_author) ? 'You' : m.name.replace(/^local:/, '')) : (m.name || (who === 'agent' ? 'Agent' : 'Ticket'));
   return h('div.thread-msg', { class: `is-${who}${m.pending ? ' is-sending' : ''}` },
-    h('div.msg-meta',
-      h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) }),
-      m.pending && h('span.msg-sending', { text: 'Sending' })),
-    md('div', 'msg-text md', m.text_html, text));
+    h('div.msg-meta', h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) }),
+      m.pending && h('span.msg-sending', { text: 'Sending' })), md('div', 'msg-text md', m.text_html, text));
 }
 
 function buildDetailTabs(t) {
-  const tabs = [{ key: 'chat', label: 'Chat', body: () => [
-    buildThread(t), btn('button.chat-latest', { 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))
-  ] }];
+  const tabs = [{ key: 'chat', label: 'Chat', body: () => [buildThread(t), btn('button.chat-latest', { 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))] }];
   const checks = buildChecks(t);
   if (checks) {
-    const ci = ciEffective(t);
-    const mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
+    const ci = ciEffective(t), mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
     tabs.push({ key: 'tests', label: 'Tests', mark, body: () => [checks] });
   }
   return tabs;
@@ -1455,63 +1446,62 @@ function mergeButtonState(t, pending) {
     disabled: pending || !canMerge, title, action: canMerge ? 'merge' : '' };
 }
 
+function headerButton(t, spec, ...kids) {
+  return btn({
+    class: spec.cls, 'data-key': spec.key, 'data-action': spec.action || null,
+    'data-ticket': String(t.number), 'data-focus': spec.focus || spec.key.replace(/-btn$/, '') + '-' + t.number,
+    disabled: spec.disabled, title: spec.title || null
+  }, ...kids);
+}
+
 function buildMergeButton(t, pending) {
   const st = mergeButtonState(t, pending);
-  return btn({
-    class: st.cls,
-    'data-key': 'merge-btn', 'data-action': st.action || null,
-    'data-ticket': String(t.number), 'data-focus': 'merge-' + t.number,
-    disabled: st.disabled, title: st.title || null, 'aria-label': st.aria || null
-  }, icon(st.icon), actionLabel(st.label, st.label),
+  return headerButton(t, { key: 'merge-btn', action: st.action, cls: st.cls, disabled: st.disabled, title: st.title, focus: 'merge-' + t.number },
+    icon(st.icon), actionLabel(st.label, st.label),
     st.cancelX && h('span.merge-cancel-x', { 'aria-hidden': 'true' }, icon('x', 12)));
 }
 
 function buildCloseButton(t) {
-  const n = t.number, open = hasOpenPr(t), pending = S.closePending.has(n) || S.pending.has(n);
-  const title = !open ? 'Close' : (Object.hasOwn(t, 'can_close') && t.can_close != null)
-    ? (t.can_close === true ? 'Close the pull request' : 'Closing not available') : 'Coming in a few minutes';
-  return btn('button.btn.sm.close-btn', {
-    class: 'quiet', 'data-key': 'close-btn', 'data-action': open ? 'close' : 'close-ticket',
-    'data-ticket': String(n), 'data-focus': 'close-' + n,
-    disabled: pending || (open && t.can_close !== true), title
-  }, actionLabel('Close', 'Close'));
+  const n = t.number;
+  const pending = S.closePending.has(n) || S.pending.has(n);
+  const spec = { key: 'close-btn', cls: 'btn sm quiet close-btn', disabled: pending, focus: 'close-' + n };
+  if (!hasOpenPr(t)) {
+    return headerButton(t, { ...spec, action: 'close-ticket', title: 'Close' }, actionLabel('Close', 'Close'));
+  }
+  const hasField = Object.hasOwn(t, 'can_close') && t.can_close != null;
+  const canClose = t.can_close === true;
+  const title = !hasField ? 'Coming in a few minutes' : canClose ? 'Close the pull request' : 'Closing not available';
+  return headerButton(t, { ...spec, action: 'close', disabled: pending || !canClose, title }, actionLabel('Close', 'Close'));
 }
 
 function buildThreadHeader(t) {
   const pending = S.pending.has(t.number);
   const viewPr = safeUrl(t.pr_url);
-  const branch = baseBranch();
   const notes = [];
+  const note = (cls, text, attrs = {}) => notes.push(h('span.merge-message ' + cls, { ...attrs, text }));
   if (isMergeStatus(t)) {
-    if (hasMergeConflict(t)) {
-      notes.push(h('span.merge-message.merge-note.conflict-line', { text: `Conflicts with ${branch}. Fix it to merge.` }));
-    } else {
-      const err = S.mergeErrors.get(t.number);
-      if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err }));
-    }
-    if (isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) !== t.head_sha) {
-      notes.push(h('span.merge-message.merge-note.stale-revision', { role: 'status', text: STALE_REVISION_NOTE }));
+    const err = S.mergeErrors.get(t.number);
+    if (hasMergeConflict(t)) note('merge-note conflict-line', `Conflicts with ${baseBranch()}. Fix it to merge.`);
+    else if (err) note('merge-error', err, { role: 'alert' });
+    if (mergeShaReady(t) && reviewedSha(t) !== t.head_sha) {
+      note('merge-note stale-revision', STALE_REVISION_NOTE, { role: 'status' });
       notes.push(btn('button.btn.sm.quiet.ack-revision-btn', { 'data-key': 'ack-revision',
         'data-action': 'ack-revision', 'data-ticket': String(t.number) }, 'Acknowledge new revision'));
     }
   }
   const rowErr = S.rowErrors.get(t.number);
-  if (rowErr) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: 'Not cleared: ' + rowErr }));
-  if (t.status === 'question' && t.can_answer !== true && !safeUrl(t.ticket_url)) {
-    notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
-  }
+  if (rowErr) note('merge-error', 'Not cleared: ' + rowErr, { role: 'alert' });
+  if (t.status === 'question' && t.can_answer !== true && !safeUrl(t.ticket_url)) notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
   const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
   const reviewed = reviewedSha(t);
   const acts = [
-    isMergeStatus(t) && reviewed && h('span.reviewed-sha', { 'data-key': 'reviewed-sha',
-      title: 'Reviewed commit ' + reviewed, text: 'Reviewed ' + reviewed.slice(0, 7) }),
+    isMergeStatus(t) && reviewed && h('span.reviewed-sha', { 'data-key': 'reviewed-sha', title: 'Reviewed commit ' + reviewed, text: 'Reviewed ' + reviewed.slice(0, 7) }),
     !isViewer() && displayGroup(t) === 'needs' && buildCloseButton(t),
     viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', {
       'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
     }, icon('external', 14), actionLabel('View PR', 'View PR')),
-    !isViewer() && t.status === 'closed' && t.can_reopen === true && btn('button.btn.sm.quiet.reopen-btn', {
-      'data-key': 'reopen-btn', 'data-action': 'reopen', 'data-ticket': String(t.number),
-      'data-focus': 'reopen-' + t.number, disabled: pending, title: 'Reopen pull request'
+    !isViewer() && t.status === 'closed' && t.can_reopen === true && headerButton(t, {
+      key: 'reopen-btn', action: 'reopen', cls: 'btn sm quiet reopen-btn', disabled: pending, title: 'Reopen pull request'
     }, actionLabel('Reopen', 'Reopen')),
     !isViewer() && (isMergeStatus(t) || isMergingQueue(t)) && buildMergeButton(t, pending)
   ].filter(Boolean);
@@ -1571,12 +1561,10 @@ function buildComposer(t) {
   if (isViewer() || !t || t.status === 'merged' || t.status === 'closed') return null;
   const canSend = t.can_answer === true || t.can_message === true, ph = answerPlaceholder(t);
   const ta = h('textarea.answer-input.composer-input', {
-    rows: '1', placeholder: ph, 'aria-label': ph, 'data-focus': 'answer-' + t.number,
-    disabled: !canSend, title: canSend ? null : 'Coming soon'
+    rows: '1', placeholder: ph, 'aria-label': ph, 'data-focus': 'answer-' + t.number, disabled: !canSend, title: canSend ? null : 'Coming soon'
   });
   let draft = getDraft(t.number);
-  const lastMine = (Array.isArray(t.messages) ? t.messages : []).slice().reverse()
-    .find((m) => m?.who === 'person' && (!m.name || m.name === S.data?.comment_author));
+  const lastMine = (Array.isArray(t.messages) ? t.messages : []).slice().reverse().find((m) => m?.who === 'person' && (!m.name || m.name === S.data?.comment_author));
   if (draft && lastMine && draft.trim() === String(lastMine.text || '').trim()) { setDraft(t.number, ''); draft = ''; }
   ta.value = draft;
   const primary = btn('button.composer-send');
@@ -1584,14 +1572,11 @@ function buildComposer(t) {
   const gh = safeUrl(t.ticket_url);
   const acts = [
     t.status === 'question' && t.can_answer === true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action.answer-gh-link', {
-      title: 'Answer on ' + trackerName(t), 'aria-label': 'Answer on ' + trackerName(t)
-    }, icon('external', 14), actionLabel('Answer on ' + trackerName(t), trackerName(t))),
+      title: 'Answer on ' + trackerName(t), 'aria-label': 'Answer on ' + trackerName(t) }, icon('external', 14), actionLabel('Answer on ' + trackerName(t), trackerName(t))),
     t.status === 'question' && t.can_answer !== true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action', {
-      'data-focus': 'answer-link'
-    }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
+      'data-focus': 'answer-link' }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
     t.can_retry && btn('button.btn.sm.quiet.composer-action', {
-      'data-action': 'retry', 'data-ticket': String(t.number), title: 'Retry',
-      'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number)
+      'data-action': 'retry', 'data-ticket': String(t.number), title: 'Retry', 'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number)
     }, icon('retry', 14), actionLabel('Retry', 'Retry'))
   ].filter(Boolean);
   ta.addEventListener('input', () => {
@@ -1608,9 +1593,7 @@ function buildComposer(t) {
   return h('div.thread-composer', { 'data-key': 'composer-' + t.number, 'data-composer-ticket': String(t.number) },
     err && h('p.answer-error.composer-error', { role: 'alert', text: err }),
     h('div.composer-bar.composer-surface', { 'data-composer': String(t.number) }, ta,
-      h('div.composer-row',
-        h('div.composer-status',
-          statusIcon(t, false), h('span.composer-status-text', { text: composerStatusText(t) })),
+      h('div.composer-row', h('div.composer-status', statusIcon(t, false), h('span.composer-status-text', { text: composerStatusText(t) })),
         h('div.composer-actions', ...acts), primary)));
 }
 
@@ -1619,15 +1602,14 @@ async function sendAnswer(n) {
   const t = findTicket(n);
   if (!t || (t.can_answer !== true && t.can_message !== true)) return;
   const isAnswer = t.can_answer === true;
-  const ta = $(`.answer-input[data-focus="answer-${n}"]`);
+  const ta = composerInput(n);
   if (ta && Number(ta.closest('[data-composer]')?.dataset.composer) !== Number(n)) return;
   const text = (ta ? ta.value : getDraft(n)).trim();
   if (!text) return ta?.focus();
   let id = S.answerIds.get(n);
   if (!id) { id = crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; S.answerIds.set(n, id); }
   const snapshot = cloneTicket(t), now = Math.floor(nowSec());
-  t.messages = (Array.isArray(t.messages) ? t.messages : [])
-    .concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
+  t.messages = (Array.isArray(t.messages) ? t.messages : []).concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
   if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false });
   t.updated_at = now;
   S.answerSending.add(n);
@@ -1637,7 +1619,7 @@ async function sendAnswer(n) {
   setDraft(n, '');
   if (ta) { ta.value = ''; ta.style.height = 'auto'; }
   renderInbox({ preserve: true });
-  $(`.answer-input[data-focus="answer-${n}"]`)?.focus({ preventScroll: true });
+  composerInput(n)?.focus({ preventScroll: true });
   const params = new URLSearchParams({ csrf: S.data.csrf || '', text, id });
   if (!isAnswer) params.set('number', String(n));
   const res = await postAction(isAnswer ? '/api/answer?t=' + n : '/api/message', params);
@@ -1647,24 +1629,16 @@ async function sendAnswer(n) {
     S.answerIds.delete(n);
     const sent = cur?.messages?.find((m) => m?.localId === id);
     if (sent) delete sent.pending;
-    if (getDraft(n) === text) {
-      setDraft(n, '');
-      const box = $(`.answer-input[data-focus="answer-${n}"]`);
-      if (box?.value === text) box.value = '';
-    }
+    syncComposerDraft(n, text, { clear: true });
     setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`);
     refreshInbox();
     return;
   }
   if (cur) Object.assign(cur, snapshot);
   const restore = !getDraft(n);
-  if (restore) setDraft(n, text);
   S.answerErrors.set(n, res?.error || 'The server did not answer.');
   refreshInbox();
-  if (restore) {
-    const box = $(`.answer-input[data-focus="answer-${n}"]`);
-    if (box) { box.value = text; box.focus({ preventScroll: true }); autosizeAnswer(box); }
-  }
+  if (restore) syncComposerDraft(n, text, { focus: true });
   showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
 }
 
@@ -1705,8 +1679,7 @@ function buildRow(t) {
     : c ? countsNode(t, 'row-counts', 'counts')
     : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
-  const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0)
-    : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
+  const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0) : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
   const login = String(t.started_by || ''), err = S.rowErrors.get(t.number);
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
@@ -1719,8 +1692,7 @@ function buildRow(t) {
     ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
     : h('span.row-age', { 'data-key': 'age', text: fmtAge(t.updated_at), title: fmtFull(t.updated_at), 'data-age-at': String(t.updated_at) });
   return h('div.row', { class: cls.trim() || null, 'data-ticket': String(t.number), 'data-key': 'row-' + t.number, 'data-group': group },
-    h('a.row-link', { href: '/t/' + t.number,
-      'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null, title },
+    h('a.row-link', { href: '/t/' + t.number, 'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null, title },
       h('span.row-ico', { 'data-key': 'ico' }, statusIcon(t, true)),
       h('span.row-main', { 'data-key': 'main' },
         h('span.row-t', { 'data-key': 'title', text: title, title }),
@@ -1755,10 +1727,8 @@ function renderInbox(opts = {}) {
   const sideShelves = $('#side-shelves');
   if (sideShelves) {
     const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
-    const defs = [
-      ['review', 'Ready for Review', S.shelves.review], ['ci', 'Waiting on CI', S.shelves.ci],
-      ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
-    ];
+    const defs = [['review', 'Ready for Review', S.shelves.review], ['ci', 'Waiting on CI', S.shelves.ci],
+      ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]];
     replaceKeeping(sideShelves, ...defs.map(([key, label, open]) => {
       const rows = groupRows(all, key);
       if (!rows.length) open = S.emptyOpen.has(key);
@@ -1774,8 +1744,7 @@ function renderInbox(opts = {}) {
   }
 
   const selectedRow = $('.shelf-list .row.is-selected');
-  if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding')))
-    selectedRow.scrollIntoView({ block: 'nearest' });
+  if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding'))) selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') { updateAnalytics(); return updateNav(); }
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
   if (sel && isMergeStatus(sel) && mergeShaReady(sel) && !S.reviewed.has(sel.number)) S.reviewed.set(sel.number, sel.head_sha);
@@ -1789,24 +1758,16 @@ function renderInbox(opts = {}) {
       S.currentTab = (sel.status === 'question' || sel.status === 'running') ? 'chat' : (keys.includes(S.tabSelected) ? S.tabSelected : 'chat');
     } else if (!keys.includes(S.currentTab)) S.currentTab = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
     const activeKey = S.currentTab || 'chat';
-    view.append(buildThreadHeader(sel), buildTracker(sel),
-      h('div.thread-tabbar-wrap', { 'data-key': 'tabbar' },
-        h('div.tab-bar', { role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' },
-          ...tabs.map((tab) => tabButton(tab, activeKey, TICKET_TABS)))));
-    detPane.append(...tabs.map((tab) => tabPanel(tab.key, activeKey, TICKET_TABS,
-      tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body', tab.body())));
-    view.appendChild(detPane);
-    const comp = buildComposer(sel);
-    if (comp) view.appendChild(comp);
+    view.append(buildThreadHeader(sel), buildTracker(sel), h('div.thread-tabbar-wrap', { 'data-key': 'tabbar' },
+      h('div.tab-bar', { role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' }, ...tabs.map((tab) => tabButton(tab, activeKey, TICKET_TABS)))));
+    detPane.append(...tabs.map((tab) => tabPanel(tab.key, activeKey, TICKET_TABS, tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body', tab.body())));
   } else if (S.missingTicket !== null) {
     detPane.appendChild(h('div.detail',
       h('a.back', { href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
       h('div.det-eyebrow', h('span', { text: 'Not found' })),
       h('h2', { text: `Ticket #${S.missingTicket} is not in this inbox.` }),
       h('p.det-summary', { text: 'The link may be old, or the ticket was removed from the list.' }),
-      h('div.det-actions',
-        h('a.btn.primary', { href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back to inbox' })))));
-    view.appendChild(detPane);
+      h('div.det-actions', h('a.btn.primary', { href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back to inbox' })))));
   } else {
     const empty = !S.data.tickets.length || !visible.length;
     detPane.appendChild(h('div.detail-empty.home',
@@ -1815,7 +1776,11 @@ function renderInbox(opts = {}) {
       h('p', { text: empty
         ? 'Nothing needs you right now. New work will show up here when it needs a decision.'
         : 'Pick a ticket from the list to see what happened.' })));
-    view.appendChild(detPane);
+  }
+  view.appendChild(detPane);
+  if (sel) {
+    const comp = buildComposer(sel);
+    if (comp) view.appendChild(comp);
   }
 
   if (oldView.parentNode) {
@@ -1829,8 +1794,7 @@ function renderInbox(opts = {}) {
   if (pane) {
     const saved = S.tabScroll[`${S.tabTicket || ''}:${S.currentTab || 'chat'}`];
     if (S.currentTab === 'chat') {
-      const goEnd = !opts.preserve || !oldDet || opts.resetDetail
-        || (oldChatBottom && oldTicket === S.tabTicket) || S.chatForceBottom;
+      const goEnd = !opts.preserve || !oldDet || opts.resetDetail || (oldChatBottom && oldTicket === S.tabTicket) || S.chatForceBottom;
       pane.scrollTop = goEnd ? pane.scrollHeight : detTop;
       S.chatForceBottom = false;
     } else pane.scrollTop = (opts.preserve && !opts.resetDetail && oldTicket === S.tabTicket) ? (saved ?? detTop) : (saved ?? 0);
@@ -1913,9 +1877,8 @@ function openTicket(n, push) {
   Object.assign(S, { missingTicket: null, selected: n, detailOpen: true });
   if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = n;
   if (push) { S.canGoBack = true; history.pushState({ fromInbox: true }, '', '/t/' + n); }
-  renderInbox({ preserve: true, resetDetail: true, resetWindow: isMobile() });
+  showInbox({ resetDetail: true, resetWindow: isMobile() });
   if (isMobile()) $('.detail-pane')?.focus({ preventScroll: true });
-  updateDocTitle();
   setSr(`Ticket #${n} opened. ${t.title || ''}`);
 }
 
@@ -1923,8 +1886,7 @@ function goBackToList() {
   if (S.canGoBack) return history.back();
   history.pushState({}, '', '/');
   resetInboxRoute(false);
-  renderInbox({ preserve: true });
-  updateNav();
+  showInbox();
   setSr('Back to the inbox list.');
 }
 
@@ -1935,8 +1897,7 @@ function setFilter(f) {
   }
   S.missingTicket = null;
   if (f in S.shelves) { S.shelves[f] = true; saveShelfState(); }
-  updateNav();
-  renderInbox({ preserve: true, resetList: true, resetDetail: true });
+  showInbox({ resetList: true, resetDetail: true });
   setSr('Showing ' + ({ ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
 }
 
@@ -1959,18 +1920,21 @@ async function navigateAdmin() {
   renderAdmin();
 }
 
-function performLeaveAdmin(dest) {
-  const ticket = dest?.ticket != null && findTicket(dest.ticket) ? Number(dest.ticket) : null;
-  Object.assign(S, { adminDirty: false, discardTarget: null, route: 'inbox' });
+const hideDiscardBar = () => {
   const bar = $('.discard-bar');
   if (bar) bar.hidden = true;
+  S.discardTarget = null;
+};
+
+function performLeaveAdmin(dest) {
+  const ticket = dest?.ticket != null && findTicket(dest.ticket) ? Number(dest.ticket) : null;
+  Object.assign(S, { adminDirty: false, route: 'inbox' });
+  hideDiscardBar();
   $('#app')?.classList.remove('view-admin');
   if (ticket !== null) {
     Object.assign(S, { selected: ticket, missingTicket: null, detailOpen: true, canGoBack: false });
     history.pushState({}, '', '/t/' + ticket);
-    renderInbox({ preserve: true, resetDetail: true, resetWindow: isMobile() });
-    updateNav();
-    updateDocTitle();
+    showInbox({ resetDetail: true, resetWindow: isMobile() });
   } else navigateInbox();
 }
 
@@ -1993,8 +1957,7 @@ function onPopState() {
   }
   Object.assign(S, { route: 'inbox', canGoBack: false, detailOpen: r.ticket !== null });
   selectRouteTicket(r.ticket);
-  if (S.data) renderInbox({ preserve: true });
-  updateNav();
+  showInbox();
 }
 
 function moveSelection(delta) {
@@ -2024,9 +1987,7 @@ function moveSelection(delta) {
 
 /* ---------- actions ---------- */
 
-const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
-  updated_at: now, summary: text, summary_html: null, ...extra
-});
+const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, { updated_at: now, summary: text, summary_html: null, ...extra });
 const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
 };
@@ -2051,21 +2012,37 @@ const doMerge = (t) => {
   });
 };
 
-const cancelMergeQueue = (n) => ticketAction(n, {
-  can: () => true, pending: S.mergeCancelPending, url: '/api/merge/cancel?t=' + n,
-  data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }),
-  mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
-  okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
-  onErr: (x, msg) => { S.mergeErrors.set(x.number, msg);
-    showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); }
-});
-
-const doClose = (t) => t && ticketAction(t.number, {
-  can: (x) => hasOpenPr(x) && x.can_close === true, pending: S.closePending,
-  url: '/api/close?t=' + t.number, data: (x) => ({ sha: x.head_sha || '' }),
-  applyRes: applyTicket, okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
-  onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error')
-});
+const TICKET_ACTION_SPECS = {
+  stop: {
+    can: (t) => t.can_stop, url: (t) => `/api/stop?t=${t.number}`, errVerb: 'stop', okSr: (id) => `Stopped #${id}.`,
+    mutate: (t, now) => setOutcomeSummary(t, 'Stopped by you. No PR was opened.', now, {
+      group: 'done', status: 'stopped', can_stop: false, can_retry: true, can_dismiss: false, ended_at: now })
+  },
+  retry: {
+    can: (t) => t.can_retry, url: (t) => `/api/retry?t=${t.number}`, errVerb: 'retry', okSr: (id) => `Retry queued for #${id}.`,
+    mutate: (t, now) => setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
+      status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1, can_retry: false, can_stop: false,
+      can_dismiss: false, started_at: null, created_at: now, ended_at: 0 })
+  },
+  'run-ci': { can: (t) => t.can_run_ci === true, url: (t) => `/tickets/${t.number}/run-ci`, errVerb: 'allow CI for',
+    okSr: (id) => `CI requested for #${id}.`, mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }), applyRes: applyTicket },
+  reopen: { can: (t) => t.can_reopen === true, url: (t) => `/api/reopen?t=${t.number}`, errVerb: 'reopen',
+    okSr: (id) => `Reopened #${id}.`, reload: true, applyRes: applyTicket },
+  close: { can: (x) => hasOpenPr(x) && x.can_close === true, pending: S.closePending, url: (t) => `/api/close?t=${t.number}`,
+    data: (x) => ({ sha: x.head_sha || '' }), applyRes: applyTicket, okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
+    onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error') },
+  'merge-cancel': { can: () => true, pending: S.mergeCancelPending, url: (t) => `/api/merge/cancel?t=${t.number}`,
+    data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }), mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
+    okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
+    onErr: (x, msg) => { S.mergeErrors.set(x.number, msg);
+      showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); } }
+};
+const ticketActionFor = (key) => (arg) => {
+  const t = typeof arg === 'object' ? arg : findTicket(arg);
+  return t && ticketAction(t.number, TICKET_ACTION_SPECS[key]);
+};
+const cancelMergeQueue = ticketActionFor('merge-cancel');
+const doClose = ticketActionFor('close');
 
 async function ticketAction(n, { can, url, data, pending = S.pending, mutate, okSr, errVerb, reload, applyRes, onErr }) {
   if (pending.has(n)) return;
@@ -2092,36 +2069,10 @@ async function ticketAction(n, { can, url, data, pending = S.pending, mutate, ok
   }
 }
 
-const doStop = (n) => ticketAction(n, {
-  can: (t) => t.can_stop, url: '/api/stop?t=' + n, errVerb: 'stop', okSr: (id) => `Stopped #${id}.`,
-  mutate: (t, now) => {
-    const text = 'Stopped by you. No PR was opened.';
-    setOutcomeSummary(t, text, now, {
-      group: 'done', status: 'stopped', can_stop: false, can_retry: true, can_dismiss: false, ended_at: now
-    });
-  }
-});
-const doRetry = (n) => ticketAction(n, {
-  can: (t) => t.can_retry, url: '/api/retry?t=' + n, errVerb: 'retry', okSr: (id) => `Retry queued for #${id}.`,
-  mutate: (t, now) => {
-    setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
-      status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1,
-      can_retry: false, can_stop: false, can_dismiss: false,
-      started_at: null, created_at: now, ended_at: 0
-    });
-  }
-});
-const doRunCi = (n) => ticketAction(n, {
-  can: (t) => t.can_run_ci === true, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
-  okSr: (id) => `CI requested for #${id}.`,
-  mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }),
-  applyRes: applyTicket
-});
-const doReopen = (n) => ticketAction(n, {
-  can: (t) => t.can_reopen === true, url: '/api/reopen?t=' + n, errVerb: 'reopen',
-  okSr: (id) => `Reopened #${id}.`, reload: true,
-  applyRes: applyTicket
-});
+const doStop = ticketActionFor('stop');
+const doRetry = ticketActionFor('retry');
+const doRunCi = ticketActionFor('run-ci');
+const doReopen = ticketActionFor('reopen');
 
 async function doPauseToggle() {
   if (S.pausePending || !S.data) return;
@@ -2232,77 +2183,52 @@ const ADMIN_SECS = [
 const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
 const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
 const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.field' + cls,
-  h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }),
-  hint && h('p.hint', { text: hint }));
+  h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }), hint && h('p.hint', { text: hint }));
 const adminSecHead = (title, desc) => h('div.form-sec-head',
-  h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
-  h('p', { text: desc }));
+  h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })), h('p', { text: desc }));
 let labelPickerApi = null;
 
 function buildLabelPicker() {
   const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
   const search = h('input.in.has-prefix.label-picker-search', {
-    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels',
-    autocomplete: 'off', spellcheck: 'false'
-  });
+    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels', autocomplete: 'off', spellcheck: 'false' });
   const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
   const value = h('span.label-picker-value', { text: 'Loading labels…' });
   const more = h('span.label-picker-more', { hidden: true });
   const toggle = h('button.in.label-picker-toggle', {
-    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false',
-    'aria-controls': 'label-picker-panel'
-  },
-    h('span.sr-only', { text: 'Labels that start work' }),
-    value, more, icon('chevronRight', 12));
-  const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true },
-    h('div.input-wrap', h('span.prefix', icon('search', 13)), search), box, empty);
+    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-controls': 'label-picker-panel' },
+    h('span.sr-only', { text: 'Labels that start work' }), value, more, icon('chevronRight', 12));
+  const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true }, h('div.input-wrap', h('span.prefix', icon('search', 13)), search), box, empty);
   const picker = h('div.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
   const options = () => $$('.label-option:not([hidden]) input[name="labels"]', box);
-  const summary = () => {
-    const state = picker.dataset.state || 'loading';
-    const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
-    value.textContent = state === 'loading' ? 'Loading labels…'
-      : state === 'empty' ? 'No labels available'
-      : state === 'error' ? 'Labels unavailable'
-      : !selected.length ? 'Select labels'
-      : selected.slice(0, 2).join(', ');
-    more.hidden = state !== 'ready' || selected.length <= 2;
-    more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
-    toggle.setAttribute('aria-expanded', String(!panel.hidden));
-  };
-  const filter = () => {
-    const query = search.value.trim().toLowerCase();
+  const sync = () => {
+    const state = picker.dataset.state || 'loading', query = search.value.trim().toLowerCase();
+    const rows = $$('.label-option', box);
     let visible = 0;
-    for (const row of $$('.label-option', box)) {
+    for (const row of rows) {
       const match = !query || $('input', row).value.toLowerCase().includes(query);
       row.hidden = !match;
       if (match) visible++;
     }
-    const state = picker.dataset.state || 'loading';
-    const noMatch = state === 'ready' && $$('.label-option', box).length > 0 && !visible;
+    const noMatch = state === 'ready' && rows.length > 0 && !visible;
     empty.hidden = !(noMatch || state === 'empty' || state === 'error');
-    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.'
-      : state === 'empty' ? 'No labels available.'
-      : noMatch ? 'No labels match your search.' : '';
+    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.' : state === 'empty' ? 'No labels available.' : noMatch ? 'No labels match your search.' : '';
+    const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
+    value.textContent = state === 'loading' ? 'Loading labels…' : state === 'empty' ? 'No labels available' : state === 'error' ? 'Labels unavailable'
+      : !selected.length ? 'Select labels' : selected.slice(0, 2).join(', ');
+    more.hidden = state !== 'ready' || selected.length <= 2;
+    more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
   };
-  const sync = () => {
-    filter();
-    summary();
-  };
-  const close = (restoreFocus = true) => {
-    if (panel.hidden) return;
-    panel.hidden = true;
+  const setOpen = (on, restoreFocus = true) => {
+    if (on === !panel.hidden) return;
+    panel.hidden = !on;
     search.value = '';
     sync();
-    if (restoreFocus) toggle.focus();
+    if (on) search.focus();
+    else if (restoreFocus) toggle.focus();
   };
-  const open = () => {
-    panel.hidden = false;
-    toggle.setAttribute('aria-expanded', 'true');
-    search.value = '';
-    filter();
-    search.focus();
-  };
+  const close = (restoreFocus = true) => setOpen(false, restoreFocus);
   const refresh = async () => {
     delete box.dataset.source;
     picker.dataset.state = 'loading';
@@ -2314,14 +2240,13 @@ function buildLabelPicker() {
       if (!data?.labels) throw Error();
       box.dataset.source = data.source;
       box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
-        h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }),
-        h('span', { text: name }))));
+        h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }), h('span', { text: name }))));
       picker.dataset.state = data.labels.length ? 'ready' : 'empty';
     } catch { picker.dataset.state = 'error'; }
     sync();
   };
-  toggle.onclick = () => toggle.getAttribute('aria-expanded') === 'true' ? close(false) : open();
-  search.addEventListener('input', filter);
+  toggle.onclick = () => toggle.getAttribute('aria-expanded') === 'true' ? close(false) : setOpen(true);
+  search.addEventListener('input', sync);
   picker.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
       e.preventDefault();
@@ -2343,7 +2268,7 @@ function buildLabelPicker() {
     e.preventDefault();
     list[cycleIndex(list.length, index, e.key)]?.focus();
   });
-  box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) summary(); });
+  box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) sync(); });
   labelPickerApi = { close, refresh };
   return picker;
 }
@@ -2370,16 +2295,18 @@ const personRow = (p, i) => h('div.person',
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
 const WF_MAX = 8;
-const wfReadStep = (st = {}) => ({
-  name: String(st.name ?? st.key ?? '').trim(), do: String(st.do ?? '').trim(),
-  read_only: st.read_only === true, model: typeof st.model === 'string' ? st.model.trim() : ''
-});
-const wfReadSteps = (set) => (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
-  .filter((s) => s && typeof s === 'object').map(wfReadStep);
-const wfReadRow = (row) => ({
-  name: $('[data-wf="name"]', row).value.trim(), do: $('[data-wf="do"]', row).value.trim(),
-  read_only: $('[data-wf="read_only"]', row).checked, model: $('[data-wf="model"]', row).value.trim()
-});
+const readWorkflowStep = (src = {}) => {
+  const dom = src?.nodeType === 1, get = (key) => $('[data-wf="' + key + '"]', src);
+  const text = (key) => (dom ? get(key)?.value ?? '' : src[key] ?? '').trim();
+  return {
+    name: dom ? text('name') : String(src.name ?? src.key ?? '').trim(),
+    do: dom ? text('do') : String(src.do ?? '').trim(),
+    read_only: dom ? !!get('read_only')?.checked : src.read_only === true,
+    model: dom ? text('model') : typeof src.model === 'string' ? src.model.trim() : ''
+  };
+};
+const readWorkflowSteps = (set) => (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
+  .filter((s) => s && typeof s === 'object').map(readWorkflowStep);
 
 function wfRow(st, i, total) {
   const n = i + 1;
@@ -2403,30 +2330,24 @@ function wfRow(st, i, total) {
 }
 
 function buildWorkflowSection(set) {
-  const steps = wfReadSteps(set);
-  const wfText = typeof set.workflow === 'string' ? set.workflow : '';
-  const wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
-  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
-  const base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
-  const checkRow = h('div.wf-check-row',
-    h('span.wf-step-num', { 'data-wf-check-num': '', text: `${steps.length + 1}.` }),
+  const steps = readWorkflowSteps(set);
+  const wfText = typeof set.workflow === 'string' ? set.workflow : '', wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
+  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, ''), base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
+  const checkRow = h('div.wf-check-row', h('span.wf-step-num', { 'data-wf-check-num': '', text: `${steps.length + 1}.` }),
     h('span.wf-step-name', { text: 'Check' }), h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }));
   const section = h('section.form-sec.wf-sec',
     h('div.form-sec-head', h('h2.sec-label', icon('steps', 15), h('span', { text: 'Workflow' })),
-      repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn',
-        icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
+      repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
   const defaultModel = h('div.field.wf-default', h('label', { for: 'f-default_model', text: 'Default model' }),
-    h('div.input-wrap', fieldInput({ id: 'f-default_model', name: 'default_model', value: set.default_model,
-      placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' })),
+    h('div.input-wrap', fieldInput({ id: 'f-default_model', name: 'default_model', value: set.default_model, placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' })),
     h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
   const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
   const resetNote = h('div.wf-reset-note', { role: 'status', hidden: true },
-    h('span', { text: 'Repository steps will be restored when you save.' }),
-    btn('button.btn.sm', { 'data-wf-cancel-reset': '' }, h('span', { text: 'Keep editing' })));
+    h('span', { text: 'Repository steps will be restored when you save.' }), btn('button.btn.sm', { 'data-wf-cancel-reset': '' }, h('span', { text: 'Keep editing' })));
   const editor = h('div.wf-editor', { 'data-wf-editor': '' });
   const rows = () => $$('[data-wf-row]', list);
   const sync = () => {
@@ -2468,7 +2389,7 @@ function buildWorkflowSection(set) {
   addBtn.onclick = () => {
     const all = rows();
     if (all.length >= WF_MAX) return;
-    const row = wfRow(wfReadStep(), all.length, all.length + 1);
+    const row = wfRow(readWorkflowStep(), all.length, all.length + 1);
     list.append(row);
     changed();
     $('[data-wf="name"]', row)?.focus();
@@ -2510,23 +2431,22 @@ function providerSetup() {
   const rows = h('div', 'Loading connections…');
   const notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false, attrs = {}) => {
-    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title);
-    b.onclick = run;
-    return b;
-  };
+  const button = (title, run, primary = false, attrs = {}) =>
+    Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title), { onclick: run });
   const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
   const copy = (title, value) => button(title, async () => {
     try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
     catch { window.prompt('Copy this value', value); }
   });
   const actionBar = (...kids) => h('div.provider-actions', ...kids);
-  const statusLine = (text) => h('span', { 'data-provider-status': '' }, text);
-  const formShell = (...kids) => Object.assign(
-    h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
+  const formShell = (...kids) => Object.assign(h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
   const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
-  const providerRow = (head, middle, status, toggle) => h('div.provider-row', head, middle, status, toggle);
-  const providerCard = (kind, ...kids) => h('div.provider-card', { 'data-provider-row': kind }, ...kids);
+  const providerField = (label, input) => h('label', label, input);
+  const providerHead = (label, brand) => h('strong.provider-name', brandIcon(brand), h('span', { text: label }));
+  const providerCard = (kind, head, middle, status, toggle, kids = []) => {
+    const row = h('div.provider-row', head, middle, status, toggle);
+    return { row, card: h('div.provider-card', { 'data-provider-row': kind }, row, ...kids) };
+  };
   const specs = {
     github: ['Code · GitHub', [
       h('p', 'Create a private GitHub App (webhooks off) installed on ' + repo + ' only. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
@@ -2556,31 +2476,26 @@ function providerSetup() {
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
   ];
+  const providerName = (name) => specs[name][0].split(' · ').pop();
   function render(data, picked = {}) {
+    const stateOf = (name) => data[name] || { configured: false, mounted: false, fields: {} };
     async function submit(provider, action, fields, status) {
-      if (provider === 'signin' && action === 'disable' &&
-          !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
-      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
-          '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
+      if (provider === 'signin' && action === 'disable' && !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
+      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] + '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
-      const selection = $('select[aria-label="Ticket source"]', rows)?.value;
-      const codeSel = $('select[aria-label="Code provider"]', rows)?.value;
+      const selection = $('select[aria-label="Ticket source"]', rows)?.value, codeSel = $('select[aria-label="Code provider"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
-      status.textContent = action === 'disconnect' ? 'Disconnecting…'
-        : action === 'disable' ? 'Disabling…'
-        : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
+      status.textContent = action === 'disconnect' ? 'Disconnecting…' : action === 'disable' ? 'Disabling…' : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
       try {
         const version = provider === 'signin' ? data.signin.version : data.version;
-        const body = new URLSearchParams({ ...fields, provider, action, version, csrf: S.data.csrf });
-        const res = await fetch('/api/providers', { method: 'POST', body });
+        const res = await fetch('/api/providers', { method: 'POST', body: new URLSearchParams({ ...fields, provider, action, version, csrf: S.data.csrf }) });
         const next = await res.json();
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
         render(next, { tickets: selection, code: codeSel });
         if (provider === 'signin') {
           notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
-          showToast(notice.textContent);
-          return;
+          return showToast(notice.textContent);
         }
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
@@ -2596,25 +2511,21 @@ function providerSetup() {
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
-      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
-        : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
+      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github') : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
-      const picker = h('select.in', { 'aria-label': aria },
-        ...options.map((name) => h('option', { value: name, selected: name === initial },
-          kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specs[name][0].split(' · ').pop())));
+      const picker = h('select.in', { 'aria-label': aria }, ...options.map((name) => h('option', {
+        value: name, selected: name === initial, text: kind === 'tickets' && name === 'github' ? 'GitHub Issues' : providerName(name) })));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
-      const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label }));
-      const rowStatus = statusLine();
+      const headIcon = providerHead(label, initial), rowStatus = h('span', { 'data-provider-status': '' });
       const forms = {};
       let open = null, apply = null;
       const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
-      const row = providerRow(headIcon, picker, rowStatus, toggle);
+      const { row, card } = providerCard(kind, headIcon, picker, rowStatus, toggle);
       for (const name of options) {
-        const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
+        const state = stateOf(name), status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
         const form = formShell(...(!shared ? specs[name][1] : [
-          h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')
-        ]));
+          h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.') ]));
         const inputs = {};
         let pem = '';
         if (!shared) for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
@@ -2625,18 +2536,16 @@ function providerSetup() {
               try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
               catch { status.textContent = 'Could not read the key file.'; }
             };
-            form.append(h('label', fieldLabel, file));
+            form.append(providerField(fieldLabel, file));
             continue;
           }
           const input = inputs[key] = key === 'users'
-            ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off',
-                spellcheck: 'false', autocapitalize: 'none' })
-            : h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
+            ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none' })
+            : fieldInput({ type: secret ? 'password' : 'text',
                 placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-                value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
-          if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}'))
-            .map(([id, login]) => `${id}=${login}`).join('\n');
-          form.append(h('label', fieldLabel, input));
+                value: state.fields[key] || '', autocapitalize: 'none' });
+          if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}')).map(([id, login]) => `${id}=${login}`).join('\n');
+          form.append(providerField(fieldLabel, input));
         }
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
@@ -2652,8 +2561,7 @@ function providerSetup() {
           submit(name, action, fields, status);
         };
         const actions = name === 'model' ? [] : [button('Test connection', () => send('test'))];
-        if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
-          () => send('connect'), true));
+        if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect', () => send('connect'), true));
         if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
         form.append(actionBar(...actions), status);
         forms[name] = form;
@@ -2663,64 +2571,52 @@ function providerSetup() {
         row.append(apply);
       }
       const sync = () => {
-        const choice = options.includes(picker.value) ? picker.value : active;
-        const state = data[choice] || { configured: false, mounted: false, fields: {} };
+        const choice = options.includes(picker.value) ? picker.value : active, state = stateOf(choice);
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
         rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.' : state.mounted ? 'Configured when the factory was installed.' : '';
-        rowStatus.textContent = state.env
-          ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
+        rowStatus.textContent = state.env ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
           : state.configured ? 'Configured' : 'Not set up';
         toggle.textContent = state.configured ? 'Configure' : 'Set up';
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
         if (apply) {
-          const cur = kind === 'code' ? (data.code || 'github') : data.tickets;
-          apply.hidden = choice === cur || !state.configured;
-          apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : specs[choice][0].split(' · ').pop()) + ' for ' + kind;
+          apply.hidden = choice === (kind === 'code' ? (data.code || 'github') : data.tickets) || !state.configured;
+          apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : providerName(choice)) + ' for ' + kind;
         }
       };
       picker.addEventListener('change', () => { open = null; sync(); });
       sync();
-      return providerCard(kind, row, ...Object.values(forms));
+      card.append(...Object.values(forms));
+      return card;
     });
     const signin = data.signin;
     const signinCard = signin && (() => {
       const configured = signin.configured;
-      const stateLabel = signin.state || (signin.disabled ? 'Disabled'
-        : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
-      const rowStatus = statusLine(stateLabel);
-      const form = formShell();
-      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true,
-        'aria-label': 'Callback URL', autocomplete: null });
-      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '',
-        placeholder: 'GitHub OAuth Client ID' });
-      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
-        autocomplete: 'new-password' });
+      const stateLabel = signin.state || (signin.disabled ? 'Disabled' : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
+      const rowStatus = h('span', { 'data-provider-status': '' }, stateLabel), form = formShell();
+      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true, 'aria-label': 'Callback URL', autocomplete: null });
+      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID' });
+      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret', autocomplete: 'new-password' });
       const status = h('p.hint', { role: 'status' });
       const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
       const save = button('Save', () => submit('signin', 'save', { client_id: clientId.value, client_secret: secret.value }, status), true);
       form.append(
         h('p', 'Create a GitHub OAuth App under Developer settings and register the callback URL exactly. Client ID and secret here are for user sign-in, not the repository App ID or .pem key used by Code. Allowed logins sign in as members; TF_GITHUB_ADMIN maps one to admin. Keep a local admin for recovery.'),
         actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', signin.callback || '')),
-        h('label', 'Callback URL', callback),
-        h('label', 'Client ID', clientId),
-        h('label', 'Client secret', secret),
-        actionBar(save, disable),
-        status);
+        providerField('Callback URL', callback), providerField('Client ID', clientId), providerField('Client secret', secret),
+        actionBar(save, disable), status);
       const toggle = toggleButton(configured || signin.disabled ? 'Configure' : 'Set up', () => {
         form.hidden = !form.hidden;
         toggle.setAttribute('aria-expanded', String(!form.hidden));
       });
-      const headIcon = h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' }));
-      const row = providerRow(headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
-      return providerCard('signin', row, form);
+      const { card } = providerCard('signin', providerHead('GitHub sign-in', 'github'), h('span', { text: 'OAuth login' }), rowStatus, toggle, [form]);
+      return card;
     })();
     rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
     const code = data.code || 'github';
     if (!(data[code] && data[code].configured)) notice.textContent = 'Set up a code host before starting work.';
-    else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured)) {
+    else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured))
       notice.textContent = 'Set up the selected ticket source or switch tickets to GitHub Issues.';
-    }
   }
   fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => {
     rows.textContent = 'Connections unavailable. Reload to retry.';
@@ -2794,13 +2690,54 @@ function buildAdminView() {
         btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
-    buildWorkflowSection(set), h('div.form-foot',
+    buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
   return form;
 }
-
+function buildTokensSection() {
+  const name = fieldInput({ id: 'token-name', name: 'name', placeholder: 'ci-agent', autocomplete: 'off', 'data-token-name': '' });
+  const role = h('select.in', { id: 'token-role', name: 'role', 'data-token-role': '' }, ...['viewer', 'member', 'admin'].map((value) => h('option', { value, selected: value === 'member', text: value })));
+  const create = btn('button.btn.sm.primary', { 'data-token-create': '' }, h('span', { text: 'Create token' }));
+  const secret = h('div.field.wide', { 'data-token-secret': '', hidden: true });
+  const list = h('div.tokens-list', { 'data-token-list': '' }, 'Loading tokens…');
+  const load = async () => {
+    try {
+      const rows = (await fetchJson('/api/tokens')).data?.tokens || [];
+      list.replaceChildren(...rows.map((t) => h('div.provider-row', { 'data-token-row': t.id },
+        h('strong.provider-name', h('span', { text: t.name })), h('span', { text: t.role }), btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
+    } catch { list.textContent = 'Tokens unavailable. Reload to retry.'; }
+  };
+  const show = (token) => {
+    const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
+    copy.onclick = () => navigator.clipboard.writeText(token).then(() => showToast('Copied.'), () => window.prompt('Copy this token', token));
+    secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions',
+      fieldInput({ id: 'new-token', value: token, readOnly: true, 'aria-label': 'New API token' }), copy));
+    secret.hidden = false;
+  };
+  create.onclick = async () => {
+    const res = await postAction('/api/tokens', new URLSearchParams({ name: name.value.trim(), role: role.value }));
+    if (!res?.ok) return showToast(res?.error || 'Could not create token.', 'error');
+    name.value = '';
+    show(res.token);
+    showToast('Token created.');
+    await load();
+  };
+  list.addEventListener('click', async (e) => {
+    const button = e.target.closest('[data-token-revoke]');
+    if (!button) return;
+    const res = await postAction('/api/tokens/revoke', new URLSearchParams({ id: button.dataset.tokenRevoke }));
+    if (!res?.ok) return showToast(res?.error || 'Could not revoke token.', 'error');
+    showToast('Token revoked.');
+    await load();
+  });
+  const section = h('section.form-sec.tokens-sec', { 'data-tokens-section': '' }, adminSecHead('API tokens', 'Create a [redacted] for scripts and the MCP endpoint. Copy it when shown; it is never shown again.'),
+    h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name), h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)),
+    h('div.provider-actions', create), secret, list);
+  load();
+  return section;
+}
 function renderAdmin() {
   S.route = 'admin';
   syncLive();
@@ -2814,19 +2751,16 @@ function renderAdmin() {
   const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
-      h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
-        icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
+      h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' }, icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
         h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
         h('div.det-meta', 'admin / ', repoLink(S.data?.repo || S.settings.repo, S.data?.code, 'det-meta-item det-meta-link'),
           h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
       h('div.thread-actions.admin-actions',
-        h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
-          icon('check'), h('span.js-save-label', { text: 'Save changes' }))))),
+        h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true }, icon('check'), h('span.js-save-label', { text: 'Save changes' }))))),
     h('div.admin-tabs-wrap', h('div.tab-bar.admin-tabbar', { role: 'tablist', 'aria-label': 'Admin sections' },
       ...tabDefs.map(([key, label]) => tabButton({ key, label }, S.adminTab, ADMIN_TABS)))),
     h('div.discard-bar', { role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
-      h('span.discard-text', { text: 'Discard changes?' }),
-      btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
+      h('span.discard-text', { text: 'Discard changes?' }), btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
     h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()),
       panel('analytics', buildAnalyticsSection())))
@@ -2843,46 +2777,32 @@ function renderAdmin() {
 function setAdminDirty(dirty, text) {
   if (dirty && S.route !== 'admin') return;
   S.adminDirty = dirty;
-  if (!dirty) S.discardTarget = null;
+  if (!dirty) hideDiscardBar();
   const el = $('.save-state');
   const save = $('.admin-save');
-  const bar = $('.discard-bar');
   if (el) {
     el.textContent = dirty ? 'Unsaved changes' : (text || 'No unsaved changes');
     el.classList.toggle('is-dirty', dirty);
   }
   if (save) save.hidden = !dirty;
-  if (!dirty && bar) bar.hidden = true;
 }
 
-const showFieldError = (node, text = '') => {
-  if (node) Object.assign(node, { hidden: !text, textContent: text });
-};
+const setFieldError = (node, text = '') => { if (node) Object.assign(node, { hidden: !text, textContent: text }); };
 function clearSettingsErrors(form, field = null) {
-  const targets = field ? (field.getAttribute('aria-invalid') === 'true' ? [field] : null)
-    : $$('.field-error, [aria-invalid="true"]', form);
+  const targets = field ? (field.getAttribute('aria-invalid') === 'true' ? [field] : null) : $$('.field-error, [aria-invalid="true"]', form);
   if (!targets) return;
   for (const el of targets) {
-    if (el.classList.contains('field-error')) { showFieldError(el); continue; }
+    if (el.classList.contains('field-error')) { setFieldError(el); continue; }
     el.removeAttribute('aria-invalid');
     const name = el.name || (el.dataset.person ? 'people' : null);
-    showFieldError(name && $(`[data-err="${name}"]`, form));
+    setFieldError(name && $(`[data-err="${name}"]`, form));
   }
-  showFieldError($('#form-summary', form));
+  setFieldError($('#form-summary', form));
 }
 
-async function onSaveSettings(e) {
-  e.preventDefault();
-  const form = e.currentTarget;
-  if (S.saving) return;
-  clearSettingsErrors(form);
-  S.saving = true;
-  const saveBtn = $('[data-focus="save-btn"]'), label = saveBtn && $('.js-save-label', saveBtn);
-  if (saveBtn) saveBtn.disabled = true;
-  if (label) label.textContent = 'Saving…';
+function serializeSettings(form) {
   const fd = new FormData(form), val = (name) => String(fd.get(name) ?? '').trim();
-  const people = $$('.person', form)
-    .map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() }))
+  const people = $$('.person', form).map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() }))
     .filter((p) => p.github || p.chat);
   const set = S.settings || {};
   const params = new URLSearchParams({
@@ -2900,11 +2820,21 @@ async function onSaveSettings(e) {
   params.set('workflow_revision', set.workflow_revision);
   params.set('default_model', val('default_model'));
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
-  const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
-  if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {
-    params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
-  }
-  const res = await postAction('/api/settings', params);
+  const steps = editor ? $$('[data-wf-row]', editor).map(readWorkflowStep) : [];
+  if (reset || JSON.stringify(steps) !== JSON.stringify(readWorkflowSteps(set))) params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
+  return params;
+}
+
+async function onSaveSettings(e) {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (S.saving) return;
+  clearSettingsErrors(form);
+  S.saving = true;
+  const saveBtn = $('[data-focus="save-btn"]'), label = saveBtn && $('.js-save-label', saveBtn);
+  if (saveBtn) saveBtn.disabled = true;
+  if (label) label.textContent = 'Saving…';
+  const res = await postAction('/api/settings', serializeSettings(form));
   S.saving = false;
   if (saveBtn) saveBtn.disabled = false;
   if (label) label.textContent = 'Save changes';
@@ -2918,12 +2848,11 @@ async function onSaveSettings(e) {
   }
   const entries = Object.entries(res?.fields || {});
   for (const [name, msg] of entries) {
-    showFieldError($(`[data-err="${name}"]`, form), msg);
-    $$(name === 'people' ? '[data-person]' : `[name="${name}"]`, form)
-      .forEach((el) => el.setAttribute('aria-invalid', 'true'));
+    setFieldError($(`[data-err="${name}"]`, form), msg);
+    $$(name === 'people' ? '[data-person]' : `[name="${name}"]`, form).forEach((el) => el.setAttribute('aria-invalid', 'true'));
   }
   const summary = $('#form-summary', form);
-  showFieldError(summary, res?.error || 'Check the fields marked below.');
+  setFieldError(summary, res?.error || 'Check the fields marked below.');
   if (summary && !entries.length) summary.scrollIntoView({ block: 'center' });
   ($('[aria-invalid="true"]', form) || (entries.some(([n]) => n === 'people') ? $('[data-add-person]', form) : null))?.focus();
   setAlert(res?.error || 'Could not save settings.');
@@ -2939,10 +2868,10 @@ const CLICK_ROUTES = [
     e.preventDefault();
     if (el.dataset.go === 'admin') return S.route === 'admin' ? requestLeaveAdmin() : navigateAdmin();
     return S.route === 'admin' ? requestLeaveAdmin({ ticket: S.returnTicket }) : navigateInbox();
-  }], ['[data-discard-cancel]', (e) => { e.preventDefault();
-    const b = $('.discard-bar');
-    if (b) b.hidden = true;
-    S.discardTarget = null;
+  }],
+  ['[data-discard-cancel]', (e) => {
+    e.preventDefault();
+    hideDiscardBar();
   }],
   ['[data-discard-confirm]', (e) => { e.preventDefault(); performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }],
   ['[data-logout]', (e) => { e.preventDefault(); $('.logout-form')?.submit(); }],
@@ -3002,6 +2931,8 @@ function bindEvents() {
         if (line?.classList.contains('thread-head-line') && !line.children.length) line.parentElement?.remove();
       });
     }
+    const picker = $('.label-picker');
+    if (picker && !picker.contains(e.target)) labelPickerApi?.close(false);
     for (const [sel, fn] of CLICK_ROUTES) {
       const el = e.target.closest(sel);
       if (el && fn(e, el) !== false) return;
@@ -3013,10 +2944,6 @@ function bindEvents() {
     S.foldState[d.dataset.fold] = !!d.open;
     storeSetJson(KEYS.folds, S.foldState);
   }, true);
-  document.addEventListener('click', (e) => {
-    const picker = $('.label-picker');
-    if (picker && !picker.contains(e.target)) labelPickerApi?.close(false);
-  });
   document.addEventListener('input', (e) => {
     if (e.target.matches?.('.label-picker-search')) return;
     const form = e.target.closest?.('#settings-form');
@@ -3036,7 +2963,7 @@ function bindEvents() {
     if (e.key === '/' && !inField && !mod && !e.altKey) { e.preventDefault(); return openQuick(); }
     if (S.route === 'admin' && e.key === 'Escape') {
       const bar = $('.discard-bar');
-      if (bar && !bar.hidden) { e.preventDefault(); bar.hidden = true; S.discardTarget = null; return; }
+      if (bar && !bar.hidden) { e.preventDefault(); hideDiscardBar(); return; }
       e.preventDefault();
       return inField ? t.blur() : requestLeaveAdmin();
     }
@@ -3083,8 +3010,10 @@ async function init() {
   const ok = await loadState({ initial: true });
   if (ok && S.data?.role === 'admin') await loadSettings();
   if (ok && S.data) {
-    S.detailOpen = !!r.detail;
-    selectRouteTicket(r.ticket);
+    const cur = parsePath();
+    if (cur.route === 'admin') return renderAdmin();
+    S.detailOpen = !!cur.detail;
+    selectRouteTicket(cur.ticket);
     const initTicket = S.selected != null ? findTicket(S.selected) : null;
     if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
     renderInbox();

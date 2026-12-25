@@ -638,7 +638,7 @@ dialog.quick-overlay{
   .thread-head .thread-title{white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3}
 }
 
-.providers {font:13px/1.5 var(--font-data); color:var(--fg-2); overflow-wrap:anywhere; container-type:inline-size}
+.providers,.tokens-list {font:13px/1.5 var(--font-data); color:var(--fg-2); overflow-wrap:anywhere; container-type:inline-size}
 .provider-actions {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
 .provider-row{display:grid; grid-template-columns:1fr 158px 100px 96px; align-items:center; gap:8px; flex-wrap:wrap}
 .provider-row .btn:last-child:not(:nth-child(4)){grid-column:2/-1}
@@ -649,7 +649,7 @@ dialog.quick-overlay{
 .provider-row strong {margin-right:auto; color:var(--fg)}
 .provider-name {display:inline-flex; align-items:center; gap:7px; min-width:0}
 .provider-name .brand-ico {flex:none; color:var(--fg-2)}
-.provider-row span,.providers .hint {color:var(--muted); font-size:12px}
+.provider-row span,.providers .hint,.tokens-list .hint {color:var(--muted); font-size:12px}
 .provider-row select {width:auto; max-width:100%}
 .provider-row select.in{appearance:none; -webkit-appearance:none; padding:0 36px 0 12px; background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5l5-5' fill='none' stroke='%23888' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-position:right 12px center; background-size:11px 7px}
 [data-provider-row] .provider-row select.in{width:100%; min-width:0}
@@ -666,7 +666,7 @@ dialog.quick-overlay{
 .label-picker-empty{margin:6px; color:var(--muted); font:12.5px/1.45 var(--font-data)}
 .provider-form label {width:100%}
 .provider-form .in {margin-top:5px}
-.providers .hint:empty {display:none}
+.providers .hint:empty,.tokens-list .hint:empty {display:none}
 
 /* ---------- admin scrolling, spacing and readability ---------- */
 .admin-wrap{flex:1; min-height:0; width:100%; max-width:900px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:22px 24px 60px}
@@ -677,7 +677,7 @@ dialog.quick-overlay{
 .admin-wrap .form-sec-head p{font-size:13px; line-height:1.5; color:var(--muted)}
 .admin-wrap .form-grid{display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:20px 24px}
 .admin-wrap .field label:not(.switch-row),.admin-wrap .col-label{display:block; margin-bottom:7px; font:500 13px/1.35 var(--font-data); color:var(--fg)}
-.admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .people-foot .hint{font-family:var(--font-data); font-size:12.5px; line-height:1.5; margin-top:7px; color:var(--muted)}
+.admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .tokens-list .hint,.admin-wrap .people-foot .hint{font-family:var(--font-data); font-size:12.5px; line-height:1.5; margin-top:7px; color:var(--muted)}
 .admin-wrap .in{min-height:42px; padding:9px 11px; font-size:var(--fs-base); line-height:1.45}
 .admin-wrap .input-wrap .prefix{left:11px}
 .admin-wrap .input-wrap .in.has-prefix{padding-left:26px}
@@ -691,13 +691,13 @@ dialog.quick-overlay{
 .admin-wrap .switch-row{display:flex; align-items:center; gap:12px; min-height:34px; font-size:var(--fs-base); line-height:1.4}
 .admin-wrap .switch-text{font-size:var(--fs-base); line-height:1.4}
 .admin-wrap .switch-field > .hint{margin-top:8px; max-width:62ch}
-.admin-wrap .providers{font-size:var(--fs-base); line-height:1.55; padding-top:8px}
-.admin-wrap .providers .provider-row{gap:10px; padding:12px 0}
-.admin-wrap .providers .provider-row span{font-size:12.5px}
+.admin-wrap .providers,.admin-wrap .tokens-list{font-size:var(--fs-base); line-height:1.55; padding-top:8px}
+.admin-wrap .providers .provider-row,.admin-wrap .tokens-list .provider-row{gap:10px; padding:12px 0}
+.admin-wrap .providers .provider-row span,.admin-wrap .tokens-list .provider-row span{font-size:12.5px}
 .admin-wrap .providers .provider-card{padding:0 0 4px}
 .admin-wrap .providers .provider-form{gap:14px; padding:8px 0 18px; max-width:540px; align-items:flex-start}
 .admin-wrap .providers .provider-actions{gap:10px}
-.admin-wrap .providers .btn.sm{min-height:34px}
+.admin-wrap .providers .btn.sm,.admin-wrap .tokens-list .btn.sm{min-height:34px}
 .admin-wrap .form-foot{display:flex; align-items:center; flex-wrap:wrap; margin-top:8px; padding:18px 0 4px; gap:14px; border-top:1px solid var(--line)}
 .admin-wrap .form-foot .save-state{font-size:12.5px; line-height:1.45}
 .admin-wrap .form-foot .btn{min-height:38px}
@@ -734,7 +734,9 @@ dialog.quick-overlay{
 .wf-raw .code-box{margin-top:8px}
 .admin-tabs-wrap{flex:none;width:100%;max-width:900px;margin:0 auto;padding:0 24px;background:var(--bg)} .admin-tabbar{margin:0;gap:22px} .admin-tabbar .tab-btn{padding:8px 0 10px;font-size:var(--fs-base);font-weight:600}
 .admin-wrap .providers .provider-row .btn,
-.admin-wrap .providers .provider-row select.in{height:42px; min-height:42px}
+.admin-wrap .providers .provider-row select.in,
+.admin-wrap .tokens-list .provider-row .btn,
+.admin-wrap .tokens-list .provider-row select.in{height:42px; min-height:42px}
 .impact-badge{display:inline-flex;align-items:center;flex:none;padding:1px 6px;border:1px solid var(--line-strong);border-radius:999px;font:600 10px/1.4 var(--font-data);color:var(--muted);text-transform:uppercase;letter-spacing:.02em}
 .impact-badge[data-impact="low"]{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,var(--line-strong))} .impact-badge[data-impact="medium"]{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,var(--line-strong))} .impact-badge[data-impact="high"]{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--line-strong))}
 
@@ -812,8 +814,8 @@ dialog.quick-overlay{
   .admin-wrap{padding:16px 14px 44px}
   .admin-wrap .form-sec{padding:18px 0 22px}
   .admin-wrap .form-grid{gap:18px; grid-template-columns:1fr}
-  .admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .people-foot .hint,.wf-help{font-size:13px}
-  .admin-wrap .providers .btn.sm{min-height:42px}
+  .admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .tokens-list .hint,.admin-wrap .people-foot .hint,.wf-help{font-size:13px}
+  .admin-wrap .providers .btn.sm,.admin-wrap .tokens-list .btn.sm{min-height:42px}
   .wf-row-tools .icon-btn{width:44px; height:44px}
   .wf-row-head{flex-wrap:wrap}
   .wf-row-head .wf-name{flex-basis:75%}
@@ -821,5 +823,7 @@ dialog.quick-overlay{
   .wf-row-meta{grid-template-columns:1fr}
   .wf-check{min-height:44px}
   .admin-wrap .providers .provider-row .btn,
-  .admin-wrap .providers .provider-row select.in{height:44px; min-height:44px}
+  .admin-wrap .providers .provider-row select.in,
+  .admin-wrap .tokens-list .provider-row .btn,
+  .admin-wrap .tokens-list .provider-row select.in{height:44px; min-height:44px}
 }

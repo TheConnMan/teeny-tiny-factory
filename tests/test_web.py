@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import re
 import secrets
 from unittest.mock import Mock
@@ -36,7 +37,7 @@ def web(tmp_path, server):
             return create_app(engine, pool, config).test_client()
         first = node()
         with pool.connection() as conn:
-            conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit")
+            conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit,web_tokens")
         yield first, node, engine, pool, config
 
 
@@ -478,7 +479,7 @@ def test_github_signin_admin_saves_rotation_across_replicas(web):
 
     with pool.connection() as conn:
         conn.execute("DROP TABLE IF EXISTS provider_settings")
-        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit")
+        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit,web_tokens")
     first = provider_store(pool, config, secret)
     second = provider_store(pool, config, secret)
     app_a, app_b = create_app(engine, pool, config, first), create_app(engine, pool, config, second)
@@ -544,7 +545,7 @@ def test_github_signin_stale_callback_and_disable(web, monkeypatch):
                   TF_ALLOWED_LOGINS="alice", TF_GITHUB_ADMIN="ALICE")
     with pool.connection() as conn:
         conn.execute("DROP TABLE IF EXISTS provider_settings")
-        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit")
+        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit,web_tokens")
     providers = provider_store(pool, config, lambda _: "")
     app = create_app(engine, pool, config, providers)
     admin = app.test_client()
@@ -635,3 +636,124 @@ def test_state_version_from_config(web, configured, expected):
     login(client)
     state = client.get("/api/state")
     assert state.json["version"] == expected
+
+
+def test_api_tokens_and_mounted_auth(web, tmp_path):
+    client, node, engine, pool, config = web
+    csrf = login(client)
+    (tmp_path / "api-tokens").write_text("mounted:viewer:tf_mounted_secret\n")
+    created = {}
+    for name, role in (("ci", "member"), ("view", "viewer"), ("ops", "admin")):
+        response = client.post("/api/tokens", headers=ORIGIN, data=dict(csrf=csrf, name=name, role=role))
+        assert response.status_code == 200
+        created[name] = response.json["token"]
+        assert created[name].startswith("tf_")
+        assert response.json["role"] == role
+        assert response.json["id"] == hashlib.sha256(created[name].encode()).hexdigest()
+    listed = client.get("/api/tokens")
+    assert listed.status_code == 200 and {t["name"] for t in listed.json["tokens"]} == {"ci", "view", "ops"}
+    assert all(token not in listed.get_data(as_text=True) for token in created.values())
+    with pool.connection() as conn:
+        stored = conn.execute("SELECT token_hash,name,role FROM web_tokens").fetchall()
+    assert {r["name"] for r in stored} == {"ci", "view", "ops"}
+    assert all(token not in str(stored) for token in created.values())
+    assert {r["token_hash"] for r in stored} == {hashlib.sha256(t.encode()).hexdigest() for t in created.values()}
+
+    def bearer(token, path="/api/state"):
+        return client.get(path, headers={"Authorization": "Bearer " + token})
+    for token, role in ((created["view"], "viewer"), (created["ci"], "member"), (created["ops"], "admin")):
+        response = bearer(token)
+        assert response.status_code == 200 and response.json["role"] == role
+        assert bearer(token, "/api/settings").status_code == (200 if role == "admin" else 403)
+    assert client.post("/api/retry?t=8", headers={"Authorization": "Bearer " + created["view"]}).status_code == 403
+    assert client.post("/api/retry?t=8", headers={"Authorization": "Bearer " + created["ci"]}).status_code == 200
+    assert engine.action.call_args.args[:2] == ("retry", 8) and engine.action.call_args.args[3] == "ci"
+    assert client.post("/api/pause", headers={"Authorization": "Bearer " + created["ci"]}).status_code == 403
+    assert client.post("/api/pause", headers={"Authorization": "Bearer " + created["ops"]}).status_code == 200
+    assert client.get("/api/state?token=" + created["ops"]).status_code == 401
+    assert client.get("/api/state?access_token=" + created["ops"]).status_code == 401
+    assert client.get("/api/state", headers={"Authorization": "Bearer tf_nope"}).status_code == 401
+    assert client.get("/api/state", headers={"Authorization": "Basic " + created["ops"]}).status_code == 401
+    revoked = client.post("/api/tokens/revoke", headers=ORIGIN, data=dict(csrf=csrf, id=created["view"]))
+    assert revoked.status_code == 200
+    assert bearer(created["view"]).status_code == 401
+    mounted_client = node()
+    mounted_response = mounted_client.get("/api/state", headers={"Authorization": "Bearer " + "tf_mounted_secret"})
+    assert mounted_response.status_code == 200 and mounted_response.json["role"] == "viewer"
+    assert mounted_client.get("/api/settings", headers={"Authorization": "Bearer tf_mounted_secret"}).status_code == 403
+    with pool.connection() as conn:
+        audit = conn.execute("SELECT actor,action,outcome FROM web_audit").fetchall()
+    rows = {(r["actor"], r["action"], r["outcome"]) for r in audit}
+    assert ("ci", "retry", "ok") in rows
+    assert ("root", "create_token", "ok") in rows and ("root", "revoke_token", "ok") in rows
+
+
+def test_mcp_tools_roles_and_audit(web, tmp_path):
+    _, node, engine, pool, config = web
+    (tmp_path / "api-tokens").write_text("adm:admin:tf_admin\nmem:member:tf_member\nview:viewer:tf_viewer\n")
+    client = node()
+
+    def rpc(token, method, params=None, rid=1):
+        payload = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return client.post("/mcp", json=payload, headers={"Authorization": "Bearer " + token})
+
+    def call(token, name, arguments=None):
+        return rpc(token, "tools/call", {"name": name, "arguments": arguments or {}})
+
+    def text(response):
+        return json.loads(response.json["result"]["content"][0]["text"])
+
+    init = rpc("tf_admin", "initialize", {"protocolVersion": "2024-11-05"})
+    assert init.status_code == 200 and init.json["result"]["protocolVersion"] == "2024-11-05"
+    assert "tools" in init.json["result"]["capabilities"] and init.json["result"]["serverInfo"]["name"] == "tiny-factory"
+    note = client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                       headers={"Authorization": "Bearer " + "tf_admin"})
+    assert note.status_code == 202
+    tools = rpc("tf_viewer", "tools/list").json["result"]["tools"]
+    assert {t["name"] for t in tools} == {"get_state", "get_ticket", "get_output", "get_settings",
+                                          "ticket_action", "factory_control", "update_settings"}
+    assert all(t["inputSchema"]["type"] == "object" for t in tools)
+    engine.state.return_value = {"tickets": [{"number": 8, "status": "pr_open"}, {"number": 9, "status": "failed"}], "now": 123}
+    state = text(call("tf_viewer", "get_state", {"status": "failed"}))
+    assert [t["number"] for t in state["tickets"]] == [9] and "now" not in state
+    assert text(call("tf_viewer", "get_ticket", {"number": 8}))["status"] == "pr_open"
+    engine.output.return_value = [{"seq": 2, "text": "line"}]
+    assert text(call("tf_viewer", "get_output", {"ticket": 8, "after": 1})) == {
+        "lines": [{"seq": 2, "text": "line"}], "next": 2}
+    assert call("tf_viewer", "ticket_action", {"action": "retry", "number": 8}).json["error"]["message"] == "Your account has read-only access."
+    assert call("tf_member", "factory_control", {"action": "pause"}).json["error"]["message"] == "Administrator access is required."
+    assert call("tf_member", "update_settings", {"max_concurrent": 2}).json["error"]["message"] == "Administrator access is required."
+    assert text(call("tf_member", "ticket_action", {"action": "retry", "number": 8}))["ok"] is True
+    assert engine.action.call_args.args[:2] == ("retry", 8) and engine.action.call_args.args[3] == "mem"
+    assert text(call("tf_admin", "factory_control", {"action": "pause"}))["ok"] is True
+    assert engine.action.call_args.args[:2] == ("pause", None)
+    assert text(call("tf_admin", "update_settings", {"max_concurrent": 2, "spend_limit_usd": 3}))["ok"] is True
+    assert engine.action.call_args.args[0] == "settings" and engine.action.call_args.args[2]["max_concurrent"] == 2
+    assert rpc("tf_admin", "nope").json["error"]["code"] == -32601
+    assert call("tf_admin", "nope").json["error"]["code"] == -32601
+    assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}},
+                       headers={"Authorization": "Bearer " + "tf_admin"}).json["error"]["code"] == -32602
+    assert call("tf_admin", "ticket_action", {"action": "bogus", "number": 8}).json["error"]["code"] == -32602
+    assert call("tf_admin", "get_ticket", {}).json["error"]["code"] == -32602
+    engine.state.side_effect = RuntimeError("boom")
+    assert call("tf_admin", "get_state").json["error"]["code"] == -32603
+    engine.state.side_effect = None
+    engine.state.return_value = {"tickets": [{"number": 8, "status": "pr_open"}], "now": 123}
+
+    providers = Mock()
+    providers.status.return_value = {"model": {"key": "secret-key", "token": "secret-token",
+                                               "key_present": True, "fields": {"base_url": "https://example.test"}}}
+    sanitized = create_app(engine, pool, config, providers).test_client()
+    response = sanitized.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                            "params": {"name": "get_settings", "arguments": {}}},
+                              headers={"Authorization": "Bearer " + "tf_admin"})
+    data = json.loads(response.json["result"]["content"][0]["text"])
+    assert data["repo"] == "org/project" and data["settings"]["repo"] == "org/project"
+    assert data["providers"]["model"]["key_present"] is True
+    assert b"secret-key" not in response.data and b"secret-token" not in response.data
+    with pool.connection() as conn:
+        audit = conn.execute("SELECT actor,action,outcome FROM web_audit").fetchall()
+    rows = {(r["actor"], r["action"], r["outcome"]) for r in audit}
+    assert ("mem", "retry", "ok") in rows and ("adm", "pause", "ok") in rows and ("adm", "settings", "ok") in rows
