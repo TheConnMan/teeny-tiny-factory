@@ -117,9 +117,11 @@ class SyntheticGitHub(Fake):
         self.created = True
         return self.pull()
 
-    def merge(self, number, sha):
+    def merge(self, number, sha, base=None):
         current = self.pull()
         assert current["state"] == "open" and current["head"]["sha"] == sha
+        if base is not None:
+            assert base == current["base"]["ref"]
         self.merged += 1
         self.merge_calls.append((number, sha))
 
