@@ -21,10 +21,31 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
     with serve(first, pool, tmp_path) as a, serve(second, pool, tmp_path) as b, sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
+            login_page = browser.new_page(viewport={"width": 1280, "height": 800}, color_scheme="light")
+            login_page.on("pageerror", lambda error: errors.append(str(error)))
+            login_page.goto(a + "/login")
+            expect(login_page.locator("svg.horizon")).to_have_count(0)
+            expect(login_page.locator('script[src="/static/mode.js"]')).to_have_count(0)
+            expect(login_page.locator("html")).to_have_attribute("data-look", "dusk")
+            assert login_page.evaluate("() => getComputedStyle(document.documentElement).colorScheme") == "dark"
+            login_page.close()
             desktop = login(browser, a, "alex", 1280, errors)
-            desktop.locator("[data-theme-mode-toggle]").click()
+            expect(desktop.locator("[data-theme-mode-toggle]")).to_have_count(0)
+            expect(desktop.locator("[data-side-resizer]")).to_have_count(0)
+            expect(desktop.locator("[data-sidebar-toggle]")).to_have_count(0)
+            expect(desktop.locator("#theme-toast")).to_have_count(0)
+            sidebar = desktop.locator(".sidebar")
+            expect(sidebar).to_be_visible()
+            assert abs(sidebar.bounding_box()["width"] - 280) < 1
+            desktop.keyboard.press("Control+b")
+            assert not desktop.locator("#app").evaluate("el => el.classList.contains('sidebar-hidden')")
+            assert abs(sidebar.bounding_box()["width"] - 280) < 1
+            desktop.evaluate("() => localStorage.setItem('ttf.mode.v1', 'light')")
+            desktop.emulate_media(color_scheme="light")
             desktop.reload()
-            expect(desktop.locator("html")).to_have_attribute("data-mode", "light")
+            expect(desktop.locator("html")).to_have_attribute("data-look", "dusk")
+            assert desktop.evaluate("() => document.documentElement.dataset.mode || ''") == ""
+            assert desktop.evaluate("() => getComputedStyle(document.documentElement).colorScheme") == "dark"
             desktop.keyboard.press("Control+k")
             expect(desktop.get_by_role("combobox")).to_be_focused()
             desktop.keyboard.press("Escape")
@@ -75,6 +96,11 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
             expect(detail).to_contain_text("Failed")
             expect(detail).not_to_contain_text("Working")
             expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(0)
+            expect(page.locator("[data-tracker] .tracker-compact-line")).to_have_count(0)
+            expect(page.locator("[data-tracker] canvas")).to_have_count(0)
+            expect(page.locator("[data-tracker] .tracker-steps")).to_be_visible()
+            assert page.locator("[data-tracker] .tracker-label-line").first.evaluate(
+                "el => getComputedStyle(el).textOverflow") == "ellipsis"
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-label')).to_have_text("Plan")
             expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "done")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-time')).to_have_text("$0.010")
@@ -452,7 +478,10 @@ def test_deferred_merge_can_be_cancelled(system, tmp_path):
             expect(merge).to_have_attribute("data-action", "merge-cancel", timeout=10000)
             expect(merge).to_contain_text("Cancel merge")
             expect(page.locator(".composer-status-text")).to_have_text("Merging")
-            expect(page.locator('.shelf[data-shelf="merging"] .row[data-ticket="7"]')).to_have_count(1)
+            expect(page.locator('.shelf[data-shelf="merging"]')).to_have_count(0)
+            ci_row = page.locator('.shelf[data-shelf="ci"] .row[data-ticket="7"]')
+            expect(ci_row).to_have_count(1)
+            expect(ci_row.locator(".row-live-state")).to_have_text("Merging")
 
             with page.expect_response("**/api/merge/cancel?t=7") as response:
                 merge.click()
@@ -460,6 +489,7 @@ def test_deferred_merge_can_be_cancelled(system, tmp_path):
             assert response.value.json()["ticket"]["status"] == "waiting_ci"
             expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge", timeout=10000)
             expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
+            expect(page.locator('.shelf[data-shelf="ci"] .row[data-ticket="7"]')).to_have_count(1)
             assert repo.merged == 0
             assert not errors
         finally:
@@ -470,7 +500,8 @@ def test_ticket_markdown_on_phone(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
     issue = repo.issues("teeny-tiny")[0]
-    issue["body"] = "## Problem\n\nSummarize `daily_sales`.\n\n1. Count\n2. Total\n\n<script>bad()</script>"
+    issue["body"] = ("## Problem\n\nSummarize `daily_sales` and [details](https://example.com).\n\n"
+                     "1. Count\n2. Total\n\n<script>bad()</script>")
     repo.issues = lambda label: [issue]
     node.sync()
     errors = []
@@ -483,7 +514,56 @@ def test_ticket_markdown_on_phone(system, tmp_path):
             expect(body.locator("code")).to_have_text("daily_sales")
             assert body.locator("h2").all_text_contents() == ["Problem"]
             assert body.locator("ol li").all_text_contents() == ["Count", "Total"]
-            assert not body.locator("script").count() and not errors
+            link = body.locator("a")
+            expect(link).to_have_attribute("href", "https://example.com")
+            expect(link).to_have_attribute("target", "_blank")
+            expect(link).to_have_attribute("rel", "noopener noreferrer")
+            assert not body.locator("script").count() and "bad()" not in body.inner_text() and not errors
+
+            save_ticket(node, 7, status="stopped", summary="Summary with `plain` **fields**.",
+                        failure="", tested=["Verified `change`."])
+            summary = page.locator(".thread-msg.is-agent .md")
+            expect(summary.locator("strong")).to_have_text("fields", timeout=10000)
+            expect(summary.locator("code")).to_have_text("plain")
+            expect(page.locator(".check-list.tested code")).to_have_text("change")
+
+            save_ticket(node, 7, status="question", summary="",
+                        question="Pick **one** <img src=x onerror=alert(1)>.", tested=[])
+            question = page.locator(".outcome.question .q-text")
+            expect(question.locator("strong")).to_have_text("one", timeout=10000)
+            assert not question.locator("img").count() and "onerror" not in question.inner_text()
+
+            save_ticket(node, 7, status="failed", question="",
+                        failure="Failed **step**:\n\n- check `x`\n\n```py\nprint('ok')\n```\n\n<script>bad()</script>")
+            failure = page.locator(".outcome.failure .md")
+            expect(failure.locator("strong")).to_have_text("step", timeout=10000)
+            expect(failure.locator("li code")).to_have_text("x")
+            expect(failure.locator("pre code")).to_contain_text("print('ok')")
+            assert not failure.locator("script").count() and "bad()" not in failure.inner_text()
+
+            now = int(time.time())
+            save_ticket(node, 7, status="stopped", summary="", failure="", messages=[
+                {"at": now, "who": "ticket", "name": "Ticket", "text": "Ticket body."},
+                {"at": now + 1, "who": "person", "name": "alex",
+                 "text": "Message with `code` and <script>bad()</script>."},
+            ])
+            message = page.locator(".thread-msg.is-person .msg-text")
+            expect(message.locator("code")).to_have_text("code", timeout=10000)
+            assert not message.locator("script").count() and "bad()" not in message.inner_text()
+
+            page.evaluate("""() => {
+              const original = window.fetch;
+              window.fetch = (url, options) => String(url).startsWith('/api/message')
+                ? new Promise(() => {})
+                : original(url, options);
+            }""")
+            page.locator("textarea.composer-input").fill("Pending <img src=x onerror=alert(1)> and `code`")
+            page.locator("button.composer-send").click()
+            pending = page.locator(".thread-msg.is-sending .msg-text")
+            expect(pending).to_contain_text("Pending <img src=x onerror=alert(1)> and `code`")
+            assert not pending.locator("img").count() and not pending.locator("code").count()
+            assert not errors
+            page.reload()
             fits(page)
         finally:
             browser.close()
@@ -847,14 +927,21 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         card.get_by_text("Set up", exact=True).click()
         fits(page)
         card.get_by_label("Team key").fill("ENG")
-        card.get_by_label("Linear member ID").fill("one")
-        card.get_by_label("GitHub login").select_option("alex")
+        members = card.locator(".provider-form:visible").get_by_label("Team members")
+        members.fill("one=")
+        card.get_by_role("button", name="Test connection", exact=True).click()
+        expect(card).to_contain_text("Pair each unique member ID with a GitHub login")
+        members.fill("one=alex\none=alex")
+        card.get_by_role("button", name="Test connection", exact=True).click()
+        expect(card).to_contain_text("Pair each unique member ID with a GitHub login")
+        members.fill("one=alex")
         card.get_by_label("API key", exact=True).fill("synthetic-key")
         card.get_by_role("button", name="Test connection", exact=True).click()
         expect(card).to_contain_text("Nothing saved")
         assert not providers.status()["linear"]["configured"]
         card.get_by_role("button", name="Connect", exact=True).click()
         expect(card).to_contain_text("Configured")
+        assert json.loads(providers.status()["linear"]["fields"]["users"]) == {"one": "alex"}
         page.get_by_label("Ticket source").select_option("linear")
         page.locator(".providers").get_by_text("Use Linear for tickets", exact=True).click()
         expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
@@ -862,6 +949,7 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         expect(page.get_by_label("Ticket source")).to_have_value("linear")
         card.get_by_text("Configure", exact=True).click()
         expect(card.get_by_label("API key", exact=True)).to_have_value("")
+        expect(card.locator(".provider-form:visible").get_by_label("Team members")).to_have_value("one=alex")
         page.on("dialog", lambda dialog: dialog.accept())
         card.get_by_role("button", name="Disconnect", exact=True).click()
         expect(card).to_contain_text("Not set up")
@@ -879,9 +967,15 @@ def test_admin_analytics_readout(system, tmp_path):
         {"number": 42, "title": "Imported", "status": "stopped", "run": 0, "updated_at": now + 3},
         {"number": 43, "title": "Open PR", "status": "pr_open", "run": 1, "updated_at": now + 4},
     ])
-    save_ticket(node, 40, run=2, pr_number=90, pr_url="https://example.test/pr/90", cost_usd=1.25)
+    save_ticket(node, 40, run=2, pr_number=90, pr_url="https://example.test/pr/90", cost_usd=1.25, impact="low")
     save_ticket(node, 41, run=1, cost_usd=0.5, steps=[dict(name="Plan", state="done", cost_usd=0.005)])
-    save_ticket(node, 43, run=1, pr_number=91, pr_url="https://example.test/pr/91", cost_usd=2)
+    save_ticket(node, 43, run=1, pr_number=91, pr_url="https://example.test/pr/91", cost_usd=2, impact="medium")
+    with node.store.lock(0) as conn:
+        node.store.record_decision(conn, "shadow", "shadow:90:abc", 40, "engine", "factory",
+                                   {"would_auto_merge": True, "pr_number": 90}, at=now)
+        node.store.record_decision(conn, "merge", "decision:merge:web:40:90:abc", 40, "web", "alex",
+                                   {"pr_number": 90}, at=now)
+        node.store.record_decision(conn, "answer", "decision:answer:web:40:x", 40, "web", "alex", {}, at=now)
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -896,17 +990,23 @@ def test_admin_analytics_readout(system, tmp_path):
             expect(panel).to_be_visible()
             expect(panel.locator(".analytics-grid")).to_be_visible()
             expect(panel.locator("details")).to_have_count(0)
-            expect(panel.locator('[data-metric="ran"]')).to_have_text("3")
-            expect(panel.locator('[data-metric="prs"]')).to_have_text("2")
-            expect(panel.locator('[data-metric="merged"]')).to_have_text("1")
-            expect(panel.locator('[data-metric="failed"]')).to_have_text("1")
-            expect(panel.locator(".chart")).to_have_count(7)
-            expect(panel.locator(".chart").first).to_contain_text("$0.0050")
-            expect(panel.locator('[data-metric="average"]')).to_have_text("$1.250")
-            expect(panel.locator('[data-metric="spend"]')).to_have_text("$3.75")
-            expect(panel).to_contain_text("latest recorded run per ticket")
+            expect(panel.locator(".chart")).to_have_count(0)
+            expect(panel.locator('[data-north-star]')).to_be_visible()
+            expect(panel.locator('[data-metric="decisions_per_merged_pr"]')).to_have_text("2.0")
+            expect(panel.locator('[data-metric="stopped_declined"]')).to_have_text("1")
+            expect(panel.locator('[data-metric="shadow_agreement_streak"]')).to_have_text("1")
+            expect(panel.locator('[data-metric="circuit_breaker"]')).to_have_text("clear")
+            expect(panel).to_contain_text("North-star")
             page.set_viewport_size({"width": 360, "height": 700})
             fits(page)
+            page.goto(origin + "/t/40")
+            expect(page.locator(".det-meta .impact-badge")).to_have_text("low")
+            fits(page)
+            page.goto(origin + "/admin")
+            page.locator("#f-auto_merge_level").select_option("low")
+            page.locator(".admin-save").click()
+            expect(page.locator(".toast")).to_contain_text("Settings saved")
+            assert node.settings()["auto_merge_level"] == "low"
             assert not errors
         finally:
             browser.close()
@@ -989,6 +1089,7 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             page = login(browser, origin, "alex", 960, errors)
             page.goto(origin + "/admin")
             pane = page.locator(".admin-wrap")
+            expect(pane).not_to_contain_text("Dependabot alerts")
             pane.hover()
             page.mouse.wheel(0, 3000)
             expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
@@ -1408,6 +1509,7 @@ def test_provider_form_switch_preserves_draft(system, tmp_path):
             picker.select_option("linear")
             card.get_by_text("Set up", exact=True).click()
             card.get_by_label("Team key", exact=True).fill("ENG")
+            card.locator(".provider-form:visible").get_by_label("Team members").fill("one=alex")
             picker.select_option("github")
             card.get_by_text("Set up", exact=True).click()
             expect(card.get_by_label("App ID", exact=True)).to_have_value("12345")
@@ -1415,6 +1517,7 @@ def test_provider_form_switch_preserves_draft(system, tmp_path):
             picker.select_option("linear")
             card.get_by_text("Set up", exact=True).click()
             expect(card.get_by_label("Team key", exact=True)).to_have_value("ENG")
+            expect(card.locator(".provider-form:visible").get_by_label("Team members")).to_have_value("one=alex")
             expect(card.get_by_label("App ID", exact=True)).to_be_hidden()
             fits(page)
             assert not errors
@@ -1460,6 +1563,13 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
     seed_tickets(node, [
         {"number": 70, "title": "Scroll ticket", "status": "stopped", "updated_at": now},
     ])
+    save_ticket(node, 70, run=1, started_at=now - 120, ended_at=now - 5,
+                steps=[dict(key="s0", name="Plan", state="done"),
+                       dict(key="s1", name="Implement", state="done")])
+    with pool.connection() as conn:
+        for offset, body in ((0, "Ran pytest"), (1, "Ran npm test")):
+            conn.execute("INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                         (70, 1, now - 20 + offset, "run", body))
     messages = [{"at": now - 100, "who": "ticket", "name": "Ticket",
                  "text": "Please review the long conversation below."}]
     for i in range(24):
@@ -1474,17 +1584,28 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/t/70")
             pane = page.locator(".detail-pane")
+            line = page.locator('.work-line[data-ticket="70"]')
+            expect(line.locator(".live-step-group")).to_have_count(1)
+            line.locator(".work-toggle").click()
+            group = line.locator(".live-step-group").first
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", True)
             pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
             expect(page.locator(".chat-latest")).to_be_visible()
             box = page.locator("textarea.composer-input")
             box.fill("Keep this reply")
+            box.evaluate("el => el.setSelectionRange(2, 5)")
             expect(box).to_be_focused()
             save_ticket(node, 70, title="Live refreshed title")
             expect(page.locator(".thread-title")).to_have_text("Live refreshed title", timeout=10000)
             expect(box).to_be_focused()
             expect(box).to_have_value("Keep this reply")
+            assert box.evaluate("el => [el.selectionStart, el.selectionEnd]") == [2, 5]
             assert abs(pane.evaluate("el => el.scrollTop") - 120) <= 2
             expect(page.locator(".chat-latest")).to_be_visible()
+            expect(page.locator('.work-line[data-ticket="70"] .work-toggle')).to_have_attribute("aria-expanded", "true")
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
             assert not errors
         finally:
             browser.close()
@@ -1691,9 +1812,12 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             expect(body).to_be_hidden()
             expect(line.locator(".live-step-group")).to_have_count(2)
 
+            expect(line.locator("[data-action='toggle-raw']")).to_have_count(0)
+            expect(line.locator(".live-raw")).to_have_count(0)
             toggle.click()
             expect(toggle).to_have_attribute("aria-expanded", "true")
             expect(body).to_be_visible()
+            expect(line.locator(".live-steps")).to_be_visible()
             group = line.locator(".live-step-group").first
             expect(group).to_have_js_property("open", False)
             expect(group.locator(".live-step-group-body")).to_be_hidden()
@@ -1846,6 +1970,37 @@ def test_single_active_stage_and_ticket_spend_tracks(system, tmp_path):
             expect(page.locator(f'.tracker-check[data-revision="{new}"]')).to_have_attribute("data-current", "true")
             expect(page.locator(f'.tracker-check[data-revision="{old}"]')).to_have_attribute("data-current", "false")
             expect(page.locator(".det-meta-cost")).to_contain_text("$0.22")
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": i, "title": f"Needs ticket {i}", "status": "failed", "updated_at": now - i}
+        for i in range(1, 31)
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 960, errors)
+            expect(page.locator("#side-main .row")).to_have_count(30)
+            count = page.locator("#side-main .grp-needs .grp-count")
+            expect(count).to_have_text("30")
+            expect(count.locator("svg")).to_have_count(0)
+            for _ in range(29):
+                page.keyboard.press("j")
+            last = page.locator('#side-main .row[data-ticket="1"]')
+            expect(last.locator(".row-link")).to_be_focused()
+            clip = page.locator("#side-main").bounding_box()
+            row = last.bounding_box()
+            assert row["y"] >= clip["y"] - 1
+            assert row["y"] + row["height"] <= clip["y"] + clip["height"] + 1
+            assert page.locator("#side-main").evaluate("el => el.scrollTop") > 0
             assert not errors
         finally:
             browser.close()

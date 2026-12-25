@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from playwright.sync_api import expect
 from werkzeug.serving import make_server
 
-from factory.web import create_app
 from test_publish import Fake
 
 
@@ -136,9 +135,6 @@ class SyntheticGitHub(Fake):
         assert self.pull()["head"]["sha"] == sha
         self.pr_ci = "running"
 
-    def alerts(self):
-        return []
-
 
 # Backwards-compatible names used by the eval suite.
 EvalGitHub = SyntheticGitHub
@@ -174,6 +170,8 @@ EvalCluster = SyntheticCluster
 
 @contextmanager
 def serve(node, pool, directory, providers=None, **config):
+    from factory.web import create_app
+
     server = make_server("127.0.0.1", 0, None, threaded=True)
     origin = f"http://127.0.0.1:{server.server_port}"
     settings = dict(TF_ORIGINS=origin, TF_SECRETS_DIR=str(directory),

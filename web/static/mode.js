@@ -1,5 +1,1 @@
-try {
-  const mode = localStorage.getItem('ttf.mode.v1');
-  document.documentElement.dataset.mode = mode === 'light' || mode === 'dark'
-    ? mode : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-} catch {}
+/* Retained as an empty compatibility module; the UI no longer loads a theme mode script. */

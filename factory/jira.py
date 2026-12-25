@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from atlassian import Jira
 from requests import HTTPError, RequestException, Session
 
+from .domain import dedupe_comment, member_user
+
 JIRA_URL = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
 
 
@@ -80,11 +82,8 @@ class JiraTracker:
 
     def _user(self, user):
         aid = (user or {}).get("accountId")
-        if aid in self.users:
-            return dict(login=self.users[aid], type="User")
-        if aid and aid == self._me:
-            return dict(login=self.login, type="Bot")
-        return dict(login=(user or {}).get("displayName") or "Jira", type="Unmapped")
+        return member_user(self.users, aid, (user or {}).get("displayName") or "Jira",
+                           bool(aid and aid == self._me), self.login)
 
     def _is_bot_comment(self, row):
         aid = (row.get("author") or {}).get("accountId")
@@ -178,13 +177,9 @@ class JiraTracker:
                 return items
 
     def comment(self, uid, body, marker):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
-        self._myself()
-        for existing in self.comments(uid):
-            if existing["user"]["type"] == "Bot" and marker in existing["body"]:
-                return existing
-        full = body if marker in body else body + "\n\n" + marker
+        existing, full = dedupe_comment(lambda: self.comments(uid), body, marker, self.login, True)
+        if existing:
+            return existing
         props = [dict(key="tf_bot", value=dict(marker=marker))]
         created = self._call(self.client.post, f"rest/api/2/issue/{uid}/comment", data=dict(body=full, properties=props))
         return self._normalize_comment(dict(created, properties=props))

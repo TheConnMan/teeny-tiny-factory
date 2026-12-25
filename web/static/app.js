@@ -2,11 +2,11 @@
 
 const KEYS = {
   mode: 'ttf.mode.v1',
-  shelfQ: 'ttf.shelf.queued', shelfW: 'ttf.shelf.working', shelfM: 'ttf.shelf.merging', shelfC: 'ttf.shelf.ci',
+  shelfQ: 'ttf.shelf.queued', shelfW: 'ttf.shelf.working', shelfC: 'ttf.shelf.ci',
   sidebarW: 'ttf.sidebar.w', sidebarH: 'ttf.sidebar.hidden',
   folds: 'ttf.folds.v1', tab: 'ttf.tab.v2', mine: 'ttf.mine.v1', workOpen: 'ttf.workopen.v1'
 };
-const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
+const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['ci', KEYS.shelfC]];
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
@@ -20,8 +20,6 @@ const ICONS = {
   x: 'M3.5 3.5l9 9M12.5 3.5l-9 9',
   plus: 'M8 3.5v9M3.5 8h9',
   sliders: 'M2.5 4.5h5.5M10.5 4.5h3M2.5 8h2M7 8h6.5M2.5 11.5h7M12 11.5h1.5M8 3.2v2.6M5 6.7v2.6M9.5 10.2v2.6',
-  sun: ['M8 5.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z', 'M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1'],
-  moon: 'M12.8 9.7A5.2 5.2 0 0 1 6.3 3.2a5.6 5.6 0 1 0 6.5 6.5z',
   closedPr: ['M4 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', 'M4 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', 'M4 5.5v5', 'M12 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', 'M12 5.5c0 1.7-1.4 2.6-2.8 3.4', 'M9.5 9.5l4.5 4.5M14 9.5l-4.5 4.5'],
   play: 'M5 3.6v8.8L12 8z',
   pause: 'M5.2 3.8v8.4M10.8 3.8v8.4',
@@ -48,21 +46,18 @@ const ICONS = {
   users: ['M6 7.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z', 'M2.2 13c0-2 1.7-3.4 3.8-3.4s3.8 1.4 3.8 3.4', 'M10.4 7a1.8 1.8 0 1 0 0-3.6', 'M10.8 9.8c1.8.2 3 1.5 3 3.2']
 };
 
-const GROUPS = ['needs', 'review', 'merging', 'ci', 'queued', 'working', 'done'];
-const STATUS_WORD = {
-  queued: 'queued', running: 'running', question: 'question', no_pr: 'no pr',
-  pr_open: 'pr open', waiting_ci: 'waiting for CI', merged: 'merged',
-  closed: 'closed', failed: 'failed', stopped: 'stopped'
+const GROUPS = ['needs', 'review', 'ci', 'queued', 'working', 'done'];
+const STATUS = {
+  queued: ['queued', 'Queued'], running: ['running', 'Working'], question: ['question', 'Question'],
+  no_pr: ['no pr', 'Declined'], pr_open: ['pr open', 'PR open'], waiting_ci: ['waiting for CI', ''],
+  merged: ['merged', 'Merged'], closed: ['closed', 'Closed'], failed: ['failed', 'Failed'], stopped: ['stopped', 'Stopped']
 };
-const ROW_FALLBACK = {
-  question: 'Question', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined',
-  merged: 'Merged', closed: 'Closed', running: 'Working', queued: 'Queued', pr_open: 'PR open'
-};
+const statusWord = (status) => STATUS[status]?.[0] || status;
+const statusRow = (status) => STATUS[status]?.[1];
 const CI_LABELS = {
   none: 'No CI in this repo', running: 'CI running', passed: 'CI passed', failed: 'CI failed'
 };
 const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
-const ROW_PITCH = 51;
 const MOBILE_MQ = '(max-width: 859px)';
 
 const S = {
@@ -70,12 +65,11 @@ const S = {
   detailOpen: false, pending: new Set(), pausePending: false, saving: false,
   adminDirty: false, adminTab: 'settings',
   returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
-  shelves: { review: true, merging: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
+  shelves: { review: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
-  liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {}, workRawOpen: {},
-  mode: 'dark', themeToastTimer: null,
+  liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {},
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(), reviewed: new Map(),
@@ -140,6 +134,23 @@ function appendKids(el, kids) {
     else el.appendChild(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
 }
+function replaceKeeping(el, ...kids) {
+  const open = $$('details[open]', el).map((d) => d.dataset.fold || d.dataset.key).filter(Boolean);
+  const ae = document.activeElement;
+  const fk = el.contains(ae) ? ae.dataset?.focus : null;
+  const field = fk && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)
+    ? { value: ae.value, checked: ae.checked, sel: typeof ae.selectionStart === 'number' ? [ae.selectionStart, ae.selectionEnd] : null } : null;
+  el.replaceChildren(...kids);
+  for (const key of open) {
+    const d = $$('details', el).find((x) => (x.dataset.fold || x.dataset.key) === key);
+    if (d) d.open = true;
+  }
+  const target = fk && $(`[data-focus="${fk}"]`, el);
+  if (!target) return;
+  if (field) Object.assign(target, { value: field.value, checked: field.checked });
+  target.focus({ preventScroll: true });
+  if (field?.sel) { try { target.setSelectionRange(field.sel[0], field.sel[1]); } catch {} }
+}
 
 function h(spec, ...args) {
   const [tag, ...cls] = spec.split('.');
@@ -152,6 +163,7 @@ function h(spec, ...args) {
       if (v == null || v === false) continue;
       if (k === 'class') names.push(...(Array.isArray(v) ? v : [v]).filter(Boolean).flatMap((x) => String(x).trim().split(/\s+/)).filter(Boolean));
       else if (k === 'text') el.textContent = v;
+      else if (k === 'html') el.innerHTML = v;
       else if (k === 'dataset') Object.assign(el.dataset, v);
       else el.setAttribute(k, v === true ? '' : String(v));
     }
@@ -174,69 +186,6 @@ const extLink = (href, spec, ...args) => {
 const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
-
-const KEY_ATTRS = ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-ticket'];
-const nodeKey = (n) => (n?.nodeType === 1 ? KEY_ATTRS.map((a) => n.getAttribute(a)).find(Boolean) || null : null);
-
-function patchChildren(existing, desired) {
-  const oldKids = Array.from(existing.childNodes);
-  const newKids = Array.from(desired.childNodes);
-  const keyed = new Map();
-  for (const k of oldKids) {
-    const key = nodeKey(k);
-    if (key && !keyed.has(key)) keyed.set(key, k);
-  }
-  const used = new Set();
-  const out = newKids.map((want, i) => {
-    const key = nodeKey(want);
-    let pick = (key && !used.has(keyed.get(key))) ? keyed.get(key) : null;
-    const byPos = oldKids[i];
-    if (!pick && byPos && !used.has(byPos) && !nodeKey(byPos) && !key
-      && byPos.nodeType === want.nodeType
-      && (byPos.nodeType !== 1 || byPos.tagName === want.tagName)) pick = byPos;
-    if (!pick) return want;
-    used.add(pick);
-    patchNode(pick, want);
-    return pick;
-  });
-  for (const k of oldKids) { if (!used.has(k) && !out.includes(k) && k.parentNode === existing) k.remove(); }
-  out.forEach((node, i) => {
-    if (existing.childNodes[i] !== node) existing.insertBefore(node, existing.childNodes[i] || null);
-  });
-}
-
-function patchNode(existing, desired) {
-  if (!existing || !desired) return existing || desired;
-  if (existing.nodeType !== desired.nodeType
-    || (existing.nodeType === 1 && existing.tagName !== desired.tagName)) {
-    existing.parentNode?.replaceChild(desired, existing);
-    return desired;
-  }
-  if (existing.nodeType !== 1) {
-    if (existing.nodeValue !== desired.nodeValue) existing.nodeValue = desired.nodeValue;
-    return existing;
-  }
-  const tag = existing.tagName;
-  const isDetails = tag === 'DETAILS';
-  const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-  const focused = document.activeElement === existing;
-  const skip = (name) => (isDetails && name === 'open') || (focused && isField && (name === 'value' || name === 'checked'));
-  for (const a of Array.from(existing.attributes)) {
-    if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name);
-  }
-  for (const a of Array.from(desired.attributes)) {
-    if (!skip(a.name) && existing.getAttribute(a.name) !== a.value) existing.setAttribute(a.name, a.value);
-  }
-  if (isDetails && existing.open !== desired.hasAttribute('open')) { existing.open = desired.hasAttribute('open'); }
-  if (isField && !focused) {
-    if (tag === 'INPUT' && (existing.type === 'checkbox' || existing.type === 'radio')) {
-      existing.checked = desired.checked;
-    } else if (existing.value !== desired.value) { existing.value = desired.value;
-    }
-  }
-  patchChildren(existing, desired);
-  return existing;
-}
 
 const svgEl = (tag, attrs) => {
   const el = document.createElementNS(SVG_NS, tag);
@@ -303,42 +252,6 @@ const errorView = (eyebrow, heading, text, action) =>
       h('p', { text }),
       btn('button.btn.primary', { 'data-action': action }, icon('retry'), h('span', { text: 'Try again' }))));
 
-/* ---------- theme (Dusk light / dark only) ---------- */
-
-function syncThemeUI() {
-  const modeBtn = $('[data-theme-mode-toggle]');
-  if (!modeBtn) return;
-  const dark = S.mode !== 'light';
-  const label = dark ? 'Switch to light' : 'Switch to dark';
-  modeBtn.title = label;
-  modeBtn.setAttribute('aria-label', label);
-  modeBtn.replaceChildren(icon(dark ? 'moon' : 'sun', 16));
-}
-
-function setThemeMode(mode, save = true) {
-  if (mode !== 'light' && mode !== 'dark') return;
-  S.mode = mode;
-  document.documentElement.setAttribute('data-look', 'dusk');
-  document.documentElement.setAttribute('data-mode', mode);
-  if (save) storeSet(KEYS.mode, mode);
-  syncThemeUI();
-}
-
-function toggleThemeMode() {
-  const next = S.mode === 'light' ? 'dark' : 'light';
-  setThemeMode(next, true);
-  flashShow($('#theme-toast'), next === 'light' ? 'Light' : 'Dark', 1000, 'themeToastTimer');
-}
-
-function initThemeUI() {
-  S.mode = document.documentElement.getAttribute('data-mode') === 'light' ? 'light' : 'dark';
-  $('[data-theme-mode-toggle]')?.addEventListener('click', (e) => { e.preventDefault(); toggleThemeMode(); });
-  syncThemeUI();
-  matchMedia('(prefers-color-scheme: light)')?.addEventListener?.('change', (e) => {
-    if (!storeGet(KEYS.mode)) setThemeMode(e.matches ? 'light' : 'dark', false);
-  });
-}
-
 /* ---------- formatting and markdown ---------- */
 
 function safeUrl(u) {
@@ -394,132 +307,7 @@ function stripStaleConflict(text) {
   const out = text.replace(STALE_CONFLICT_RE, '').replace(/\s+/g, ' ').trim();
   return /^(Update failed|Conflict fix failed|Conflict failed):?$/i.test(out) ? '' : out;
 }
-
-function mdInline(text, opts = {}) {
-  const depth = opts.depth || 0, allowLinks = opts.allowLinks !== false;
-  const frag = document.createDocumentFragment();
-  const src = String(text ?? '');
-  if (depth > 6) { frag.appendChild(document.createTextNode(src)); return frag; }
-  let i = 0, buf = '';
-  const flush = () => { if (buf) { frag.appendChild(document.createTextNode(buf)); buf = ''; } };
-  const nested = (s) => mdInline(s, { ...opts, depth: depth + 1 });
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === '`') {
-      const end = src.indexOf('`', i + 1);
-      if (end !== -1) { flush(); frag.appendChild(h('code.md-ic', { text: src.slice(i + 1, end) })); i = end + 1; continue; }
-    }
-    const dbl = src.startsWith('**', i) || src.startsWith('__', i);
-    if (dbl || ch === '*' || ch === '_') {
-      const delim = dbl ? src.slice(i, i + 2) : ch;
-      const wordUnder = !dbl && ch === '_' && /[A-Za-z0-9]/.test(src[i - 1] || ' ') && /[A-Za-z0-9]/.test(src[i + 1] || ' ');
-      const end = wordUnder ? -1 : src.indexOf(delim, i + delim.length);
-      if (end > i + delim.length && (dbl || src[end + 1] !== ch)) {
-        flush(); frag.appendChild(h(dbl ? 'strong' : 'em', nested(src.slice(i + delim.length, end))));
-        i = end + delim.length; continue;
-      }
-    }
-    if (ch === '[') {
-      const close = src.indexOf(']', i + 1);
-      const endP = close !== -1 && src[close + 1] === '(' ? src.indexOf(')', close + 2) : -1;
-      if (endP !== -1) {
-        const rawUrl = src.slice(close + 2, endP).trim(), href = safeUrl(rawUrl);
-        flush();
-        const inner = nested(src.slice(i + 1, close));
-        if (allowLinks && href) frag.appendChild(extLink(href, inner));
-        else frag.append(inner, document.createTextNode(` (${rawUrl})`));
-        i = endP + 1; continue;
-      }
-    }
-    buf += ch; i++;
-  }
-  flush();
-  return frag;
-}
-
-const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
-const mdHeading = (line) => line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
-const mdFence = (line) => line.match(/^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/);
-const mdFenceClose = /^\s*(`{3,}|~{3,})\s*$/;
-const mdQuote = /^\s{0,3}>\s?/;
-const mdRule = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
-function mdBlocks(text, depth = 0) {
-  const frag = document.createDocumentFragment();
-  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
-  let i = 0, para = [];
-  const flushPara = () => {
-    if (!para.length) return;
-    const p = document.createElement('p');
-    para.forEach((line, idx) => {
-      if (idx) p.appendChild(document.createElement('br'));
-      p.appendChild(mdInline(line));
-    });
-    frag.appendChild(p); para = [];
-  };
-  const push = (node) => { flushPara(); frag.appendChild(node); };
-  const readList = (start) => {
-    const raw = [];
-    for (let j = start; j < lines.length; j++) {
-      const m = lines[j].match(LIST_RE);
-      if (m) raw.push({ indent: Math.min(m[1].length, 12), ordered: /\d/.test(m[2]), text: m[3] });
-      else if (!lines[j].trim()) { i = j; break; }
-      else if (/^\s+/.test(lines[j])) raw.push({ cont: true, indent: Math.min(lines[j].match(/^\s*/)[0].length, 12), line: lines[j] });
-      else { i = j; break; }
-      i = j + 1;
-    }
-    const build = (start, base, d) => {
-      const el = document.createElement(raw[start].ordered ? 'ol' : 'ul');
-      let k = start;
-      while (k < raw.length) {
-        const it = raw[k];
-        if (it.cont) { k++; continue; }
-        if (it.indent < base) break;
-        if (it.indent > base) {
-          const sub = d < 5 && el.lastChild ? build(k, it.indent, d + 1) : null;
-          if (sub) { el.lastChild.appendChild(sub.el); k = sub.next; } else k++;
-          continue;
-        }
-        let txt = it.text;
-        for (k++; k < raw.length && raw[k].cont && raw[k].indent > base; k++) txt += ' ' + raw[k].line.trim();
-        el.appendChild(h('li', mdInline(txt)));
-      }
-      return { el, next: k };
-    };
-    return build(0, raw[0].indent, 0).el;
-  };
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) { flushPara(); i++; continue; }
-    const fence = mdFence(line);
-    if (fence) {
-      const body = [];
-      for (i++; i < lines.length; i++) {
-        const c = lines[i].match(mdFenceClose);
-        if (c && c[1][0] === fence[1][0] && c[1].length >= fence[1].length) { i++; break; }
-        body.push(lines[i]);
-      }
-      push(h('pre.md-pre', h('code', { 'data-lang': fence[2] || null, text: body.join('\n') })));
-      continue;
-    }
-    const hd = mdHeading(line);
-    if (hd) {
-      push(h('h' + Math.min(4, hd[1].length) + '.md-h', mdInline(hd[2].replace(/\s+#+\s*$/, ''))));
-      i++; continue;
-    }
-    if (mdRule.test(line)) { push(document.createElement('hr')); i++; continue; }
-    if (mdQuote.test(line)) {
-      const q = [];
-      while (i < lines.length && mdQuote.test(lines[i])) q.push(lines[i++].replace(mdQuote, ''));
-      push(h('blockquote', depth >= 4 ? h('p', mdInline(q.join(' '))) : mdBlocks(q.join('\n'), depth + 1)));
-      continue;
-    }
-    if (LIST_RE.test(line)) { push(readList(i)); continue; }
-    para.push(line.trim()); i++;
-  }
-  flushPara();
-  return frag;
-}
-const mdEl = (tag, cls, text, block) => h(tag, { class: cls || null }, block ? mdBlocks(text) : mdInline(text));
+const md = (tag, cls, html, text) => h(tag, { class: cls, ...(html != null ? { html } : { text: text || '' }) });
 
 /* ---------- domain helpers ---------- */
 
@@ -536,7 +324,7 @@ const hasOpenPr = (t) => !!t && (Number(t.pr_number || 0) > 0 || !!t.pr_url
 const isMergingQueue = (t) => !!t && t.status === 'merging';
 const isFixingCi = (t) => !!t && isActiveTicket(t) && t.ci === 'failed';
 const isWaitingCi = (t) => !!t && !isFixingCi(t)
-  && (t.status === 'waiting_ci' || t.group === 'ci'
+  && (t.status === 'waiting_ci' || t.status === 'merging' || t.group === 'ci'
     || (t.status === 'pr_open' && t.ci === 'running'));
 
 const hasMergeConflict = t => !!t?.conflict;
@@ -554,14 +342,11 @@ function ciEffective(t) {
   return { raw, state, waiting, label: CI_LABELS[state] || CI_LABELS[raw] || '' };
 }
 
-const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'ci' : t?.status === 'queued' ? 'queued'
+const displayGroup = (t) => (isWaitingCi(t) ? 'ci' : t?.status === 'queued' ? 'queued'
   : t?.group === 'needs' && t.status === 'pr_open' && !hasMergeConflict(t) && t.ci !== 'failed' ? 'review' : (t?.group || 'needs'));
 
 function groupRows(tickets, key) {
   const list = tickets.filter((t) => displayGroup(t) === key);
-  if (key === 'merging') {
-    return list.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-  }
   if (key === 'working') {
     const rank = (s) => (s === 'running' ? 0 : s === 'queued' ? 1 : 2);
     return list.sort((a, b) => (rank(a.status) - rank(b.status)) || ((b.updated_at || 0) - (a.updated_at || 0)));
@@ -570,7 +355,7 @@ function groupRows(tickets, key) {
 }
 
 function counts(tickets) {
-  const c = { needs: 0, review: 0, merging: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
+  const c = { needs: 0, review: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
   for (const t of tickets) {
     const g = displayGroup(t);
     if (c[g] !== undefined) c[g]++;
@@ -626,7 +411,7 @@ function statusIcon(t, withHidden) {
     : st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
     : t.status === 'pr_open' ? 'PR open'
         + (showCi && st.ci.label ? ', ' + st.ci.label : '') + (t.behind === true ? ', Behind ' + st.branch : '')
-    : STATUS_WORD[t.status] || t.status || 'unknown';
+    : statusWord(t.status) || 'unknown';
   const svg = icon(st.conflict ? 'prOpen' : statusIconName(t.status), 16);
   svg.classList.add('status-svg');
   if (t.status === 'running' && !st.conflict) svg.classList.add('is-spinning');
@@ -696,7 +481,6 @@ function quickCommandsList() {
     && t.can_merge !== false && !S.mergePending.has(t.number));
   return [
     ['cmd-inbox', 'Inbox', 'inbox', true, navigateInbox],
-    ['cmd-merging', 'Merging', 'merged', true, () => setFilter('merging')],
     ['cmd-ci', 'Waiting on CI', 'prOpen', true, () => setFilter('ci')],
     ['cmd-working', 'Working', 'play', true, () => setFilter('working')],
     ['cmd-done', 'Done', 'check', true, () => setFilter('done')],
@@ -704,7 +488,6 @@ function quickCommandsList() {
     ['cmd-clear-finished', 'Clear finished', 'checkAll', !isViewer(), clearFinished],
     ['cmd-pause', S.data?.paused ? 'Resume' : 'Pause', S.data?.paused ? 'play' : 'pause', admin, doPauseToggle],
     ['cmd-mine', S.mineOnly ? 'Show all' : 'Show mine', 'ticket', hasStartedBy(), () => setMineOnly(!S.mineOnly)],
-    ['cmd-theme-mode', S.mode === 'light' ? 'Switch to dark' : 'Switch to light', S.mode === 'light' ? 'moon' : 'sun', true, toggleThemeMode],
     ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl), openPr],
     ['cmd-merge', 'Merge PR', 'prOpen', canMerge, () => doMerge(t)],
     ['cmd-retry', 'Retry', 'retry', !!t?.can_retry, () => doRetry(t.number)],
@@ -888,55 +671,9 @@ function initQuickUI() {
 const loadShelfState = () => SHELF_KEYS.forEach(([p, k]) => { S.shelves[p] = storeGet(k) !== '0'; });
 const saveShelfState = () => SHELF_KEYS.forEach(([p, k]) => storeSet(k, S.shelves[p] ? '1' : '0'));
 
-function toggleSidebar() {
-  const shell = $('#app');
-  if (!shell) return;
-  const hidden = shell.classList.toggle('sidebar-hidden');
-  storeSet(KEYS.sidebarH, hidden ? '1' : '0');
-  const b = $('[data-sidebar-toggle]');
-  if (b) b.hidden = !hidden;
-}
-
 function initShellUI() {
   for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']]) {
     $(sel)?.replaceChildren(icon(name, 16));
-  }
-  const shell = $('#app');
-  if (!shell) return;
-  const w = Number(storeGet(KEYS.sidebarW));
-  if (Number.isFinite(w) && w >= 220 && w <= 440) shell.style.setProperty('--sidebar-w', w + 'px');
-  if (storeGet(KEYS.sidebarH) === '1') shell.classList.add('sidebar-hidden');
-  const showBtn = $('[data-sidebar-toggle]');
-  if (showBtn) {
-    showBtn.replaceChildren(icon('arrowRight', 16));
-    showBtn.hidden = !shell.classList.contains('sidebar-hidden');
-    showBtn.addEventListener('click', toggleSidebar);
-  }
-  const resizer = $('[data-side-resizer]');
-  if (resizer) {
-    const getW = () => parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-w')) || 280;
-    const setW = (n) => shell.style.setProperty('--sidebar-w', Math.max(220, Math.min(440, n)) + 'px');
-    resizer.addEventListener('pointerdown', (e) => {
-      if (isMobile()) return;
-      e.preventDefault();
-      const sx = e.clientX, sw = getW(), ac = new AbortController(), { signal } = ac;
-      try { resizer.setPointerCapture(e.pointerId); } catch {}
-      const up = () => {
-        ac.abort();
-        try { resizer.releasePointerCapture(e.pointerId); } catch {}
-        storeSet(KEYS.sidebarW, String(Math.round(getW())));
-      };
-      resizer.addEventListener('pointermove', (ev) => setW(sw + ev.clientX - sx), { signal });
-      resizer.addEventListener('pointerup', up, { signal });
-      resizer.addEventListener('pointercancel', up, { signal });
-    });
-    resizer.addEventListener('keydown', (e) => {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault();
-      const n = Math.max(220, Math.min(440, getW() + (e.key === 'ArrowRight' ? 16 : -16)));
-      setW(n);
-      storeSet(KEYS.sidebarW, String(n));
-    });
   }
   const sideMain = $('#side-main');
   sideMain?.addEventListener('scroll', () => {
@@ -948,7 +685,7 @@ const getWorkOpen = (t, run) => S.workOpen[workKey(t.number, run)] === true;
 const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
   $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
-  for (const sel of ['.work-body', '.work-raw-toggle']) setIf($(sel, line), 'hidden', !open);
+  setIf($('.work-body', line), 'hidden', !open);
 });
 
 /* ---------- chrome, API and SSE ---------- */
@@ -964,7 +701,7 @@ function updateChrome() {
   const pill = $('.pill');
   if (pill) {
     const cts = counts(d.tickets);
-    const live = cts.running + cts.waiting + cts.merging;
+    const live = cts.running + cts.waiting;
     const disc = !!S.stream.disconnected;
     const text = d.paused ? 'Paused' : disc ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
     const others = (d.online || []).filter((name) => name !== d.me);
@@ -1011,7 +748,7 @@ function announceChange(prev, next) {
   for (const t of next.tickets) {
     const p = prevMap.get(t.number);
     if (p && (p.status !== t.status || p.summary !== t.summary || p.run !== t.run || p.title !== t.title)) {
-      return setSr(`Ticket ${ticketRef(t)} updated: ${STATUS_WORD[t.status] || t.status}. ${t.summary || ''}`);
+      return setSr(`Ticket ${ticketRef(t)} updated: ${statusWord(t.status)}. ${t.summary || ''}`);
     }
   }
   if (prev.tickets.length !== next.tickets.length) {
@@ -1020,7 +757,7 @@ function announceChange(prev, next) {
   const a = counts(prev.tickets), b = counts(next.tickets);
   if (GROUPS.some((g) => a[g] !== b[g]) || prev.paused !== next.paused) {
     const paused = next.paused ? ' New work is paused.' : '';
-    setSr(`Inbox updated. ${b.needs} need you, ${b.merging} merging, ${b.ci} waiting on CI, ${b.queued} queued, ${b.working} working, ${b.done} done.${paused}`);
+    setSr(`Inbox updated. ${b.needs} need you, ${b.ci} waiting on CI, ${b.queued} queued, ${b.working} working, ${b.done} done.${paused}`);
   }
 }
 
@@ -1168,7 +905,7 @@ function handleTicketsEvent(data) {
   refreshInbox();
   if (selChanged && selChanged.before !== selChanged.after) {
     if (selChanged.after === 'question' && selChanged.can_answer === true) { S.focusAnswerPending = selChanged.number; }
-    setSr(`Ticket #${selChanged.number} is now ${STATUS_WORD[selChanged.after] || selChanged.after}. ${selChanged.summary || ''}`);
+    setSr(`Ticket #${selChanged.number} is now ${statusWord(selChanged.after)}. ${selChanged.summary || ''}`);
   }
 }
 
@@ -1290,8 +1027,8 @@ function renderStepList(box, t, run, lines, live) {
   if (!box) return;
   const items = buildStepItems(lines, live);
   if (!items.length) {
-    const text = lines.length ? 'No readable steps yet. Raw output is behind the toggle.' : 'Waiting for the first step…';
-    return patchChildren(box, h('div', h('div.live-empty', { text })));
+    const text = lines.length ? 'No readable steps yet.' : 'Waiting for the first step…';
+    return replaceKeeping(box, h('div', h('div.live-empty', { text })));
   }
   const frag = document.createDocumentFragment();
   for (const it of items) {
@@ -1313,55 +1050,18 @@ function renderStepList(box, t, run, lines, live) {
         h('div.live-step-group-body', ...it.lines.map((ln) => stepActionEl(stepActionText(ln), 'step-' + ln.seq)))));
     }
   }
-  patchChildren(box, frag);
-}
-
-const buildRawRow = (ln) => h('div.raw-line', { 'data-key': 'raw-' + ln.seq },
-  h('span.raw-at', { text: fmtTime(ln.at) }), h('span.raw-kind', { text: String(ln.kind || 'raw') }),
-  h('span.raw-text', { text: stripAnsi(ln.text) }));
-
-function fillRawBox(box, items, emptyText) {
-  if (!box) return;
-  const seen = box._seenSeqs;
-  if (!seen || !box._seeded || items.length < seen.size) {
-    box._seenSeqs = new Set(items.map((ln) => ln.seq));
-    box._seeded = true;
-    return box.replaceChildren(...(items.length ? items.map(buildRawRow) : [h('p.live-empty', { text: emptyText })]));
-  }
-  const fresh = items.filter((ln) => !seen.has(ln.seq));
-  if (!fresh.length) return;
-  $('.live-empty', box)?.remove();
-  const stepMs = fresh.length > 1 ? Math.min(45, 300 / (fresh.length - 1)) : 0;
-  fresh.forEach((ln, i) => {
-    const row = buildRawRow(ln);
-    seen.add(ln.seq);
-    box.appendChild(row);
-    animateEl(row,
-      [{ opacity: 0, transform: 'translateY(5px)' }, { opacity: 1, transform: 'translateY(0)' }],
-      { duration: 160, delay: i * stepMs, easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'backwards' });
-  });
+  replaceKeeping(box, frag);
 }
 
 function syncLivePanel(panel, t, run, lines, initial) {
   const out = S.output;
   const r = Number(run);
   const isCur = r === Number(t.run);
-  const rawOpen = !!S.workRawOpen[workKey(t.number, r)];
   const stepsBox = $('.live-steps', panel);
-  const rawBox = $('.live-raw', panel);
   const vp = $('.live-viewport', panel);
   const oldTop = vp ? vp.scrollTop : 0;
   const wasBottom = out.autoFollow;
   renderStepList(stepsBox, t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
-  fillRawBox(rawBox, lines, lines.length ? 'No raw output.' : 'No output yet.');
-  if (stepsBox) stepsBox.hidden = rawOpen;
-  if (rawBox) rawBox.hidden = !rawOpen;
-  const toggle = $('.work-raw-toggle', panel.closest('.work-line') || panel);
-  if (toggle) {
-    toggle.setAttribute('aria-pressed', String(rawOpen));
-    setIf($('span', toggle), 'textContent', rawOpen ? 'Show steps' : 'Show raw log');
-    if (!initial) toggle.hidden = false;
-  }
   const cap = $('.live-cap', panel);
   const newest = $('.live-new', panel);
   if (cap) cap.hidden = !(out.capped && isCur);
@@ -1386,10 +1086,7 @@ function buildLivePanel(t, run, lines) {
       h('span.mark', { 'data-state': 'stopped' }, h('span.mark-g'), h('span.mark-w', { text: 'cap' })),
       h('span', { text: 'Output cap reached. The rest was left out.' })),
     h('div.live-viewport', { 'data-live-viewport': '' },
-      h('div.live-steps'), h('div.live-raw', { hidden: true }),
-      btn('button.work-raw-toggle.live-raw-link', {
-        'data-action': 'toggle-raw', 'aria-pressed': 'false', 'data-focus': 'raw-toggle'
-      }, h('span', { text: 'Show raw log' }))),
+      h('div.live-steps')),
     btn('button.btn.quiet.sm.live-new', { 'data-action': 'live-newest', hidden: true }, h('span', { text: 'New lines' })));
   syncLivePanel(panel, t, r, runLines, true);
   return panel;
@@ -1586,6 +1283,7 @@ function buildTracker(t) {
       h('div.tracker-track-head', h('span.tracker-track-label', { text: 'Current step' })), list,
       h('div.tracker-next', { 'data-next-step': next, hidden: !next, text: next ? `Next: ${next}` : '' })),
     buildPrTrack(t)));
+  S.trackerPrev[t.number] = Object.fromEntries(info.steps.map((s) => [s.key, s.state]));
   return el;
 }
 
@@ -1603,6 +1301,8 @@ const tickLive = () => {
 const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
 const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
 const removeAnswerErrorNode = () => $('.answer-error')?.remove();
+
+const impactBadge = (t, cls = '') => t.impact && h('span.impact-badge' + cls, { 'data-key': 'impact', 'data-impact': t.impact, title: 'Impact: ' + t.impact, text: t.impact });
 
 function countsNode(t, cls, key) {
   const c = changeCounts(t);
@@ -1631,28 +1331,27 @@ function buildChecksLine(t) {
 }
 
 function buildChecks(t) {
-  const tested = Array.isArray(t.tested) ? t.tested : [];
+  const tested = Array.isArray(t.tested) ? t.tested : [], html = Array.isArray(t.tested_html) ? t.tested_html : [];
   const detail = buildChecksLine(t);
   if (!tested.length && !detail) return null;
-  const col = (items, cls, tone, label, ico) => items.length && h('div.check-col',
-    h('h3.sec-label', { class: tone }, h('span', { text: label }), h('span.count', { text: String(items.length) })),
-    h('ul.check-list', { class: cls }, items.map((item) => h('li', icon(ico), h('span', mdInline(item))))));
-  return h('section.sec', { 'aria-label': 'Tests' }, detail,
-    h('div.checks', col(tested, 'tested', 'ok', 'Tested', 'check')));
+  const col = tested.length && h('div.check-col',
+    h('h3.sec-label', { class: 'ok' }, h('span', { text: 'Tested' }), h('span.count', { text: String(tested.length) })),
+    h('ul.check-list.tested', tested.map((item, i) => h('li', icon('check'), md('span', null, html[i], item)))));
+  return h('section.sec', { 'aria-label': 'Tests' }, detail, h('div.checks', col));
 }
 
 function buildOutcome(t) {
   let sp = null;
   if (t.status === 'question' && t.question) {
-    sp = ['question', 'Question', 'warn', [mdEl('div', 'q-text md', t.question, true)]];
+    sp = ['question', 'Question', 'warn', [md('div', 'q-text md', t.question_html, t.question)]];
   } else if (t.status === 'failed') {
     const body = stripStaleConflict(t.failure || t.summary) || 'The run stopped before it produced a usable result.';
-    sp = ['failure', 'What failed', 'bad', [mdEl('div', 'md', body, true)], 'Failure'];
+    sp = ['failure', 'What failed', 'bad', [md('div', 'md', stripStaleConflict(t.failure) ? t.failure_html : stripStaleConflict(t.summary) ? t.summary_html : null, body)], 'Failure'];
   } else if (t.status === 'stopped' && t.failure) {
     const f = stripStaleConflict(t.failure);
-    if (f && !sameText(f, t.summary)) sp = ['stopped', 'Stopped', 'warn', [mdEl('div', 'md', f, true)]];
+    if (f && !sameText(f, t.summary)) sp = ['stopped', 'Stopped', 'warn', [md('div', 'md', t.failure_html, f)]];
   } else if (t.status === 'no_pr') {
-    sp = ['nopr', 'Why no code changed', 'info', [mdEl('div', 'md', t.summary || 'No pull request was needed for this ticket.', true)]];
+    sp = ['nopr', 'Why no code changed', 'info', [md('div', 'md', stripStaleConflict(t.summary) ? t.summary_html : null, stripStaleConflict(t.summary) || 'No pull request was needed for this ticket.')]];
   }
   return sp && h('section.outcome', { class: sp[0], 'aria-label': sp[4] || sp[1] },
     h('div.outcome-label', { class: sp[2], text: sp[1] }), ...sp[3]);
@@ -1673,6 +1372,7 @@ function buildMetaLine(t) {
     link(tUrl, 'ticket', ticketRef(t), tUrl ? `Open ticket ${ticketRef(t)} on ${trackerName(t)}` : `Ticket ${ticketRef(t)}`),
     prUrl && link(prUrl, 'prOpen', t.pr_number ? '#' + t.pr_number : 'PR', `Open PR${t.pr_number ? ' #' + t.pr_number : ''} on GitHub`),
     prUrl && countsNode(t, 'det-meta-item det-meta-counts'),
+    impactBadge(t, ' det-meta-item'),
     total != null && h('span.det-meta-item.det-meta-cost', { title: `Ticket total · ${costTitle}` },
       icon('cost', 12), h('span', { text: fmtCost(total) })),
     runCost != null && h('span.det-meta-item.det-meta-run-cost', { title: 'Settled cost for this run' },
@@ -1691,7 +1391,7 @@ function buildThreadMessage(m) {
     h('div.msg-meta',
       h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) }),
       m.pending && h('span.msg-sending', { text: 'Sending' })),
-    mdEl('div', 'msg-text md', text, true));
+    md('div', 'msg-text md', m.text_html, text));
 }
 
 function buildDetailTabs(t) {
@@ -1777,10 +1477,11 @@ function buildThread(t) {
     const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure : ''));
     const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));
+    const sumHtml = sameText(sumTxt, stripStaleConflict(t.summary || '')) ? t.summary_html : null;
     const out = buildOutcome(t);
     if (showSum) add(Number(t.ended_at || 0) || nowSec(), 3,
       h('div.thread-msg.is-agent', h('div.msg-meta', h('span.msg-who', { text: 'Agent' })),
-        h('div.thread-reply', mdEl('div', 'md', sumTxt, true), out)));
+        h('div.thread-reply', md('div', 'md', sumHtml, sumTxt), out)));
     else if (out) add(Number(t.ended_at || 0) || nowSec(), 3, out);
   }
   entries.sort((a, b) => (a.at - b.at) || (a.prio - b.prio)).forEach((e) => wrap.appendChild(e.node));
@@ -1920,7 +1621,7 @@ function composerStatusText(t) {
         : ['running', 'passed', 'failed'].includes(st.ci.state) ? st.ci.label : 'Pull request open')
     : st.merging ? 'Merging'
     : ({ question: 'Waiting for you', running: 'Working', queued: 'Queued', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined' }[t.status]
-      || STATUS_WORD[t.status] || t.status || '');
+      || statusWord(t.status) || '');
   return (t.behind === true && out && !/behind/i.test(out)) ? `${out} · Behind ${st.branch}` : out;
 }
 
@@ -2040,38 +1741,12 @@ async function sendAnswer(n) {
 
 /* ---------- inbox rendering ---------- */
 
-const duskDigits = {
-    '0': [12, 'M6 1.5a4.4 7.5 0 1 0 0 15 4.4 7.5 0 1 0 0-15z'],
-    '1': [12, 'M3.8 4.6C5 3.8 6 2.8 6.6 1.5v15'],
-    '2': [12, 'M2.2 5.2C2.5 3.1 4 1.5 6 1.5c2.3 0 4 1.4 4 3.5 0 1.5-.8 2.7-2.1 4L2.3 16.5h8.2'],
-    '3': [12, 'M2.5 3.6A3.6 3.2 0 0 1 6 1.5a3 3 0 0 1 0 6M6 7.5a4.5 4.5 0 0 1 0 9 4.5 4.5 0 0 1-3.9-2.3'],
-    '4': [12, 'M8.2 16.5v-15L1.6 11.8h9.2'],
-    '5': [12, 'M9.5 1.5H3.6L2.9 8.3C3.7 7.6 4.8 7.2 6 7.2c2.6 0 4.4 1.9 4.4 4.6 0 2.8-1.9 4.7-4.5 4.7-1.8 0-3.3-.8-4-2.2'],
-    '6': [12, 'M8.6 1.7C4.4 2.4 1.8 6 1.8 12M6 7.5a4.2 4.5 0 1 0 0 9 4.2 4.5 0 1 0 0-9z'],
-    '7': [12, 'M1.8 1.5h8.3C7.8 6 6.2 10.5 5.2 16.5'],
-    '8': [12, 'M6 1.5a3.2 3.1 0 1 0 0 6.2 3.2 3.1 0 1 0 0-6.2zM6 7.7a4.4 4.4 0 1 0 0 8.8 4.4 4.4 0 1 0 0-8.8z'],
-    '9': [12, 'M8.6 1.7C4.4 2.4 1.8 6 1.8 12M6 7.5a4.2 4.5 0 1 0 0 9 4.2 4.5 0 1 0 0-9z', 'rotate(180 6 9)'],
-};
-function duskCount(number) {
-  const digits = String(number);
-  const width = 12 * digits.length;
-  const svg = svgEl('svg', { viewBox: '0 0 ' + width + ' 28', width: width * .85, height: 23,
-    'aria-hidden': true, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round' });
-  Array.from(digits).forEach((digit, i) => {
-    const [, d, turn = ''] = duskDigits[digit];
-    svg.append(svgEl('path', { d, transform: 'translate(' + i * 12 + ' 0) ' + turn }));
-  });
-  svg.append(svgEl('path', { d: 'M0 26H' + width + ' M' + (width / 2 - 3) + ' 26a3 3 0 0 1 6 0',
-    stroke: 'var(--accent)', 'stroke-width': 1.4 }));
-  return h('span.grp-count', {}, h('span.sr-only', { text: digits }), svg);
-}
-
 function buildNeedsHeading(rows) {
   const started = hasStartedBy();
   const others = started
     ? S.data.tickets.filter((t) => displayGroup(t) === 'needs' && !matchesMine(t)).length : 0;
   return h('div.grp.grp-needs',
-    h('span.grp-label', { text: 'Needs you' }), duskCount(rows.length),
+    h('span.grp-label', { text: 'Needs you' }), h('span.grp-count', { text: String(rows.length) }),
     started && mineActive() && others > 0 && h('span.grp-others', { text: `${others} from others` }),
     started && h('span.mine-switch', { role: 'group', 'aria-label': 'Filter' },
       btn('button.mine-btn', { class: !S.mineOnly ? 'is-on' : null, 'data-mine': 'all', 'aria-pressed': String(!S.mineOnly) }, h('span', { text: 'All' })),
@@ -2082,21 +1757,21 @@ function buildRow(t) {
   const title = t.title || '(untitled)', selected = S.selected === t.number;
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
   S.rowSections.set(t.number, group);
-  const st = liveStatus(t), merging = group === 'merging';
+  const st = liveStatus(t);
   const liveState = st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
     : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
   const c = changeCounts(t);
   const left = liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
     : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
     : c ? countsNode(t, 'row-counts', 'counts')
-    : ROW_FALLBACK[t.status] ? h('span.row-live-state', { 'data-key': 'state', title: ROW_FALLBACK[t.status], text: ROW_FALLBACK[t.status] })
+    : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
   const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0)
     : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
   const login = String(t.started_by || ''), err = S.rowErrors.get(t.number);
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-  const cls = (!merging && group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
+  const cls = (group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
     + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
       'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
@@ -2110,31 +1785,10 @@ function buildRow(t) {
       h('span.row-ico', { 'data-key': 'ico' }, statusIcon(t, true)),
       h('span.row-main', { 'data-key': 'main' },
         h('span.row-t', { 'data-key': 'title', text: title, title }),
-        h('span.row-subline', { 'data-key': 'subline' }, left,
+        h('span.row-subline', { 'data-key': 'subline' }, left, impactBadge(t, ' row-impact'),
           h('span.row-right', { 'data-key': 'right' },
             h('span.row-num', { 'data-key': 'num', text: ticketRef(t) }), badge, age)))),
     err && h('div.row-error', { role: 'alert', text: 'Not cleared: ' + err }));
-}
-
-function needsWindow(side, rows, top) {
-  const start = Math.min(Math.floor(top / ROW_PITCH), Math.max(0, rows.length - 1));
-  const first = Math.max(0, start - 12);
-  const end = Math.min(rows.length, start + Math.ceil(innerHeight / ROW_PITCH) + 12);
-  // Replace resized spacers rather than patching style attributes blocked by CSP.
-  const spacer = (edge, count) => {
-    const el = h('div', { 'aria-hidden': 'true', 'data-key': edge + count });
-    el.style.height = count * ROW_PITCH + 'px';
-    return el;
-  };
-  const nodes = rows.slice(first, end).map(buildRow);
-  if (first) nodes.unshift(spacer('above', first));
-  if (end < rows.length) nodes.push(spacer('below', rows.length - end));
-  const height = innerHeight;
-  side.onscroll = () => {
-    if (height === innerHeight && Math.abs(Math.floor(side.scrollTop / ROW_PITCH) - start) < 6) return;
-    patchChildren(side, h('div', buildNeedsHeading(rows), ...needsWindow(side, rows, side.scrollTop)));
-  };
-  return nodes;
 }
 
 function renderInbox(opts = {}) {
@@ -2144,36 +1798,29 @@ function renderInbox(opts = {}) {
   const oldList = $('#side-main'), oldDet = oldView && $('.detail-pane', oldView);
   const listTop = oldList ? oldList.scrollTop : S.listScroll, detTop = oldDet ? oldDet.scrollTop : 0;
   const oldChatBottom = oldDet ? chatAtBottom(oldDet) : true, oldTicket = S.tabTicket, winY = scrollY;
-  const ae = document.activeElement, fk = ae?.dataset?.focus || null;
-  const caret = (ae?.tagName === 'INPUT' && typeof ae.selectionStart === 'number') ? [ae.selectionStart, ae.selectionEnd] : null;
-  const inDet = !!ae?.closest?.('.main-pane'), inList = !!ae?.closest?.('#side-main, #side-shelves, .sidebar');
 
   const visible = visibleTickets(), needsRows = visible.filter((t) => displayGroup(t) === 'needs');
   if (oldList) {
-    let target = opts.preserve && !opts.resetList ? listTop : 0;
-    oldList.onscroll = null;
+    const target = opts.preserve && !opts.resetList ? listTop : 0;
     const nodes = [buildNeedsHeading(needsRows)];
     if (!visible.length) {
       nodes.push(h('div.empty', h('span.empty-k', { text: 'Inbox' }), h('p', { text: 'All clear. Nothing needs you right now.' })));
     } else if (!needsRows.length) nodes.push(h('div.side-empty', { text: 'Nothing needs you right now.' }));
-    else {
-      const idx = opts.reveal ? needsRows.findIndex((t) => t.number === opts.reveal) : -1;
-      if (idx >= 0 && Math.abs(idx - Math.floor(target / ROW_PITCH)) > 10) target = idx * ROW_PITCH;
-      nodes.push(...needsWindow(oldList, needsRows, target));
-    }
-    patchChildren(oldList, h('div', ...nodes));
+    else nodes.push(...needsRows.map(buildRow));
+    replaceKeeping(oldList, ...nodes);
     oldList.scrollTop = target;
-    if (oldList.offsetParent !== null) S.listScroll = target;
+    if (opts.reveal) $(`[data-ticket="${opts.reveal}"]`, oldList)?.scrollIntoView({ block: 'nearest' });
+    if (oldList.offsetParent !== null) S.listScroll = oldList.scrollTop;
   }
 
   const sideShelves = $('#side-shelves');
   if (sideShelves) {
     const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
     const defs = [
-      ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
+      ['review', 'Ready for Review', S.shelves.review], ['ci', 'Waiting on CI', S.shelves.ci],
       ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
     ];
-    patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
+    replaceKeeping(sideShelves, ...defs.map(([key, label, open]) => {
       const rows = groupRows(all, key);
       if (!rows.length) open = S.emptyOpen.has(key);
       const pinned = !open && !!cur && rows.some((t) => t.number === cur.number);
@@ -2184,7 +1831,7 @@ function renderInbox(opts = {}) {
         (open || pinned) && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) :
           h('div.shelf-list', { class: pinned && 'is-pinned', 'data-shelf-list': key },
             ...(open ? rows : [cur]).map(buildRow))));
-    })));
+    }));
   }
 
   const selectedRow = $('.shelf-list .row.is-selected');
@@ -2231,7 +1878,10 @@ function renderInbox(opts = {}) {
     view.appendChild(detPane);
   }
 
-  if (oldView.parentNode) patchNode(oldView, view);
+  if (oldView.parentNode) {
+    oldView.className = view.className;
+    replaceKeeping(oldView, ...view.childNodes);
+  }
   $('#app')?.classList.toggle('detail-open', !!S.detailOpen);
   $('#app')?.classList.remove('view-admin');
   $('.main-pane')?.classList.remove('is-admin');
@@ -2256,14 +1906,6 @@ function renderInbox(opts = {}) {
   }
   if (opts.resetWindow) scrollTo(0, 0);
   else if (opts.preserve) scrollTo(0, winY);
-  if (fk) {
-    const el = $(`[data-focus="${fk}"]`);
-    if (el) {
-      el.focus({ preventScroll: true });
-      if (caret && el.tagName === 'INPUT') { try { el.setSelectionRange(caret[0], caret[1]); } catch {} }
-    } else if (inDet) pane?.focus({ preventScroll: true });
-    else if (inList) oldList?.focus({ preventScroll: true });
-  }
   const ansBox = $('.answer-input', $('#view'));
   if (ansBox) autosizeAnswer(ansBox);
   if (sel && S.focusAnswerPending === sel.number) {
@@ -2351,7 +1993,7 @@ function setFilter(f) {
   if (f in S.shelves) { S.shelves[f] = true; saveShelfState(); }
   updateNav();
   renderInbox({ preserve: true, resetList: true, resetDetail: true });
-  setSr('Showing ' + ({ merging: 'Merging', ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
+  setSr('Showing ' + ({ ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
 }
 
 function navigateInbox() {
@@ -2433,109 +2075,76 @@ function moveSelection(delta) {
     row?.focus({ preventScroll: true });
     row?.scrollIntoView({ block: 'nearest' });
   }
-  setSr(`Ticket ${ticketRef(t)}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
+  setSr(`Ticket ${ticketRef(t)}. ${statusWord(t.status)}. ${t.title || ''}`);
 }
 
 /* ---------- actions ---------- */
 
 const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
-  updated_at: now, summary: text, ...extra
+  updated_at: now, summary: text, summary_html: null, ...extra
 });
 const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
 };
-async function doMerge(t) {
+const applyTicket = (t, res) => Object.assign(t, res.ticket || {});
+const doMerge = (t) => {
   if (!t || S.mergePending.has(t.number)) return;
   const sha = reviewedSha(t);
   if (!sha || sha !== t.head_sha) {
     S.mergeErrors.set(t.number, STALE_REVISION_NOTE);
     return renderInbox({ preserve: true });
   }
-  if (!mergeCanArm(t)) return;
   const conflict = hasMergeConflict(t);
-  S.mergePending.add(t.number);
-  S.mergeErrors.delete(t.number);
-  renderInbox({ preserve: true });
-  const res = await postAction(
-    (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha })
-  );
-  S.mergePending.delete(t.number);
-  if (!res?.ok) {
-    S.mergeErrors.set(t.number, res?.error || 'The server did not answer.');
-    return renderInbox({ preserve: true });
-  }
-  if (res.ticket) Object.assign(t, res.ticket);
-  const queued = res.status === 'merging' || res.ticket?.status === 'merging';
-  if (queued) {
-    renderInbox({ preserve: true });
-    setSr(`Merge queued for ${ticketRef(t)}.`);
-  } else if (conflict) { renderInbox({ preserve: true });
-    setSr(`Fixing conflict for ${ticketRef(t)}.`);
-    loadState({ force: true });
-  } else { renderInbox({ preserve: true });
-    setSr(`Merged #${t.number}.`);
-  }
-}
+  return ticketAction(t.number, {
+    can: mergeCanArm, pending: S.mergePending,
+    url: (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
+    data: (x) => ({ sha: x.head_sha }),
+    mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
+    okSr: (n, res, x) => res.status === 'merging' || res.ticket?.status === 'merging'
+      ? `Merge queued for ${ticketRef(x)}.` : conflict ? `Fixing conflict for ${ticketRef(x)}.` : `Merged #${x.number}.`,
+    reload: (res) => conflict && res.status !== 'merging' && res.ticket?.status !== 'merging',
+    onErr: (x, msg) => S.mergeErrors.set(x.number, msg)
+  });
+};
 
-async function cancelMergeQueue(n) {
-  const t = findTicket(n);
-  if (!t || S.mergeCancelPending.has(n)) return;
-  S.mergeCancelPending.add(n);
-  S.mergeErrors.delete(n);
-  renderInbox({ preserve: true });
-  const res = await postAction('/api/merge/cancel?t=' + n,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: mergeShaReady(t) ? t.head_sha : '' }));
-  S.mergeCancelPending.delete(n);
-  if (res?.ok) {
-    if (res.ticket) Object.assign(t, res.ticket);
-    setSr(`Merge cancelled for #${n}.`);
-    renderInbox({ preserve: true });
-    loadState({ force: true });
-  } else {
-    const msg = res?.error || 'The server did not answer.';
-    S.mergeErrors.set(n, msg);
-    renderInbox({ preserve: true });
-    showToast(`Could not cancel merge for #${n}. ${msg}`, 'error');
-  }
-}
+const cancelMergeQueue = (n) => ticketAction(n, {
+  can: () => true, pending: S.mergeCancelPending, url: '/api/merge/cancel?t=' + n,
+  data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }),
+  mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
+  okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
+  onErr: (x, msg) => { S.mergeErrors.set(x.number, msg);
+    showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); }
+});
 
-async function doClose(t) {
-  if (!t || !hasOpenPr(t) || t.can_close !== true || S.closePending.has(t.number)) return;
-  S.closePending.add(t.number);
-  renderInbox({ preserve: true });
-  const res = await postAction('/api/close?t=' + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: t.head_sha || '' }));
-  S.closePending.delete(t.number);
-  if (res?.ok) {
-    Object.assign(t, res.ticket);
-    renderInbox({ preserve: true });
-    setSr(`Closed ${ticketRef(t)}.`);
-    loadState({ force: true });
-  } else { renderInbox({ preserve: true });
-    showToast(`Could not close ${ticketRef(t)}. ${res?.error || 'The server did not answer.'}`, 'error');
-  }
-}
+const doClose = (t) => t && ticketAction(t.number, {
+  can: (x) => hasOpenPr(x) && x.can_close === true, pending: S.closePending,
+  url: '/api/close?t=' + t.number, data: (x) => ({ sha: x.head_sha || '' }),
+  applyRes: applyTicket, okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
+  onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error')
+});
 
-async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyRes }) {
-  if (S.pending.has(n)) return;
+async function ticketAction(n, { can, url, data, pending = S.pending, mutate, okSr, errVerb, reload, applyRes, onErr }) {
+  if (pending.has(n)) return;
   const t = findTicket(n);
   if (!t || !can(t)) return;
   const snapshot = { ...t };
   const now = Math.floor(Date.now() / 1000);
-  S.pending.add(n);
+  pending.add(n);
   mutate?.(t, now);
   renderInbox({ preserve: true });
-  const res = await postAction(url, new URLSearchParams({ csrf: S.data?.csrf || '' }));
-  S.pending.delete(n);
+  const params = { csrf: S.data?.csrf || '', ...data?.(t) };
+  const res = await postAction(typeof url === 'function' ? url(t) : url, new URLSearchParams(params));
+  pending.delete(n);
   if (res?.ok) {
     applyRes?.(t, res);
-    setSr(okSr(n));
+    setSr(okSr(n, res, t));
     renderInbox({ preserve: true });
-    if (reload) loadState({ force: true });
-  } else { Object.assign(t, snapshot);
+    if (typeof reload === 'function' ? reload(res, t) : reload) loadState({ force: true });
+  } else {
+    const msg = res?.error || 'The server did not answer.';
+    Object.assign(t, snapshot);
+    if (onErr) onErr(t, msg); else showToast(`Could not ${errVerb} #${n}. ${msg}`, 'error');
     renderInbox({ preserve: true });
-    showToast(`Could not ${errVerb} #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
   }
 }
 
@@ -2562,12 +2171,12 @@ const doRunCi = (n) => ticketAction(n, {
   can: (t) => t.can_run_ci === true, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
   okSr: (id) => `CI requested for #${id}.`,
   mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }),
-  applyRes: (t, res) => Object.assign(t, res.ticket)
+  applyRes: applyTicket
 });
 const doReopen = (n) => ticketAction(n, {
   can: (t) => t.can_reopen === true, url: '/api/reopen?t=' + n, errVerb: 'reopen',
   okSr: (id) => `Reopened #${id}.`, reload: true,
-  applyRes: (t, res) => Object.assign(t, res.ticket)
+  applyRes: applyTicket
 });
 
 async function doPauseToggle() {
@@ -2642,14 +2251,7 @@ const ACTIONS = {
     const det = $('.detail-pane');
     if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; syncChatLatest(det); }
   },
-  'toggle-raw': (_, __, el) => {
-    const line = el.closest('.work-line');
-    if (line) {
-      const k = workKey(Number(line.dataset.ticket || 0), Number(line.dataset.workRun || 0));
-      S.workRawOpen[k] = !S.workRawOpen[k];
-    }
-    updateLivePanelDom();
-  }, 'live-newest': () => { Object.assign(S.output, { autoFollow: true, newSincePause: false });
+  'live-newest': () => { Object.assign(S.output, { autoFollow: true, newSincePause: false });
     const vp = $('.live-viewport');
     if (vp) { vp.scrollTop = vp.scrollHeight; S.output.scrollTop = vp.scrollTop; }
     updateLivePanelDom();
@@ -2981,43 +2583,31 @@ function providerSetup() {
   const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
   const providerRow = (head, middle, status, toggle) => h('div.provider-row', head, middle, status, toggle);
   const providerCard = (kind, ...kids) => h('div.provider-card', { 'data-provider-row': kind }, ...kids);
-  const providerSpecs = () => ({
+  const specs = {
     github: ['Code · GitHub', [
-      h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
-      actionBar(link('Create GitHub App', github),
-        link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
-      h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
-      h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
+      h('p', 'Create a private GitHub App (webhooks off) installed on ' + repo + ' only. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
+      actionBar(link('Create GitHub App', github), link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo))
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
     bitbucket: ['Code · Bitbucket', [
-      h('p', 'Use a Bitbucket service account email and API token with account read, repository write and pull request write scopes for ' + repo + '.')
+      h('p', 'Use a service account email and API token with account read, repository write and pull request write access to ' + repo + '.')
     ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
     linear: ['Tickets · Linear', [
-      h('p', '1. Create a personal API key with read and comment access.'),
-      actionBar(link('Create API key', 'https://linear.app/settings/api'),
-        link('Workspace members', 'https://linear.app/settings/members')),
-      h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
-      h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
+      h('p', 'Create a personal API key with read and comment access. Team key is the prefix in ENG-123. Add members as member_id=github_login, one per line.'),
+      actionBar(link('Create API key', 'https://linear.app/settings/api'), link('Workspace members', 'https://linear.app/settings/members'))
     ], [['team', 'Team key', 'ENG'], ['users', 'Team members'], ['key', 'API key', 'lin_api_…', true]]],
     jira: ['Tickets · Jira', [
-      h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
+      h('p', 'Enter your Jira Cloud site URL, project key, service account email and API token. Add members as member_id=github_login, one per line.')
     ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
       ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
     slack: ['Chat · Slack', [
-      h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
-      actionBar(copy('Copy manifest', manifest),
-        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
-        link('Manage Slack apps', 'https://api.slack.com/apps')),
-      h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
-      copy('Copy scope', 'connections:write'),
-      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
-    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
-      ['app_token', 'App token', 'xapp-…', true]]],
+      h('p', 'Create a Slack app from this manifest, install it, invite the bot to your channel, and enter the tokens and channel ID. Add members as member_id=github_login, one per line.'),
+      actionBar(copy('Copy manifest', manifest), link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
+        link('Manage Slack apps', 'https://api.slack.com/apps'), copy('Copy scope', 'connections:write'))
+    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true], ['app_token', 'App token', 'xapp-…', true]]],
     model: ['Model', [
-      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
-      h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
+      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint for new runs. Leave the base URL free of credentials, query and fragment; leave the key blank to keep it for the same URL.')
     ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
-  });
+  };
   const rowDefs = [
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
@@ -3026,7 +2616,7 @@ function providerSetup() {
     async function submit(provider, action, fields, status) {
       if (provider === 'signin' && action === 'disable' &&
           !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
-      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
+      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
       const selection = $('select[aria-label="Ticket source"]', rows)?.value;
@@ -3052,11 +2642,9 @@ function providerSetup() {
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
-          const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
-          if (rowStatus) rowStatus.textContent = 'Saved';
+          setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
           await loadSettings();
-          const field = $('#f-default_model');
-          if (field && S.settings) field.value = S.settings.default_model || '';
+          setIf(S.settings && $('#f-default_model'), 'value', S.settings.default_model || '');
         }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
@@ -3064,7 +2652,6 @@ function providerSetup() {
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
-      const specs = providerSpecs();
       const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
         : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
@@ -3082,22 +2669,9 @@ function providerSetup() {
         const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
         const form = formShell(...(!shared ? specs[name][1] : [
-          h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
-          h('p', '2. Select the labels that start work under Repository and save changes.'),
-          h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
+          h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')
         ]));
-        const inputs = {}, members = h('div.provider-members');
-        const addMember = (id = '', login = '') => {
-          const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
-          const loginLabel = name === 'jira' ? 'Factory login' : 'GitHub login';
-          const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': loginLabel }, h('option', { value: '' }, loginLabel),
-            ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = actionBar(
-            h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
-            select, button('Remove', () => memberRow.remove()));
-          members.append(memberRow);
-        };
+        const inputs = {};
         let pem = '';
         if (!shared) for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
           if (key === 'pem') {
@@ -3110,25 +2684,25 @@ function providerSetup() {
             form.append(h('label', fieldLabel, file));
             continue;
           }
-          const input = inputs[key] = fieldInput({ type: secret ? 'password' : 'text', autocapitalize: 'none',
-            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-            value: state.fields[key] || '' });
-          if (key === 'users') {
-            const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
-            if (!saved.length) addMember();
-            for (const [id, login] of saved) addMember(id, login);
-            form.append(members, button('Add member', () => addMember()));
-          } else form.append(h('label', fieldLabel, input));
+          const input = inputs[key] = key === 'users'
+            ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off',
+                spellcheck: 'false', autocapitalize: 'none' })
+            : h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
+                placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
+                value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
+          if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}'))
+            .map(([id, login]) => `${id}=${login}`).join('\n');
+          form.append(h('label', fieldLabel, input));
         }
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
           if (name === 'github') fields.pem = pem;
           if (inputs.users) {
-            const pairs = [...members.children].map((memberRow) => [$('input', memberRow).value.trim(), $('select', memberRow).value]);
-            if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
-              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
-              return;
-            }
+            const pairs = inputs.users.value.split('\n').map((line) => line.trim()).filter(Boolean)
+              .map((line) => line.split('=').map((part) => part.trim()));
+            const valid = pairs.length && pairs.every((p) => p.length === 2 && p[0] && p[1])
+              && new Set(pairs.map(([id]) => id)).size === pairs.length;
+            if (!valid) { status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.'; return; }
             fields.users = JSON.stringify(Object.fromEntries(pairs));
           }
           submit(name, action, fields, status);
@@ -3148,8 +2722,7 @@ function providerSetup() {
         const choice = options.includes(picker.value) ? picker.value : active;
         const state = data[choice] || { configured: false, mounted: false, fields: {} };
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
-        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.'
-          : state.mounted ? 'Configured when the factory was installed.' : '';
+        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.' : state.mounted ? 'Configured when the factory was installed.' : '';
         rowStatus.textContent = state.env
           ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
           : state.configured ? 'Configured' : 'Not set up';
@@ -3181,16 +2754,15 @@ function providerSetup() {
         autocomplete: 'new-password' });
       const status = h('p.hint', { role: 'status' });
       const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
-      const save = button('Save', () => submit('signin', 'save',
-        { client_id: clientId.value, client_secret: secret.value }, status), true);
+      const save = button('Save', () => submit('signin', 'save', { client_id: clientId.value, client_secret: secret.value }, status), true);
       form.append(
-        h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
-        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'),
-          copy('Copy callback', signin.callback || '')), h('label', 'Callback URL', callback),
-        h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
-        h('label', 'Client ID', clientId), h('label', 'Client secret', secret),
-        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
-        actionBar(save, disable), status);
+        h('p', 'Create a GitHub OAuth App under Developer settings and register the callback URL exactly. Client ID and secret here are for user sign-in, not the repository App ID or .pem key used by Code. Allowed logins sign in as members; TF_GITHUB_ADMIN maps one to admin. Keep a local admin for recovery.'),
+        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', signin.callback || '')),
+        h('label', 'Callback URL', callback),
+        h('label', 'Client ID', clientId),
+        h('label', 'Client secret', secret),
+        actionBar(save, disable),
+        status);
       const toggle = toggleButton(configured || signin.disabled ? 'Configure' : 'Set up', () => {
         form.hidden = !form.hidden;
         toggle.setAttribute('aria-expanded', String(!form.hidden));
@@ -3213,73 +2785,19 @@ function providerSetup() {
 }
 
 const preciseCost = (v) => v === 0 ? '$0' : '$' + v.toFixed(v < 0.01 ? 4 : 3);
-const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued'].includes(t.status);
-function analyticsCharts() {
-  const tickets = S.data?.tickets || [];
-  const runs = tickets.filter((t) => t.run > 0);
-  const steps = new Map();
-  for (const t of runs.filter(settledCost)) for (const step of t.steps || []) {
-    if (!Number.isFinite(step.cost_usd)) continue;
-    const row = steps.get(step.name) || { sum: 0, count: 0 };
-    row.sum += step.cost_usd;
-    row.count++;
-    steps.set(step.name, row);
-  }
-  function chart(title, pairs, format = String) {
-    const max = Math.max(0.000001, ...pairs.map(([, v]) => v));
-    return h('section.chart', h('h3', title), !pairs.length && h('p.hint', 'No samples yet'),
-      ...pairs.map(([label, value]) => h('div.bar', h('span', { text: label, title: label }),
-        h('progress', { max, value, 'aria-label': label }), h('span', format(value)))));
-  }
-  function counts(rows, key, labels = []) {
-    const bins = new Map(labels.map((k) => [k, 0]));
-    for (const row of rows) {
-      const k = key(row);
-      if (!labels.length || bins.has(k)) bins.set(k, (bins.get(k) || 0) + 1);
-    }
-    return [...bins];
-  }
-  const day = (seconds) => new Date(seconds * 1000).toISOString().slice(5, 10);
-  const days = Array.from({length: 7}, (_, i) => day(nowSec() - (6 - i) * 86400));
-  const duration = (t) => t.ended_at - t.started_at;
-  const bucket = (n, limits, labels) => labels[limits.filter((v) => n >= v).length];
-  const times = ['< 1m', '1–5m', '5–15m', '15m+'], prices = ['< $0.05', '$0.05–0.25', '$0.25–1', '$1+'];
-  return [
-    chart('Avg spend per step · samples', [...steps].map(([name, r]) => [name + ' · ' + r.count, r.sum / r.count]), preciseCost),
-    chart('Latest starts · UTC', counts(runs.filter((t) => t.started_at >= (Math.floor(nowSec()/86400)-6)*86400), (t) => day(t.started_at), days)),
-    chart('Ticket status', counts(tickets, (t) => t.status.replaceAll('_', ' '))),
-    chart('PR checks', counts(tickets.filter((t) => t.pr_number), (t) => t.ci || 'none')),
-    chart('Runs per ticket', counts(runs, (t) => t.run >= 3 ? '3+' : String(t.run), ['1','2','3+'])),
-    chart('Run duration', counts(runs.filter((t) => t.started_at && duration(t) >= 0), (t) => bucket(duration(t), [60,300,900], times), times)),
-    chart('Estimated task spend', counts(tickets.filter(settledCost), (t) => bucket(t.cost_usd, [0.05,0.25,1], prices), prices))
-  ];
-}
 function analyticsMetrics() {
-  const tickets = S.data?.tickets || [];
-  const costs = tickets.filter(settledCost).map((t) => t.cost_usd);
-  const sum = costs.reduce((a, b) => a + b, 0);
-  return {
-    ran: tickets.filter((t) => Number(t.run) > 0).length,
-    prs: tickets.filter((t) => t.pr_number || t.pr_url).length,
-    merged: tickets.filter((t) => t.status === 'merged').length,
-    failed: tickets.filter((t) => t.status === 'failed').length,
-    average: costs.length ? preciseCost(sum / costs.length) : 'No data',
-    spend: costs.length ? fmtCost(sum) : 'None recorded'
-  };
+  const ns = S.data?.north_star || {};
+  return { decisions_per_merged_pr: (Number(ns.decisions_per_merged_pr) || 0).toFixed(1), stopped_declined: String(ns.stopped_declined ?? 0),
+    shadow_agreement_streak: String(ns.shadow_agreement_streak ?? 0), circuit_breaker: ns.circuit_breaker || 'clear' };
 }
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
   const cell = (key, label, title) => fixedField(label, m[key], { 'data-metric': key, title });
   return h('section.form-sec.analytics', { 'data-analytics-panel': '' },
-    adminSecHead('Analytics', 'Current tickets · spend covers the latest recorded run per ticket, excluding active runs.'),
-    h('div.form-grid.analytics-grid',
-      cell('ran', 'Tickets run', 'Tickets with at least one run'),
-      cell('prs', 'PRs', 'Tickets with a pull request'),
-      cell('merged', 'Merged', 'Tickets with merged status'),
-      cell('failed', 'Failures', 'Tickets currently failed'),
-      cell('spend', 'Est. spend', 'Estimated cost of the latest finished run on each ticket'),
-      cell('average', 'Avg / task', 'Mean of finished tickets with a recorded cost')),
-    h('div.charts', ...analyticsCharts()));
+    adminSecHead('Analytics', 'North-star decisions from recorded events.'),
+    h('div.form-grid.analytics-grid', { 'data-north-star': '' },
+      cell('decisions_per_merged_pr', 'Decisions / merged PR', 'Human decisions per merged pull request'), cell('stopped_declined', 'Stopped / declined', 'Tickets stopped or finished without a PR'),
+      cell('shadow_agreement_streak', 'Shadow agreement streak', 'Consecutive shadow merges matching a human merge'), cell('circuit_breaker', 'Circuit breaker', 'Tripped after a revert of a factory auto-merge')));
 }
 
 function selectAdminTab(name, focus) {
@@ -3292,13 +2810,11 @@ function selectAdminTab(name, focus) {
 function updateAnalytics() {
   const panel = $('[data-analytics-panel]');
   if (!panel || S.adminTab !== 'analytics') return;
-  $('.charts', panel).replaceChildren(...analyticsCharts());
   const m = analyticsMetrics();
   for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
 }
 
 const rules = [
-  ['watch_alerts', 'Triage Dependabot alerts', 'Show open alerts and suggested upgrades here after sync. Requires Dependabot alerts read access.'],
   ['auto_ci', 'Request CI on publication', 'Leave off if CI can access secrets. Workflow changes skip CI.'],
   ['repair_ci', 'Repair failed checks', 'Try to reproduce and fix a failure locally.'],
   ['repair_conflicts', 'Resolve merge conflicts', 'Update the PR and run checks. Merging still needs approval.']
@@ -3317,16 +2833,16 @@ function buildAdminView() {
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
     sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
-      h('div.form-grid', ...rules.filter(([key]) => key in set).map(([key, text, hint]) =>
+      h('div.form-grid',
+        h('div.field.wide', h('label', { for: 'f-auto_merge_level', text: 'Auto-merge impact level' }),
+          h('select.in', { id: 'f-auto_merge_level', name: 'auto_merge_level' },
+            ...[['off', 'Off'], ['shadow', 'Shadow only'], ['low', 'Low impact'], ['low_medium', 'Low and medium']].map(([value, label]) => h('option', { value, selected: set.auto_merge_level === value, text: label }))),
+          h('p.hint', { text: 'Shadow records decisions without merging. High impact always stays manual.' })),
+        ...rules.filter(([key]) => key in set).map(([key, text, hint]) =>
         h('div.field.wide.switch-field',
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
-          h('p.hint', hint))))), set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
-      !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
-        : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
-        : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
-          extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
-            severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
+          h('p.hint', hint))))),
     sec('People', 'Only these people can start or answer work.', [
       h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
@@ -3436,6 +2952,7 @@ async function onSaveSettings(e) {
     params.set('label_source', box.dataset.source);
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
+  if (form.elements.auto_merge_level) params.set('auto_merge_level', val('auto_merge_level'));
   params.set('workflow_revision', set.workflow_revision);
   params.set('default_model', val('default_model'));
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
@@ -3571,10 +3088,8 @@ function bindEvents() {
       e.preventDefault();
       return S.route === 'admin' ? requestLeaveAdmin() : quickDialog.open ? quickDialog.close() : openQuick();
     }
-    if (mod && !e.altKey && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); return toggleSidebar(); }
     if (quickDialog.open) return handleQuickKey(e);
     if (e.key === '/' && !inField && !mod && !e.altKey) { e.preventDefault(); return openQuick(); }
-    if ((e.key === '[' || e.key === ']') && !inField && !mod && !e.altKey) { e.preventDefault(); return toggleThemeMode(); }
     if (S.route === 'admin' && e.key === 'Escape') {
       const bar = $('.discard-bar');
       if (bar && !bar.hidden) { e.preventDefault(); bar.hidden = true; S.discardTarget = null; return; }
@@ -3598,14 +3113,12 @@ function bindEvents() {
     }
   });
   addEventListener('popstate', onPopState);
-  addEventListener('resize', () => { $('#side-main')?.onscroll?.(); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
     if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
   });
 }
 
 async function init() {
-  initThemeUI();
   initQuickUI();
   initShellUI();
   loadShelfState();
