@@ -1386,7 +1386,14 @@ workflow:
             expect(raw.locator("pre")).to_contain_text("name: Plan")
             page.locator(".label-picker-toggle").click()
             page.get_by_label("bug", exact=True).check()
-            page.locator("[data-provider-row=model]").locator("#f-default_model").fill("cpa/base")
+            model = page.locator("[data-provider-row=model]")
+            expect(model.locator(".provider-form").get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(model.get_by_label("Default model", exact=True)).to_be_hidden()
+            model.get_by_text("Set up", exact=True).click()
+            expect(model.get_by_label("Default model", exact=True)).to_be_visible()
+            expect(model.locator("#f-default_model")).to_have_attribute("form", "settings-form")
+            model.locator("#f-default_model").fill("cpa/base")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
             page.locator(".admin-save").click()
             expect(page.locator(".save-state")).to_contain_text("Saved")
             assert node.settings()["labels"] == ["teeny-tiny", "bug"]
@@ -1394,6 +1401,10 @@ workflow:
             assert "workflow_custom" not in node.settings()
             assert [s["name"] for s in node.settings()["workflow_steps"]] == ["Plan", "Implement"]
             page.reload()
+            model = page.locator("[data-provider-row=model]")
+            expect(model.get_by_label("Default model", exact=True)).to_be_hidden()
+            model.get_by_text("Set up", exact=True).click()
+            expect(model.get_by_label("Default model", exact=True)).to_have_value("cpa/base")
             expect(workflow.locator(".wf-steps .wf-step")).to_have_count(2)
             expect(workflow.locator(".wf-edit-btn")).to_have_attribute(
                 "href", "https://github.com/org/project/edit/feature%2Fa%23b/tiny-factory.yaml")
@@ -1680,7 +1691,8 @@ def test_admin_connections_order_required_layout_and_github_label_refresh(system
             for kind in ("chat", "signin"):
                 expect(page.locator(f"[data-provider-row={kind}]")).to_contain_text("Optional")
             model = page.locator("[data-provider-row=model]")
-            expect(model.get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(model.locator(".provider-form").get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(model.get_by_label("Default model", exact=True)).to_be_hidden()
             workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             expect(workflow.get_by_label("Default model", exact=True)).to_have_count(0)
             repo = page.locator(".field:has([data-admin-repo])").bounding_box()
@@ -1736,13 +1748,15 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
         try:
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/admin")
-            expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
             workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             expect(workflow.locator("#f-default_model")).to_have_count(0)
             card = page.locator("[data-provider-row=model]")
+            expect(card.locator(".provider-form").get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(card.get_by_label("Default model", exact=True)).to_be_hidden()
             expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
             card.get_by_text("Set up", exact=True).click()
-            expect(card.get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(card.get_by_label("Default model", exact=True)).to_be_visible()
+            expect(card.locator("#f-default_model")).to_have_attribute("form", "settings-form")
             card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
             card.get_by_label("API key", exact=True).fill("browser-model-key")
             fireworks = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
@@ -1761,23 +1775,26 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             expect(page.locator(".save-state")).to_contain_text("Saved")
             assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             page.reload()
-            expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
             workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             expect(workflow.locator("#f-default_model")).to_have_count(0)
             card = page.locator("[data-provider-row=model]")
-            expect(card.get_by_label("Default model", exact=True)).to_have_value(fireworks)
-            assert not card.get_by_label("Default model", exact=True).evaluate("el => el.readOnly || el.disabled")
+            expect(card.locator(".provider-form").get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(card.get_by_label("Default model", exact=True)).to_be_hidden()
             expect(card).to_contain_text("Configured")
             card.get_by_text("Configure", exact=True).click()
-            expect(card.get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(card.get_by_label("Default model", exact=True)).to_be_visible()
+            expect(card.get_by_label("Default model", exact=True)).to_have_value(fireworks)
+            assert not card.get_by_label("Default model", exact=True).evaluate("el => el.readOnly || el.disabled")
             expect(card.get_by_label("API key", exact=True)).to_have_value("")
 
             phone = login(browser, origin, "alex", 360, errors)
             phone.goto(origin + "/admin")
-            expect(phone.get_by_label("Default model", exact=True)).to_have_count(1)
-            fits(phone)
             model = phone.locator("[data-provider-row=model]")
+            expect(model.locator(".provider-form").get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(model.get_by_label("Default model", exact=True)).to_be_hidden()
+            fits(phone)
             model.get_by_text("Configure", exact=True).click()
+            expect(model.get_by_label("Default model", exact=True)).to_be_visible()
             fits(phone)
             model.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
             model.get_by_label("API key", exact=True).fill("browser-model-key-2")
@@ -2511,6 +2528,53 @@ def test_missing_setup_checklist_on_empty_inbox(system, tmp_path):
             for scope in (viewer.locator("#side-main .empty"), viewer.locator(".detail-empty.home")):
                 expect(scope).to_contain_text("Ask an admin to finish setup in Admin connections.")
                 expect(scope.locator('a[href="/admin"]')).to_have_count(0)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_model_setup_from_inbox_clears_missing_setup_without_reload(system, tmp_path, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    secrets = {"app.json": '{"id": 123}', "app.pem": "pem"}
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32),
+                               lambda name: secrets.get(name, ""))
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            assert node.state()["missing_setup"] == ["model"]
+            expect(page.locator("#side-main [data-missing-setup]")).to_contain_text("Model")
+            page.locator("#side-main [data-missing-setup] a[href='/admin']").click()
+            expect(page).to_have_url(origin + "/admin")
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator(".provider-form").get_by_label("Default model", exact=True)).to_have_count(1)
+            expect(card.get_by_label("Default model", exact=True)).to_be_hidden()
+            card.get_by_text("Set up", exact=True).click()
+            card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            card.get_by_label("API key", exact=True).fill("browser-model-key")
+            card.get_by_label("Default model", exact=True).fill("provider/model")
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(page.locator(".save-state")).to_contain_text("Saved")
+            assert node.state()["missing_setup"] == []
+            page.locator(".admin-back").click()
+            expect(page).to_have_url(origin + "/")
+            expect(page.locator("[data-missing-setup]")).to_have_count(0)
+            expect(page.locator("#side-main .empty")).to_contain_text("All clear")
             assert not errors
         finally:
             browser.close()
