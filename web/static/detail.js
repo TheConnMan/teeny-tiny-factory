@@ -4,7 +4,7 @@ import { $, $$, KEYS, S, STALE_REVISION_NOTE, TICKET_TABS, actionLabel, baseBran
   isMergeStatus, isMergingQueue, isViewer, liveStatus, md, mergeCanArm, mergeChecking, mergeShaReady,
   nowSec, placeName, postAction, refreshInbox, replaceKeeping, reviewedSha, safeUrl, sameText,
   setAttrIf, setIf, setSr, showToast, statusIcon, statusWord, storeGet, storeSet, stripAnsi,
-  stripStaleConflict, syncChatLatest, syncTabSet, workKey } from './state.js';
+  stripStaleConflict, svgEl, syncChatLatest, syncTabSet, workKey } from './state.js';
 import { renderInbox, ticketRef, trackerName } from './inbox.js';
 export const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
@@ -314,7 +314,19 @@ function syncComposerDraft(n, text, { focus = false, clear = false } = {}) {
 }
 const removeAnswerErrorNode = () => $('.answer-error')?.remove();
 
-export const impactBadge = (t, cls = '') => t.impact && h('span.impact-badge' + cls, { 'data-key': 'impact', 'data-impact': t.impact, title: 'Impact: ' + t.impact, text: t.impact });
+const IMPACT_BARS = { low: 1, medium: 2, high: 3 };
+export const impactBadge = (t, cls = '') => {
+  if (!t.impact) return null;
+  const active = IMPACT_BARS[t.impact] || 0;
+  const svg = svgEl('svg', { viewBox: '0 0 14 12', width: 14, height: 12, 'aria-hidden': 'true', focusable: 'false' });
+  for (const [i, [x, y, height]] of [[1, 7, 4], [5.5, 4, 7], [10, 1, 10]].entries()) {
+    svg.appendChild(svgEl('rect', { x, y, width: 3, height, rx: 1, class: 'impact-bar' + (i < active ? ' is-on' : '') }));
+  }
+  return h('span.impact-badge' + cls, {
+    'data-key': 'impact', 'data-impact': t.impact, title: 'Impact: ' + t.impact,
+    role: 'img', 'aria-label': 'Impact: ' + t.impact
+  }, svg);
+};
 
 export function countsNode(t, cls, key) {
   const c = changeCounts(t);

@@ -197,7 +197,7 @@ export const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
 
-const svgEl = (tag, attrs) => {
+export const svgEl = (tag, attrs) => {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
   return el;
