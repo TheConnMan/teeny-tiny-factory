@@ -62,6 +62,7 @@ class Repo(Fake):
         assert not self.created
         self.branch = branch
         self.created = True
+        self.pr_body = body
         return self._make_pull()
 
     def comments(self, number):
@@ -1616,6 +1617,83 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     ticket = node.state()["tickets"][0]
     assert ticket["cost_usd"] == pytest.approx(0.1841)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
+
+
+def test_classify_impact_boundaries_protected_ci_and_zero_checks():
+    from factory.domain import classify_impact, effective_impact, validate_review
+
+    assert classify_impact(["src/app.py"], 150, 0, 1) == (
+        "low", ["1 changed files and 150 changed lines within limits; 1 check(s) passed."])
+    assert classify_impact(["f1", "f2", "f3", "f4", "f5"], 0, 0, 1)[0] == "low"
+    assert classify_impact(["f1", "f2", "f3", "f4", "f5", "f6"], 0, 0, 1)[0] == "high"
+    assert classify_impact(["src/app.py"], 151, 0, 1)[0] == "high"
+    assert classify_impact(["src/app.py"], 100, 51, 1)[0] == "high"
+    for path in (".github/workflows/ci.yml", "deploy/k8s.yaml", "Dockerfile", "src/auth.py",
+                 "config/secret.txt", "db/migration/001.sql", "db/schema.json"):
+        assert classify_impact([path], 0, 0, 1)[0] == "high"
+    assert classify_impact(["tests/test_app.py"], 0, 0, 1, kind="ci")[0] == "high"
+    assert classify_impact(["src/app.py"], 0, 0, 1, kind="ci")[0] == "low"
+    assert classify_impact(["src/app.py"], 1, 0, 0)[0] == "high"
+    assert classify_impact(["src/app.py"], 1, 0, [])[0] == "high"
+    assert classify_impact(["custom/x.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "high"
+    assert classify_impact(["src/app.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "low"
+    assert effective_impact("high", "low") == "high"
+    assert effective_impact("medium", "low") == "medium"
+    assert effective_impact("low", "medium") == "medium"
+    assert effective_impact("low", "high") == "high"
+    assert validate_review({"verdict": "approve", "impact": "low", "findings": []}) == {
+        "verdict": "approve", "impact": "low", "findings": []}
+    for bad in ({"verdict": "ok", "impact": "low", "findings": []},
+                {"verdict": "approve", "impact": "huge", "findings": []},
+                {"verdict": "approve", "impact": "low", "findings": "none"},
+                {"verdict": "approve", "impact": "low"}):
+        with pytest.raises(ValueError):
+            validate_review(bad)
+
+
+def test_workflow_review_model_and_pr_review_step():
+    from factory.domain import workflow
+
+    plan = workflow("review_model: cpa/reviewer\nworkflow:\n  - name: Plan\n    do: Read\n    read_only: true\n  - name: PR Review\n    do: Review\n")
+    assert plan["review_model"] == "cpa/reviewer"
+    review = next(step for step in plan["steps"] if step["name"] == "PR Review")
+    assert review["read_only"] is True and review["review"] is True and review["model"] == "cpa/reviewer"
+    assert plan["steps"][-1]["name"] == "Check"
+    auto = workflow("review_model: cpa/reviewer")
+    assert any(step["name"] == "PR Review" and step["model"] == "cpa/reviewer" for step in auto["steps"])
+    plain = workflow("")
+    assert not any(step["name"] == "PR Review" for step in plain["steps"])
+    assert "review_model" in plain and plain["review_model"] == ""
+
+
+def test_finish_persists_impact_review_and_proof_of_work(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    response = create_gate(pool, {}).test_client().post(
+        "/result",
+        json=dict(
+            status="pr", summary="Done", files={"README.md": encode("new\n")},
+            tested=["ran `pytest`: passed"], checks=["pytest"], impact="high",
+            impact_reasons=["Protected path changed: deploy/k8s.yaml"],
+            review={"verdict": "revise", "findings": ["Needs a test"], "model": "cpa/reviewer"},
+        ),
+        headers={"Authorization": "Bearer " + jobs.token(*key)},
+    )
+    assert response.status_code == 200
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    assert ticket["impact"] == "high"
+    assert ticket["impact_reasons"] == ["Protected path changed: deploy/k8s.yaml"]
+    assert ticket["review"] == {"verdict": "revise", "findings": ["Needs a test"], "model": "cpa/reviewer"}
+    body = repo.pr_body
+    assert "Proof of work" in body
+    assert "Impact: **high**" in body
+    assert "pytest" in body
+    assert "Reviewer: **revise** (cpa/reviewer)" in body
+    assert "Needs a test" in body
 
 
 def test_review_and_inline_comments_queue_once(system):
