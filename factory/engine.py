@@ -36,7 +36,6 @@ class Engine:
                              default_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
-        self.scripted = config.get("TF_SCRIPTED") == "true"
         self.output = store.output
         self.revision = store.revision
 
@@ -502,6 +501,42 @@ class Engine:
                 self.store.put(c, "circuit_breaker", detail)
                 self.store.notify(c, hit.get("number"), hit.get("identifier") or f"#{hit['number']}", f"Auto-merge circuit breaker tripped by revert {sha[:7]}; level changed from {prev} to shadow.")
 
+    def _owns_head(self, t, pr, allowed):
+        if t.get("pr_number") != pr["number"]:
+            return False
+        if t.get("published_sha") == pr["head"]["sha"]:
+            return True
+        if (str(t.get("started_by") or "").lower() not in allowed or t.get("run", 0) <= 0
+                or not re.fullmatch(rf"teeny-tiny/{t['number']}-\d+", pr["head"]["ref"])):
+            return False
+        published, base_sha = t.get("published_sha") or "", (pr.get("base") or {}).get("sha") or ""
+        reader = getattr(self.host, "commits", None)
+        if not published or not base_sha or not callable(reader):
+            return False
+        try:
+            rows = reader(pr["head"]["ref"])
+        except Exception:
+            return False
+        head = next((row for row in rows or [] if isinstance(row, dict) and row.get("sha") == pr["head"]["sha"]), None)
+        if not head:
+            return False
+        parents = [p.get("sha") if isinstance(p, dict) else p for p in head.get("parents") or []]
+        if len(parents) != 2 or set(parents) != {published, base_sha}:
+            return False
+        bot = str(getattr(self.tracker, "login", "") or "").casefold()
+        bot_mail = str(getattr(self.host, "author_email", "") or "").casefold()
+        def trusted(role):
+            user = head.get(role) if isinstance(head.get(role), dict) else {}
+            commit = head.get("commit") if isinstance(head.get("commit"), dict) else {}
+            meta = commit.get(role) if isinstance(commit.get(role), dict) else {}
+            login = str(user.get("login") or "").casefold()
+            if login:
+                return login in allowed or login == bot or user.get("type") == "Bot" or login == "web-flow"
+            name, mail = str(meta.get("name") or "").casefold(), str(meta.get("email") or "").casefold()
+            return bool(name or mail) and (name in allowed or name == bot or name == "github"
+                                           or (bot_mail and mail == bot_mail) or mail == "noreply@github.com")
+        return trusted("author") and trusted("committer")
+
     def refresh(self, issue, pull, settings, importing, external=None):
         n = issue["number"]
         with self.store.lock(n) as c:
@@ -533,9 +568,10 @@ class Engine:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
                 # pulls() only returns this app's branches in the configured repository.
                 imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
-                own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
+                exact_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
+                own_head = self._owns_head(t, pr, allowed)
                 owned = not t.get("dismissed") and (imported or (own_head and t["started_by"].lower() in allowed))
-                recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and own_head
+                recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and exact_head
                              and pr["state"] == "open")
                 if recovered:
                     t.pop("unconfirmed", None)
@@ -643,12 +679,24 @@ class Engine:
 
     def _auto_merge(self, c, t, pr, settings, reviews):
         level = settings.get("auto_merge_level", "off")
-        if level == "off" or not self._eligible(t, level, reviews): return
+        if level == "off": return
+        behind = bool(t.get("behind"))
+        eligible = dict(t, mergeable=True) if behind and not t.get("mergeable") else t
+        if not self._eligible(eligible, level, reviews): return
         n, number, sha = t["number"], pr["number"], pr["head"]["sha"]
         base = (pr.get("base") or {}).get("ref") or t.get("base_branch") or ""
+        base_sha = (pr.get("base") or {}).get("sha") or ""
         data = dict(pr_number=number, head_sha=sha, base=base, impact=t.get("impact"))
         if level == "shadow":
             self._log(c, "shadow", f"shadow:{number}:{sha}", n, data=dict(data, would_auto_merge=True))
+            return
+        if behind:
+            key = [number, sha, base_sha]
+            updates = t.get("branch_updates") or []
+            if key in updates: return
+            t["branch_updates"] = updates + [key]
+            try: self.host.update_branch(number, sha)
+            except (ValueError, RuntimeError): return
             return
         try: self.host.merge(number, sha, base=base)
         except (ValueError, RuntimeError): return
@@ -732,7 +780,7 @@ class Engine:
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             task = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}}
             for key in ("prior_question", "prior_summary", "recent_messages"):
                 if t.get(key):
                     task[key] = t[key]

@@ -13,12 +13,6 @@ from .domain import dedupe_comment, member_user
 STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 
 
-def _id(value):
-    if type(value) is not int or value < 1:
-        raise ValueError("Expected a positive Bitbucket pull request number.")
-    return value
-
-
 class _Session(Session):
     def request(self, *args, **kwargs):
         kwargs["allow_redirects"], kwargs["timeout"] = False, 20
@@ -48,14 +42,16 @@ class Bitbucket:
             self._cloud = Cloud(username=self._username, password=self._token, **kw) if self._username else Cloud(token=self._token, **kw)
         self._auth_lock, self._comment_lock, self._actor = Lock(), Lock(), None
 
-    def _call(self, fn, *args, **kwargs):
+    def _call(self, fn, *args, missing=None, **kwargs):
         try:
             return fn(*args, **kwargs)
         except HTTPError as exc:
             code = getattr(exc.response, "status_code", 0)
-            if 400 <= code < 500 and code != 429:
-                raise ValueError(f"Bitbucket refused the request (HTTP {code}).") from None
-            raise RuntimeError("Bitbucket request failed.") from None
+            if missing is not None and code == missing:
+                return None
+            if missing is not None or not (400 <= code < 500 and code != 429):
+                raise RuntimeError("Bitbucket request failed.") from None
+            raise ValueError(f"Bitbucket refused the request (HTTP {code}).") from None
         except (RequestException, KeyError, TypeError):
             raise RuntimeError("Bitbucket request failed.") from None
 
@@ -180,8 +176,10 @@ class Bitbucket:
         return self._norm_pr(self._call(repo.pullrequests.create, title, branch, base, description=body), repo, resolve_sha=True)
 
     def _raw_pull(self, number):
+        if type(number) is not int or number < 1:
+            raise ValueError("Expected a positive Bitbucket pull request number.")
         repo = self._repository()
-        pr = self._call(repo.pullrequests.get, _id(number))
+        pr = self._call(repo.pullrequests.get, number)
         row = self._norm_pr(pr, repo, resolve_sha=True)
         if not self.owned_pull(row):
             raise ValueError("This pull request does not belong to the factory.")
@@ -234,12 +232,6 @@ class Bitbucket:
 
     def workflow(self):
         repo = self._repository()
-        try:
-            raw = repo.get_source_file(((repo.data or {}).get("mainbranch") or {}).get("name") or "main", "tiny-factory.yaml")
-            return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw or "")
-        except HTTPError as exc:
-            if getattr(exc.response, "status_code", 0) == 404:
-                return ""
-            raise RuntimeError("Bitbucket request failed.") from None
-        except RequestException:
-            raise RuntimeError("Bitbucket request failed.") from None
+        raw = self._call(repo.get_source_file, ((repo.data or {}).get("mainbranch") or {}).get("name") or "main",
+                         "tiny-factory.yaml", missing=404)
+        return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw or "")

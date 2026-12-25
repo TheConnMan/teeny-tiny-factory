@@ -20,6 +20,7 @@ from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
+from support import write_scripted_opencode
 from test_publish import Fake, encode
 
 
@@ -102,7 +103,7 @@ def system(tmp_path):
     gh.main(**{"README.md": "original\n"})
     publisher = Publisher(gh)
     jobs = Jobs()
-    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true")
+    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex")
     with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
         with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
             nodes = [Engine(Store(pool), gh, gh, publisher, jobs, cfg) for _ in range(2)]
@@ -139,12 +140,14 @@ def finish_result(node, jobs, pool, files, **extra):
 
 
 def run_gate_worker(gate, jobs, key, tmp_path):
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
-                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}",
+                   OPENCODE_BIN=str(fake))
         subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
     finally:
         server.shutdown()
@@ -320,12 +323,14 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
     assert old.post("/result", json=dict(status="no_pr", summary="Late")).status_code == 401
     assert jobs.images == ["worker:v1", "worker:v1"]
     assert len(jobs.started) == 2
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
-                   TF_GRANT=jobs.token(key[0], 2), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+                   TF_GRANT=jobs.token(key[0], 2), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}",
+                   OPENCODE_BIN=str(fake))
         subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
     finally:
         server.shutdown()
@@ -1578,6 +1583,36 @@ def test_auto_ci_repair_dedups_head_and_caps(system):
     assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
 
 
+def test_branch_update_preserves_ownership_and_rejects_external_head(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="updated-head"),
+                base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda n: pull
+    repo.commits = lambda branch=None: [dict(
+        sha="updated-head", parents=[{"sha": "published-head"}, {"sha": "base-1"}],
+        author=dict(login="web-flow", type="User"), committer=dict(login="web-flow", type="User"))]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="published-head",
+                  published_sha="published-head", started_by="alex")
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "ci"
+
+    external = dict(pull, head=dict(ref="teeny-tiny/7-1", sha="external-head"))
+    repo.pulls = lambda: [external]
+    repo.pr = lambda n: external
+    repo.commits = lambda branch=None: [dict(
+        sha="external-head", parents=[{"sha": "published-head"}, {"sha": "base-1"}],
+        author=dict(login="stranger", type="User"), committer=dict(login="stranger", type="User"))]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="published-head",
+                  published_sha="published-head", started_by="alex")
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+
+
 def test_auto_repair_stops_at_five_attempts(system):
     (a, _), repo, _, _ = system
     a.action("settings", None, {"repair_conflicts": "true"}, "alex")
@@ -1765,35 +1800,31 @@ def test_auto_repair_preserves_verified_starter_identity(system):
     assert ticket["status"] == "queued" and ticket["kind"] == "ci"
     assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 404
 def test_classify_impact_boundaries_protected_ci_and_zero_checks():
-    from factory.domain import classify_impact, effective_impact, validate_review
+    from factory.worker import _classify_impact, _validate_review
 
-    assert classify_impact(["src/app.py"], 150, 0, 1) == (
+    assert _classify_impact(["src/app.py"], 150, 0, 1) == (
         "low", ["1 changed files and 150 changed lines within limits; 1 check(s) passed."])
-    assert classify_impact(["f1", "f2", "f3", "f4", "f5"], 0, 0, 1)[0] == "low"
-    assert classify_impact(["f1", "f2", "f3", "f4", "f5", "f6"], 0, 0, 1)[0] == "high"
-    assert classify_impact(["src/app.py"], 151, 0, 1)[0] == "high"
-    assert classify_impact(["src/app.py"], 100, 51, 1)[0] == "high"
+    assert _classify_impact(["f1", "f2", "f3", "f4", "f5"], 0, 0, 1)[0] == "low"
+    assert _classify_impact(["f1", "f2", "f3", "f4", "f5", "f6"], 0, 0, 1)[0] == "high"
+    assert _classify_impact(["src/app.py"], 151, 0, 1)[0] == "high"
+    assert _classify_impact(["src/app.py"], 100, 51, 1)[0] == "high"
     for path in (".github/workflows/ci.yml", "deploy/k8s.yaml", "Dockerfile", "src/auth.py",
                  "config/secret.txt", "db/migration/001.sql", "db/schema.json"):
-        assert classify_impact([path], 0, 0, 1)[0] == "high"
-    assert classify_impact(["tests/test_app.py"], 0, 0, 1, kind="ci")[0] == "high"
-    assert classify_impact(["src/app.py"], 0, 0, 1, kind="ci")[0] == "low"
-    assert classify_impact(["src/app.py"], 1, 0, 0)[0] == "high"
-    assert classify_impact(["src/app.py"], 1, 0, [])[0] == "high"
-    assert classify_impact(["custom/x.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "high"
-    assert classify_impact(["src/app.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "low"
-    assert effective_impact("high", "low") == "high"
-    assert effective_impact("medium", "low") == "medium"
-    assert effective_impact("low", "medium") == "medium"
-    assert effective_impact("low", "high") == "high"
-    assert validate_review({"verdict": "approve", "impact": "low", "findings": []}) == {
+        assert _classify_impact([path], 0, 0, 1)[0] == "high"
+    assert _classify_impact(["tests/test_app.py"], 0, 0, 1, kind="ci")[0] == "high"
+    assert _classify_impact(["src/app.py"], 0, 0, 1, kind="ci")[0] == "low"
+    assert _classify_impact(["src/app.py"], 1, 0, 0)[0] == "high"
+    assert _classify_impact(["src/app.py"], 1, 0, [])[0] == "high"
+    assert _classify_impact(["custom/x.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "high"
+    assert _classify_impact(["src/app.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "low"
+    assert _validate_review({"verdict": "approve", "impact": "low", "findings": []}) == {
         "verdict": "approve", "impact": "low", "findings": []}
     for bad in ({"verdict": "ok", "impact": "low", "findings": []},
                 {"verdict": "approve", "impact": "huge", "findings": []},
                 {"verdict": "approve", "impact": "low", "findings": "none"},
                 {"verdict": "approve", "impact": "low"}):
         with pytest.raises(ValueError):
-            validate_review(bad)
+            _validate_review(bad)
 
 
 def test_workflow_review_model_and_pr_review_step():
@@ -2006,6 +2037,39 @@ def test_auto_merge_eligibility_blocks_and_then_merges(system):
         a.save(c, t)
     a.sync()
     assert repo.merged == 1 and a.state()["tickets"][0]["merged_by"] == "factory-auto"
+
+
+def test_behind_auto_merge_updates_branch_once_then_merges_after_ci(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("low\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    old, branch, updates = repo.pull()["head"]["sha"], repo.branch, []
+    repo.update_branch = lambda number, sha: updates.append((number, sha))
+    state = {"pull": dict(number=9, state="open", head=dict(ref=branch, sha=old),
+                          base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                          ci="passed", mergeable=False, mergeable_state="behind")}
+    repo.pulls = lambda: [state["pull"]]
+    repo.pr = lambda number: state["pull"]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert updates == [(9, old)] and repo.merged == 0
+    assert ticket["status"] == "pr_open" and ticket["branch_updates"] == [[9, old, "base-1"]]
+    a.sync()
+    assert updates == [(9, old)] and repo.merged == 0
+
+    updated = "b" * 40
+    repo.commits = lambda branch=None: [dict(
+        sha=updated, parents=[{"sha": old}, {"sha": "base-1"}],
+        author=dict(login="alex", type="User"), committer=dict(login="alex", type="User"))]
+    state["pull"] = dict(state["pull"], head=dict(ref=branch, sha=updated),
+                         mergeable=True, mergeable_state="clean")
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert updates == [(9, old)]
+    assert repo.merged == 1 and ticket["status"] == "merged" and ticket["merged_by"] == "factory-auto"
 
 
 def test_shadow_records_would_auto_merge_and_human_decisions_across_interfaces(system):
