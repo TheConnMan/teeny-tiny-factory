@@ -74,7 +74,7 @@ const S = {
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(), reviewed: new Map(),
   mergePending: new Set(), mergeCancelPending: new Set(),
-  closePending: new Set(), trackerPrev: {}
+  closePending: new Set(), trackerPrev: {}, failedAvatars: new Set()
 };
 
 /* ---------- core helpers ---------- */
@@ -182,6 +182,13 @@ const extLink = (href, spec, ...args) => {
   const [tag, rest] = typeof spec === 'string' ? [spec, args] : ['a', [spec, ...args]];
   const attrs = rest[0]?.constructor === Object ? rest.shift() : {};
   return h(tag, { href, target: '_blank', rel: 'noopener noreferrer', ...attrs }, ...rest);
+};
+const repoLink = (repo, code, cls) => {
+  const slug = String(repo || '');
+  const attrs = { class: cls, 'data-repo': '', 'data-repo-key': `${slug}\0${code || ''}` };
+  const part = slug.split('/')[1];
+  if (!/^[\w-]+\/[\w.-]+$/.test(slug) || part === '.' || part === '..') return h('span', attrs, slug);
+  return extLink(`https://${code === 'bitbucket' ? 'bitbucket.org' : 'github.com'}/${slug}`, 'a', attrs, slug);
 };
 const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
@@ -693,7 +700,10 @@ const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-
 function updateChrome() {
   const d = S.data;
   if (!d) return;
-  $$('[data-repo]').forEach((el) => setIf(el, 'textContent', d.repo || ''));
+  const repoKey = `${d.repo || ''}\0${d.code || ''}`;
+  $$('[data-repo]').forEach((el) => {
+    if (el.dataset.repoKey !== repoKey) el.replaceWith(repoLink(d.repo, d.code, el.className));
+  });
   if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
   setIf($('.side-version'), 'textContent', d.version || 'dev');
   $$('input[name="csrf"]').forEach((el) => setIf(el, 'value', d.csrf || ''));
@@ -1499,24 +1509,13 @@ function buildMergeButton(t, pending) {
 }
 
 function buildCloseButton(t) {
-  const n = t.number;
-  const pending = S.closePending.has(n) || S.pending.has(n);
-  if (!hasOpenPr(t)) {
-    return btn('button.btn.sm.quiet.close-btn', {
-      'data-key': 'close-btn', 'data-action': 'close-ticket',
-      'data-ticket': String(n), 'data-focus': 'close-' + n, disabled: pending, title: 'Close'
-    }, actionLabel('Close', 'Close'));
-  }
-  const hasField = Object.hasOwn(t, 'can_close') && t.can_close != null;
-  const canClose = t.can_close === true;
-  const title = !hasField ? 'Coming in a few minutes'
-    : canClose ? 'Close the pull request'
-    : 'Closing not available';
+  const n = t.number, open = hasOpenPr(t), pending = S.closePending.has(n) || S.pending.has(n);
+  const title = !open ? 'Close' : (Object.hasOwn(t, 'can_close') && t.can_close != null)
+    ? (t.can_close === true ? 'Close the pull request' : 'Closing not available') : 'Coming in a few minutes';
   return btn('button.btn.sm.close-btn', {
-    class: 'quiet',
-    'data-key': 'close-btn', 'data-action': 'close',
+    class: 'quiet', 'data-key': 'close-btn', 'data-action': open ? 'close' : 'close-ticket',
     'data-ticket': String(n), 'data-focus': 'close-' + n,
-    disabled: pending || !canClose, title
+    disabled: pending || (open && t.can_close !== true), title
   }, actionLabel('Close', 'Close'));
 }
 
@@ -1725,6 +1724,14 @@ function buildNeedsHeading(rows) {
       btn('button.mine-btn', { class: S.mineOnly ? 'is-on' : null, 'data-mine': 'mine', 'aria-pressed': String(S.mineOnly) }, h('span', { text: 'Mine' }))));
 }
 
+function avatarNode(id) {
+  if (S.failedAvatars.has(String(id))) return null;
+  const img = h('img.row-avatar', { 'data-key': 'avatar-' + id, src: `https://avatars.githubusercontent.com/u/${id}?s=32&v=4`, alt: '', 'aria-hidden': 'true', crossorigin: 'anonymous', referrerpolicy: 'no-referrer', decoding: 'async', draggable: 'false', hidden: true });
+  img.addEventListener('load', () => { img.hidden = false; });
+  img.addEventListener('error', () => { S.failedAvatars.add(String(id)); img.remove(); });
+  return img;
+}
+
 function buildRow(t) {
   const title = t.title || '(untitled)', selected = S.selected === t.number;
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
@@ -1748,7 +1755,7 @@ function buildRow(t) {
   const cls = (group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
     + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
-      'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
+      'aria-label': 'Started by ' + login }, login.slice(0, 2).toUpperCase(), Number.isSafeInteger(t.started_by_id) && t.started_by_id > 0 ? avatarNode(t.started_by_id) : null)
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
   const age = since > 0
     ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
@@ -2847,7 +2854,7 @@ function renderAdmin() {
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
         icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
         h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
-        h('div.det-meta', 'admin / ', h('span', { 'data-repo': '', text: S.data?.repo || S.settings.repo }),
+        h('div.det-meta', 'admin / ', repoLink(S.data?.repo || S.settings.repo, S.data?.code, 'det-meta-item det-meta-link'),
           h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
       h('div.thread-actions.admin-actions',
         h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
