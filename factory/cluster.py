@@ -40,20 +40,21 @@ class Cluster:
             raise RuntimeError("Kubernetes rejected the request.")
         return r.json()
 
+    def _condition_ended(self, state):
+        return any(c["type"] in ("FailureTarget", "Failed", "Complete", "SuccessCriteriaMet")
+                   and c["status"] == "True" for c in state.get("conditions", []))
+
     def status(self, job, attempt):
         data = self.call("GET", f"/tf-{job}-{attempt}")
         if not data:
             return "missing"
-        state = data.get("status", {})
-        ended = any(c["type"] in ("FailureTarget", "Failed", "Complete", "SuccessCriteriaMet")
-                    and c["status"] == "True" for c in state.get("conditions", []))
-        return "ended" if ended else "running"
+        return "ended" if self._condition_ended(data.get("status", {})) else "running"
 
     def delete(self, job, attempt):
         if attempt:
             self.call("DELETE", f"/tf-{job}-{attempt}", {"propagationPolicy": "Background"})
 
-    def start(self, job, attempt, deadline, image):
+    def _job_body(self, job, attempt, deadline, image):
         container = dict(name="agent", image=image, command=["python3", "/app/factory/worker.py"],
                          env=[dict(name="TF_INTERNAL", value=self.internal),
                               dict(name="TF_GRANT", value=self.token(job, attempt))],
@@ -64,5 +65,8 @@ class Cluster:
         template = dict(metadata=dict(labels=dict(app="agent")), spec=pod)
         spec = dict(backoffLimit=0, ttlSecondsAfterFinished=300, template=template,
                     activeDeadlineSeconds=max(1, deadline - int(time.time())))
-        self.call("POST", data=dict(apiVersion="batch/v1", kind="Job",
-                                   metadata=dict(name=f"tf-{job}-{attempt}"), spec=spec))
+        return dict(apiVersion="batch/v1", kind="Job",
+                    metadata=dict(name=f"tf-{job}-{attempt}"), spec=spec)
+
+    def start(self, job, attempt, deadline, image):
+        self.call("POST", data=self._job_body(job, attempt, deadline, image))

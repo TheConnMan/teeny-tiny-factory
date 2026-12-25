@@ -10,21 +10,18 @@ def hooks(store, repo, github=b"", linear=b"", jira=b"", bitbucket=b""):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
     specs = {
-        "github": (github, "X-Hub-Signature-256", "sha256="),
-        "linear": (linear, "Linear-Signature", ""),
-        "jira": (jira, "X-Hub-Signature", "sha256="),
-        "bitbucket": (bitbucket, "X-Hub-Signature", "sha256="),
+        "github": (github, "X-Hub-Signature-256", "sha256="), "linear": (linear, "Linear-Signature", ""),
+        "jira": (jira, "X-Hub-Signature", "sha256="), "bitbucket": (bitbucket, "X-Hub-Signature", "sha256="),
     }
 
     @app.post("/hooks/<provider>")
     def receive(provider):
-        if provider not in specs:
+        spec = specs.get(provider)
+        if not spec or not spec[0]:
             return "", 404
-        key, header, prefix = specs[provider]
-        if not key:
-            return "", 404
-        expected = prefix + hmac.digest(key, request.get_data(), hashlib.sha256).hex()
-        if not hmac.compare_digest(request.headers.get(header, "").encode(), expected.encode()):
+        key, header, prefix = spec
+        expected = prefix + hmac.new(key, request.get_data(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(request.headers.get(header, ""), expected):
             return "", 403
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
@@ -33,10 +30,9 @@ def hooks(store, repo, github=b"", linear=b"", jira=b"", bitbucket=b""):
             source = body.get("repository") or {}
             if not isinstance(source, dict) or str(source.get("full_name")).lower() != repo.lower():
                 return "", 403
-        elif provider == "linear":
-            ts = body.get("webhookTimestamp")
-            if type(ts) is not int or abs(time.time() * 1000 - ts) > 60000:
-                return "", 403
+        elif provider == "linear" and not (
+                type(ts := body.get("webhookTimestamp")) is int and abs(time.time() * 1000 - ts) <= 60000):
+            return "", 403
         delivery = hashlib.sha256(request.data).hexdigest()
         with store.pool.connection() as c:
             if store.delivered(c, delivery):
