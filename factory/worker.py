@@ -313,10 +313,6 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
     return proc.returncode, "".join(out_buf), "".join(err_buf)
 
 
-def model_id(raw: str) -> str:
-    return raw.strip()
-
-
 def write_opencode_config(home: Path, internal_url: str, grant: str, models: list[str]) -> Path:
     cfg_dir = home / ".config" / "opencode"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +322,7 @@ def write_opencode_config(home: Path, internal_url: str, grant: str, models: lis
             "tool_call": True, "reasoning": False, "attachment": False,
             "limit": {"context": 1000000, "output": 16384},
         }
-        for raw in models if (mid := model_id(raw))
+        for raw in models if (mid := raw.strip())
     }
     cfg = {
         "$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False, "snapshot": False, "lsp": False, "formatter": False,
@@ -387,7 +383,7 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
         timeout_s = float(os.environ.get("TF_AGENT_OPENCODE_TIMEOUT_MS") or 1_800_000.0) / 1000.0
     else:
         timeout_s = float(timeout_s)
-    mid = model_id(model)
+    mid = model.strip()
     env = clean_env({"HOME": str(home), "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_RIPGREP_PATH": "/usr/bin/rg", "TMPDIR": "/tmp"})
     cur_prompt = (
         "You are working on an isolated source snapshot. The factory handles Git, credentials, "
@@ -639,26 +635,28 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
                 raise RuntimeError("Implementer reported a PR but changed no files.")
             impact, reasons = impact_for(final_files)
-            review = run_review(final_files) if review_step else None
+            review = None
+            for revision in range(2):
+                review = run_review(final_files) if review_step else None
+                if not review or review["verdict"] != "revise" or revision:
+                    break
+                client.log("say", "Reviewer requested revision; asking implementer to repair once.")
+                findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
+                prompt = (
+                    "The PR reviewer requested changes. Fix the findings and reply with JSON: "
+                    "outcome (pr|question|no_pr), summary, question, reason, tested. Current-run edits are pending changes relative to the base; keep them.\n"
+                    f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
+                )
+                ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
+                if early := implementer_answer(ans, "pr"):
+                    return finish_early(early)
+                if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
+                    return finish_early(early)
+                final_files = current_diff()
+                if not final_files:
+                    raise RuntimeError("Implementer reported a PR but changed no files.")
+                impact, reasons = impact_for(final_files)
             if review:
-                if review["verdict"] == "revise":
-                    client.log("say", "Reviewer requested revision; asking implementer to repair once.")
-                    findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
-                    prompt = (
-                        "The PR reviewer requested changes. Fix the findings and reply with JSON: "
-                        "outcome (pr|question|no_pr), summary, question, reason, tested. Current-run edits are pending changes relative to the base; keep them.\n"
-                        f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
-                    )
-                    ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
-                    if early := implementer_answer(ans, "pr"):
-                        return finish_early(early)
-                    if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
-                        return finish_early(early)
-                    final_files = current_diff()
-                    if not final_files:
-                        raise RuntimeError("Implementer reported a PR but changed no files.")
-                    impact, reasons = impact_for(final_files)
-                    review = run_review(final_files)
                 if IMPACT_ORDER[review["impact"]] > IMPACT_ORDER[impact]:
                     reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
                 impact = max(impact, review["impact"], key=IMPACT_ORDER.get)

@@ -514,19 +514,16 @@ def create_app(engine, db, config, providers=None):
                 return error(404, "Run trace not found.")
             logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
                                 (ticket, row["run_id"])).fetchall()
-        pick = lambda key, fallback: row[key] if row[key] is not None else row[fallback]
-        tested = pick("job_tested", "tested") or []
-        checks = row["job_checks"]
-        if checks is None:
-            checks = [item for item in tested if isinstance(item, str) and item.startswith("ran `")]
-        ticket_keys = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
-                       "updated_at", "run", "status", "cost_usd", "tested", "impact", "impact_reasons", "review")
-        ticket_data = {key: row[key] for key in ticket_keys if row[key] is not None}
+        pick = lambda key: row[key] if row[key] is not None else row[key.removeprefix("job_")]
+        tested = pick("job_tested") or []
+        checks = row["job_checks"] if row["job_checks"] is not None else [
+            item for item in tested if isinstance(item, str) and item.startswith("ran `")]
+        ticket_data = {key: row[key] for key in row
+                       if not key.startswith("job_") and key not in ("ordinal", "run_id", "spent") and row[key] is not None}
         trace = {
             "ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs],
             "checks": checks, "tested": tested,
-            "impact": pick("job_impact", "impact"), "impact_reasons": pick("job_impact_reasons", "impact_reasons"),
-            "review": pick("job_review", "review"),
+            "impact": pick("job_impact"), "impact_reasons": pick("job_impact_reasons"), "review": pick("job_review"),
             "cost_usd": row["cost_usd"] if row["cost_usd"] is not None else row["spent"], "spend": row["spent"],
             "status": row["job_status"] or row["status"],
         }
