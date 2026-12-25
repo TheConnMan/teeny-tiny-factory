@@ -1,6 +1,6 @@
 # From label to reviewed commit
 
-One installation serves one repository. Both replicas can handle a request or pick up work. PostgreSQL coordinates them so a browser can reconnect to either one. The factory allows concurrent agents up to a configured ceiling (default 10), with three as the default setting. More web replicas do not raise that limit.
+One installation serves one repository. Both replicas can handle a request or pick up work. PostgreSQL coordinates them so a browser can reconnect to either one. The factory allows any whole number of concurrent agents, with three as the default setting.
 
 ```text
 Private browser  -> HTTPS proxy -> web :8080   -> Engine -> Store -> PostgreSQL

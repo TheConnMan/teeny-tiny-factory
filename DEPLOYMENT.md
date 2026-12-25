@@ -112,7 +112,7 @@ When a selected repository has no `tiny-factory.yaml` check command, a planner c
 
 Each ticket runs in a separate `batch/v1` Job with requests of `500m` CPU and `768Mi` RAM. Cluster Autoscaler or Karpenter can scale nodes when pending worker Pods cannot be scheduled; keep the node pool minimum large enough for the two engine replicas and set a maximum that bounds cost. Jobs carry `activeDeadlineSeconds` from the ticket deadline and are cleaned up after completion.
 
-Workers reach PostgreSQL only through the gate, so raising concurrency does not open direct database connections per worker. Size PostgreSQL for engine replicas, the gate's request pool and the small shared job state rather than one connection per agent. In Admin → Limits, raise **Tickets at once** above the default 3 up to the configured ceiling (default 10). Set `TF_MAX_CONCURRENT_LIMIT` on both engine replicas to change the ceiling; restart them after changing it. Increase it gradually while watching node capacity, model latency and spend.
+Workers reach PostgreSQL only through the gate, so raising concurrency does not open direct database connections per worker. Size PostgreSQL for engine replicas, the gate's request pool and the small shared job state rather than one connection per agent. In Admin → Limits, raise **Tickets at once** above the default 3 with no fixed ceiling. Increase it gradually while watching node capacity, model latency and spend.
 
 ## Upgrade and roll back
 

@@ -85,22 +85,12 @@ def number(raw, default=None):
     return default
 
 
-def max_concurrent_limit(config):
-    try:
-        value = int(config.get("TF_MAX_CONCURRENT_LIMIT", "10"))
-    except (TypeError, ValueError):
-        return 10
-    return value if value > 0 else 10
-
-
-def validate_settings(fields, repo, ceiling=10):
+def validate_settings(fields, repo):
     if fields.get("repo", repo).strip() != repo:
         return "repo", "The repository cannot be changed here."
     maximum = number(fields.get("max_concurrent", "1"))
     if not maximum:
         return "max_concurrent", "Enter a whole number of at least one."
-    if maximum > ceiling:
-        return "max_concurrent", f"Enter a whole number between 1 and {ceiling}."
     try:
         limit = float(fields.get("spend_limit_usd", "1"))
         if math.isfinite(limit) and limit > 0:
@@ -420,7 +410,7 @@ def create_app(engine, db, config, providers=None):
                         raise ValueError
                 except (ValueError, RecursionError):
                     return error(400, "Invalid workflow steps.")
-            problem = validate_settings(fields, config["TF_REPO"], max_concurrent_limit(config))
+            problem = validate_settings(fields, config["TF_REPO"])
             if problem:
                 key, message = problem
                 return error(200, message, {key: message})

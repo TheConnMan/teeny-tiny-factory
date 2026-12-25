@@ -129,10 +129,10 @@ def test_settings_and_stream(web):
     client, node, engine, *_ = web
     csrf = login(client)
     assert client.get("/api/settings").json == engine.settings.return_value
-    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("max_concurrent", "11"), ("spend_limit_usd", "inf")):
+    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("max_concurrent", "-1"), ("spend_limit_usd", "inf")):
         result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, key: value})
         assert key in result.json["fields"]
-    for value in ("4", "10"):
+    for value in ("4", "10", "20"):
         result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "max_concurrent": value})
         assert result.json["ok"]
     for route in ("settings", "pause", "resume"):
@@ -150,16 +150,6 @@ def test_settings_and_stream(web):
         assert b"event: online" in next(response.response)
         assert other.get("/api/state").json["online"] == ["root"]
     assert other.get("/api/state").json["online"] == []
-
-
-def test_settings_respect_configured_concurrency_ceiling(web):
-    client, _, _, _, config = web
-    config["TF_MAX_CONCURRENT_LIMIT"] = "5"
-    csrf = login(client)
-    ok = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "max_concurrent": "5"})
-    assert ok.json["ok"]
-    rejected = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "max_concurrent": "6"})
-    assert "max_concurrent" in rejected.json["fields"]
 
 
 @pytest.mark.parametrize("admin,role", [("", "member"), ("Bob", "member"), ("ALICE", "admin")])
