@@ -1,4 +1,6 @@
 FROM python:3.12-slim
+ARG TF_VERSION=dev
+ENV TF_VERSION=${TF_VERSION}
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
