@@ -225,7 +225,8 @@ class GitHub:
                 and head.get("ref", "").startswith("teeny-tiny/"))
 
     def pulls(self):
-        return [p for p in self._pages("/pulls", state="all") if self.owned_pull(p)]
+        return [p for p in self._pages("/pulls", state="open")
+                if self.owned_pull(p) and p.get("state", "open") == "open"]
 
     def find_pull(self, branch):
         pulls = self._pages("/pulls", state="all", head=f"{self.repo.split('/')[0]}:{branch}")
