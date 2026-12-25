@@ -1,11 +1,11 @@
 timeout: 30m
-check: 'python3 deploy/check-size.py && python3 deploy/check-boundaries.py && for f in web/static/*.js; do node --input-type=module --check < "$f" || exit 1; done && python3 -m pytest -q'
+check: 'python3 deploy/check-size.py && python3 deploy/check-boundaries.py && for f in web/static/*.js; do node --input-type=module --check < "$f" || exit 1; done && python3 -m pytest -q --ignore=tests/test_browser.py'
 workflow:
   - name: Plan
     read_only: true
     do: Read the ticket and repository. Plan or ask one question.
   - name: Implement
-    do: Implement the approved request, test and report the change.
+    do: Implement the approved request, run targeted pytest (including tests/test_browser.py -k for UI changes), and report the change.
   - name: PR Review
     read_only: true
     review: true
