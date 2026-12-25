@@ -749,7 +749,7 @@ const updateDocTitle = () => {
   const t = S.selected != null ? findTicket(S.selected) : null;
   setIf(document, 'title', S.route === 'admin' ? 'Admin · Tiny Factory'
     : (S.detailOpen && t) ? `${ticketRef(t)} ${t.title || ''} · Tiny Factory`
-    : 'Decision inbox · Tiny Factory');
+    : 'Tiny Factory');
 };
 
 function announceChange(prev, next) {
