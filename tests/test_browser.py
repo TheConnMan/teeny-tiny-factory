@@ -478,7 +478,10 @@ def test_deferred_merge_can_be_cancelled(system, tmp_path):
             expect(merge).to_have_attribute("data-action", "merge-cancel", timeout=10000)
             expect(merge).to_contain_text("Cancel merge")
             expect(page.locator(".composer-status-text")).to_have_text("Merging")
-            expect(page.locator('.shelf[data-shelf="merging"] .row[data-ticket="7"]')).to_have_count(1)
+            expect(page.locator('.shelf[data-shelf="merging"]')).to_have_count(0)
+            ci_row = page.locator('.shelf[data-shelf="ci"] .row[data-ticket="7"]')
+            expect(ci_row).to_have_count(1)
+            expect(ci_row.locator(".row-live-state")).to_have_text("Merging")
 
             with page.expect_response("**/api/merge/cancel?t=7") as response:
                 merge.click()
@@ -486,6 +489,7 @@ def test_deferred_merge_can_be_cancelled(system, tmp_path):
             assert response.value.json()["ticket"]["status"] == "waiting_ci"
             expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge", timeout=10000)
             expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
+            expect(page.locator('.shelf[data-shelf="ci"] .row[data-ticket="7"]')).to_have_count(1)
             assert repo.merged == 0
             assert not errors
         finally:

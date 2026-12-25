@@ -1,10 +1,12 @@
 /* Tiny Factory app · plain module, no library, no outside requests */
 
 const KEYS = {
-  shelfQ: 'ttf.shelf.queued', shelfW: 'ttf.shelf.working', shelfM: 'ttf.shelf.merging', shelfC: 'ttf.shelf.ci',
+  mode: 'ttf.mode.v1',
+  shelfQ: 'ttf.shelf.queued', shelfW: 'ttf.shelf.working', shelfC: 'ttf.shelf.ci',
+  sidebarW: 'ttf.sidebar.w', sidebarH: 'ttf.sidebar.hidden',
   folds: 'ttf.folds.v1', tab: 'ttf.tab.v2', mine: 'ttf.mine.v1', workOpen: 'ttf.workopen.v1'
 };
-const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
+const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['ci', KEYS.shelfC]];
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
@@ -44,7 +46,7 @@ const ICONS = {
   users: ['M6 7.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z', 'M2.2 13c0-2 1.7-3.4 3.8-3.4s3.8 1.4 3.8 3.4', 'M10.4 7a1.8 1.8 0 1 0 0-3.6', 'M10.8 9.8c1.8.2 3 1.5 3 3.2']
 };
 
-const GROUPS = ['needs', 'review', 'merging', 'ci', 'queued', 'working', 'done'];
+const GROUPS = ['needs', 'review', 'ci', 'queued', 'working', 'done'];
 const STATUS = {
   queued: ['queued', 'Queued'], running: ['running', 'Working'], question: ['question', 'Question'],
   no_pr: ['no pr', 'Declined'], pr_open: ['pr open', 'PR open'], waiting_ci: ['waiting for CI', ''],
@@ -63,7 +65,7 @@ const S = {
   detailOpen: false, pending: new Set(), pausePending: false, saving: false,
   adminDirty: false, adminTab: 'settings',
   returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
-  shelves: { review: true, merging: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
+  shelves: { review: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
@@ -322,7 +324,7 @@ const hasOpenPr = (t) => !!t && (Number(t.pr_number || 0) > 0 || !!t.pr_url
 const isMergingQueue = (t) => !!t && t.status === 'merging';
 const isFixingCi = (t) => !!t && isActiveTicket(t) && t.ci === 'failed';
 const isWaitingCi = (t) => !!t && !isFixingCi(t)
-  && (t.status === 'waiting_ci' || t.group === 'ci'
+  && (t.status === 'waiting_ci' || t.status === 'merging' || t.group === 'ci'
     || (t.status === 'pr_open' && t.ci === 'running'));
 
 const hasMergeConflict = t => !!t?.conflict;
@@ -340,14 +342,11 @@ function ciEffective(t) {
   return { raw, state, waiting, label: CI_LABELS[state] || CI_LABELS[raw] || '' };
 }
 
-const displayGroup = (t) => (isMergingQueue(t) ? 'merging' : isWaitingCi(t) ? 'ci' : t?.status === 'queued' ? 'queued'
+const displayGroup = (t) => (isWaitingCi(t) ? 'ci' : t?.status === 'queued' ? 'queued'
   : t?.group === 'needs' && t.status === 'pr_open' && !hasMergeConflict(t) && t.ci !== 'failed' ? 'review' : (t?.group || 'needs'));
 
 function groupRows(tickets, key) {
   const list = tickets.filter((t) => displayGroup(t) === key);
-  if (key === 'merging') {
-    return list.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-  }
   if (key === 'working') {
     const rank = (s) => (s === 'running' ? 0 : s === 'queued' ? 1 : 2);
     return list.sort((a, b) => (rank(a.status) - rank(b.status)) || ((b.updated_at || 0) - (a.updated_at || 0)));
@@ -356,7 +355,7 @@ function groupRows(tickets, key) {
 }
 
 function counts(tickets) {
-  const c = { needs: 0, review: 0, merging: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
+  const c = { needs: 0, review: 0, ci: 0, working: 0, done: 0, running: 0, queued: 0, waiting: 0 };
   for (const t of tickets) {
     const g = displayGroup(t);
     if (c[g] !== undefined) c[g]++;
@@ -482,7 +481,6 @@ function quickCommandsList() {
     && t.can_merge !== false && !S.mergePending.has(t.number));
   return [
     ['cmd-inbox', 'Inbox', 'inbox', true, navigateInbox],
-    ['cmd-merging', 'Merging', 'merged', true, () => setFilter('merging')],
     ['cmd-ci', 'Waiting on CI', 'prOpen', true, () => setFilter('ci')],
     ['cmd-working', 'Working', 'play', true, () => setFilter('working')],
     ['cmd-done', 'Done', 'check', true, () => setFilter('done')],
@@ -703,7 +701,7 @@ function updateChrome() {
   const pill = $('.pill');
   if (pill) {
     const cts = counts(d.tickets);
-    const live = cts.running + cts.waiting + cts.merging;
+    const live = cts.running + cts.waiting;
     const disc = !!S.stream.disconnected;
     const text = d.paused ? 'Paused' : disc ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
     const others = (d.online || []).filter((name) => name !== d.me);
@@ -759,7 +757,7 @@ function announceChange(prev, next) {
   const a = counts(prev.tickets), b = counts(next.tickets);
   if (GROUPS.some((g) => a[g] !== b[g]) || prev.paused !== next.paused) {
     const paused = next.paused ? ' New work is paused.' : '';
-    setSr(`Inbox updated. ${b.needs} need you, ${b.merging} merging, ${b.ci} waiting on CI, ${b.queued} queued, ${b.working} working, ${b.done} done.${paused}`);
+    setSr(`Inbox updated. ${b.needs} need you, ${b.ci} waiting on CI, ${b.queued} queued, ${b.working} working, ${b.done} done.${paused}`);
   }
 }
 
@@ -1731,7 +1729,7 @@ function buildRow(t) {
   const title = t.title || '(untitled)', selected = S.selected === t.number;
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
   S.rowSections.set(t.number, group);
-  const st = liveStatus(t), merging = group === 'merging';
+  const st = liveStatus(t);
   const liveState = st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
     : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
   const c = changeCounts(t);
@@ -1745,7 +1743,7 @@ function buildRow(t) {
   const login = String(t.started_by || ''), err = S.rowErrors.get(t.number);
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-  const cls = (!merging && group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
+  const cls = (group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
     + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
       'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
@@ -1791,7 +1789,7 @@ function renderInbox(opts = {}) {
   if (sideShelves) {
     const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
     const defs = [
-      ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
+      ['review', 'Ready for Review', S.shelves.review], ['ci', 'Waiting on CI', S.shelves.ci],
       ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
     ];
     replaceKeeping(sideShelves, ...defs.map(([key, label, open]) => {
@@ -1967,7 +1965,7 @@ function setFilter(f) {
   if (f in S.shelves) { S.shelves[f] = true; saveShelfState(); }
   updateNav();
   renderInbox({ preserve: true, resetList: true, resetDetail: true });
-  setSr('Showing ' + ({ merging: 'Merging', ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
+  setSr('Showing ' + ({ ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' }[f] || 'Inbox') + '.');
 }
 
 function navigateInbox() {
