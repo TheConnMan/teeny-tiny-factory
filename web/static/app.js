@@ -3096,8 +3096,10 @@ async function init() {
   const ok = await loadState({ initial: true });
   if (ok && S.data?.role === 'admin') await loadSettings();
   if (ok && S.data) {
-    S.detailOpen = !!r.detail;
-    selectRouteTicket(r.ticket);
+    const cur = parsePath();
+    if (cur.route === 'admin') return renderAdmin();
+    S.detailOpen = !!cur.detail;
+    selectRouteTicket(cur.ticket);
     const initTicket = S.selected != null ? findTicket(S.selected) : null;
     if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
     renderInbox();
