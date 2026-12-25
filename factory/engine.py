@@ -351,27 +351,31 @@ class Engine:
             self.store.put(sync, "workflow", self.host.workflow())
             if pulls:
                 self.store.put(sync, "base", next(iter(pulls.values()))["base"]["ref"])
+            refreshed = set()
             for issue in issues:
                 n = issue["number"]
+                pull = pulls.get(n)
                 try:
-                    self.refresh(issue, pulls.get(n), settings, importing)
+                    self.refresh(issue, pull, settings, importing)
                 except Exception:
                     continue
-            # GitHub can close the linked issue as part of an external merge.
-            visible = {issue["number"] for issue in issues}
+                if pull:
+                    refreshed.add(n)
+            # Reconcile tracked pull requests that no longer match an active issue label.
             for row in self.store.pending_reviews(sync):
                 n = row["number"]
-                pull = pulls.get(n)
-                if n in visible or not pull or pull["state"] != "closed":
+                if n in refreshed:
                     continue
                 try:
                     with self.store.lock(n) as c:
                         ticket = self.store.ticket(c, n)
-                        if (ticket.get("pr_number") == pull["number"]
-                                and ticket["status"] in ("pr_open", "waiting_ci", "merging")):
-                            project_pr(ticket, pull)
+                        number = ticket.get("pr_number") if ticket else None
+                        if not number or ticket["status"] not in ("pr_open", "waiting_ci", "merging"):
+                            continue
+                        project_pr(ticket, self.host.pr(number))
+                        if ticket["status"] in ("merged", "closed"):
                             ticket.pop("approval", None)
-                            self.save(c, ticket)
+                        self.save(c, ticket)
                 except Exception:
                     continue
             external = self.external
