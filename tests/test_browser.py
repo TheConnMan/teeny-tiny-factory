@@ -2494,6 +2494,60 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path):
             browser.close()
 
 
+def test_missing_setup_checklist_on_empty_inbox(system, tmp_path):
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    (tmp_path / "team-logins").write_text("reader:viewer:sample")
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32), lambda _: "")
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            assert node.state()["missing_setup"] == ["tickets", "code", "model"]
+            for scope in (page.locator("#side-main .empty"), page.locator(".detail-empty.home")):
+                expect(scope).to_contain_text("Ticket source")
+                expect(scope).to_contain_text("Code host")
+                expect(scope).to_contain_text("Model")
+                expect(scope.locator('a[href="/admin"]')).to_be_visible()
+                expect(scope).not_to_contain_text("All clear")
+                expect(scope).not_to_contain_text("Nothing needs you right now")
+            fits(page)
+            viewer = login(browser, origin, "reader", 1280, errors)
+            for scope in (viewer.locator("#side-main .empty"), viewer.locator(".detail-empty.home")):
+                expect(scope).to_contain_text("Ask an admin to finish setup in Admin connections.")
+                expect(scope.locator('a[href="/admin"]')).to_have_count(0)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_inbox_empty_all_clear_when_setup_complete(system, tmp_path):
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    secrets = {"app.json": '{"id": 123}', "app.pem": "pem", "model-key": "key"}
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32,
+                                          TF_MODEL_UPSTREAM="https://openrouter.ai/api/v1"),
+                               lambda name: secrets.get(name, ""))
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            assert node.state()["missing_setup"] == []
+            expect(page.locator("#side-main .empty")).to_contain_text("All clear. Nothing needs you right now.")
+            expect(page.locator(".detail-empty.home")).to_contain_text(
+                "Nothing needs you right now. New work will show up here when it needs a decision.")
+            expect(page.locator("[data-missing-setup]")).to_have_count(0)
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_home_horizon_logo_and_manual_ticket_selection(system, tmp_path):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")

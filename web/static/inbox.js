@@ -215,6 +215,16 @@ export function initShellUI() {
 
 /* ---------- inbox rendering ---------- */
 
+const SETUP_LABELS = { tickets: 'Ticket source', code: 'Code host', model: 'Model' };
+function setupChecklist() {
+  const missing = S.data?.missing_setup || [];
+  return missing.length && h('div.setup', { 'data-missing-setup': '' },
+    h('p', { text: 'Finish setup before work can start.' }),
+    h('ul.setup-list', ...missing.map((k) => h('li', { text: SETUP_LABELS[k] || k }))),
+    S.data?.role === 'admin' ? h('a.text-link', { href: '/admin', 'data-go': 'admin', text: 'Open Admin connections' })
+      : h('p', { text: 'Ask an admin to finish setup in Admin connections.' }));
+}
+
 function buildNeedsHeading(rows) {
   const started = hasStartedBy();
   const others = started
@@ -295,7 +305,8 @@ export function renderInbox(opts = {}) {
     const target = opts.preserve && !opts.resetList ? listTop : 0;
     const nodes = [buildNeedsHeading(needsRows)];
     if (!visible.length) {
-      nodes.push(h('div.empty', h('span.empty-k', { text: 'Inbox' }), h('p', { text: 'All clear. Nothing needs you right now.' })));
+      nodes.push(h('div.empty', h('span.empty-k', { text: 'Inbox' }),
+        setupChecklist() || h('p', { text: 'All clear. Nothing needs you right now.' })));
     } else if (!needsRows.length) nodes.push(h('div.side-empty', { text: 'Nothing needs you right now.' }));
     else nodes.push(...needsRows.map(buildRow));
     replaceKeeping(oldList, ...nodes);
@@ -349,13 +360,12 @@ export function renderInbox(opts = {}) {
       h('p.det-summary', { text: 'The link may be old, or the ticket was removed from the list.' }),
       h('div.det-actions', h('a.btn.primary', { href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back to inbox' })))));
   } else {
-    const empty = !S.data.tickets.length || !visible.length;
+    const empty = !S.data.tickets.length || !visible.length, setup = empty && setupChecklist();
     detPane.appendChild(h('div.detail-empty.home',
       h('img.horizon', { src: '/static/horizon.svg', alt: '', 'aria-hidden': 'true' }),
       h('h2', { text: 'Tiny Factory' }),
-      h('p', { text: empty
-        ? 'Nothing needs you right now. New work will show up here when it needs a decision.'
-        : 'Pick a ticket from the list to see what happened.' })));
+      empty ? (setup || h('p', { text: 'Nothing needs you right now. New work will show up here when it needs a decision.' }))
+        : h('p', { text: 'Pick a ticket from the list to see what happened.' })));
   }
   view.appendChild(detPane);
   if (sel) {

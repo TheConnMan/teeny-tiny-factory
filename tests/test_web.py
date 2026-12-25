@@ -508,6 +508,52 @@ def test_model_provider_env_status_precedence_and_redaction(web, monkeypatch):
     assert direct.status()["model"]["env"] == {"host": "openrouter.ai", "name": "OpenRouter"}
     assert "configured-env-key" not in repr(direct.status())
 
+def test_state_missing_setup_tracks_provider_saves_without_store_revision(web, monkeypatch):
+    import socket
+
+    from factory.github import GitHub
+    from factory.main import provider_store
+
+    _, _, engine, pool, config = web
+    config["TF_WORKER_SECRET"] = "p" * 32
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+    engine.revision.return_value = ("unchanged",)
+    engine.state.return_value = {"tickets": [{"number": 8}],
+                                 "missing_setup": ["tickets", "code", "model"]}
+    providers = provider_store(pool, config, lambda _: "")
+    client = create_app(engine, pool, config, providers).test_client()
+    csrf = login(client)
+    initial = client.get("/api/state")
+    assert initial.json["missing_setup"] == ["tickets", "code", "model"]
+    assert engine.state.call_count == 1
+
+    monkeypatch.setattr(GitHub, "verify", lambda self: None)
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    github = client.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, version="0", provider="github", action="connect", app_id="123", pem="pem"))
+    assert github.status_code == 200, github.json
+    partial = client.get("/api/state", headers={"If-None-Match": initial.headers["ETag"]})
+    assert partial.status_code == 200 and partial.json["missing_setup"] == ["model"]
+    assert partial.headers["ETag"] != initial.headers["ETag"]
+
+    model = client.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, version="1", provider="model", action="connect",
+        base_url="https://provider.test/v1", key="saved-key", model="org/model"))
+    assert model.status_code == 200, model.json
+    ready = client.get("/api/state", headers={"If-None-Match": partial.headers["ETag"]})
+    assert ready.status_code == 200 and ready.json["missing_setup"] == []
+    assert ready.headers["ETag"] != partial.headers["ETag"]
+    assert engine.state.call_count == 1 and engine.revision.call_count > 1
+
+
 def test_github_signin_admin_saves_rotation_across_replicas(web):
     from factory.main import provider_store
 

@@ -65,7 +65,11 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .mark-g{display:inline-block; flex:none; width:6px; height:6px; border-radius:1px; background:currentColor}
 .empty{padding:28px 16px 32px; display:flex; flex-direction:column; align-items:flex-start; gap:8px}
 .empty-k{font:var(--fs-small)/var(--lh-tight) var(--font-data); color:var(--muted)}
-.empty p{max-width:40ch; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2)}
+.empty p,.detail-empty p{max-width:40ch; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2)}
+.setup{display:flex; flex-direction:column; align-items:flex-start; gap:8px; text-align:left}
+.setup-list{margin:0; padding-left:18px; display:flex; flex-direction:column; gap:4px;
+  font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg)}
+.setup-list li{padding-left:2px}
 .horizon{display:block; width:min(100%,240px); height:auto; margin:0 auto}
 .detail-empty{padding:44px 28px; display:flex; flex-direction:column; align-items:flex-start; gap:8px}
 .detail-empty.home{min-height:100%; align-items:center; justify-content:center; text-align:center}

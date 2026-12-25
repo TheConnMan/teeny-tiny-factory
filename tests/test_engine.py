@@ -1255,6 +1255,38 @@ def test_workflow_model_overrides_are_snapshotted(system):
     assert a.state()["tickets"][0]["models"] == ["cpa/base", "cpa/review"]
 
 
+def test_missing_setup_reports_unconfigured_requirements(system):
+    (a, _), _, _, _ = system
+    base = dict(tickets="github", code="github", github={"configured": True},
+                linear={"configured": False}, jira={"configured": False}, model={"configured": True})
+
+    def with_status(**changes):
+        a.providers = SimpleNamespace(status=lambda: base | changes, model_config=lambda c=None: (None, None))
+
+    assert a.state()["missing_setup"] == []
+    with_status(github={"configured": False})
+    assert a.state()["missing_setup"] == ["tickets", "code"]
+    with_status(tickets="linear")
+    assert a.state()["missing_setup"] == ["tickets"]
+    with_status(code="bitbucket", bitbucket={"configured": False})
+    assert a.state()["missing_setup"] == ["code"]
+    with_status(model={"configured": False})
+    assert a.state()["missing_setup"] == ["model"]
+    with_status(tickets="both", linear={"configured": True}, github={"configured": False})
+    assert a.state()["missing_setup"] == ["tickets", "code"]
+    with_status(tickets="both", linear={"configured": True})
+    assert a.state()["missing_setup"] == []
+
+    def broken():
+        raise AttributeError("provider status unavailable")
+
+    a.providers = SimpleNamespace(status=broken, model_config=lambda c=None: (None, None))
+    assert a.state()["missing_setup"] == ["tickets", "code", "model"]
+    a.providers = SimpleNamespace(status=lambda: (_ for _ in ()).throw(KeyError("tickets")),
+                                  model_config=lambda c=None: (None, None))
+    assert a.state()["missing_setup"] == ["tickets", "code", "model"]
+
+
 def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, monkeypatch):
     import socket
 

@@ -69,6 +69,15 @@ def clean_text(value):
     return "" if re.fullmatch(r"(Update failed|Conflict fix failed|Conflict failed):?", out, re.I) else out
 
 
+def missing_setup(status):
+    def ok(name):
+        return bool((status.get(name) or {}).get("configured"))
+    tickets = status.get("tickets", "github")
+    tickets = ok("github") and (ok("linear") or ok("jira")) if tickets == "both" else ok(tickets)
+    return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))),
+                           ("model", ok("model"))) if not r]
+
+
 def render_inline(text):
     html = render_md(text).strip()
     return html[3:-4] if html.startswith("<p>") and html.endswith("</p>") and "<p>" not in html[3:-4] else html
@@ -437,9 +446,16 @@ def create_app(engine, db, config, providers=None):
     def state():
         user = g.user
         current = snapshot()
+        try:
+            status = providers.status() if providers is not None else None
+            missing = missing_setup(status) if status is not None else None
+        except (AttributeError, KeyError):
+            status, missing = None, ["tickets", "code", "model"]
         data = dict(current.shared, me=user["login"], role=user["role"], csrf=user["csrf"],
                     comment_author=user["author"], online=online(), version=version,
-                    code=providers.status().get("code", "github") if providers is not None else "github")
+                    code=status.get("code", "github") if status is not None else "github")
+        if missing is not None:
+            data["missing_setup"] = missing
         tag = digest(current.checksum + app.json.dumps(data, sort_keys=True))
         if request.if_none_match.contains_weak(tag):
             response = Response(status=304)
