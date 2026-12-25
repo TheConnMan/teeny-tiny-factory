@@ -120,22 +120,52 @@ For `pyproject.toml`, copy it (and the lockfile) instead of
 dependency-only build directory, or install the exported pinned requirements.
 Offline check example: `python3 -m pytest -q`.
 
+## Layer onto an existing CI or dev image
+
+If your repository already has a Linux Docker image with its toolchain and
+cached dependencies (for example a Node 22, Go, Rust, or Python CI image), you
+can turn it into a Tiny Factory worker by copying `opencode` and `worker.py`
+from the published worker image:
+
+```dockerfile
+FROM ghcr.io/curie-eng/tiny-factory-worker:<tag> AS tf-worker
+FROM your-existing-ci-image:tag
+USER root
+ENV OPENCODE_DISABLE_AUTOUPDATE=1 \
+    OPENCODE_DISABLE_MODELS_FETCH=1 \
+    OPENCODE_DISABLE_FREE_MODELS=1 \
+    OPENCODE_RIPGREP_PATH=/usr/bin/rg
+RUN command -v python3 >/dev/null && command -v git >/dev/null \
+ && (command -v rg >/dev/null || (apt-get update && apt-get install -y --no-install-recommends ripgrep && rm -rf /var/lib/apt/lists/*)) \
+ && (id -u 1000 >/dev/null 2>&1 || useradd --create-home --uid 1000 agent) \
+ && mkdir -p /app/factory /usr/local/share/opencode-config /work \
+ && chown -R 1000:1000 /work
+COPY --from=tf-worker /usr/local/bin/opencode /usr/local/bin/opencode
+COPY --from=tf-worker /app/factory/worker.py /app/factory/worker.py
+USER 1000:1000
+ENTRYPOINT ["python3", "/app/factory/worker.py"]
+```
+
+Ensure the UID 1000 user owns or can read your preinstalled toolchains and
+dependency caches, and that `$HOME/.config/opencode` is writable by UID 1000.
+
 ## Verify offline readiness
 
 Build the custom image from a directory containing only the Dockerfile and
-dependency manifests/lockfiles, then run a smoke test with no network:
+dependency manifests or lockfiles, then run the offline contract check with
+`--entrypoint ""` (otherwise Docker runs `/app/factory/worker.py` instead of
+the check command):
 
 ```sh
-docker build -t my-worker:test .
-docker run --rm --network=none my-worker:test \
-  python3 -c "import os; assert os.getuid() == 1000; print('offline ok')"
-docker run --rm --network=none my-worker:test \
-  sh -c 'test -x /usr/local/bin/opencode && test -x /usr/bin/rg'
+docker build -t my-worker:test . \
+ && docker run --rm --network=none --entrypoint "" my-worker:test \
+      sh -eu -c 'test "$(id -u)" -eq 1000 && test -x /usr/local/bin/opencode && command -v rg >/dev/null && test -f /app/factory/worker.py && python3 --version && git --version && echo "offline worker contract ok"'
 ```
 
 Confirm your language toolchain and dependency check also pass with
-`--network=none`, for example `go test ./...`, `cargo check --offline --locked`,
-`npm ci --offline --ignore-scripts && npm test`, or `python3 -m pytest -q`.
+`--network=none --entrypoint ""`, for example `go test ./...`,
+`cargo check --offline --locked`, `npm ci --offline --ignore-scripts && npm test`,
+or `python3 -m pytest -q`.
 
 ## Update `AGENT_IMAGE`
 
