@@ -80,8 +80,8 @@ def local_github(path: Path, state_path: Path, issues):
             self._dump()
             return result
 
-        def merge(self, number, sha):
-            result = super().merge(number, sha)
+        def merge(self, number, sha, base=None):
+            result = super().merge(number, sha, base=base)
             self._dump()
             return result
 
