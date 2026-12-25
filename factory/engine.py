@@ -166,15 +166,16 @@ class Engine:
             self.save(c, t)
             return n
 
-    def label_options(self, c=None):
+    def label_options(self, c=None, saved=None):
         source = self.ticket_source if self.ticket_source in ("linear", "jira") else "github"
         tracker = self.external if source in ("linear", "jira") else self.tracker
         if not tracker:
             raise ValueError("Connect the ticket source first.")
-        return dict(source=source, labels=tracker.labels(), selected=self.settings(c)["labels"])
+        return dict(source=source, labels=tracker.labels(), selected=self.settings(c, saved)["labels"])
 
-    def settings(self, c=None):
-        saved = self.store.get("settings", {}, c=c)
+    def settings(self, c=None, saved=None):
+        if saved is None:
+            saved = self.store.get("settings", {}, c=c)
         settings = {k: saved.get(k, v) for k, v in self.defaults.items()}
         settings["labels"] = saved.get("start_labels", {}).get(self.ticket_source, self.defaults["labels"])
         custom = saved.get("custom_steps")
@@ -211,7 +212,7 @@ class Engine:
                     circuit_breaker="tripped" if self.store.get("circuit_breaker") else "clear")
 
     def state(self):
-        contacts, can_reopen = self.store.contacts(), getattr(self.host, "can_reopen", True)
+        contacts, can_reopen = self.store.contacts(), self._can_reopen()
         ext_src = getattr(self.external, "source", "")
         tickets = self.store.tickets()
         return dict(repo=self.repo, now=now(), base_branch=self.store.get("base", "main"),
@@ -225,17 +226,30 @@ class Engine:
     def _log(self, c, kind, key, n, interface="engine", actor="factory", data=None):
         return self.store.record_decision(c, kind, key, n, interface, actor, data, now())
 
+    def _complete_steps(self, t, all_steps=False):
+        for step in t.get("steps", []):
+            if all_steps or step["state"] == "live":
+                step["state"] = "done"
+
+    def _log_merge(self, c, t, interface, login, pr, sha, base):
+        self._log(c, "merge", f"decision:merge:{interface}:{t['number']}:{pr}:{sha}", t["number"], interface, login,
+                  dict(pr_number=pr, head_sha=sha, base=base))
+
+    def _can_reopen(self):
+        return getattr(self.host, "can_reopen", True)
+
     def action(self, cmd, number, fields, login, token=None, github_id=None):
         with self.store.lock(number or 0) as c:
             if cmd in ("pause", "resume"):
                 self.store.put(c, "paused", cmd == "pause")
             elif cmd == "settings":
                 self.store.model_lock(c)
-                s = self.settings(c)
+                saved = self.store.get("settings", {}, c=c)
+                s = self.settings(c, saved)
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
                 if maximum < 1:
                     raise ValueError("Enter a whole number of at least one.")
-                custom = self.store.get("settings", {}, c=c).get("custom_steps")
+                custom = saved.get("custom_steps")
                 if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")
                 if "workflow_edit" in fields:
@@ -256,9 +270,9 @@ class Engine:
                     provider = getattr(self, "providers", None)
                     if provider:
                         provider.set_model(c, s["default_model"])
-                s["start_labels"] = self.store.get("settings", {}, c=c).get("start_labels", {})
+                s["start_labels"] = saved.get("start_labels", {})
                 if "labels" in fields:
-                    options, labels = self.label_options(c), fields["labels"]
+                    options, labels = self.label_options(c, saved), fields["labels"]
                     if (fields.get("label_source") != options["source"] or not isinstance(labels, list)
                             or not labels or not all(isinstance(v, str) and v in options["labels"] for v in labels)):
                         raise ValueError("Choose labels from the current ticket source.")
@@ -286,7 +300,7 @@ class Engine:
                 self.change(c, t, cmd, fields, login, token, github_id=github_id)
                 t["updated_at"] = now()
                 self.save(c, t)
-                return {"ticket": view(t, can_reopen=getattr(self.host, "can_reopen", True))}
+                return {"ticket": view(t, can_reopen=self._can_reopen())}
         return {}
 
     def change(self, c, t, cmd, fields, login, token, interface="web", source_key="", github_id=None):
@@ -319,7 +333,7 @@ class Engine:
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
             t.pop("approval")
             t.update(status="waiting_ci")
-        elif pr and cmd == "reopen" and view(t, can_reopen=getattr(self.host, "can_reopen", True))["can_reopen"]:
+        elif pr and cmd == "reopen" and view(t, can_reopen=self._can_reopen())["can_reopen"]:
             self.host.reopen(pr)
             project_pr(t, self.host.pr(pr))
         elif pr and view(t)["can_close"]:
@@ -339,11 +353,11 @@ class Engine:
             elif cmd == "merge" and view(t)["can_merge"]:
                 if current["ci"] == "running":
                     t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, base=current["base"]["ref"], at=now()))
-                    self._log(c, "merge", f"decision:merge:{interface}:{n}:{pr}:{sha}", n, interface, login, dict(pr_number=pr, head_sha=sha, base=current["base"]["ref"]))
+                    self._log_merge(c, t, interface, login, pr, sha, current["base"]["ref"])
                     return
                 self.host.merge(pr, sha, base=current["base"]["ref"])
                 t.update(status="merged", merged_by=login)
-                self._log(c, "merge", f"decision:merge:{interface}:{n}:{pr}:{sha}", n, interface, login, dict(pr_number=pr, head_sha=sha, base=current["base"]["ref"]))
+                self._log_merge(c, t, interface, login, pr, sha, current["base"]["ref"])
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
                 self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict", github_id=github_id)
             else:
@@ -465,9 +479,7 @@ class Engine:
                         if job:
                             self.cluster.delete(job["id"], job["attempt"])
                         self.store.cancel(c, n)
-                        for step in current.get("steps", []):
-                            if step["state"] == "live":
-                                step["state"] = "done"
+                        self._complete_steps(current)
                         current.update(status="stopped", summary="Start label removed.", dismissed=True,
                                        ended_at=now(), updated_at=now())
                         self.save(c, current)
@@ -577,8 +589,7 @@ class Engine:
                     t.pop("unconfirmed", None)
                     t.pop("errors", None)
                     t.update(failure="", ended_at=t.get("ended_at") or now())
-                    for step in t.get("steps", []):
-                        step["state"] = "done"
+                    self._complete_steps(t, True)
                     project_pr(t, pr)
                 if not recovered and not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
                         and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
@@ -754,9 +765,7 @@ class Engine:
     def fail(self, c, t, reason):
         self.keep_resume(t, self.store.job(c, t["number"]))
         self.store.cancel(c, t["number"])
-        for step in t.get("steps", []):
-            if step["state"] == "live":
-                step["state"] = "done"
+        self._complete_steps(t)
         t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
 
     def advance(self, c, t):
@@ -884,8 +893,7 @@ class Engine:
             if followup and callable(getattr(self.host, "comment", None)):
                 self.host.comment(pr["number"], f"Updated in {t['head_sha']}.\n\n{summary}".strip(),
                                   f"<!-- tf:update:{t['head_sha']} -->")
-            for step in t["steps"]:
-                step["state"] = "done"
+            self._complete_steps(t, True)
         else:
             text = safe(result.get("question") or summary)[:30000]
             if status == "failed" and job["task"].get("budget_blocked"):

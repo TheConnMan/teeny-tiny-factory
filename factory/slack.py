@@ -62,7 +62,6 @@ class SlackBot:
         self.client = client or httpx.Client(timeout=15)
         self.socket_factory = socket_factory or _connect_websocket
         self._bot_user_id = ""
-        self._bot_id = ""
         self._channel_id = self.channel if re.fullmatch(r"[CG][A-Z0-9]{8,}", self.channel) else ""
 
     def _call(self, method, payload=None, *, token=None):
@@ -88,7 +87,6 @@ class SlackBot:
         if not self._bot_user_id:
             data = self._call("auth.test")
             self._bot_user_id = data.get("user_id") or ""
-            self._bot_id = data.get("bot_id") or ""
             if not self._bot_user_id:
                 raise RuntimeError("Slack auth.test did not return user_id.")
         return self._bot_user_id
