@@ -249,7 +249,7 @@ def test_worker_guide_documents_base_contract_and_offline_recipes():
     assert "ghcr.io/curie-eng/tiny-factory-engine" in deployment
     assert "ghcr.io/curie-eng/tiny-factory-worker" in deployment
     blocks = [part.split("```", 1)[0] for part in guide.split("```dockerfile\n")[1:]]
-    recipes = [block for block in blocks if block.startswith("FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>")]
+    recipes = [block for block in blocks if block.startswith("FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>\n")]
     assert len(recipes) == 4
     allowed_copies = {
         "COPY go.mod go.sum /tmp/go-deps/",
@@ -264,7 +264,13 @@ def test_worker_guide_documents_base_contract_and_offline_recipes():
         assert users[0] == "root" and users[-1] == "agent"
         copies = [step for step in steps if step.startswith("COPY ")]
         assert copies and all(step in allowed_copies for step in copies)
-    assert "docker run --rm --network=none" in guide
+    layered = [block for block in blocks if block.startswith("FROM ghcr.io/curie-eng/tiny-factory-worker:<tag> AS ")]
+    assert len(layered) == 1
+    layered_steps = parse_instructions(layered[0])
+    assert layered_steps[-1] == 'ENTRYPOINT ["python3", "/app/factory/worker.py"]'
+    assert any("--from=tf-worker /usr/local/bin/opencode" in s for s in layered_steps)
+    assert any("--from=tf-worker /app/factory/worker.py" in s for s in layered_steps)
+    assert 'docker run --rm --network=none --entrypoint ""' in guide
     assert "paths:" in guide and "worker/Dockerfile" in guide
     assert "go.sum" in guide and "Cargo.lock" in guide
     assert "package-lock.json" in guide and "requirements.txt" in guide
