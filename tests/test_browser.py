@@ -560,12 +560,15 @@ def test_running_conflict_row_shows_live_indicator(system, tmp_path):
             expect(indicator).to_be_visible()
             expect(indicator).to_have_text("Fixing conflict")
             assert conflict_row.locator(".row-ico .is-spinning").count() == 0
-            icon_style = conflict_row.locator(".row-ico svg").evaluate(
-                "el => { const s = getComputedStyle(el); return [s.animationName, s.transform]; }")
-            assert icon_style == ["none", "none"], icon_style
-            dot = indicator.evaluate(
-                "el => { const s = getComputedStyle(el, '::before'); return [s.content, s.width, s.animationName]; }")
-            assert dot[0] not in ("none", "normal") and dot[1] == "6px" and dot[2] == "pulse", dot
+            icon_svg = conflict_row.locator(".row-ico svg")
+            expect(icon_svg).to_have_css("animation-name", "none")
+            expect(icon_svg).to_have_css("transform", "none")
+            page.wait_for_function("""() => {
+              const el = document.querySelector('.shelf[data-shelf="working"] .row[data-ticket="81"] .row-live-state.is-live');
+              if (!el) return false;
+              const s = getComputedStyle(el, '::before');
+              return s.content !== 'none' && s.content !== 'normal' && s.width === '6px' && s.animationName === 'pulse';
+            }""")
             assert_row_fits(conflict_row)
 
             for number in (82, 83, 84):
@@ -581,7 +584,10 @@ def test_running_conflict_row_shows_live_indicator(system, tmp_path):
 
             page.emulate_media(reduced_motion="reduce")
             expect(indicator).to_be_visible()
-            assert indicator.evaluate("el => getComputedStyle(el, '::before').animationName") == "none"
+            page.wait_for_function("""() => {
+              const el = document.querySelector('.shelf[data-shelf="working"] .row[data-ticket="81"] .row-live-state.is-live');
+              return Boolean(el) && getComputedStyle(el, '::before').animationName === 'none';
+            }""")
             assert_row_fits(conflict_row)
 
             phone = login(browser, origin, "alex", 360, errors)
