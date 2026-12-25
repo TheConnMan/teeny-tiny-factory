@@ -8,6 +8,8 @@ from github import Auth, GithubIntegration
 from github.PaginatedList import PaginatedList
 from github.Requester import Requester
 
+from .domain import dedupe_comment
+
 API = "api.github.com"
 
 def _id(value):
@@ -167,14 +169,6 @@ class GitHub:
         finally:
             self._close()
 
-    def alerts(self):
-        rows = []
-        for alert in self._pages("/dependabot/alerts", state="open"):
-            patched = (alert.get("security_vulnerability") or {}).get("first_patched_version") or {}
-            rows.append((alert["number"], alert["security_advisory"]["severity"],
-                         alert["dependency"]["package"]["name"], patched.get("identifier")))
-        return sorted(rows, key=lambda row: ("critical", "high", "medium", "low").index(row[1]))[:20]
-
     def labels(self):
         return [row["name"] for row in self._pages("/labels")]
 
@@ -222,19 +216,18 @@ class GitHub:
 
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")
+    def reviews(self, number): return self._pages(f"/pulls/{_id(number)}/reviews")
+    def review_comments(self, number): return self._pages(f"/pulls/{_id(number)}/comments")
 
     def comment(self, number, body, marker, token=None):
-        if not marker.strip(): raise ValueError("Missing comment marker.")
-        author = self.login if token is None else _field(self._json("GET", "/user", token=token), "login")
         with self._comment_lock:
-            for comment in self.comments(number):
-                user = comment.get("user") or {}
-                if user.get("login", "").casefold() != author.casefold(): continue
-                if token is None and user.get("type") != "Bot": continue
-                if marker in (comment.get("body") or ""): return comment
-            if marker not in body:
-                body += "\n\n" + marker
-            return self._json("POST", f"{self._root}/issues/{number}/comments", token=token, input={"body": body})
+            existing, full = dedupe_comment(
+                lambda: self.comments(number), body, marker,
+                lambda: self.login if token is None else _field(self._json("GET", "/user", token=token), "login"),
+                token is None)
+            if existing:
+                return existing
+            return self._json("POST", f"{self._root}/issues/{number}/comments", token=token, input={"body": full})
 
     def create_issue(self, title, body, labels, marker):
         if not title.strip() or not marker.strip(): raise ValueError("Missing issue title or marker.")
@@ -315,3 +308,7 @@ class GitHub:
         status, _, data = self._request("GET", self._root + "/contents/tiny-factory.yaml", raw=True)
         if status == 404: return ""
         return data.decode() if isinstance(data, bytes) else str(data)
+
+    def commits(self, branch=None):
+        return [dict(sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
+                for row in self._pages("/commits", **({"sha": branch} if branch else {}))]

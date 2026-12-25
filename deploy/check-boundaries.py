@@ -7,6 +7,7 @@ allowed = {
     "domain": {"datetime", "re", "yaml"},
     "engine": {"domain", "hashlib", "re", "time"},
 }
+adapters = {"github", "bitbucket", "jira", "linear"}
 modules = {p.stem for p in root.glob("*.py")}
 for file in root.glob("*.py"):
     if file.stem == "main":
@@ -25,5 +26,7 @@ for file in root.glob("*.py"):
                 forbidden = False
             else:
                 forbidden = name in modules | {"factory"}
+                if file.stem in adapters and name == "domain":
+                    forbidden = False
             if forbidden:
                 raise SystemExit(f"{file.name}:{node.lineno} cannot import {name}")

@@ -1,0 +1,3 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"The user answered port 8080.\n{\"decision\":\"build\",\"summary\":\"Document port 8080\",\"plan\":\"Write the selected port to README.\",\"test_command\":\"grep -q 8080 README.md\"}"}}
+{"type":"step_finish","part":{"reason":"stop"}}

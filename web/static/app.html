@@ -1,11 +1,10 @@
 <!doctype html>
-<html lang="en" data-look="dusk" data-mode="dark">
+<html lang="en" data-look="dusk">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="dark">
 <title>Decision inbox · Tiny Factory</title>
-<script src="/static/mode.js"></script>
 <link rel="icon" href="/favicon.ico" type="image/svg+xml">
 <link rel="stylesheet" href="/static/themes.css">
 <link rel="stylesheet" href="/static/app.css">
@@ -19,6 +18,7 @@
       <div class="side-brand">
         <a class="brand" href="/" data-go="inbox" data-focus="brand">Tiny Factory</a>
         <span class="side-version">dev</span>
+        <span class="side-repo" data-repo></span>
       </div>
       <button class="side-search" type="button" data-quick-open data-focus="side-search" aria-label="Search tickets and commands">
         <span class="side-search-ico" data-icon-search aria-hidden="true"></span>
@@ -30,14 +30,11 @@
     <div class="side-shelves" id="side-shelves"></div>
     <div class="side-footer" id="side-footer">
       <button class="side-icon-btn" type="button" data-go="admin" data-focus="admin-btn" title="Admin" aria-label="Admin"><span data-icon-admin aria-hidden="true"></span></button>
-      <button class="side-icon-btn daynight-btn" type="button" data-theme-mode-toggle data-focus="mode-btn" title="Switch to light" aria-label="Switch to light"></button>
       <button class="side-icon-btn" type="button" data-action="pause" data-focus="pause-btn" disabled title="Pause" aria-label="Pause"><span data-icon-pause aria-hidden="true"></span></button>
       <button class="side-icon-btn" type="button" data-logout title="Sign out" aria-label="Sign out"><span data-icon-logout aria-hidden="true"></span></button>
       <button class="pill" type="button" data-focus="pause-pill" title="Status">Connecting</button>
     </div>
   </aside>
-  <button class="side-show" type="button" data-sidebar-toggle title="Show sidebar (Ctrl+B)" aria-label="Show sidebar" hidden></button>
-  <div class="side-resizer" data-side-resizer role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
   <main class="main-pane" id="main" tabindex="-1">
     <div id="view" aria-live="off"></div>
   </main>
@@ -56,7 +53,6 @@
     <div id="quick-list" class="quick-list" role="listbox" aria-label="Results"></div>
   </div>
 </dialog>
-<div id="theme-toast" class="theme-toast" role="status" aria-live="polite" hidden></div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden>
   <span class="toast-text"></span>
   <button class="icon-btn" type="button" data-toast-close aria-label="Dismiss message">

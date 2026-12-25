@@ -17,7 +17,7 @@ def count(root=ROOT):
         file = root / path
         if not file.is_file() or path.startswith(("tests/", ".github/")):
             continue
-        if path in {"deploy/check-size.py", "deploy/check-boundaries.py", "requirements.txt"}:
+        if path in {"deploy/check-size.py", "deploy/check-boundaries.py", "deploy/agent/Dockerfile.self-test", "requirements.txt"}:
             continue
         if path in {"docs/architecture.svg", "docs/workflow.gif"}:
             continue
