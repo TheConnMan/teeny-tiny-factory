@@ -1,4 +1,5 @@
 """PostgreSQL owns cross-node exclusion and the disposable GitHub cache."""
+import base64
 from contextlib import contextmanager
 from psycopg.types.json import Jsonb
 
@@ -32,6 +33,8 @@ CREATE TABLE IF NOT EXISTS slack_runs(
 CREATE TABLE IF NOT EXISTS decision_events(id bigserial PRIMARY KEY, at bigint NOT NULL,
  event_key text UNIQUE NOT NULL, ticket bigint, interface text, actor text, kind text NOT NULL,
  data jsonb NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS screenshots(ticket bigint NOT NULL, sha text NOT NULL, name text NOT NULL,
+ data bytea NOT NULL, PRIMARY KEY(ticket, sha, name));
 """
 
 
@@ -69,6 +72,21 @@ class Store:
     def ticket(self, c, n):
         row = c.execute("SELECT data FROM inbox WHERE number=%s", (n,)).fetchone()
         return row["data"] if row else {}
+
+    def save_screenshots(self, c, ticket, sha, images):
+        c.execute("DELETE FROM screenshots WHERE ticket=%s AND sha=%s", (ticket, sha))
+        for name in ("before", "after"):
+            encoded = images.get(name)
+            if isinstance(encoded, str) and encoded:
+                c.execute("INSERT INTO screenshots VALUES(%s,%s,%s,%s)",
+                          (ticket, sha, name, base64.b64decode(encoded, validate=True)))
+
+    def screenshot(self, ticket, name, sha=None):
+        with self.pool.connection() as c:
+            row = c.execute("""SELECT s.data FROM screenshots s JOIN inbox i ON i.number=s.ticket
+                WHERE s.ticket=%s AND s.name=%s AND i.data->>'head_sha'=s.sha
+                AND (%s::text IS NULL OR s.sha=%s)""", (ticket, name, sha, sha)).fetchone()
+            return bytes(row["data"]) if row else None
 
     def revision(self):
         with self.pool.connection() as c:

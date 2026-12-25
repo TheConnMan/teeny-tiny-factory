@@ -263,7 +263,7 @@ class Client:
         self.req("POST", "/result", {
             "status": status, "summary": redact(summary, self.grant), "question": redact(question, self.grant),
             "files": files or {}, "tested": [redact(item, self.grant) for item in (tested or [])],
-            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks") if key in extra},
+            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks", "screenshots") if key in extra},
         })
         return 0 if status != "failed" else 1
 
@@ -317,6 +317,30 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
     if timed_out:
         raise TimeoutError(f"{name} timed out after {int(timeout_s)}s")
     return proc.returncode, "".join(out_buf), "".join(err_buf)
+
+
+def capture_screenshot(client: Client, repo: Path, cmd: str, name: str, work_dir: Path, timeout_s: float) -> str | None:
+    target, fallback = work_dir / f"{name}.png", repo / f"{name}.png"
+    original = fallback.read_bytes() if fallback.is_file() and not fallback.is_symlink() else None
+    try:
+        code, _, _ = run_process(["sh", "-c", cmd, "screenshot", str(target)], repo,
+                                 clean_env({"TF_SCREENSHOT_OUT": str(target)}),
+                                 min(timeout_s, 30.0), client, f"Screenshot {name}")
+        path = (target if target.is_file() and not target.is_symlink()
+                else fallback if fallback.is_file() and not fallback.is_symlink() else None)
+        if code != 0 or path is None or path.stat().st_size > 512 * 1024:
+            return None
+        data = path.read_bytes()
+    except (OSError, RuntimeError):
+        return None
+    finally:
+        target.unlink(missing_ok=True)
+        if fallback.is_file() and not fallback.is_symlink():
+            if original is None:
+                fallback.unlink(missing_ok=True)
+            elif fallback.read_bytes() != original:
+                fallback.write_bytes(original)
+    return base64.b64encode(data).decode("ascii") if 0 < len(data) <= 512 * 1024 else None
 
 
 def model_id(raw: str) -> str:
@@ -516,6 +540,18 @@ def execute_task(client: Client, work_dir: Path) -> int:
         setup_after = scan_repo(repo)
 
     current_diff = lambda: diff_files(baseline, scan_repo(repo), setup_before, setup_after)
+    screenshot_cmd = str(task.get("screenshot") or "").strip()
+    shots = {}
+
+    def capture(name: str) -> None:
+        if screenshot_cmd and (encoded := capture_screenshot(client, repo, screenshot_cmd, name, work_dir, timeout_s)):
+            shots[name] = encoded
+
+    def shot_extra() -> dict:
+        return {"screenshots": shots} if shots else {}
+
+    if kind != "check":
+        capture("before")
 
     def checkpoint_partial() -> None:
         if completed > 0:
@@ -588,8 +624,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 run_check(check_cmd, label="Conflict check")
                 files = current_diff()
                 impact, reasons = impact_for(files)
+                capture("after")
                 return client.result("pr", summary=f"Resolved conflicts in {', '.join(targets)}.", files=files,
-                                     tested=tested, impact=impact, impact_reasons=reasons, checks=executed)
+                                     tested=tested, impact=impact, impact_reasons=reasons, checks=executed, **shot_extra())
             edited = "NOTE.md"
             for i in range(start_index, len(steps)):
                 step = steps[i]
@@ -614,8 +651,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 client.checkpoint(i + 1, summary, current_diff(), plan, check_cmd)
             files = current_diff()
             impact, reasons = impact_for(files)
+            capture("after")
             return client.result("pr", summary=f"Scripted change to {edited}.", files=files, tested=tested,
-                                 impact=impact, impact_reasons=reasons, checks=executed)
+                                 impact=impact, impact_reasons=reasons, checks=executed, **shot_extra())
         except Exception:
             checkpoint_partial()
             raise
@@ -681,7 +719,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 summary = str(ans.get("summary") or summary)
             if early := run_check(check_cmd, ticket, repair=True, label="Conflict check"):
                 return finish_early(early)
-            return client.result("pr", summary=summary or f"Resolved conflicts in {', '.join(targets)}.", files=current_diff(), tested=tested)
+            capture("after")
+            return client.result("pr", summary=summary or f"Resolved conflicts in {', '.join(targets)}.", files=current_diff(), tested=tested, **shot_extra())
         saw_check = any(is_check(s) for s in steps[:start_index])
         for i in range(start_index, len(steps)):
             step = steps[i]
@@ -751,7 +790,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
             impact = max(impact, review["impact"], key=IMPACT_ORDER.get)
         extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
-        return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
+        capture("after")
+        return client.result("pr", summary=summary, files=final_files, tested=tested, **extra, **shot_extra())
     except Exception:
         checkpoint_partial()
         raise

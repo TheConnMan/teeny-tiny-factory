@@ -177,6 +177,35 @@ def test_state_renders_safe_ticket_markdown(web):
     assert "alert(4)" not in state["tested_html"][1]
 
 
+def test_screenshot_route_requires_auth(web):
+    client, _, engine, _, _ = web
+    sha = "a" * 40
+    shot = b"\x89PNG\r\n\x1a\nbefore"
+    ticket = {
+        "number": 8, "head_sha": sha,
+        "screenshots": {"sha": sha, "names": ["before", "after"]},
+    }
+    engine.state.return_value = {"tickets": [ticket]}
+    engine.screenshot.side_effect = lambda n, name, requested=None: shot if (
+        n == 8 and name in ("before", "after") and requested in (None, sha)) else None
+    url = f"/tickets/8/screenshots/{sha}/before.png"
+    assert client.get(url).status_code == 401
+    login(client)
+    state = client.get("/api/state").json["tickets"][0]
+    assert state["screenshots"] == [
+        {"name": "before", "url": f"/tickets/8/screenshots/{sha}/before.png"},
+        {"name": "after", "url": f"/tickets/8/screenshots/{sha}/after.png"},
+    ]
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.mimetype == "image/png" and response.data == shot
+    assert client.get(f"/tickets/8/screenshots/{'b' * 40}/before.png").status_code == 404
+    assert client.get("/tickets/8/screenshots/other.png").status_code == 404
+    engine.revision.return_value = 2
+    engine.state.return_value = {"tickets": [dict(ticket, head_sha="b" * 40)]}
+    assert "screenshots" not in client.get("/api/state").json["tickets"][0]
+
+
 def test_action_response_renders_ticket_markdown(web):
     client, _, engine, _, _ = web
     engine.action.return_value = {"ticket": {

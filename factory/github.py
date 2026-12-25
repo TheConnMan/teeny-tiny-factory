@@ -230,6 +230,13 @@ class GitHub:
         return _json(self._request("POST", self._root + "/pulls",
                                    json={"head": branch, "base": base, "title": title, "body": body}))
 
+    def update_pull(self, number, body):
+        return _json(self._request("PATCH", f"{self._root}/pulls/{_id(number)}", json={"body": body}))
+
+    def upload_attachment(self, number, name, data):
+        path = f"{self._root}/issues/{_id(number)}/attachments"
+        return _field(_json(self._request("POST", path, files={"file": (name, data, "image/png")})), "url")
+
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")
     def reviews(self, number): return self._pages(f"/pulls/{_id(number)}/reviews")

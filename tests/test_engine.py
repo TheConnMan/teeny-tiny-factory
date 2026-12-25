@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import hashlib
 import json
@@ -29,6 +30,11 @@ class Repo(Fake):
     base = "main"
     entries = []
     pr_num = 9
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.uploads = []
+        self.pr_body = ""
 
     def labels(self):
         return ["teeny-tiny", "bug"]
@@ -64,6 +70,13 @@ class Repo(Fake):
         self.created = True
         self.pr_body = body
         return self._make_pull()
+
+    def upload_attachment(self, number, name, data):
+        self.uploads.append((number, name, data))
+        return f"https://github.com/user-attachments/assets/{name}"
+
+    def update_pull(self, number, body):
+        self.pr_body = body
 
     def comments(self, number):
         return self.entries.copy() if number == 7 else []
@@ -1755,6 +1768,8 @@ def test_workflow_review_model_and_pr_review_step():
     plain = workflow("")
     assert not any(step["name"] == "PR Review" for step in plain["steps"])
     assert "review_model" in plain and plain["review_model"] == ""
+    assert plain["screenshot"] == ""
+    assert workflow("screenshot: make shots\ncheck: 'true'")["screenshot"] == "make shots"
 
 
 def test_finish_persists_impact_review_and_proof_of_work(system):
@@ -1785,6 +1800,50 @@ def test_finish_persists_impact_review_and_proof_of_work(system):
     assert "pytest" in body
     assert "Reviewer: **revise** (cpa/reviewer)" in body
     assert "Needs a test" in body
+
+
+def test_screenshots_upload_embed_and_store_per_head_sha(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    before = base64.b64encode(b"\x89PNG\r\n\x1a\nbefore").decode()
+    after = base64.b64encode(b"\x89PNG\r\n\x1a\nafter").decode()
+    finish_result(a, jobs, pool, {"README.md": encode("new\n")},
+                  screenshots={"before": before, "after": after})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    sha = ticket["head_sha"]
+    assert ticket["screenshots"] == {"sha": sha, "names": ["before", "after"]}
+    assert repo.uploads == [(9, "before.png", b"\x89PNG\r\n\x1a\nbefore"),
+                            (9, "after.png", b"\x89PNG\r\n\x1a\nafter")]
+    assert "| Before | After |" in repo.pr_body
+    assert "https://github.com/user-attachments/assets/before" in repo.pr_body
+    assert "https://github.com/user-attachments/assets/after" in repo.pr_body
+    assert a.store.screenshot(7, "before", sha) == b"\x89PNG\r\n\x1a\nbefore"
+    assert a.store.screenshot(7, "after") == b"\x89PNG\r\n\x1a\nafter"
+    assert a.store.screenshot(7, "before", "0" * 40) is None
+    with a.store.lock(7) as c:
+        a.store.save_screenshots(c, 7, sha, {"before": before})
+    assert a.store.screenshot(7, "before", sha) == b"\x89PNG\r\n\x1a\nbefore"
+    assert a.store.screenshot(7, "after", sha) is None
+
+
+def test_screenshot_upload_failure_still_publishes(system, monkeypatch):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+
+    def fail(*args):
+        raise ValueError("attachments unavailable")
+
+    monkeypatch.setattr(repo, "upload_attachment", fail)
+    before = base64.b64encode(b"\x89PNG\r\n\x1a\nbefore").decode()
+    finish_result(a, jobs, pool, {"README.md": encode("new\n")},
+                  screenshots={"before": before})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    assert "| Before | After |" not in repo.pr_body
+    assert a.store.screenshot(7, "before", ticket["head_sha"]) == b"\x89PNG\r\n\x1a\nbefore"
 
 
 def test_review_and_inline_comments_queue_once(system):

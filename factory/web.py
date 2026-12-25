@@ -80,6 +80,14 @@ def render_ticket(ticket):
     t["messages"] = [dict(m, text_html=render_md(clean_text(m.get("text")) if m.get("who") == "agent"
                                                 else (m.get("text") or ""))) for m in t.get("messages") or []]
     t["tested_html"] = [render_inline(str(item)) for item in (t.get("tested") if isinstance(t.get("tested"), list) else [])]
+    shots = t.get("screenshots")
+    if isinstance(shots, dict):
+        sha, names = shots.get("sha"), shots.get("names")
+        if sha and sha == t.get("head_sha") and isinstance(names, list):
+            t["screenshots"] = [dict(name=name, url=f"/tickets/{t['number']}/screenshots/{sha}/{name}.png")
+                                for name in ("before", "after") if name in names]
+        else:
+            t.pop("screenshots", None)
     return t
 
 
@@ -403,6 +411,16 @@ def create_app(engine, db, config, providers=None):
             return jsonify(providers.status())
         except providers.invalid as exc:
             return error(400, str(exc))
+
+    @app.get("/tickets/<int:n>/screenshots/<name>.png")
+    @app.get("/tickets/<int:n>/screenshots/<sha>/<name>.png")
+    def screenshot(n, name, sha=None):
+        if name not in ("before", "after") or (sha is not None and not re.fullmatch(r"[a-f0-9]{40}", sha)):
+            abort(404)
+        data = engine.screenshot(n, name, sha)
+        if not data:
+            abort(404)
+        return Response(data, mimetype="image/png")
 
     @app.get("/api/labels")
     def labels():

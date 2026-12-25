@@ -1364,8 +1364,27 @@ function buildThreadMessage(m) {
     md('div', 'msg-text md', m.text_html, text));
 }
 
+function buildScreenshots(t) {
+  const shots = Array.isArray(t.screenshots) ? t.screenshots.filter((s) =>
+    s && ['before', 'after'].includes(s.name) && typeof s.url === 'string'
+    && /^\/tickets\/\d+\/screenshots\/(?:[a-f0-9]{40}\/)?(before|after)\.png$/.test(s.url)
+    && s.url.endsWith(`/${s.name}.png`)) : [];
+  if (!shots.length) return null;
+  const order = { before: 0, after: 1 };
+  shots.sort((a, b) => order[a.name] - order[b.name]);
+  return h('section.sec.screenshots', { 'aria-label': 'Screenshots' },
+    h('h3.sec-label', { text: 'Screenshots' }),
+    h('div.screenshot-grid', ...shots.map((s) => {
+      const label = s.name === 'before' ? 'Before' : 'After';
+      return h('figure.screenshot',
+        h('figcaption', { text: label }),
+        h('img', { src: s.url, alt: label + ' screenshot', loading: 'lazy' }));
+    })));
+}
+
 function buildDetailTabs(t) {
   const tabs = [{ key: 'chat', label: 'Chat', body: () => [
+    buildScreenshots(t),
     buildThread(t), btn('button.chat-latest', { 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))
   ] }];
   const checks = buildChecks(t);

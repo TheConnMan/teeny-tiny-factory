@@ -323,6 +323,18 @@ def create_gate(db, config, providers=None):
                 abort(400)
             if any(secret.encode() in decoded for secret in g.secrets):
                 abort(400)
+        if "screenshots" in data:
+            shots = data["screenshots"]
+            if (not isinstance(shots, dict) or set(shots) - {"before", "after"}
+                    or not all(isinstance(value, str) for value in shots.values())):
+                abort(400)
+            for encoded in shots.values():
+                try:
+                    decoded = base64.b64decode(encoded, validate=True)
+                except (TypeError, ValueError):
+                    abort(400)
+                if not 0 < len(decoded) <= 512 * 1024 or any(secret.encode() in decoded for secret in g.secrets):
+                    abort(400)
         if request.path == "/checkpoint":
             index = data.get("index")
             if type(index) is not int or not 0 <= index <= 2**31 - 1:

@@ -1,3 +1,4 @@
+import base64
 import json
 import time
 
@@ -7,6 +8,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from factory.github import GitHub
+from factory.publish import Publisher
 
 BOT = {"type": "Bot", "login": "factory[bot]"}
 HEAD = {
@@ -140,6 +142,42 @@ def test_issue_event_identity_and_cache(github):
     assert calls[3].url.path == ROOT + "/issues/3/events"
     assert calls[3].url.params["page"] == "2"
     assert len(calls) == 7
+
+
+def test_upload_attachment_and_update_pull_body(github):
+    gh, pending, calls = github
+    upload_url = "https://github.com/user-attachments/assets/1"
+    pending.extend([{"url": upload_url}, PULL])
+    png = b"\x89PNG\r\n\x1a\nbefore"
+    assert gh.upload_attachment(4, "before.png", png) == upload_url
+    assert gh.update_pull(4, "Updated body") == PULL
+    upload, patch = calls
+    assert upload.method == "POST"
+    assert upload.url.path == ROOT + "/issues/4/attachments"
+    assert upload.headers["Content-Type"].startswith("multipart/form-data")
+    assert b'name="file"' in upload.content and b"before.png" in upload.content and png in upload.content
+    assert patch.method == "PATCH"
+    assert patch.url.path == ROOT + "/pulls/4"
+    assert json.loads(patch.content) == {"body": "Updated body"}
+
+
+def test_pr_body_screenshot_table(github):
+    gh, pending, calls = github
+    before_url = "https://github.com/user-attachments/assets/before"
+    after_url = "https://github.com/user-attachments/assets/after"
+    pending.extend([{"url": before_url}, {"url": after_url}, PULL])
+    shots = {
+        "before": base64.b64encode(b"\x89PNG\r\n\x1a\nbefore").decode(),
+        "after": base64.b64encode(b"\x89PNG\r\n\x1a\nafter").decode(),
+    }
+    Publisher(gh)._attach_screenshots(gh, 4, "Base body", shots)
+    before_req, after_req, patch = calls
+    assert before_req.url.path == after_req.url.path == ROOT + "/issues/4/attachments"
+    assert patch.method == "PATCH" and patch.url.path == ROOT + "/pulls/4"
+    body = json.loads(patch.content)["body"]
+    assert body.startswith("Base body")
+    assert "| Before | After |" in body
+    assert f"![before]({before_url})" in body and f"![after]({after_url})" in body
 
 
 def test_open_factory_pulls(github):

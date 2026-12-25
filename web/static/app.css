@@ -95,6 +95,10 @@ h1{margin:0; font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:v
 .sec-label.ok .ico{color:var(--ok)}
 .sec-label.warn .ico{color:var(--note)}
 .checks{display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px 24px}
+.screenshot-grid{display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px}
+.screenshot{margin:0; min-width:0; overflow:hidden; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--bg)}
+.screenshot figcaption{padding:6px 10px; border-bottom:1px solid var(--line); font:var(--fs-small)/var(--lh-tight) var(--font-data); color:var(--fg-2)}
+.screenshot img{display:block; width:100%; height:auto; background:#fff}
 .check-col .sec-label{margin-bottom:4px}
 .check-list li{display:flex; align-items:flex-start; gap:8px; padding:6px 0; border-top:1px solid var(--line); font:13px/1.45 var(--font-data); color:var(--fg-2); overflow-wrap:anywhere}
 .check-list .ico{margin-top:3px}

@@ -56,7 +56,7 @@ def valid_model(value):
 def workflow(text, custom=None):
     try:
         data = yaml.safe_load(text) or {}
-        if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "workflow", "image", "review_model"}:
+        if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "workflow", "image", "review_model", "screenshot"}:
             raise ValueError
         timeout = re.fullmatch(r"(\d+)\s*([smh])", str(data.get("timeout", "30m")).strip().lower())
         seconds = int(timeout[1]) * {"s": 1, "m": 60, "h": 3600}[timeout[2]]
@@ -85,7 +85,7 @@ def workflow(text, custom=None):
             steps.append(step)
         steps.append(dict(key="check", name="Check", state="pending", do="", read_only=False))
         return dict(steps=steps, timeout=seconds, setup=data.get("setup", "").strip(),
-                    check=data.get("check", "").strip(), review_model=review_model)
+                    check=data.get("check", "").strip(), screenshot=data.get("screenshot", "").strip(), review_model=review_model)
     except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise ValueError("Check tiny-factory.yaml models, step names, commands and timeout (1s to 24h).") from None
 
@@ -178,6 +178,8 @@ def project_pr(t, pr):
     ci = pr.get("ci", "none")
     dirty = pr.get("mergeable_state") in ("dirty", "conflict")
     status = ("waiting_ci" if ci == "running" else "pr_open") if state == "open" else state
+    if isinstance(t.get("screenshots"), dict) and t["screenshots"].get("sha") != pr["head"]["sha"]:
+        t.pop("screenshots", None)
     t.update(pr_number=pr["number"], pr_url=pr["html_url"], branch=pr["head"]["ref"],
              base_branch=pr["base"]["ref"], head_sha=pr["head"]["sha"], conflict=dirty, ci=ci,
              ci_url=pr.get("ci_url", ""), merged_by=(pr.get("merged_by") or {}).get("login", ""),

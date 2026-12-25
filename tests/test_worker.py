@@ -218,6 +218,7 @@ def test_scripted_offline_pr_checkpoints_question_no_pr_and_conflict(tmp_path):
     res = srv.results[0]
     assert res["status"] == "pr"
     assert "README.md" in res["files"]
+    assert "screenshots" not in res
     assert "Scripted agent run: ticket #42" in base64.b64decode(res["files"]["README.md"]).decode()
 
     for marker, expected in [("scripted: question", "question"), ("scripted: no_pr", "no_pr")]:
@@ -243,6 +244,49 @@ def test_scripted_offline_pr_checkpoints_question_no_pr_and_conflict(tmp_path):
     assert srv3.results[-1]["status"] == "pr"
     resolved = base64.b64decode(srv3.results[-1]["files"]["a.txt"]).decode()
     assert "<<<<<<<" not in resolved and "left" in resolved and "right" in resolved
+
+
+def test_screenshot_capture_bounded(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    shot_cmd = ('case "$TF_SCREENSHOT_OUT" in *after.png) '
+                "printf '\\211PNG\\r\\n\\032\\nafter' ;; "
+                "*) printf '\\211PNG\\r\\n\\032\\nbefore' ;; esac > \"$TF_SCREENSHOT_OUT\"")
+    srv = FakeServer(base_task(scripted=True, screenshot=shot_cmd), archive)
+    try:
+        proc = run_worker(srv, tmp_path / "ok")
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    res = srv.results[-1]
+    assert res["status"] == "pr"
+    assert set(res["files"]) == {"README.md"}
+    assert set(res["screenshots"]) == {"before", "after"}
+    assert base64.b64decode(res["screenshots"]["before"]).endswith(b"before")
+    assert base64.b64decode(res["screenshots"]["after"]).endswith(b"after")
+
+    fallback = ('if grep -q "Scripted agent run" README.md; then '
+                "printf '\\211PNG\\r\\n\\032\\nafter' > after.png; else "
+                "printf '\\211PNG\\r\\n\\032\\nbefore' > before.png; fi")
+    srv2 = FakeServer(base_task(scripted=True, screenshot=fallback), archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "fallback")
+    finally:
+        srv2.close()
+    assert proc2.returncode == 0, proc2.stderr
+    res2 = srv2.results[-1]
+    assert set(res2["files"]) == {"README.md"}
+    assert set(res2["screenshots"]) == {"before", "after"}
+
+    for name, cmd in (("fail", "exit 1"),
+                      ("large", 'head -c 600000 /dev/zero > "$TF_SCREENSHOT_OUT"')):
+        srv3 = FakeServer(base_task(scripted=True, screenshot=cmd), archive)
+        try:
+            proc3 = run_worker(srv3, tmp_path / name)
+        finally:
+            srv3.close()
+        assert proc3.returncode == 0, proc3.stderr
+        assert srv3.results[-1]["status"] == "pr"
+        assert "screenshots" not in srv3.results[-1]
 
 
 def test_real_mode_opencode_exclusions_deletions_setup_and_grant_isolation(tmp_path):

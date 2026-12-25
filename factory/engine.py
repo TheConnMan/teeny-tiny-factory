@@ -205,6 +205,9 @@ class Engine:
                     stopped_declined=len(stopped), shadow_agreement_streak=streak,
                     circuit_breaker="tripped" if self.store.get("circuit_breaker") else "clear")
 
+    def screenshot(self, ticket, name, sha=None):
+        return self.store.screenshot(ticket, name, sha)
+
     def state(self):
         contacts, can_reopen = self.store.contacts(), getattr(self.host, "can_reopen", True)
         ext_src = getattr(self.external, "source", "")
@@ -819,13 +822,21 @@ class Engine:
             try:
                 pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
                                             safe(job["task"]["title"])[:180], body,
-                                            job["task"]["auto_ci"], job["deadline"])
+                                            job["task"]["auto_ci"], job["deadline"],
+                                            screenshots=result.get("screenshots"))
             except ValueError as exc:
                 if getattr(exc, "sha", None):
                     t.update(head_sha=exc.sha, published_sha=exc.sha, pr_number=exc.number, unconfirmed=True)
                 raise
             project_pr(t, pr)
             t["published_sha"] = t["head_sha"]
+            shots = result.get("screenshots")
+            if isinstance(shots, dict):
+                names = [name for name in ("before", "after")
+                         if isinstance(shots.get(name), str) and shots[name]]
+                if names:
+                    self.store.save_screenshots(c, n, t["head_sha"], shots)
+                    t["screenshots"] = dict(sha=t["head_sha"], names=names)
             if followup and callable(getattr(self.host, "comment", None)):
                 self.host.comment(pr["number"], f"Updated in {t['head_sha']}.\n\n{summary}".strip(),
                                   f"<!-- tf:update:{t['head_sha']} -->")

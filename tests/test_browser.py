@@ -1,4 +1,5 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
+import base64
 import hashlib
 import json
 import time
@@ -400,6 +401,43 @@ def test_sse_head_change_requires_ack(system, tmp_path):
             assert response.value.json()["ok"] is True
             assert parse_qs(response.value.request.post_data)["sha"] == [new_sha]
             assert repo.merged == 1
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_pr_detail_shows_before_after_screenshots_only_when_authenticated(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    sha = "a" * 40
+    png = base64.b64encode(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+    shots = {"before": png.decode(), "after": png.decode()}
+    with node.store.lock(7) as conn:
+        node.store.save_screenshots(conn, 7, sha, shots)
+    seed_tickets(node, [{"number": 7, "title": "UI change", "status": "pr_open", "updated_at": now}])
+    save_ticket(node, 7, head_sha=sha, published_sha=sha, pr_number=9,
+                pr_url="https://example.test/9", ci="passed", mergeable=True, conflict=False,
+                screenshots={"sha": sha, "names": ["before", "after"]})
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            anonymous = browser.new_context()
+            assert anonymous.request.get(
+                origin + f"/tickets/7/screenshots/{sha}/before.png").status == 401
+            anonymous.close()
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            imgs = page.locator(".screenshots img")
+            expect(imgs).to_have_count(2)
+            expect(page.locator(".screenshots figcaption")).to_have_text(["Before", "After"])
+            assert imgs.nth(0).evaluate("el => el.complete && el.naturalWidth > 0")
+            response = page.request.get(origin + f"/tickets/7/screenshots/{sha}/after.png")
+            assert response.status == 200 and response.headers["content-type"] == "image/png"
+            assert page.request.get(
+                origin + f"/tickets/7/screenshots/{'b' * 40}/before.png").status == 404
             assert not errors
         finally:
             browser.close()

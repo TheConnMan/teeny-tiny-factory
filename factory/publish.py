@@ -257,7 +257,29 @@ class Publisher:
             _, merged, _, meta["conflict_files"] = _snapshot(git, meta)
             return _archive(git, merged), meta
 
-    def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):
+    def _attach_screenshots(self, host, number, body, screenshots):
+        upload = getattr(host, "upload_attachment", None)
+        if not callable(upload) or not isinstance(screenshots, dict):
+            return
+        urls = {}
+        try:
+            for name in ("before", "after"):
+                encoded = screenshots.get(name)
+                if not isinstance(encoded, str) or not encoded:
+                    continue
+                data = base64.b64decode(encoded, validate=True)
+                if 0 < len(data) <= 512 * 1024:
+                    urls[name] = upload(number, f"{name}.png", data)
+            if not urls:
+                return
+            cells = [f"![{name}]({urls[name]})" if name in urls else "" for name in ("before", "after")]
+            table = "| Before | After |\n| --- | --- |\n| " + " | ".join(cells) + " |"
+            if callable(getattr(host, "update_pull", None)):
+                host.update_pull(number, f"{body}\n\n{table}")
+        except (ValueError, RuntimeError, OSError, TypeError):
+            return
+
+    def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None, screenshots=None):
         host = self.host
         deadline = deadline if deadline is not None else meta.get("deadline") or time.time() + 2
         with self._repo(number, branch, deadline) as (git, directory, default, sha, remote, remote_url):
@@ -332,4 +354,5 @@ class Publisher:
                 pr = host.create_pull(branch, default, title, body)
             if not host.owned_pull(pr) or pr["head"]["ref"] != branch or pr["head"]["sha"] != commit:
                 raise ValueError("Unexpected published pull request.")
+            self._attach_screenshots(host, pr["number"], body, screenshots)
             return pr
