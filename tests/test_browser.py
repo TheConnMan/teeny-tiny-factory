@@ -474,7 +474,8 @@ def test_ticket_markdown_on_phone(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
     issue = repo.issues("teeny-tiny")[0]
-    issue["body"] = "## Problem\n\nSummarize `daily_sales`.\n\n1. Count\n2. Total\n\n<script>bad()</script>"
+    issue["body"] = ("## Problem\n\nSummarize `daily_sales` and [details](https://example.com).\n\n"
+                     "1. Count\n2. Total\n\n<script>bad()</script>")
     repo.issues = lambda label: [issue]
     node.sync()
     errors = []
@@ -487,7 +488,56 @@ def test_ticket_markdown_on_phone(system, tmp_path):
             expect(body.locator("code")).to_have_text("daily_sales")
             assert body.locator("h2").all_text_contents() == ["Problem"]
             assert body.locator("ol li").all_text_contents() == ["Count", "Total"]
-            assert not body.locator("script").count() and not errors
+            link = body.locator("a")
+            expect(link).to_have_attribute("href", "https://example.com")
+            expect(link).to_have_attribute("target", "_blank")
+            expect(link).to_have_attribute("rel", "noopener noreferrer")
+            assert not body.locator("script").count() and "bad()" not in body.inner_text() and not errors
+
+            save_ticket(node, 7, status="stopped", summary="Summary with `plain` **fields**.",
+                        failure="", tested=["Verified `change`."])
+            summary = page.locator(".thread-msg.is-agent .md")
+            expect(summary.locator("strong")).to_have_text("fields", timeout=10000)
+            expect(summary.locator("code")).to_have_text("plain")
+            expect(page.locator(".check-list.tested code")).to_have_text("change")
+
+            save_ticket(node, 7, status="question", summary="",
+                        question="Pick **one** <img src=x onerror=alert(1)>.", tested=[])
+            question = page.locator(".outcome.question .q-text")
+            expect(question.locator("strong")).to_have_text("one", timeout=10000)
+            assert not question.locator("img").count() and "onerror" not in question.inner_text()
+
+            save_ticket(node, 7, status="failed", question="",
+                        failure="Failed **step**:\n\n- check `x`\n\n```py\nprint('ok')\n```\n\n<script>bad()</script>")
+            failure = page.locator(".outcome.failure .md")
+            expect(failure.locator("strong")).to_have_text("step", timeout=10000)
+            expect(failure.locator("li code")).to_have_text("x")
+            expect(failure.locator("pre code")).to_contain_text("print('ok')")
+            assert not failure.locator("script").count() and "bad()" not in failure.inner_text()
+
+            now = int(time.time())
+            save_ticket(node, 7, status="stopped", summary="", failure="", messages=[
+                {"at": now, "who": "ticket", "name": "Ticket", "text": "Ticket body."},
+                {"at": now + 1, "who": "person", "name": "alex",
+                 "text": "Message with `code` and <script>bad()</script>."},
+            ])
+            message = page.locator(".thread-msg.is-person .msg-text")
+            expect(message.locator("code")).to_have_text("code", timeout=10000)
+            assert not message.locator("script").count() and "bad()" not in message.inner_text()
+
+            page.evaluate("""() => {
+              const original = window.fetch;
+              window.fetch = (url, options) => String(url).startsWith('/api/message')
+                ? new Promise(() => {})
+                : original(url, options);
+            }""")
+            page.locator("textarea.composer-input").fill("Pending <img src=x onerror=alert(1)> and `code`")
+            page.locator("button.composer-send").click()
+            pending = page.locator(".thread-msg.is-sending .msg-text")
+            expect(pending).to_contain_text("Pending <img src=x onerror=alert(1)> and `code`")
+            assert not pending.locator("img").count() and not pending.locator("code").count()
+            assert not errors
+            page.reload()
             fits(page)
         finally:
             browser.close()
