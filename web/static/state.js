@@ -913,9 +913,12 @@ const TICKET_ACTION_SPECS = {
   },
   retry: {
     can: (t) => t.can_retry, url: (t) => `/api/retry?t=${t.number}`, errVerb: 'retry', okSr: (id) => `Retry queued for #${id}.`,
-    mutate: (t, now) => setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
-      status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1, can_retry: false, can_stop: false,
-      can_dismiss: false, started_at: null, created_at: now, ended_at: 0 })
+    mutate: (t, now) => {
+      for (const key of ['pr_number', 'pr_url', 'branch', 'head_sha', 'conflict', 'ci', 'ci_url', 'behind', 'mergeable', 'resume', 'auto_repairs', 'approval']) delete t[key];
+      return setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
+        status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1, can_retry: false, can_stop: false,
+        can_dismiss: false, can_reopen: false, started_at: null, created_at: now, ended_at: 0 });
+    }
   },
   'run-ci': { can: (t) => t.can_run_ci === true, url: (t) => `/tickets/${t.number}/run-ci`, errVerb: 'allow CI for',
     okSr: (id) => `CI requested for #${id}.`, mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }), applyRes: applyTicket },

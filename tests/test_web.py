@@ -181,6 +181,16 @@ def test_state_renders_safe_ticket_markdown(web):
     assert "alert(4)" not in state["tested_html"][1]
 
 
+def test_closed_ticket_state_exposes_retry_and_message():
+    from factory.domain import view
+    ticket = {"number": 8, "status": "closed", "pr_number": 9}
+    closed = view(ticket)
+    assert closed["can_retry"] and closed["can_message"] and closed["can_reopen"]
+    assert view(ticket, can_reopen=False)["can_reopen"] is False
+    merged = view(dict(ticket, status="merged"))
+    assert not merged["can_retry"] and not merged["can_message"]
+
+
 def test_action_response_renders_ticket_markdown(web):
     client, _, engine, _, _ = web
     engine.action.return_value = {"ticket": {

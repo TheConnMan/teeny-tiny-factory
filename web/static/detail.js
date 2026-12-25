@@ -566,6 +566,7 @@ function answerPlaceholder(t) {
   if (t.status === 'question') return 'Answer ' + n;
   if (t.status === 'pr_open') return 'Ask for a change on ' + n;
   if (['running', 'queued', 'waiting_ci'].includes(t.status)) return `Add something for ${n} when this finishes`;
+  if (t.status === 'closed') return 'Ask for a new PR on ' + n;
   return ['failed', 'stopped', 'no_pr'].includes(t.status) ? `Add a note on ${n} and try again` : 'Add something for ' + n;
 }
 export function autosizeAnswer(el) {
@@ -602,7 +603,7 @@ function updateComposerPrimary(el, t, text) {
 }
 
 export function buildComposer(t) {
-  if (isViewer() || !t || t.status === 'merged' || t.status === 'closed') return null;
+  if (isViewer() || !t || t.status === 'merged') return null;
   const canSend = t.can_answer === true || t.can_message === true, ph = answerPlaceholder(t);
   const ta = h('textarea.answer-input.composer-input', {
     rows: '1', placeholder: ph, 'aria-label': ph, 'data-focus': 'answer-' + t.number, disabled: !canSend, title: canSend ? null : 'Coming soon'
@@ -620,8 +621,9 @@ export function buildComposer(t) {
     t.status === 'question' && t.can_answer !== true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action', {
       'data-focus': 'answer-link' }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
     t.can_retry && btn('button.btn.sm.quiet.composer-action', {
-      'data-action': 'retry', 'data-ticket': String(t.number), title: 'Retry', 'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number)
-    }, icon('retry', 14), actionLabel('Retry', 'Retry'))
+      'data-action': 'retry', 'data-ticket': String(t.number), title: t.status === 'closed' ? 'Start a new PR' : 'Retry',
+      'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number)
+    }, icon('retry', 14), actionLabel(t.status === 'closed' ? 'New PR' : 'Retry', t.status === 'closed' ? 'New PR' : 'Retry'))
   ].filter(Boolean);
   ta.addEventListener('input', () => {
     if (S.selected !== t.number) return;

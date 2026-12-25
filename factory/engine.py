@@ -256,6 +256,11 @@ class Engine:
     def _can_reopen(self):
         return getattr(self.host, "can_reopen", True)
 
+    def _reset_closed_pr(self, t):
+        for key in ("pr_number", "pr_url", "branch", "head_sha", "conflict", "ci", "ci_url",
+                    "behind", "mergeable", "resume", "auto_repairs", "approval"):
+            t.pop(key, None)
+
     def action(self, cmd, number, fields, login, token=None, github_id=None):
         with self.store.lock(number or 0) as c:
             if cmd in ("pause", "resume"):
@@ -335,9 +340,11 @@ class Engine:
                 return
             if not view(t)["can_" + cmd]:
                 raise ValueError("Refresh the ticket before replying.")
+            closed = t["status"] == "closed"
+            if closed: self._reset_closed_pr(t)
             self._comment_reply(t, n, login, body, identity, token)
             if cmd == "answer": self._log(c, "answer", f"decision:answer:{interface}:{n}:{identity}", n, interface, login, {"text": body[:500]})
-            self.queue(c, t, login, body, "message" if cmd == "message" else "work", github_id=github_id)
+            self.queue(c, t, login, body, "message" if cmd == "message" and not closed else "work", github_id=github_id)
         elif cmd == "stop" and t["status"] in ACTIVE:
             job = self.store.job(c, n)
             if job:
@@ -346,7 +353,9 @@ class Engine:
             t.pop("resume", None)
             t.update(status="stopped", ended_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
-            self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"), github_id=github_id)
+            closed = t["status"] == "closed"
+            if closed: self._reset_closed_pr(t)
+            self.queue(c, t, login, t.get("request", ""), "work" if closed else t.get("kind", "work"), github_id=github_id)
             self._log(c, "retry", f"decision:retry:{interface}:{n}:{source_key or now()}", n, interface, login)
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
             t.pop("approval")
@@ -575,6 +584,8 @@ class Engine:
             external_id, external_source = issue.get("external_id"), issue.get("external_source")
             if t and (t.get("external_id") != external_id or t.get("external_source") != external_source):
                 raise ValueError("Ticket identity mismatch.")
+            if pull and pull.get("state") != "open" and (not t or t.get("pr_number") != pull["number"]):
+                pull = None
             if external_id:
                 t.update(external_id=external_id, external_source=external_source, identifier=issue["identifier"])
             actor = issue.get("label_actor", "")
