@@ -910,3 +910,36 @@ def test_worker_replacement_after_implementation_keeps_both_edits_and_restores_c
     assert "keep implement edit and repair" in prompt
     assert "Prior summary: Implemented first edit" in prompt
     assert check in prompt
+
+
+def test_model_reported_tests_are_marked_unverified(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    state = tmp_path / "calls.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "add new.txt",
+            "test_command": "test -f new.txt"})}}),
+        "else",
+        "printf 'new\\n' > new.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "added new.txt",
+            "tested": ["ran `test -f new.txt`: passed", "unit"]})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["tested"].count("ran `test -f new.txt`: passed") == 1
+    assert "model-reported (unverified): ran `test -f new.txt`: passed" in result["tested"]
+    assert "model-reported (unverified): unit" in result["tested"]

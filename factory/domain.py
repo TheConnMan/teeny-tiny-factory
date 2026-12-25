@@ -80,9 +80,9 @@ def project_pr(t, pr):
     dirty = pr.get("mergeable_state") in ("dirty", "conflict")
     status = ("waiting_ci" if ci == "running" else "pr_open") if state == "open" else state
     t.update(pr_number=pr["number"], pr_url=pr["html_url"], branch=pr["head"]["ref"],
-             head_sha=pr["head"]["sha"], conflict=dirty, ci=ci, ci_url=pr.get("ci_url", ""),
-             merged_by=(pr.get("merged_by") or {}).get("login", ""), additions=pr.get("additions"),
-             deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
+             base_branch=pr["base"]["ref"], head_sha=pr["head"]["sha"], conflict=dirty, ci=ci,
+             ci_url=pr.get("ci_url", ""), merged_by=(pr.get("merged_by") or {}).get("login", ""),
+             additions=pr.get("additions"), deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
              mergeable=pr.get("mergeable") is True and pr.get("mergeable_state") != "blocked", status=status)
 
 
