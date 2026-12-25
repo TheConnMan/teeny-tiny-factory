@@ -92,6 +92,10 @@ Return to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
 1. Install a GitHub App on just the target repository. Give it read and write for contents, issues, pull requests and Actions (reruns), plus read for checks and metadata. Keep branch protection in place. Create the `teeny-tiny` label. Check the default branch's `tiny-factory.yaml` and ensure its setup and check commands work in the isolated worker without network downloads. The workflow's optional `image` key does not select the worker. Only `AGENT_IMAGE` does. Test first on a disposable repository.
 2. In a protected directory outside the checkout, create one file per [Secret key](#run-it). Include only required files and keys for enabled integrations. For preconfigured GitHub the names are `app.json` (numeric `id` field), `app.pem`, `database-url`, `worker-secret`, `model-key` and `admin-login`. For two-way Slack Socket Mode add `slack-bot-token`, `slack-app-token` and `slack-users.json` alongside `TF_SLACK_CHANNEL`. Generate the worker key once with `openssl rand -hex 32`. Redirect its output to the protected file. Use separate local users for team access. Back up the keys separately. Keep optional integrations disabled until their destinations are approved.
 
+### Custom worker images
+
+For repositories that need Go, Rust, Node/TypeScript, Python or other offline dependencies, follow [WORKERS.md](WORKERS.md). It documents the base `ghcr.io/curie-eng/tiny-factory-worker:<tag>` contract, copy-pasteable Dockerfile recipes, the `--network=none` smoke test and a GHCR CI rebuild snippet. Custom images must switch back to `USER agent`, preserve the worker entrypoint and never bake repository source or secrets.
+
 ### Browser and self-host checks
 
 The standard worker stays lightweight: it includes Node, Python and pytest but no browser dependencies. A job cannot download a browser or packages during setup. Build the optional `deploy/agent/Dockerfile.self-test` from the exact trusted standard worker image in a trusted build environment. It installs Python 3.12, the pins from `requirements.txt` and `tests/requirements.txt`, and the matching Playwright Chromium shell and system libraries at build time, with the browser readable by UID 1000 and the worker entrypoint and `USER agent` preserved. The candidate source is not baked into the image; the worker receives the job snapshot from the gate.
@@ -154,7 +158,7 @@ After setup you can label an issue in GitHub, mention the app in a comment for a
 
 ## Run it
 
-Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforcement. Build both images from the root with the Dockerfiles in deploy and deploy/agent. Give the factory its own database and namespace. Two engine replicas serve the web app and coordinate work through PostgreSQL. Each agent runs in a separate Job without a Kubernetes service account token.
+Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforcement. Build both images from the root with the Dockerfiles in deploy and deploy/agent, or pull the published release images `ghcr.io/curie-eng/tiny-factory-engine` and `ghcr.io/curie-eng/tiny-factory-worker` by immutable version tag. Give the factory its own database and namespace. Two engine replicas serve the web app and coordinate work through PostgreSQL. Each agent runs in a separate Job without a Kubernetes service account token.
 
 Create a Secret named `factory` with these keys.
 
