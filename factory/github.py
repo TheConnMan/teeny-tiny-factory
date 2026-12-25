@@ -312,6 +312,11 @@ class GitHub:
             raise ValueError("GitHub did not merge the pull request.")
         return result
 
+    def update_branch(self, number, sha):
+        self._current(number, sha)
+        return _json(self._request("PUT", f"{self._root}/pulls/{number}/update-branch",
+                                   json={"expected_head_sha": sha}))
+
     def close(self, number, sha):
         self._current(number, sha)
         return _json(self._request("PATCH", f"{self._root}/pulls/{number}", json={"state": "closed"}))
@@ -335,5 +340,5 @@ class GitHub:
         return "" if response.status_code == 404 else response.text
 
     def commits(self, branch=None):
-        return [dict(sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
+        return [dict(row, sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
                 for row in self._pages("/commits", **({"sha": branch} if branch else {}))]
