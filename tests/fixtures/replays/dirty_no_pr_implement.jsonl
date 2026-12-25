@@ -1,0 +1,3 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"{\"outcome\":\"no_pr\",\"summary\":\"No change needed.\",\"reason\":\"No change needed.\"}"}}
+{"type":"step_finish","part":{"reason":"stop"}}

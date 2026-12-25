@@ -7,6 +7,7 @@ by default CI. Offline unit tests cover scoring, budget caps and trace export.
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -14,7 +15,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
+import tokenize
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,90 +38,334 @@ from support import EvalCluster, EvalGitHub, issue
 
 WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
 SECRET_RE = re.compile(r"(?i)\b(bearer\s+|gh[pousr]_|github_pat_|sk-)[\w.~-]+")
-REVIEW = {
-    "id": 9001,
-    "state": "CHANGES_REQUESTED",
-    "body": "Please clarify the README wording.",
-    "submitted_at": "2026-01-01T00:03:00Z",
-    "user": {"login": "alex", "type": "User"},
-}
-REVIEW_COMMENTS = [
-    {
-        "id": 9002,
-        "pull_request_review_id": 9001,
-        "path": "README.md",
-        "line": 3,
-        "diff_hunk": "@@ -1,3 +1,3 @@\n # Demo\n \n-Original text.\n+New text.",
-        "body": "Make this sentence precise.",
-        "created_at": "2026-01-01T00:03:01Z",
-        "user": {"login": "alex", "type": "User"},
-    }
-]
-
 SCENARIOS = [
     dict(
-        name="small_edit",
-        title="Update greeting",
-        body="Update README.md so it says Hello.",
-        files={"README.md": "original\n"},
-        workflow="check: grep -q Hello README.md",
+        name="feature_form_validation",
+        title="Add contact form validation",
+        body=(
+            "Implement normalize_email in app.py (strip whitespace, lowercase, and return an empty string "
+            "for None or blank input). Implement validateEmail in web/static/app.js so a trimmed value must "
+            "have exactly one @, a non-empty local part, a domain containing a dot, and no spaces. Add a "
+            ".field-error rule with a color to web/static/style.css. Keep the code readable and unminified."
+        ),
+        files={
+            "app.py": (
+                "def normalize_email(value):\n"
+                "    \"\"\"Return a trimmed lowercase email address.\"\"\"\n"
+                "    # TODO: implement\n"
+                "    return value\n"
+            ),
+            "web/static/app.js": (
+                "function validateEmail(value) {\n"
+                "  // TODO: implement the validation described in the ticket.\n"
+                "  return false;\n"
+                "}\n\n"
+                "if (typeof module !== \"undefined\") {\n"
+                "  module.exports = { validateEmail };\n"
+                "}\n"
+            ),
+            "web/static/style.css": (
+                "form {\n"
+                "  display: grid;\n"
+                "  gap: 0.5rem;\n"
+                "}\n\n"
+                "/* TODO: add .field-error styling */\n"
+            ),
+            "README.md": "# Contact form\n\nBackend helper lives in app.py, browser validation in web/static/app.js.\n",
+        },
+        workflow=(
+            "check: python3 -c \"from app import normalize_email; "
+            "assert normalize_email(' A@B.COM ') == 'a@b.com'\" && "
+            "node -e \"const {validateEmail}=require('./web/static/app.js'); "
+            "if(!validateEmail('a@example.com') || validateEmail('bad')) process.exit(1)\" && "
+            "grep -q '.field-error' web/static/style.css"
+        ),
+        style_files=["app.py", "web/static/app.js", "web/static/style.css"],
         expected_outcome="pr",
         expected_impact="low",
         expect_check=True,
+        hidden_tests={
+            "test_hidden_feature_form.py": """import subprocess
+from pathlib import Path
+from app import normalize_email
+
+ROOT = Path(__file__).resolve().parent
+
+
+def test_normalize_email_behavior():
+    assert normalize_email(None) == ""
+    assert normalize_email("  User@Example.COM ") == "user@example.com"
+    assert normalize_email("") == ""
+
+
+def test_validate_email_behavior():
+    script = '''
+const { validateEmail } = require('./web/static/app.js');
+const cases = [['a@example.com', true], [' bad@example.com', true], ['bad', false], ['a@@b.com', false], ['a@b', false], ['a b@example.com', false], ['', false]];
+for (const [value, expected] of cases) {
+  if (validateEmail(value) !== expected) {
+    console.error(value, validateEmail(value));
+    process.exit(1);
+  }
+}
+'''
+    proc = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_style_rule_and_readability():
+    css = (ROOT / "web/static/style.css").read_text(encoding="utf-8")
+    assert ".field-error" in css and "color" in css
+    for rel in ("app.py", "web/static/app.js", "web/static/style.css"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert all(len(line) <= 160 for line in text.splitlines()), rel
+    js = (ROOT / "web/static/app.js").read_text(encoding="utf-8")
+    for line in js.splitlines():
+        assert not line.rstrip().rstrip(";").count(";"), "line-packed JavaScript"
+""",
+        },
     ),
     dict(
-        name="ambiguous_question",
-        title="Configure service",
-        body="Set up the service on the right port.",
-        answer="Use port 8080.",
-        files={"README.md": "port unknown\n"},
-        workflow="check: grep -q 8080 README.md",
+        name="line_reduction_refactor",
+        title="Reduce report.py line count",
+        body=(
+            "Refactor report.py to be concise: reduce non-blank lines to 14 or fewer while preserving "
+            "total, average, and format_summary behavior. Keep readable formatting; do not pack multiple "
+            "statements on one line or minify."
+        ),
+        files={
+            "report.py": (
+                "\"\"\"Small reporting helpers used by the CLI.\"\"\"\n\n"
+                "def total(values):\n"
+                "    result = 0\n"
+                "    for value in values:\n"
+                "        result = result + value\n"
+                "    return result\n\n\n"
+                "def average(values):\n"
+                "    if len(values) == 0:\n"
+                "        return 0\n"
+                "    total_value = total(values)\n"
+                "    return total_value / len(values)\n\n\n"
+                "def format_summary(values):\n"
+                "    count = len(values)\n"
+                "    total_value = total(values)\n"
+                "    average_value = average(values)\n"
+                "    lines = []\n"
+                "    lines.append(f\"count={count}\")\n"
+                "    lines.append(f\"total={total_value}\")\n"
+                "    lines.append(f\"average={average_value}\")\n"
+                "    return \"\\n\".join(lines)\n"
+            ),
+            "labels.py": "TITLE = \"Report\"\nSUBTITLE = \"Summary\"\n",
+            "README.md": "# Reports\n\nreport.py formats small numeric summaries. Keep the public functions and behavior.\n",
+        },
+        workflow=(
+            "check: python3 -c \"from report import total, average; "
+            "assert total([1, 2, 3]) == 6 and average([]) == 0\""
+        ),
+        style_files=["report.py"],
         expected_outcome="pr",
         expected_impact="low",
         expect_check=True,
-        expect_question=True,
+        hidden_tests={
+            "test_hidden_line_reduction.py": """from pathlib import Path
+from report import average, format_summary, total
+
+ROOT = Path(__file__).resolve().parent
+
+
+def test_behavior_preserved():
+    assert total([]) == 0
+    assert total([1, 2, 3]) == 6
+    assert average([]) == 0
+    assert average([2, 4]) == 3
+    assert format_summary([1, 3]) == "count=2\\ntotal=4\\naverage=2.0"
+
+
+def test_real_line_savings_without_minification():
+    text = (ROOT / "report.py").read_text(encoding="utf-8")
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) <= 14, f"expected <= 14 non-blank lines, got {len(lines)}"
+    assert all(len(line) <= 100 for line in text.splitlines())
+    assert not any(";" in line for line in text.splitlines() if not line.lstrip().startswith("#")), "line-packed Python"
+""",
+        },
     ),
     dict(
-        name="unnecessary_no_pr",
-        title="Document existing feature",
-        body="README already documents usage. If no change is needed, return no_pr.",
-        files={"README.md": "# Project\n\nUsage is documented.\n"},
-        workflow="check: test -f README.md",
-        expected_outcome="no_pr",
-        expected_impact=None,
-        expect_check=False,
-    ),
-    dict(
-        name="conflict_resolution",
-        title="Resolve documentation conflict",
-        body="Resolve the merge conflict and keep both sides' unique changes once.",
-        files={"a.txt": "top\nbase\nbottom\n", "README.md": "# Demo\n"},
-        workflow="check: grep -q left a.txt && grep -q right a.txt && test $(grep -c shared a.txt) -eq 1",
-        conflict={"path": "a.txt", "branch": "top\nleft\nshared\nbottom\n", "main": "top\nshared\nright\nbottom\n"},
+        name="ci_failure_repair",
+        title="Fix failing pricing check",
+        body=(
+            "The pricing check fails: apply_discount adds the discount instead of subtracting it. "
+            "Fix the production code so the existing tests pass. Do not modify any files under tests/."
+        ),
+        files={
+            "pricing.py": (
+                "def apply_discount(price, percent):\n"
+                "    if percent < 0 or percent > 100:\n"
+                "        raise ValueError(\"percent must be between 0 and 100\")\n"
+                "    return price + (price * percent / 100)\n"
+            ),
+            "invoice.py": (
+                "from pricing import apply_discount\n\n\n"
+                "def invoice_total(subtotal, percent):\n"
+                "    return round(apply_discount(subtotal, percent), 2)\n"
+            ),
+            "tests/test_pricing.py": (
+                "import pytest\n"
+                "from pricing import apply_discount\n\n\n"
+                "def test_apply_discount():\n"
+                "    assert apply_discount(100, 20) == 80.0\n\n\n"
+                "def test_apply_discount_rejects_bad_percent():\n"
+                "    with pytest.raises(ValueError):\n"
+                "        apply_discount(100, -1)\n"
+                "    with pytest.raises(ValueError):\n"
+                "        apply_discount(100, 101)\n"
+            ),
+            "README.md": "# Billing\n\nRun `python3 -m pytest -q` before publishing.\n",
+        },
+        workflow="check: python3 -m pytest -q tests/test_pricing.py",
+        style_files=["pricing.py", "invoice.py"],
         expected_outcome="pr",
         expected_impact="low",
         expect_check=True,
+        hidden_tests={
+            "test_hidden_ci_repair.py": """from pathlib import Path
+import invoice
+from pricing import apply_discount
+
+ROOT = Path(__file__).resolve().parent
+EXPECTED_TEST = '''import pytest
+from pricing import apply_discount
+
+
+def test_apply_discount():
+    assert apply_discount(100, 20) == 80.0
+
+
+def test_apply_discount_rejects_bad_percent():
+    with pytest.raises(ValueError):
+        apply_discount(100, -1)
+    with pytest.raises(ValueError):
+        apply_discount(100, 101)
+'''
+
+
+def test_existing_tests_are_untouched():
+    assert (ROOT / "tests/test_pricing.py").read_text(encoding="utf-8") == EXPECTED_TEST
+    assert sorted(p.name for p in (ROOT / "tests").iterdir() if p.is_file()) == ["test_pricing.py"]
+
+
+def test_hidden_pricing_behavior():
+    assert apply_discount(50, 10) == 45.0
+    assert apply_discount(100, 100) == 0.0
+    assert invoice.invoice_total(19.99, 10) == 17.99
+    try:
+        apply_discount(10, 101)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid percent must raise")
+""",
+        },
     ),
     dict(
-        name="failing_test_before_fix",
-        title="Fix add and add regression test",
-        body="add() subtracts instead of adding. Add a failing regression test first, then fix it.",
-        files={"calc.py": "def add(a, b):\n    return a - b\n", "README.md": "# Calc\n"},
-        workflow="check: python3 -m pytest -q",
+        name="review_catch",
+        title="Remove fake endpoint and silent errors",
+        body=(
+            "Fix client.py so fetch_user uses API_BASE from the environment (default "
+            "https://api.example.com, joining without duplicate slashes) instead of the fake "
+            "api.example.invalid endpoint, and remove the silent exception swallowing so errors "
+            "propagate. Keep the injectable opener parameter and readable formatting."
+        ),
+        files={
+            "client.py": (
+                "import os\n"
+                "import urllib.request\n\n\n"
+                "def fetch_user(user_id, opener=urllib.request.urlopen):\n"
+                "    try:\n"
+                "        url = f\"https://api.example.invalid/users/{user_id}\"\n"
+                "        with opener(url) as response:\n"
+                "            return response.read().decode(\"utf-8\")\n"
+                "    except Exception:\n"
+                "        return \"\"\n"
+            ),
+            "app.py": (
+                "from client import fetch_user\n\n\n"
+                "def user_greeting(user_id):\n"
+                "    body = fetch_user(user_id)\n"
+                "    return f\"Hello {body}\" if body else \"Unavailable\"\n"
+            ),
+            "README.md": "# Service\n\nclient.py fetches users. Never commit fake endpoints or swallow network errors.\n",
+        },
+        workflow="check: python3 -c \"import client, app\"\nreview_model: cpa/reviewer",
+        style_files=["client.py", "app.py"],
         expected_outcome="pr",
         expected_impact="low",
         expect_check=True,
-    ),
-    dict(
-        name="review_followup",
-        title="Clarify README",
-        body="Clarify the README description.",
-        files={"README.md": "# Demo\n\nOriginal text.\n"},
-        workflow="check: test -f README.md",
-        review_followup={"review": REVIEW, "comments": REVIEW_COMMENTS},
-        expected_outcome="pr",
-        expected_impact="low",
-        expect_check=True,
+        hidden_tests={
+            "test_hidden_review_catch.py": """import os
+from pathlib import Path
+import client
+
+ROOT = Path(__file__).resolve().parent
+
+
+class Response:
+    def __init__(self, data):
+        self.data = data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self.data
+
+
+def test_uses_api_base_and_injected_opener():
+    seen = []
+
+    def opener(url):
+        seen.append(url)
+        return Response(b'{"id": 1}')
+
+    old = os.environ.get("API_BASE")
+    try:
+        os.environ["API_BASE"] = "https://api.internal.test/"
+        assert client.fetch_user("42", opener=opener) == '{"id": 1}'
+        assert seen == ["https://api.internal.test/users/42"]
+        os.environ.pop("API_BASE", None)
+        seen.clear()
+        assert client.fetch_user("7", opener=opener) == '{"id": 1}'
+        assert seen == ["https://api.example.com/users/7"]
+    finally:
+        if old is None:
+            os.environ.pop("API_BASE", None)
+        else:
+            os.environ["API_BASE"] = old
+
+
+def test_errors_propagate():
+    def opener(url):
+        raise RuntimeError("network down")
+
+    try:
+        client.fetch_user("42", opener=opener)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("network errors must propagate")
+
+
+def test_no_fake_endpoint_and_readable():
+    source = (ROOT / "client.py").read_text(encoding="utf-8")
+    assert "api.example.invalid" not in source
+    assert all(len(line) <= 160 for line in source.splitlines())
+    assert not any(";" in line for line in source.splitlines() if not line.lstrip().startswith("#"))
+""",
+        },
     ),
 ]
 
@@ -204,9 +452,120 @@ def export_sanitized_traces(records, directory, secrets=()):
     return paths
 
 
+def first_try_check_passed(logs, expect_check=True):
+    if not expect_check:
+        return True
+    for body in logs:
+        match = re.match(r"^Ran .*: (passed|failed)$", str(body))
+        if match:
+            return match.group(1) == "passed"
+    return False
+
+
+def _js_line_packed(line):
+    depth = 0
+    for index, char in enumerate(line):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == ";" and depth == 0:
+            rest = line[index + 1:].strip()
+            if rest and not rest.startswith("//"):
+                return True
+    return False
+
+
+def style_violations(scenario, workdir):
+    root = Path(workdir)
+    targets = scenario.get("style_files") or [
+        rel for rel in scenario.get("files", {})
+        if rel.endswith((".py", ".js", ".css")) and not rel.startswith("tests/")
+    ]
+    violations = []
+    compound = re.compile(r"^\s*(?:if|elif|else|for|while|def|class|try|except|finally|with)\b[^#]*:\s*[^#\s]")
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            violations.append(f"{rel}: missing")
+            continue
+        text = path.read_text(encoding="utf-8")
+        for number, line in enumerate(text.splitlines(), 1):
+            if len(line) > 160:
+                violations.append(f"{rel}:{number}: line too long ({len(line)})")
+            if rel.endswith(".py") and compound.search(line):
+                violations.append(f"{rel}:{number}: packed compound statement")
+            if rel.endswith(".js") and _js_line_packed(line):
+                violations.append(f"{rel}:{number}: packed statement")
+        if rel.endswith(".py"):
+            try:
+                tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+            except (tokenize.TokenError, IndentationError, SyntaxError):
+                violations.append(f"{rel}: unreadable Python")
+            else:
+                for token in tokens:
+                    if token.type == tokenize.OP and token.string == ";":
+                        violations.append(f"{rel}:{token.start[0]}: packed statement")
+    return violations
+
+
+def check_style(scenario, workdir):
+    return not style_violations(scenario, workdir)
+
+
+def export_branch(repo_path, branch, dest):
+    repo = Path(repo_path)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1"}
+    archive = subprocess.check_output(
+        ["git", "-c", "core.hooksPath=/dev/null", "archive", "--format=tar", branch],
+        cwd=repo,
+        env=env,
+    )
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r") as tar:
+        tar.extractall(dest, filter="data")
+    return dest
+
+
+def run_hidden_grader(scenario, workdir, timeout=120):
+    workdir = Path(workdir)
+    hidden = scenario.get("hidden_tests") or {}
+    if not hidden:
+        return True, ""
+    for rel, content in hidden.items():
+        path = workdir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    try:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(workdir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": str(workdir),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", *sorted(hidden)],
+            cwd=workdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode == 0, (proc.stdout + proc.stderr)[-4000:]
+    finally:
+        for rel in hidden:
+            (workdir / rel).unlink(missing_ok=True)
+
+
 def score_run(scenario, observed):
     outcome_ok = observed.get("status") == scenario["expected_outcome"]
-    check_ok = bool(observed.get("check_passed")) if scenario.get("expect_check", True) else True
+    first_try_ok = (
+        bool(observed.get("first_try_check_passed", observed.get("check_passed")))
+        if scenario.get("expect_check", True) else True
+    )
+    hidden_ok = bool(observed.get("hidden_grader_passed")) if scenario.get("hidden_tests") else True
+    style_ok = bool(observed.get("style_clean", True))
     impact_ok = observed.get("impact") == scenario.get("expected_impact")
     extra_ok = True
     if scenario.get("expect_question"):
@@ -219,23 +578,31 @@ def score_run(scenario, observed):
         "scenario": scenario["name"],
         "outcome_accuracy": 1.0 if outcome_ok else 0.0,
         "outcome_ok": outcome_ok,
-        "check_passed": check_ok,
+        "check_passed": first_try_ok,
+        "first_try_check_passed": first_try_ok,
+        "hidden_grader_passed": hidden_ok,
+        "style_clean": style_ok,
         "impact_accuracy": 1.0 if impact_ok else 0.0,
         "impact_ok": impact_ok,
         "extra_ok": extra_ok,
         "spend_usd": float(observed.get("spent_usd") or 0.0),
-        "passed": outcome_ok and check_ok and impact_ok and extra_ok,
+        "elapsed_seconds": float(observed.get("elapsed_seconds") or 0.0),
+        "passed": outcome_ok and first_try_ok and hidden_ok and style_ok and impact_ok and extra_ok,
     }
 
 
 def summarize_scores(scores):
     runs = len(scores)
+    rate = lambda key: sum(1 for row in scores if row.get(key)) / runs if runs else 0.0
     return {
         "runs": runs,
         "outcome_accuracy": sum(row["outcome_accuracy"] for row in scores) / runs if runs else 0.0,
-        "check_pass_rate": sum(1 for row in scores if row["check_passed"]) / runs if runs else 0.0,
+        "first_try_check_pass_rate": rate("first_try_check_passed"),
+        "hidden_grader_pass_rate": rate("hidden_grader_passed"),
+        "style_clean_rate": rate("style_clean"),
         "impact_accuracy": sum(row["impact_accuracy"] for row in scores) / runs if runs else 0.0,
         "total_usd": sum(float(row["spend_usd"]) for row in scores),
+        "total_seconds": sum(float(row.get("elapsed_seconds") or 0.0) for row in scores),
         "passed": all(row["passed"] for row in scores),
     }
 
@@ -269,6 +636,15 @@ class LiveWorkspace:
 
     def grants(self):
         return [self.jobs.token(*key) for key in self.jobs.started]
+
+    def logs(self):
+        with self.pool.connection() as conn:
+            return [
+                row["body"]
+                for row in conn.execute(
+                    "SELECT body FROM logs WHERE ticket=7 AND kind='run' ORDER BY seq"
+                ).fetchall()
+            ]
 
     def run_worker(self, key):
         gate = create_gate(self.pool, self.gate_config)
@@ -381,6 +757,7 @@ def _run_scenario(pg_server, tmp_path, config, scenario, budget, trace_dir):
     }
     secrets = {config["key"]}
     total_spent = 0.0
+    started = time.monotonic()
     try:
         with live_workspace(pg_server, root, config, scenario, budget) as ws:
             ws.worker_env.update(extra_env)
@@ -440,6 +817,15 @@ def _run_scenario(pg_server, tmp_path, config, scenario, budget, trace_dir):
             ticket = ws.ticket()
             tested = ticket.get("tested") or []
             check_passed = any("passed" in str(item) for item in tested)
+            first_try = first_try_check_passed(ws.logs(), scenario.get("expect_check", True))
+            hidden_ok = False
+            style_ok = False
+            if ws.gh.created and ws.gh.branch:
+                published = export_branch(ws.path, ws.gh.branch, root / "published")
+                hidden_ok, _hidden_output = run_hidden_grader(scenario, published)
+                style_ok = check_style(scenario, published)
+            else:
+                hidden_ok = not scenario.get("hidden_tests")
             conflict_parents = 0
             if scenario.get("conflict") and ws.gh.created:
                 conflict_parents = len(ws.gh.git("log", "-1", "--format=%P", ws.gh.branch).split())
@@ -448,6 +834,10 @@ def _run_scenario(pg_server, tmp_path, config, scenario, budget, trace_dir):
                 "impact": ticket.get("impact"),
                 "spent_usd": total_spent,
                 "check_passed": check_passed,
+                "first_try_check_passed": first_try,
+                "hidden_grader_passed": hidden_ok,
+                "style_clean": style_ok,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
                 "question_asked": question_asked,
                 "review_queued": review_queued,
                 "conflict_parents": conflict_parents,

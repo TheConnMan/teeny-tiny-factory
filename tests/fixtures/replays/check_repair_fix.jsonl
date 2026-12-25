@@ -1,0 +1,3 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"{\"outcome\":\"pr\",\"summary\":\"Repair summary after check failure.\",\"tested\":[\"ran grep -q good app.txt: passed\"]}"}}
+{"type":"step_finish","part":{"reason":"stop"}}

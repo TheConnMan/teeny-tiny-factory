@@ -138,6 +138,7 @@ class SyntheticGitHub(Fake):
         self.issue_rows = [issue()] if issues is None else issues
         self.comment_rows = []
         self.comment_calls = []
+        self.pull_body = None
         self.merge_calls = []
         self.workflow_text = workflow
         self.pr_ci = "passed"
@@ -197,6 +198,7 @@ class SyntheticGitHub(Fake):
     def create_pull(self, branch, base, title, body):
         assert not self.created
         self.branch = branch
+        self.pull_body = body
         self.created = True
         return self.pull()
 
