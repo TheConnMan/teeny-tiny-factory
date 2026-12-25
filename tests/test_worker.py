@@ -1590,3 +1590,20 @@ def test_eval_check_once_overlays_held_out_files(tmp_path):
     assert result["changed_files"] == 1 and result["changed_lines"] >= 1
     assert "tests/held.py" not in result["files"]
     assert (tmp_path / "work" / "repo" / "tests" / "held.py").read_text() == "held secret\n"
+
+
+def test_eval_check_once_empty_command_fails_repo_and_held_out_grading(tmp_path):
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    held = {"tests/held.py": base64.b64encode(b"held secret\n").decode()}
+    task = base_task(kind="eval", check="", held_out_files=held)
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["repo_check_passed"] is False
+    assert result["held_out_passed"] is False

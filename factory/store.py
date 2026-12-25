@@ -73,13 +73,21 @@ class Store:
 
     def revision(self):
         with self.pool.connection() as c:
-            return tuple((r["key"], r["value"]) for r in c.execute( "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
+            query = (
+                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') "
+                "OR key LIKE 'external_delayed:%' ORDER BY key"
+            )
+            return tuple((r["key"], r["value"]) for r in c.execute(query))
 
     def _bump_revision(self, c):
         self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
 
     def save(self, c, t):
-        changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number) DO UPDATE SET data=excluded.data WHERE inbox.data IS DISTINCT FROM excluded.data""", (t["number"], Jsonb(t)))
+        changed = c.execute(
+            """INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number) DO UPDATE SET data=excluded.data
+               WHERE inbox.data IS DISTINCT FROM excluded.data""",
+            (t["number"], Jsonb(t)),
+        )
         if changed.rowcount:
             self._bump_revision(c)
 

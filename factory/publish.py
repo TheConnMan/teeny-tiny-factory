@@ -192,7 +192,8 @@ class Publisher:
                 except subprocess.TimeoutExpired:
                     raise RuntimeError(f"Git {args[0]} timed out.") from None
                 if proc.returncode not in (0, allow):
-                    raise RuntimeError(f"Git {args[0]} failed.")
+                    detail = proc.stderr.decode("utf-8", "replace").strip()
+                    raise RuntimeError(f"Git {args[0]} failed." + (f" {detail}" if detail else ""))
                 return proc.stdout
 
             git("init", "--template=")
@@ -209,16 +210,25 @@ class Publisher:
             yield git, directory, default, sha, remote, remote_url
 
     def _commit(self, git, ref):
-        return git("rev-parse", "--verify", ref + "^{commit}", allow=1).decode().strip()
+        return git("rev-parse", "--verify", "--quiet", ref + "^{commit}", allow=1).decode().strip()
 
     def _fetch_commit(self, git, remote_url, ref):
         if not self._commit(git, ref):
-            git("fetch", "--no-tags", remote_url, ref, allow=1)
+            try:
+                git("fetch", "--no-tags", remote_url, ref, allow=1)
+            except RuntimeError as exc:
+                if not any(text in str(exc) for text in ("not our ref", "couldn't find remote ref", "could not find remote ref")):
+                    raise
+                return ""
         return self._commit(git, ref)
 
-    def pin_base(self, number, branch, pull=None, deadline=None):
+    def pin_base(self, number, branch, pull=None, deadline=None, base_sha=None):
         pull = pull or {}
         with self._repo(number, branch, deadline) as (git, _, default, sha, remote, remote_url):
+            if base_sha is not None:
+                if not re.fullmatch("[a-f0-9]{40}", base_sha) or not self._fetch_commit(git, remote_url, base_sha):
+                    raise ValueError("Eval base commit is not reachable.")
+                return base_sha, {}
             base = pull.get("base") or {}
             ref = base.get("ref") or default
             if ref != default:

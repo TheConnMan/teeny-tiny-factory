@@ -2467,6 +2467,7 @@ check: test -f README.md
     suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": workflow_text}],
                           "spend_limit_usd": 2.0}, "alex")
     n = suite["runs"][0]
+    assert n > 1_000_000_000_000
     assert a.store.active().index(7) < a.store.active().index(n)
     with a.store.lock(7) as c:
         t = a.store.ticket(c, 7)
@@ -2511,3 +2512,56 @@ def test_eval_suite_cost_per_pass_is_none_without_passes(system):
                          "eval": {"suite_id": 1, "case_id": 1, "variant": 0}})
     metrics = a.eval_suite_results(1)["variants"][0]["metrics"]
     assert metrics["cost_per_pass_usd"] is None
+
+
+def test_eval_case_explicit_base_validates_reachability_and_skips_cross_merge_held_out(system):
+    (a, _), repo, jobs, pool = system
+    branch = "teeny-tiny/7-19"
+    repo.git("checkout", "-b", branch)
+    head = repo.main(**{"tests/new_test.py": "assert True\n"})
+    repo.git("checkout", "main")
+    base = repo.git("rev-parse", "HEAD")
+    repo.git("merge", "--no-ff", branch, "-m", "Merge")
+    merge = repo.git("rev-parse", "HEAD")
+    a.sync()
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(status="merged", pr_number=9, branch=branch, head_sha=head)
+        a.store.save(c, t)
+    repo.pr = lambda n: {"number": 9, "state": "closed", "merged": True, "merge_commit_sha": merge,
+                         "head": {"ref": branch, "sha": head}, "base": {"ref": "main", "sha": base}}
+    case = a.eval_case({"ticket": 7, "base_sha": base}, "alex")
+    assert case["base_sha"] == base and case["held_out_files"] == {}
+    with pytest.raises(ValueError, match="not reachable"):
+        a.eval_case({"ticket": 7, "base_sha": "0" * 40}, "alex")
+
+
+def test_eval_suite_allocates_synthetic_ticket_numbers_above_real_issues(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    case = a.eval_case({"ticket": 7, "prompt": "Do thing", "held_out_files": {}}, "alex")
+    variants = [{"model": "cpa/a", "workflow": ""}, {"model": "cpa/b", "workflow": ""}]
+    first = a.eval_suite({"cases": [case["id"]], "variants": variants, "spend_limit_usd": 2.0}, "alex")
+    second = a.eval_suite({"cases": [case["id"]], "variants": variants, "spend_limit_usd": 2.0}, "alex")
+    assert all(n > 1_000_000_000_000 for n in first["runs"])
+    assert second["runs"][0] > first["runs"][-1]
+
+
+def test_eval_suite_empty_workflow_variant_uses_default_workflow(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: """workflow:
+  - name: Live Production
+    do: Production step
+check: test -f README.md
+"""
+    a.sync()
+    case = a.eval_case({"ticket": 7, "prompt": "Do thing", "held_out_files": {}}, "alex")
+    suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": ""}],
+                          "spend_limit_usd": 1.0}, "alex")
+    n = suite["runs"][0]
+    with a.store.lock(n) as c:
+        t = a.store.ticket(c, n)
+        a.advance(c, t)
+        a.store.save(c, t)
+    assert [s["name"] for s in t["steps"]] == ["Plan", "Implement", "Check"]
+    assert t["task"]["check"] == ""

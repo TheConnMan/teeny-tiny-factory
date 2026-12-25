@@ -646,13 +646,14 @@ def execute_task(client: Client, work_dir: Path) -> int:
             if kind == "eval":
                 cmd = check_cmd or planner_cmd
                 if eval_repo[0] is None:
-                    eval_repo[0] = run_sh(cmd, "check")[0] if cmd else True
+                    eval_repo[0] = run_sh(cmd, "check")[0] if cmd else False
                 added, deleted = diff_counts(final_files)
                 for rel, encoded in held_out.items():
                     path = safe_rel_path(repo, rel)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(base64.b64decode(encoded, validate=True))
-                extra.update(repo_check_passed=bool(eval_repo[0]), held_out_passed=run_sh(cmd, "held-out")[0] if cmd else True,
+                held_passed = run_sh(cmd, "held-out")[0] if cmd else not held_out
+                extra.update(repo_check_passed=bool(eval_repo[0]), held_out_passed=held_passed,
                              changed_files=len(final_files), changed_lines=added + deleted)
             return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
 

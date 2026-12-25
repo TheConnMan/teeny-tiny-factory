@@ -479,10 +479,9 @@ class Engine:
             _check(t and t.get("kind") != "eval", "Ticket not found.")
             pull = self.host.pr(t["pr_number"]) if t.get("pr_number") else {}
             branch = t.get("branch") or f"teeny-tiny/{num}-{time.time_ns() // 1000}"
-            requested_base = fields.get("base_sha")
-            _check(not requested_base or re.fullmatch("[a-f0-9]{40}", str(requested_base)), "Invalid base commit.")
-            base_sha, held = self.publisher.pin_base(num, branch, pull)
-            base_sha = str(requested_base or base_sha)
+            requested_base = str(fields.get("base_sha") or "")
+            _check(not requested_base or re.fullmatch("[a-f0-9]{40}", requested_base), "Invalid base commit.")
+            base_sha, held = self.publisher.pin_base(num, branch, pull, base_sha=requested_base or None)
             status = t.get("status", "")
             prompt = fields.get("prompt") or f"{t.get('title', '')}\n\n{t.get('body', '')}".strip()
             expected = fields.get("expected_outcome") or (
@@ -548,7 +547,7 @@ class Engine:
             _check(0 < spend < float("inf"), "Enter a positive spend limit.")
             suite_id = max([x.get("id", 0) for x in suites] + [0]) + 1
             runs = []
-            next_num = max([0] + [t.get("number", 0) for t in self.store.tickets(c=c)]) + 1
+            next_num = max([1_000_000_000_000] + [t["number"] for t in self.store.tickets(c=c) if t["number"] >= 1_000_000_000_000]) + 1
             share = spend / (len(ids) * len(variants))
             for cid in ids:
                 case = by_id[cid]
@@ -557,36 +556,22 @@ class Engine:
                     next_num += 1
                     runs.append(n)
                     ev = {
-                        "suite_id": suite_id, "case_id": cid,
-                        "variant": vi, "model": variant["model"],
-                        "workflow": variant["workflow"], "spend_limit_usd": share,
-                        "base_sha": case["base_sha"],
-                        "prompt": case["prompt"],
-                        "expected_outcome": case.get("expected_outcome", ""),
-                        "check_override": case.get("check_override", ""),
+                        "suite_id": suite_id, "case_id": cid, "variant": vi,
+                        "model": variant["model"], "workflow": variant["workflow"],
+                        "spend_limit_usd": share, "base_sha": case["base_sha"], "prompt": case["prompt"],
+                        "expected_outcome": case.get("expected_outcome", ""), "check_override": case.get("check_override", ""),
                         "held_out_files": case.get("held_out_files", {}),
                     }
                     ticket = {
-                        "number": n,
-                        "title": f"Eval case {cid}",
-                        "body": case["prompt"],
-                        "request": "",
-                        "kind": "eval",
-                        "status": "queued",
-                        "run": 0,
-                        "started_by": login or "factory",
-                        "updated_at": now(),
-                        "started_at": None,
-                        "eval": ev,
+                        "number": n, "title": f"Eval case {cid}", "body": case["prompt"],
+                        "request": "", "kind": "eval", "status": "queued", "run": 0,
+                        "started_by": login or "factory", "updated_at": now(),
+                        "started_at": None, "eval": ev,
                     }
                     self.store.save(c, ticket)
             suite = {
-                "id": suite_id,
-                "cases": ids,
-                "variants": variants,
-                "spend_limit_usd": spend,
-                "runs": runs,
-                "created_at": now(),
+                "id": suite_id, "cases": ids, "variants": variants,
+                "spend_limit_usd": spend, "runs": runs, "created_at": now(),
             }
             self.store.put(c, "eval_suites", suites + [suite])
             return suite
@@ -741,25 +726,43 @@ class Engine:
     def _sync_reverts(self, c):
         merges = {t["pr_number"]: t for t in self.store.tickets() if t.get("merged_by") == "factory-auto" and t.get("pr_number") and t.get("head_sha")}
         reader = getattr(self.host, "commits", None)
-        if not merges or not callable(reader): return
-        try: rows = reader()
-        except Exception: return
-        rows = [dict(sha=r.get("sha") or r.get("hash") or "", message=r.get("message") or ((r.get("commit") or {}).get("message")) or r.get("title") or "") for r in (rows or []) if isinstance(r, dict)]
+        if not merges or not callable(reader):
+            return
+        try:
+            rows = reader()
+        except Exception:
+            return
+        rows = [
+            dict(sha=r.get("sha") or r.get("hash") or "",
+                 message=r.get("message") or ((r.get("commit") or {}).get("message")) or r.get("title") or "")
+            for r in (rows or []) if isinstance(r, dict)
+        ]
         hw = self.store.get("commit_high_water")
-        if rows and rows[0]["sha"]: self.store.put(c, "commit_high_water", rows[0]["sha"])
+        if rows and rows[0]["sha"]:
+            self.store.put(c, "commit_high_water", rows[0]["sha"])
         for row in rows:
-            if hw and row["sha"] == hw: break
+            if hw and row["sha"] == hw:
+                break
             sha, msg = row["sha"], row["message"]
-            hit = next((t for pr, t in merges.items() if re.search(rf"(?:#|pull/|!|\bpr\s*){pr}\b", msg, re.I) or t["head_sha"][:7].casefold() in msg.casefold()), None) if sha and "revert" in msg.casefold() else None
-            if not hit: continue
+            hit = None
+            if sha and "revert" in msg.casefold():
+                hit = next((t for pr, t in merges.items()
+                            if re.search(rf"(?:#|pull/|!|\bpr\s*){pr}\b", msg, re.I)
+                            or t["head_sha"][:7].casefold() in msg.casefold()), None)
+            if not hit:
+                continue
             prev = self.settings(c)["auto_merge_level"]
             demote = prev in ("low", "low_medium")
-            detail = dict(revert_sha=sha, pr_number=hit.get("pr_number"), head_sha=hit["head_sha"], previous=prev, level="shadow" if demote else prev, demoted=demote)
-            if not self._log(c, "circuit_breaker", f"revert:{sha}", hit.get("number"), data=detail): continue
+            detail = dict(revert_sha=sha, pr_number=hit.get("pr_number"), head_sha=hit["head_sha"],
+                          previous=prev, level="shadow" if demote else prev, demoted=demote)
+            if not self._log(c, "circuit_breaker", f"revert:{sha}", hit.get("number"), data=detail):
+                continue
             if demote:
                 self.store.put(c, "settings", dict(self.store.get("settings", {}, c=c), auto_merge_level="shadow"))
                 self.store.put(c, "circuit_breaker", detail)
-                self.store.notify(c, hit.get("number"), hit.get("identifier") or f"#{hit['number']}", f"Auto-merge circuit breaker tripped by revert {sha[:7]}; level changed from {prev} to shadow.")
+                self.store.notify(
+                    c, hit.get("number"), hit.get("identifier") or f"#{hit['number']}",
+                    f"Auto-merge circuit breaker tripped by revert {sha[:7]}; level changed from {prev} to shadow.")
 
     def _owns_head(self, t, pr, allowed):
         if t.get("pr_number") != pr["number"]:
@@ -1036,7 +1039,8 @@ class Engine:
             ev = t.get("eval") if t.get("kind") == "eval" else None
             if not ev and "workflow_error" in s:
                 raise ValueError(s["workflow_error"])
-            plan = workflow((ev or {}).get("workflow") or s.get("workflow", ""), dict(check_timeout=s["check_timeout_s"], step_timeout=s["step_timeout_s"]))
+            eval_workflow = ev.get("workflow", s.get("workflow", "")) if ev else s.get("workflow", "")
+            plan = workflow(eval_workflow, dict(check_timeout=s["check_timeout_s"], step_timeout=s["step_timeout_s"]))
             if ev:
                 plan["check"] = ev.get("check_override") or plan["check"]
             else:
