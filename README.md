@@ -10,4 +10,4 @@ Label a GitHub or Linear issue, or describe a change in Slack. The factory plans
 
 ![GitHub, Linear or Slack starts a run. An isolated worker plans, codes and tests. Review the PR or answer a question to resume.](docs/architecture.svg)
 
-[How it works](ARCHITECTURE.md) · [What we’re building](NORTH_STAR.md) · [How we test it](TESTING.md)
+[How it works](ARCHITECTURE.md) · [What we’re building](NORTH_STAR.md) · [How we test it](TESTING.md) · [Custom worker images](WORKERS.md)
