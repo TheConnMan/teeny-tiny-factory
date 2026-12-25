@@ -1,0 +1,3 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"{\"decision\":\"question\",\"summary\":\"Need the target port\",\"question\":\"Which port should we use?\"}"}}
+{"type":"step_finish","part":{"reason":"stop"}}

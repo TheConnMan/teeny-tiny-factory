@@ -31,6 +31,23 @@ Run it with `python3 -m pytest -q tests/test_evals.py`, or select cases with `-k
 
 The scripted worker stands in for model decisions. Measuring model quality, latency or cost requires a separate trial with a real provider and a budget.
 
+### Offline trace replay
+
+[Trace replay](tests/test_replay.py) feeds sanitized multi-chunk `opencode` JSONL streams from [fixtures](tests/fixtures/replays) through the real worker, gate, engine and publisher without network access. A fixture-driven fake `opencode` executable emits recorded stdout and advances on each invocation, covering quoted earlier JSON, tool and step-stop logs, malformed JSON repair, question and answer, `no_pr`, non-concatenative conflict resolution, internal review revisions and GitHub `CHANGES_REQUESTED` follow-ups.
+
+Run it with `python3 -m pytest -q tests/test_replay.py`. It also runs offline as part of default `pytest`. Fixtures contain only synthetic data and must never include secrets or private repositories.
+
+### Opt-in live model evals
+
+[Live evals](tests/live_evals.py) define six frozen end-to-end scenarios and run only when all of `TF_LIVE_EVAL=1`, `TF_LIVE_MODEL`, `TF_LIVE_UPSTREAM`, `TF_LIVE_KEY` and a positive numeric `TF_LIVE_MAX_USD` are set. Default `pytest` skips the live suite cleanly. The runner enforces the total USD cap through the gate and local budget checks, scores outcome accuracy, executed check pass, impact classification and spend, and writes sanitized replay traces to `tests/fixtures/replays/live` (override with `TF_LIVE_TRACE_DIR`). Set `TF_LIVE_OPENCODE` to select the real `opencode` executable.
+
+```sh
+TF_LIVE_EVAL=1 TF_LIVE_MODEL=provider/model TF_LIVE_UPSTREAM=https://provider.example/v1 \
+  TF_LIVE_KEY=... TF_LIVE_MAX_USD=2.50 python3 tests/live_evals.py
+```
+
+Paid live calls are never run by pull request CI; run them only with an explicit budget and promote sanitized failures into new offline replay fixtures.
+
 ## Infrastructure acceptance drill
 
 Use only a disposable deployment with a dedicated repository and database. Record both image digests, node placement, database topology and UTC start. Use a second client to request authenticated state every second with a bounded timeout. Record status, latency, longest gap and whether reauthentication was required. Keep a second viewer open. Use a ticket with an observable checkpoint and a unique expected edit.
