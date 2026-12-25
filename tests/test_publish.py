@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from factory.publish import Publisher, _combined, _extends
+from factory.publish import Publisher
 
 BRANCH = "teeny-tiny/7-19"
 
@@ -24,8 +24,8 @@ def unpack(source):
 
 class Fake:
     repo = "org/project"
-    _root = "/repos/org/project"
     login = "demo[bot]"
+    author_email = "demo[bot]@users.noreply.test"
     created = False
     fail = False
     bot = True
@@ -60,10 +60,11 @@ class Fake:
         self.git("commit", "-m", "Main change")
         return self.git("rev-parse", "HEAD")
 
-    def _installation_token(self):
-        return "synthetic"
+    def git_remote(self):
+        return str(self.path), "", "main"
 
-    def pull(self):
+    def pull(self, number=None, timeout=None):
+        assert number is None or number == 9
         return {
             "number": 9,
             "state": "open",
@@ -71,33 +72,19 @@ class Fake:
             "base": {"ref": "main"},
         }
 
-    def _owned(self, pull):
+    def owned_pull(self, pull):
         return self.bot
 
-    def _pull(self, number, timeout=None):
-        pull = self.pull()
-        assert number == 9
-        return pull
+    def find_pull(self, branch):
+        assert branch == BRANCH
+        return self.pull() if self.created else None
 
-    def _current(self, number, sha):
-        pull = self._pull(number)
-        assert sha == pull["head"]["sha"]
-        return pull
-
-    def _pages(self, path, **params):
-        assert path == "/pulls" and params == {"state": "all", "head": "org:" + BRANCH}
-        return [self.pull()] if self.created else []
-
-    def _request(self, method, path, **kwargs):
-        if method == "GET":
-            assert path == self._root
-            return SimpleNamespace(json=lambda: {"default_branch": "main"})
-        assert path == self._root + "/pulls" and method == "POST" and not self.created
-        assert kwargs["json"] == {"head": BRANCH, "base": "main", "title": "Change", "body": "Closes #7"}
+    def create_pull(self, branch, base, title, body):
+        assert branch == BRANCH and base == "main" and title == "Change" and body == "Closes #7" and not self.created
         if self.fail:
             raise RuntimeError("Interrupted")
         self.created = True
-        return SimpleNamespace(json=self.pull)
+        return self.pull()
 
     def publish(self, meta, files, ci=True):
         return self.publisher.publish(
@@ -113,7 +100,6 @@ def repo(tmp_path):
     gh = Fake(tmp_path)
     gh.git("init", "-b", "main")
     gh.publisher = Publisher(gh)
-    gh.publisher._url = str(tmp_path)
     (tmp_path / "run").write_text("exit 1\n")
     (tmp_path / "run").chmod(0o755)
     gh.main(
@@ -176,10 +162,27 @@ def test_invalid_input(repo):
         with pytest.raises(ValueError):
             repo.publish(meta, changes)
     assert not repo.git("branch", "--list", BRANCH)
+
+
+def test_symlink_and_submodule_entries_preserved(repo):
     (repo.path / "link").symlink_to("test")
-    repo.main(extra="ok")
-    with pytest.raises(ValueError, match="Symlinks"):
-        repo.prepare()
+    head = repo.main(extra="ok")
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{head},sub")
+    repo.git("commit", "-m", "Add submodule")
+    source, meta = repo.prepare()
+    files = unpack(source)
+    assert "link" not in files and "sub" not in files
+    assert files["extra"] == b"ok"
+    link = repo.git("ls-tree", "main", "link")
+    sub = repo.git("ls-tree", "main", "sub")
+    assert link.startswith("120000 ") and sub.startswith("160000 ")
+    sha = repo.publish(meta, {"test": encode("changed\n")})["head"]["sha"]
+    assert repo.git("ls-tree", sha, "link") == link
+    assert repo.git("ls-tree", sha, "sub") == sub
+    _, meta = repo.prepare(sha)
+    for path, value in (("link", encode("bad")), ("link", None), ("sub", encode("bad")), ("sub", None)):
+        with pytest.raises(ValueError, match="Symlinks and submodules"):
+            repo.publish(meta, {path: value})
 
 
 def test_conflict_guards_and_parents(repo):
@@ -195,13 +198,10 @@ def test_conflict_guards_and_parents(repo):
     good = {"test": encode("keep\nright\nleft\nkeep\n")}
     for bad in (
         {},
-        {"test": None},
-        {"test": encode("keep\nleft\nkeep\n")},
-        {"test": encode("keep\nright\nleft\n")},
+        {"test": encode("<<<<<<< HEAD\nkeep\n=======\nright\n>>>>>>> main\n")},
         dict(good, new=None),
-        dict(good, added=encode("lost")),
     ):
-        with pytest.raises(ValueError, match="Lost"):
+        with pytest.raises(ValueError, match="Lost|Remaining conflict"):
             repo.publish(meta, bad)
     resolved = repo.publish(meta, good)
     assert repo.git("log", "-1", "--format=%P", BRANCH) == head + " " + main
@@ -228,24 +228,41 @@ def test_clean_merge_and_ownership(repo):
     assert repo.git("show", BRANCH + ":new") == "later"
 
 
-def test_merge_exceptions():
-    assert _combined("a = 1\n", "a=1\n", "a=1\n")
-    assert _combined("from m import a\n", "from m import b\n", "from m import b, a\n")
-    assert not _combined("from m import a\n", "from m import b\n", "from m import b\n")
-    before = b'assert_eq(f(), ["a", "b"])\n'
-    assert _extends(before, b'assert_eq(f(), ["a", "c", "b"])\n')
-    assert not _extends(before, b'assert_eq(f(), ["b", "a", "c"])\n')
+def test_conflict_non_concatenative_resolution_and_invariants(repo):
+    (repo.path / ".github" / "workflows").mkdir(parents=True)
+    (repo.path / ".github/workflows/check.yml").write_text("on: push\n")
+    repo.main(config="version = '1.0.0'\n", untouched="keep\n")
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"config": encode("version = '1.1.0'\n")}, False)["head"]["sha"]
+    main = repo.main(config="version = '1.0.1'\n")
+    source, meta = repo.prepare(head, True)
+    assert meta["conflict_files"] == ["config"]
+    resolved = "version = '1.2.0'\n"
+    with pytest.raises(ValueError, match="Lost resolution"):
+        repo.publish(meta, {"config": encode(
+            "<<<<<<< HEAD\nversion = '1.0.1'\n=======\nversion = '1.1.0'\n>>>>>>> main\n")})
+    with pytest.raises(ValueError, match="Workflow changes"):
+        repo.publish(meta, {
+            "config": encode(resolved),
+            ".github/workflows/check.yml": encode("on: pull_request\n"),
+        })
+    with pytest.raises(ValueError, match="Lost merged file"):
+        repo.publish(meta, {"config": encode(resolved), "untouched": None})
+    pull = repo.publish(meta, {"config": encode(resolved)})
+    sha = pull["head"]["sha"]
+    assert repo.git("show", sha + ":config") == resolved.strip()
+    assert repo.git("log", "-1", "--format=%P", BRANCH) == head + " " + main
 
 
 def test_branch_created_between_check_and_push(repo, monkeypatch):
     _, meta = repo.prepare()
-    pages = repo._pages
+    find = repo.find_pull
 
-    def race(*args, **kwargs):
+    def race(branch):
         repo.git("branch", BRANCH, "main")
-        return pages(*args, **kwargs)
+        return find(branch)
 
-    monkeypatch.setattr(repo, "_pages", race)
+    monkeypatch.setattr(repo, "find_pull", race)
     with pytest.raises(RuntimeError, match="Git push failed"):
         repo.publish(meta, {"new": encode("change")})
     assert repo.git("rev-parse", BRANCH) == meta["base"]

@@ -130,7 +130,6 @@ def workspace(pg_server, tmp_path, *, issues=None, files=None, workflow="check: 
     gh.git("init", "-b", "main")
     gh.main(**(files or {"README.md": "original\n"}))
     publisher = Publisher(gh)
-    publisher._url = str(repo_path)
     jobs = EvalCluster()
     cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true", **(config or {}))
     with ConnectionPool(uri, kwargs={"row_factory": dict_row}, min_size=1, max_size=4) as pool:

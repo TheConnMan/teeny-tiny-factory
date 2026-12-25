@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS jobs(
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS heartbeat bigint;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS contacted bigint;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reserved double precision DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS model_route bytea;
 CREATE INDEX IF NOT EXISTS active_tickets ON inbox ((data->>'updated_at'),number)
  WHERE data->>'status' IN ('running','queued','publishing');
 CREATE TABLE IF NOT EXISTS logs(seq bigserial PRIMARY KEY, ticket bigint, run bigint,
@@ -37,6 +38,12 @@ class Store:
         with pool.connection() as c:
             c.execute("SELECT pg_advisory_xact_lock(-3)")
             c.execute(SCHEMA)
+            c.execute("""UPDATE inbox SET data = (data - 'linear_id') || jsonb_build_object(
+                'external_id', data->'linear_id', 'external_source', to_jsonb('linear'::text))
+                WHERE data ? 'linear_id' AND NOT (data ? 'external_id')""")
+            for old, new in (("linear_synced", "external_synced:linear"), ("linear_delayed", "external_delayed:linear")):
+                c.execute("INSERT INTO meta SELECT %s, value FROM meta WHERE key=%s ON CONFLICT(key) DO NOTHING", (new, old))
+                c.execute("DELETE FROM meta WHERE key=%s", (old,))
 
     @contextmanager
     def lock(self, key):
@@ -63,7 +70,7 @@ class Store:
     def revision(self):
         with self.pool.connection() as c:
             return tuple((r["key"], r["value"]) for r in c.execute(
-                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision','linear_delayed') ORDER BY key"))
+                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
 
     def save(self, c, t):
         changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)
@@ -116,11 +123,13 @@ class Store:
 
     def job(self, c, n):
         return c.execute("""SELECT id,attempt,deadline,touched,heartbeat,contacted,spent,reserved,meta,result,task,source IS NOT NULL AS prepared,
-                         checkpoint->'index' AS progress FROM jobs WHERE ticket=%s FOR UPDATE""", (n,)).fetchone()
+                         checkpoint->'index' AS progress, checkpoint FROM jobs WHERE ticket=%s FOR UPDATE""", (n,)).fetchone()
 
     def prepare(self, c, n, source, meta, task, deadline):
-        c.execute("UPDATE jobs SET source=%s,meta=%s,task=%s,deadline=%s WHERE ticket=%s",
-                  (source, Jsonb(meta), Jsonb(task), deadline, n))
+        checkpoint = task.get("checkpoint")
+        c.execute("UPDATE jobs SET source=%s,meta=%s,task=%s,deadline=%s,checkpoint=%s WHERE ticket=%s",
+                  (source, Jsonb(meta), Jsonb(task), deadline,
+                   Jsonb(checkpoint) if checkpoint is not None else None, n))
 
     def attempt(self, c, n, digest, ts):
         c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=NULL,contacted=NULL WHERE ticket=%s", (digest, n))
@@ -137,7 +146,10 @@ class Store:
 
     def active(self, c=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
-               "ORDER BY (data->>'status'='queued'),data->>'updated_at',number LIMIT 32")
+               "ORDER BY (data->>'status'='queued'),"
+               "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
+               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 ELSE 2 END END,"
+               "data->>'updated_at',number LIMIT 32")
         if c is None:
             with self.pool.connection() as c:
                 return [r["number"] for r in c.execute(sql)]

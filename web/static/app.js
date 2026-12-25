@@ -8,7 +8,6 @@ const KEYS = {
 };
 const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
   arrowRight: 'M3 8h9.4M8.8 4.2 12.6 8l-3.8 3.8',
   arrowUp: 'M8 13V3.2M4.2 7 8 3.2 11.8 7',
@@ -61,7 +60,6 @@ const ROW_FALLBACK = {
 const CI_LABELS = {
   none: 'No CI in this repo', running: 'CI running', passed: 'CI passed', failed: 'CI failed'
 };
-const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
 const ROW_PITCH = 51;
 const MOBILE_MQ = '(max-width: 859px)';
 
@@ -78,7 +76,7 @@ const S = {
   mode: 'dark', themeToastTimer: null,
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
-  mergeErrors: new Map(),
+  mergeErrors: new Map(), reviewed: new Map(),
   mergePending: new Set(), mergeCancelPending: new Set(),
   closePending: new Set(), trackerPrev: {}
 };
@@ -96,13 +94,11 @@ const storeJson = (k) => {
   } catch { return {}; }
 };
 const storeSetJson = (k, v) => storeSet(k, JSON.stringify(v || {}));
-const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const isMobile = () => matchMedia(MOBILE_MQ).matches;
 const isViewer = () => S.data?.role === 'viewer';
 const nowSec = () => Date.now() / 1000 + S.clockOffset;
 const normText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 const sameText = (a, b) => { const x = normText(a), y = normText(b); return !!x && x === y; };
-const cloneTicket = (t) => (t ? JSON.parse(JSON.stringify(t)) : null);
 const stripAnsi = (s) => String(s ?? '').replace( /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g, '' );
 const workKey = (n, run) => `${n}:${run}`;
 const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true }); };
@@ -129,7 +125,7 @@ const cycleIndex = (len, cur, key) => {
 };
 
 function animateEl(el, frames, opts) {
-  if (!el || reducedMotion() || typeof el.animate !== 'function') return null;
+  if (!el || matchMedia('(prefers-reduced-motion: reduce)').matches || typeof el.animate !== 'function') return null;
   try { return el.animate(frames, opts); } catch { return null; }
 }
 
@@ -175,8 +171,7 @@ const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
 
-const KEY_ATTRS = ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-ticket'];
-const nodeKey = (n) => (n?.nodeType === 1 ? KEY_ATTRS.map((a) => n.getAttribute(a)).find(Boolean) || null : null);
+const nodeKey = (n) => (n?.nodeType === 1 ? ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-ticket'].map((a) => n.getAttribute(a)).find(Boolean) || null : null);
 
 function patchChildren(existing, desired) {
   const oldKids = Array.from(existing.childNodes);
@@ -239,7 +234,7 @@ function patchNode(existing, desired) {
 }
 
 const svgEl = (tag, attrs) => {
-  const el = document.createElementNS(SVG_NS, tag);
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
   return el;
 };
@@ -261,7 +256,9 @@ function icon(name, size = 14) {
 
 const BRANDS = {
   github: 'M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.77-.01 3.15 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z',
+  bitbucket: 'M2.65 3C2.1 3 1.67 3.49 1.76 4.03l2.7 16.37c.08.48.5.84.99.84h13.15c.37 0 .69-.27.75-.64L22.24 4.03c.09-.54-.33-1.03-.88-1.03H2.65zm11.9 11.77H9.48l-.84-4.36h6.72l-.81 4.36z',
   linear: 'M2.886 14.9a10.06 10.06 0 0 0 6.214 6.214L2.886 14.9Zm-.663-1.773 10.65 10.65c.6.018 1.205.018 1.802 0L2.235 11.325c-.02.597-.02 1.202-.013 1.802ZM2.9 9.3l11.8 11.8c.65-.235 1.274-.545 1.85-.912L3.812 7.45A9.9 9.9 0 0 0 2.9 9.3Zm1.75-3.45 13.5 13.5c.5-.4.96-.84 1.37-1.33L5.98 4.48c-.49.41-.93.87-1.33 1.37Zm2.5-2.7 13.7 13.7c.43-.55.8-1.13 1.1-1.74L8.9 2.06c-.62.31-1.2.68-1.75 1.1Z',
+  jira: 'M11.53 2c0 2.4 1.97 4.35 4.35 4.35h1.78v1.7c0 2.4 1.94 4.34 4.34 4.35V2.84a.84.84 0 0 0-.84-.84h-9.63zM6.77 6.8a4.362 4.362 0 0 0 4.34 4.34h1.8v1.72a4.362 4.362 0 0 0 4.34 4.34V7.63a.84.84 0 0 0-.83-.83H6.77zM2 11.6c0 2.4 1.95 4.34 4.35 4.35h1.78v1.72c.01 2.39 1.95 4.34 4.35 4.34v-9.57a.84.84 0 0 0-.84-.84H2z',
   slack: 'M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z',
   model: 'M12 2 3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.8 8 12 11.8 5.2 8 12 4.3zM5 10.1l6 3.4v6.4l-6-3.3v-6.5zm14 0v6.5l-6 3.3v-6.4l6-3.4z'
 };
@@ -352,7 +349,8 @@ function safeUrl(u) {
 function placeName(url) {
   try {
     const host = new URL(url).hostname.replace(/^www\./i, '');
-    return /(^|\.)github\.com$/i.test(host) ? 'GitHub' : /(^|\.)slack\.com$/i.test(host) ? '' : host;
+    return /(^|\.)github\.com$/i.test(host) ? 'GitHub' : /(^|\.)bitbucket\.org$/i.test(host) ? 'Bitbucket'
+      : /(^|\.)atlassian\.net$/i.test(host) ? 'Jira' : /(^|\.)slack\.com$/i.test(host) ? '' : host;
   } catch { return ''; }
 }
 
@@ -388,7 +386,7 @@ const fmtDuration = (sec) => {
 
 function stripStaleConflict(text) {
   if (typeof text !== 'string') return '';
-  const out = text.replace(STALE_CONFLICT_RE, '').replace(/\s+/g, ' ').trim();
+  const out = text.replace(/The conflict merge state is no longer available\.?/gi, '').replace(/\s+/g, ' ').trim();
   return /^(Update failed|Conflict fix failed|Conflict failed):?$/i.test(out) ? '' : out;
 }
 
@@ -434,12 +432,7 @@ function mdInline(text, opts = {}) {
   return frag;
 }
 
-const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
-const mdHeading = (line) => line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
-const mdFence = (line) => line.match(/^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/);
-const mdFenceClose = /^\s*(`{3,}|~{3,})\s*$/;
 const mdQuote = /^\s{0,3}>\s?/;
-const mdRule = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 function mdBlocks(text, depth = 0) {
   const frag = document.createDocumentFragment();
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
@@ -457,7 +450,7 @@ function mdBlocks(text, depth = 0) {
   const readList = (start) => {
     const raw = [];
     for (let j = start; j < lines.length; j++) {
-      const m = lines[j].match(LIST_RE);
+      const m = lines[j].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
       if (m) raw.push({ indent: Math.min(m[1].length, 12), ordered: /\d/.test(m[2]), text: m[3] });
       else if (!lines[j].trim()) { i = j; break; }
       else if (/^\s+/.test(lines[j])) raw.push({ cont: true, indent: Math.min(lines[j].match(/^\s*/)[0].length, 12), line: lines[j] });
@@ -487,30 +480,30 @@ function mdBlocks(text, depth = 0) {
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) { flushPara(); i++; continue; }
-    const fence = mdFence(line);
+    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/);
     if (fence) {
       const body = [];
       for (i++; i < lines.length; i++) {
-        const c = lines[i].match(mdFenceClose);
+        const c = lines[i].match(/^\s*(`{3,}|~{3,})\s*$/);
         if (c && c[1][0] === fence[1][0] && c[1].length >= fence[1].length) { i++; break; }
         body.push(lines[i]);
       }
       push(h('pre.md-pre', h('code', { 'data-lang': fence[2] || null, text: body.join('\n') })));
       continue;
     }
-    const hd = mdHeading(line);
+    const hd = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
     if (hd) {
       push(h('h' + Math.min(4, hd[1].length) + '.md-h', mdInline(hd[2].replace(/\s+#+\s*$/, ''))));
       i++; continue;
     }
-    if (mdRule.test(line)) { push(document.createElement('hr')); i++; continue; }
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { push(document.createElement('hr')); i++; continue; }
     if (mdQuote.test(line)) {
       const q = [];
       while (i < lines.length && mdQuote.test(lines[i])) q.push(lines[i++].replace(mdQuote, ''));
       push(h('blockquote', depth >= 4 ? h('p', mdInline(q.join(' '))) : mdBlocks(q.join('\n'), depth + 1)));
       continue;
     }
-    if (LIST_RE.test(line)) { push(readList(i)); continue; }
+    if (/^(\s*)([-*+]|\d+[.)])\s+(.*)$/.test(line)) { push(readList(i)); continue; }
     para.push(line.trim()); i++;
   }
   flushPara();
@@ -537,8 +530,11 @@ const isWaitingCi = (t) => !!t && !isFixingCi(t)
     || (t.status === 'pr_open' && t.ci === 'running'));
 
 const hasMergeConflict = t => !!t?.conflict;
+const STALE_REVISION_NOTE = 'New revision pushed while viewing. Review it, then acknowledge to merge.';
+const reviewedSha = (t) => (t ? S.reviewed.get(t.number) || '' : '');
 const mergeChecking = t => t?.status === 'pr_open' && !t.can_merge && !t.conflict && t.ci !== 'failed';
-const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_merge || t.can_fix_conflict);
+const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) === t.head_sha
+  && (t.can_merge || t.can_fix_conflict);
 
 function ciEffective(t) {
   const raw = t?.ci ? String(t.ci) : 'none';
@@ -685,8 +681,8 @@ function quickCommandsList() {
   const admin = S.data?.role === 'admin';
   const t = S.selected != null ? findTicket(S.selected) : null;
   const prUrl = t && safeUrl(t.pr_url);
-  const openPr = () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} };
-  const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && t.can_merge !== false && !S.mergePending.has(t.number));
+  const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && reviewedSha(t) === t.head_sha
+    && t.can_merge !== false && !S.mergePending.has(t.number));
   return [
     ['cmd-inbox', 'Inbox', 'inbox', true, navigateInbox],
     ['cmd-merging', 'Merging', 'merged', true, () => setFilter('merging')],
@@ -698,7 +694,7 @@ function quickCommandsList() {
     ['cmd-pause', S.data?.paused ? 'Resume' : 'Pause', S.data?.paused ? 'play' : 'pause', admin, doPauseToggle],
     ['cmd-mine', S.mineOnly ? 'Show all' : 'Show mine', 'ticket', hasStartedBy(), () => setMineOnly(!S.mineOnly)],
     ['cmd-theme-mode', S.mode === 'light' ? 'Switch to dark' : 'Switch to light', S.mode === 'light' ? 'moon' : 'sun', true, toggleThemeMode],
-    ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl), openPr],
+    ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl), () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} }],
     ['cmd-merge', 'Merge PR', 'prOpen', canMerge, () => doMerge(t)],
     ['cmd-retry', 'Retry', 'retry', !!t?.can_retry && t?.status !== 'no_pr', () => doRetry(t.number)],
     ['cmd-stop', 'Stop', 'stop', !!t?.can_stop, () => doStop(t.number)]
@@ -706,7 +702,7 @@ function quickCommandsList() {
 }
 
 const ticketRef = t => t.identifier || '#' + t.number;
-const trackerName = t => t.identifier ? 'Linear' : 'GitHub';
+const trackerName = (t) => (!t.identifier ? 'GitHub' : /atlassian\.net|\/browse\//i.test(t.ticket_url || '') ? 'Jira' : 'Linear');
 
 function quickMatchTicket(q, t) {
   const cands = [
@@ -878,7 +874,6 @@ function initQuickUI() {
 
 /* ---------- shell and persistence ---------- */
 
-const loadShelfState = () => SHELF_KEYS.forEach(([p, k]) => { S.shelves[p] = storeGet(k) !== '0'; });
 const saveShelfState = () => SHELF_KEYS.forEach(([p, k]) => storeSet(k, S.shelves[p] ? '1' : '0'));
 
 function toggleSidebar() {
@@ -937,8 +932,6 @@ function initShellUI() {
   }, { passive: true });
 }
 
-const getWorkOpen = (t, run, isCur) => (typeof S.workOpen[workKey(t.number, run)] === 'boolean'
-  ? S.workOpen[workKey(t.number, run)] : (!!isCur && t.status === 'running'));
 const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
   $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
@@ -952,6 +945,7 @@ function updateChrome() {
   if (!d) return;
   $$('[data-repo]').forEach((el) => setIf(el, 'textContent', d.repo || ''));
   if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
+  setIf($('.side-version'), 'textContent', d.version || 'dev');
   $$('input[name="csrf"]').forEach((el) => setIf(el, 'value', d.csrf || ''));
   updateNav();
   const pill = $('.pill');
@@ -1229,13 +1223,10 @@ function stepActionText(ln) {
   const kind = String(ln?.kind || '');
   const raw = stripAnsi(ln?.text).trim();
   if (kind === 'run') {
-    if (/^Running\s+/i.test(raw)) {
-      const s = stripRepoPrefix(raw);
-      return { kind, label: s, full: s, icon: 'run' };
-    }
     const noPrefix = raw.replace(/^Ran\s+/i, '');
     const cut = noPrefix.indexOf(': ');
-    const s = 'Ran ' + stripRepoPrefix(cut > 0 ? noPrefix.slice(0, cut) : noPrefix).trim();
+    const s = /^Running\s+/i.test(raw) ? stripRepoPrefix(raw)
+      : 'Ran ' + stripRepoPrefix(cut > 0 ? noPrefix.slice(0, cut) : noPrefix).trim();
     return { kind, label: s, full: s, icon: 'run' };
   }
   const meta = { read: [/^Read\s+/i, 'Read ', 'repo'], edit: [/^Edit(?:ed)?\s+/i, 'Edited ', ''] }[kind];
@@ -1251,12 +1242,9 @@ function buildStepItems(lines, live) {
     if (!group) return;
     const g = group;
     group = null;
-    if (g.lines.length === 1) {
-      out.push({ type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) });
-    } else {
-      const label = g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`;
-      out.push({ type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind, label, lines: g.lines });
-    }
+    if (g.lines.length === 1) return out.push({ type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) });
+    const label = g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`;
+    out.push({ type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind, label, lines: g.lines });
   };
   for (const ln of nonraw) {
     const kind = String(ln.kind || '');
@@ -1463,7 +1451,7 @@ function workLineLabel(t, run, isCur, steps, bounds) {
 function buildWorkLine(t, run) {
   const isCur = Number(run) === Number(t.run);
   const st = runStats(t).get(Number(run));
-  const open = getWorkOpen(t, run, isCur);
+  const open = S.workOpen[workKey(t.number, run)] === true;
   const bodyId = `work-body-${t.number}-${run}`;
   const panel = buildLivePanel(t, run, runOutputLines(t, run));
   return h('section.work-line', {
@@ -1477,13 +1465,6 @@ function buildWorkLine(t, run) {
     h('div.work-body', { id: bodyId, hidden: !open },
       panel || h('div.live-empty', { text: 'No output was kept for this run.' })));
 }
-
-const TRACKER_ENDS = {
-  question: ['Asked you', 'done', 'warn', 'question'],
-  no_pr: ['No PR', 'done', 'ok', 'ok'],
-  failed: ['Failed', 'failed', 'bad', 'bad'],
-  stopped: ['Stopped', 'stopped', 'warn', 'warn']
-};
 
 function computeTracker(t) {
   const status = t.status, running = status === 'running', queued = status === 'queued';
@@ -1519,7 +1500,10 @@ function computeTracker(t) {
     : ['CI', 'pending', 'muted'];
   if (!noPrEnd && !noCi) steps.push(step('ci', ...ciSpec));
   if (noPrEnd) {
-    const [lab, st, tone, end] = TRACKER_ENDS[status] || ['Result', 'done', 'muted', ''];
+    const [lab, st, tone, end] = {
+      question: ['Asked you', 'done', 'warn', 'question'], no_pr: ['No PR', 'done', 'ok', 'ok'],
+      failed: ['Failed', 'failed', 'bad', 'bad'], stopped: ['Stopped', 'stopped', 'warn', 'warn']
+    }[status] || ['Result', 'done', 'muted', ''];
     steps.push(step('ending', lab, st, tone, { sub: ended ? fmtTime(ended) : '', end }));
   } else {
     const closed = status === 'closed', merged = status === 'merged';
@@ -1607,7 +1591,6 @@ const tickLive = () => {
 
 const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
 const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
-const removeAnswerErrorNode = () => $('.answer-error')?.remove();
 
 function countsNode(t, cls, key) {
   const c = changeCounts(t);
@@ -1708,7 +1691,6 @@ function buildDetailTabs(t) {
 
 const TICKET_TABS = { tab: 'data-tab', panel: 'data-tab-panel', tabId: 'tab-', panelId: 'panel-', keyed: true };
 const ADMIN_TABS = { tab: 'data-admin-tab', panel: 'data-admin-panel', tabId: 'admin-tab-', panelId: 'admin-panel-', keyed: false };
-const TAB_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
 
 function tabButton(tab, active, cfg) {
   const id = cfg.tabId + tab.key, on = tab.key === active;
@@ -1733,7 +1715,7 @@ function syncTabSet(tabs, panels, key, cfg, focus) {
 
 function handleTabKeys(e) {
   const tab = e.target?.closest?.('.tab-bar [role="tab"]');
-  if (!tab || !TAB_KEYS.includes(e.key)) return false;
+  if (!tab || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return false;
   const all = $$('[role="tab"]', tab.closest('[role="tablist"]'));
   const next = all[cycleIndex(all.length, all.indexOf(tab), e.key)];
   if (next) { e.preventDefault(); next.dataset.tab ? selectThreadTab(next.dataset.tab, true)
@@ -1851,14 +1833,18 @@ function buildCloseButton(t) {
 function buildThreadHeader(t) {
   const pending = S.pending.has(t.number);
   const viewPr = safeUrl(t.pr_url);
-  const branch = baseBranch();
   const notes = [];
   if (isMergeStatus(t)) {
     if (hasMergeConflict(t)) {
-      notes.push(h('span.merge-message.merge-note.conflict-line', { text: `Conflicts with ${branch}. Fix it to merge.` }));
+      notes.push(h('span.merge-message.merge-note.conflict-line', { text: `Conflicts with ${baseBranch()}. Fix it to merge.` }));
     } else {
       const err = S.mergeErrors.get(t.number);
       if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err }));
+    }
+    if (isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) !== t.head_sha) {
+      notes.push(h('span.merge-message.merge-note.stale-revision', { role: 'status', text: STALE_REVISION_NOTE }));
+      notes.push(btn('button.btn.sm.quiet.ack-revision-btn', { 'data-key': 'ack-revision',
+        'data-action': 'ack-revision', 'data-ticket': String(t.number) }, 'Acknowledge new revision'));
     }
   }
   const rowErr = S.rowErrors.get(t.number);
@@ -1868,6 +1854,8 @@ function buildThreadHeader(t) {
   }
   const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
   const acts = [
+    isMergeStatus(t) && reviewedSha(t) && h('span.reviewed-sha', { 'data-key': 'reviewed-sha',
+      title: 'Reviewed commit ' + reviewedSha(t), text: 'Reviewed ' + reviewedSha(t).slice(0, 7) }),
     !isViewer() && displayGroup(t) === 'needs' && t.can_dismiss !== false && buildCloseButton(t),
     viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', {
       'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
@@ -1965,7 +1953,7 @@ function buildComposer(t) {
     if (S.selected !== t.number) return;
     setDraft(t.number, ta.value);
     autosizeAnswer(ta);
-    if (S.answerErrors.delete(t.number)) removeAnswerErrorNode();
+    if (S.answerErrors.delete(t.number)) $('.answer-error')?.remove();
     updateComposerPrimary(primary, findTicket(t.number) || t, ta.value);
   });
   ta.addEventListener('keydown', (e) => {
@@ -1992,7 +1980,7 @@ async function sendAnswer(n) {
   if (!text) return ta?.focus();
   let id = S.answerIds.get(n);
   if (!id) { id = crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; S.answerIds.set(n, id); }
-  const snapshot = cloneTicket(t), now = Math.floor(nowSec());
+  const snapshot = t ? JSON.parse(JSON.stringify(t)) : null, now = Math.floor(nowSec());
   t.messages = (Array.isArray(t.messages) ? t.messages : [])
     .concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
   if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false });
@@ -2189,6 +2177,7 @@ function renderInbox(opts = {}) {
     selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') { updateAnalytics(); return updateNav(); }
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
+  if (sel && isMergeStatus(sel) && mergeShaReady(sel) && !S.reviewed.has(sel.number)) S.reviewed.set(sel.number, sel.head_sha);
   ensureOutputState(sel);
   const view = h('div.view', { id: 'view', class: S.detailOpen ? 'view-detail' : null });
   const detPane = h('section.detail-pane', { 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
@@ -2319,6 +2308,7 @@ function resetInboxRoute(push) {
 function openTicket(n, push) {
   const t = findTicket(n);
   if (!t) return;
+  if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
   Object.assign(S, { missingTicket: null, selected: n, detailOpen: true });
   if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = n;
   if (push) { S.canGoBack = true; history.pushState({ fromInbox: true }, '', '/t/' + n); }
@@ -2440,9 +2430,14 @@ const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
 };
 async function doMerge(t) {
-  if (!t || !mergeCanArm(t) || S.mergePending.has(t.number)) return;
+  if (!t || S.mergePending.has(t.number)) return;
+  const sha = reviewedSha(t);
+  if (!sha || sha !== t.head_sha) {
+    S.mergeErrors.set(t.number, STALE_REVISION_NOTE);
+    return renderInbox({ preserve: true });
+  }
+  if (!mergeCanArm(t)) return;
   const conflict = hasMergeConflict(t);
-  const sha = t.head_sha;
   S.mergePending.add(t.number);
   S.mergeErrors.delete(t.number);
   renderInbox({ preserve: true });
@@ -2627,6 +2622,12 @@ const clearFinished = () => {
 const ACTIONS = {
   stop: doStop, retry: doRetry, acknowledge: doAcknowledge, 'run-ci': doRunCi, reopen: doReopen, pause: doPauseToggle,
   'send-answer': sendAnswer, merge: (_, t) => t && doMerge(t), 'merge-cancel': cancelMergeQueue,
+  'ack-revision': (n, t) => {
+    if (!t) return;
+    if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
+    S.mergeErrors.delete(n);
+    renderInbox({ preserve: true });
+  },
   close: (_, t) => t && doClose(t),
   'close-ticket': (n) => dismissRows([n], 'Closed'),
   dismiss: (n) => dismissRows([n]),
@@ -2675,73 +2676,163 @@ const ADMIN_SECS = [
   ['Repository', 'Where work starts and where results land.', [], true],
   ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
 ];
-const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
+const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
+const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.field' + cls,
+  h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }),
+  hint && h('p.hint', { text: hint }));
 const adminSecHead = (title, desc) => h('div.form-sec-head',
-  h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
+  h('h2.sec-label', icon({ Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' }[title], 15), h('span', { text: title })),
   h('p', { text: desc }));
-async function refreshStartLabels() {
-  const box = $('.label-options');
-  if (!box) return;
-  delete box.dataset.source;
-  box.textContent = 'Loading labels…';
-  try {
-    const { data } = await fetchJson('/api/labels');
-    if (!data?.labels) throw Error();
-    box.dataset.source = data.source;
-    box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
-      h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved':String(data.selected.includes(name)) }),
-      h('span', { text: name }))));
-    if (!data.labels.length) box.textContent = 'No labels available.';
-  } catch { box.textContent = 'Labels unavailable. Reload to retry.'; }
+let labelPickerApi = null;
+
+function buildLabelPicker() {
+  const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
+  const search = h('input.in.has-prefix.label-picker-search', {
+    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels',
+    autocomplete: 'off', spellcheck: 'false'
+  });
+  const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
+  const value = h('span.label-picker-value', { text: 'Loading labels…' });
+  const more = h('span.label-picker-more', { hidden: true });
+  const toggle = h('button.in.label-picker-toggle', {
+    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false',
+    'aria-controls': 'label-picker-panel'
+  },
+    h('span.sr-only', { text: 'Labels that start work' }),
+    value, more, icon('chevronRight', 12));
+  const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true },
+    h('div.input-wrap', h('span.prefix', icon('search', 13)), search), box, empty);
+  const picker = h('div.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
+  const options = () => $$('.label-option:not([hidden]) input[name="labels"]', box);
+  const summary = () => {
+    const state = picker.dataset.state || 'loading';
+    const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
+    value.textContent = state === 'loading' ? 'Loading labels…'
+      : state === 'empty' ? 'No labels available'
+      : state === 'error' ? 'Labels unavailable'
+      : !selected.length ? 'Select labels'
+      : selected.slice(0, 2).join(', ');
+    more.hidden = state !== 'ready' || selected.length <= 2;
+    more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+  };
+  const filter = () => {
+    const query = search.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of $$('.label-option', box)) {
+      const match = !query || $('input', row).value.toLowerCase().includes(query);
+      row.hidden = !match;
+      if (match) visible++;
+    }
+    const state = picker.dataset.state || 'loading';
+    const noMatch = state === 'ready' && $$('.label-option', box).length > 0 && !visible;
+    empty.hidden = !(noMatch || state === 'empty' || state === 'error');
+    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.'
+      : state === 'empty' ? 'No labels available.'
+      : noMatch ? 'No labels match your search.' : '';
+  };
+  const sync = () => {
+    filter();
+    summary();
+  };
+  const close = (restoreFocus = true) => {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    search.value = '';
+    sync();
+    if (restoreFocus) toggle.focus();
+  };
+  const open = () => {
+    panel.hidden = false;
+    toggle.setAttribute('aria-expanded', 'true');
+    search.value = '';
+    filter();
+    search.focus();
+  };
+  const refresh = async () => {
+    delete box.dataset.source;
+    picker.dataset.state = 'loading';
+    box.replaceChildren();
+    close(false);
+    sync();
+    try {
+      const { data } = await fetchJson('/api/labels');
+      if (!data?.labels) throw Error();
+      box.dataset.source = data.source;
+      box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
+        h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }),
+        h('span', { text: name }))));
+      picker.dataset.state = data.labels.length ? 'ready' : 'empty';
+    } catch { picker.dataset.state = 'error'; }
+    sync();
+  };
+  toggle.onclick = () => toggle.getAttribute('aria-expanded') === 'true' ? close(false) : open();
+  search.addEventListener('input', filter);
+  picker.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key === 'Enter' && e.target === search) { e.preventDefault(); e.stopPropagation(); return; }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    if (e.target !== search && !e.target?.matches?.('input[name="labels"]')) return;
+    const list = options();
+    if (!list.length) return;
+    if (e.target === search) {
+      e.preventDefault();
+      return list[e.key === 'ArrowUp' || e.key === 'End' ? list.length - 1 : 0].focus();
+    }
+    const index = list.indexOf(e.target);
+    if (index < 0) return;
+    e.preventDefault();
+    list[cycleIndex(list.length, index, e.key)]?.focus();
+  });
+  box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) summary(); });
+  labelPickerApi = { close, refresh };
+  return picker;
 }
+const refreshStartLabels = () => labelPickerApi?.refresh();
 
 function adminField(f, value) {
   const id = 'f-' + f.name;
-  return h('div.field', { class: f.wide ? 'wide' : null },
-    h('label', { for: id, text: f.label }),
+  return h('div.field', { class: f.wide ? 'wide' : null }, h('label', { for: id, text: f.label }),
     h('div.input-wrap', f.prefix && h('span.prefix', { text: f.prefix }),
-      h('input.in', {
-        class: f.prefix ? 'has-prefix' : null, id, name: f.name, type: 'text',
+      fieldInput({
+        class: f.prefix ? 'has-prefix' : null, id, name: f.name,
         value: value == null ? '' : String(value), inputmode: f.inputmode || null,
-        autocomplete: 'off', spellcheck: 'false',
         'aria-describedby': `${f.hint ? id + '-hint ' : ''}err-${f.name}`
-      })),
-    f.hint && h('p.hint', { id: id + '-hint', text: f.hint }),
+      })), f.hint && h('p.hint', { id: id + '-hint', text: f.hint }),
     h('p.field-error', { id: 'err-' + f.name, 'data-err': f.name, hidden: true }));
 }
 
 const personRow = (p, i) => h('div.person',
-  h('input.in', {
-    type: 'text', value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
-    'aria-label': `GitHub login for person ${i + 1}`, autocomplete: 'off',
-    spellcheck: 'false', 'aria-describedby': 'err-people'
+  fieldInput({
+    value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
+    'aria-label': `GitHub login for person ${i + 1}`, 'aria-describedby': 'err-people'
   }),
   h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
 const WF_MAX = 8;
 const wfReadStep = (st = {}) => ({
-  name: String(st.name ?? st.key ?? '').trim(),
-  do: String(st.do ?? '').trim(),
-  read_only: st.read_only === true,
-  model: typeof st.model === 'string' ? st.model.trim() : ''
+  name: String(st.name ?? st.key ?? '').trim(), do: String(st.do ?? '').trim(),
+  read_only: st.read_only === true, model: typeof st.model === 'string' ? st.model.trim() : ''
 });
 const wfReadSteps = (set) => (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
   .filter((s) => s && typeof s === 'object').map(wfReadStep);
 const wfReadRow = (row) => ({
-  name: $('[data-wf="name"]', row).value.trim(),
-  do: $('[data-wf="do"]', row).value.trim(),
-  read_only: $('[data-wf="read_only"]', row).checked,
-  model: $('[data-wf="model"]', row).value.trim()
+  name: $('[data-wf="name"]', row).value.trim(), do: $('[data-wf="do"]', row).value.trim(),
+  read_only: $('[data-wf="read_only"]', row).checked, model: $('[data-wf="model"]', row).value.trim()
 });
 
 function wfRow(st, i, total) {
   const n = i + 1;
-  return h('li.wf-row', { 'data-wf-row': '' },
-    h('div.wf-row-head',
+  return h('li.wf-row', { 'data-wf-row': '' }, h('div.wf-row-head',
       h('span.wf-step-num', { text: n + '.' }),
-      h('input.in.wf-name', { type: 'text', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
-        'aria-label': `Step ${n} name`, autocomplete: 'off' }),
+      fieldInput({ class: 'wf-name', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
+        'aria-label': `Step ${n} name`, spellcheck: null }),
       h('div.wf-row-tools',
         btn('button.icon-btn', { 'data-wf-up': '', 'aria-label': `Move step ${n} up`, disabled: i === 0 }, icon('arrowUp', 14)),
         btn('button.icon-btn.is-down', { 'data-wf-down': '', 'aria-label': `Move step ${n} down`, disabled: i === total - 1 }, icon('arrowUp', 14)),
@@ -2753,8 +2844,8 @@ function wfRow(st, i, total) {
       h('label.wf-check', h('input', { type: 'checkbox', 'data-wf': 'read_only', checked: st.read_only }),
         h('span', { text: 'Read only' })),
       h('label.wf-model-label', h('span', { text: 'Model (optional)' }),
-        h('input.in.wf-model', { type: 'text', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
-          'aria-label': `Step ${n} model (optional)`, autocomplete: 'off', spellcheck: 'false' }))));
+        fieldInput({ class: 'wf-model', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
+          'aria-label': `Step ${n} model (optional)` }))));
 }
 
 function buildWorkflowSection(set) {
@@ -2772,14 +2863,10 @@ function buildWorkflowSection(set) {
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
-  const managed = set.model_provider === true;
-  const defaultModel = h('div.field.wf-default',
-    h('label', { for: 'f-default_model', text: 'Default model' }),
-    h('div.input-wrap', h('input.in', { id: 'f-default_model', name: 'default_model', type: 'text',
-      value: set.default_model, placeholder: 'provider/model', autocomplete: 'off', spellcheck: 'false',
-      readOnly: managed, disabled: managed, 'aria-describedby': 'f-default_model-hint' })),
-    h('p.hint', { id: 'f-default_model-hint',
-      text: managed ? 'Set in Connections → Model. Steps can override it.' : 'Used for steps that leave their model blank.' }));
+  const defaultModel = h('div.field.wf-default', h('label', { for: 'f-default_model', text: 'Default model' }),
+    h('div.input-wrap', fieldInput({ id: 'f-default_model', name: 'default_model', value: set.default_model,
+      placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' })),
+    h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
   const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
@@ -2846,8 +2933,7 @@ function buildWorkflowSection(set) {
   editor.append(defaultModel,
     h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
     list, checkRow, resetNote, h('div.wf-editor-actions', addBtn, resetBtn));
-  section.append(editor,
-    wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
+  section.append(editor, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
       h('div.code-box', h('pre', { text: wfText }))));
   sync();
   return section;
@@ -2855,8 +2941,7 @@ function buildWorkflowSection(set) {
 
 function providerSetup() {
   const repo = S.settings.repo;
-  const manifest = JSON.stringify({
-    display_information: { name: 'Tiny Factory' },
+  const manifest = JSON.stringify({ display_information: { name: 'Tiny Factory' },
     features: { bot_user: { display_name: 'Factory', always_online: true } },
     oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
       'channels:history', 'groups:history'] } },
@@ -2871,79 +2956,91 @@ function providerSetup() {
   const rows = h('div', 'Loading connections…');
   const notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false) => {
-    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), title);
+  const button = (title, run, primary = false, attrs = {}) => {
+    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title);
     b.onclick = run;
     return b;
   };
-  const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
   const copy = (title, value) => button(title, async () => {
     try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
     catch { window.prompt('Copy this value', value); }
   });
-  const providerSpecs = () => ({
+  const actionBar = (...kids) => h('div.provider-actions', ...kids);
+  const specs = {
     github: ['Code · GitHub', [
       h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
-      h('div.provider-actions', link('Create GitHub App', github),
-        link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
+      actionBar(extLink(github, 'a.btn.sm', 'Create GitHub App', icon('external')),
+        extLink('https://github.com/settings/apps', 'a.btn.sm', 'Manage apps', icon('external')), copy('Copy repo', repo)),
       h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
       h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
+    bitbucket: ['Code · Bitbucket', [
+      h('p', 'Use a Bitbucket service account email and API token with account read, repository write and pull request write scopes for ' + repo + '.')
+    ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
     linear: ['Tickets · Linear', [
       h('p', '1. Create a personal API key with read and comment access.'),
-      h('div.provider-actions', link('Create API key', 'https://linear.app/settings/api'),
-        link('Workspace members', 'https://linear.app/settings/members')),
+      actionBar(extLink('https://linear.app/settings/api', 'a.btn.sm', 'Create API key', icon('external')),
+        extLink('https://linear.app/settings/members', 'a.btn.sm', 'Workspace members', icon('external'))),
       h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
       h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
-    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'],
-      ['key', 'API key', 'lin_api_…', true]]],
+    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'], ['key', 'API key', 'lin_api_…', true]]],
+    jira: ['Tickets · Jira', [
+      h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
+    ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
+      ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
     slack: ['Chat · Slack', [
       h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
-      h('div.provider-actions', copy('Copy manifest', manifest),
-        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
-        link('Manage Slack apps', 'https://api.slack.com/apps')),
+      actionBar(copy('Copy manifest', manifest),
+        extLink('https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest), 'a.btn.sm', 'Create Slack app', icon('external')),
+        extLink('https://api.slack.com/apps', 'a.btn.sm', 'Manage Slack apps', icon('external'))),
       h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
       copy('Copy scope', 'connections:write'),
       h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
     ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
       ['app_token', 'App token', 'xapp-…', true]]],
     model: ['Model', [
-      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Saved settings apply to new runs.'),
+      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
       h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
-    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true],
-      ['model', 'Default model', 'provider/model']]]
-  });
+    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
+  };
   const rowDefs = [
-    ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear'], 'Ticket source'],
-    ['code', 'Code', ['github'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
+    ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
+    ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
   ];
   function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
-      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
+      if (provider === 'signin' && action === 'disable' &&
+          !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
+      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
-      const selection = $('select[aria-label="Ticket source"]', rows)?.value;
+      const pickedNow = { tickets: $('select[aria-label="Ticket source"]', rows)?.value, code: $('select[aria-label="Code provider"]', rows)?.value };
       controls.forEach((b) => { b.disabled = true; });
-      status.textContent = action === 'disconnect' ? 'Disconnecting…' : provider === 'model' ? 'Saving…' : 'Checking access…';
+      status.textContent = action === 'disconnect' ? 'Disconnecting…'
+        : action === 'disable' ? 'Disabling…'
+        : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
       try {
-        const body = new URLSearchParams({ ...fields, provider, action, version: data.version, csrf: S.data.csrf });
+        const body = new URLSearchParams({ ...fields, provider, action,
+          version: provider === 'signin' ? data.signin.version : data.version, csrf: S.data.csrf });
         const res = await fetch('/api/providers', { method: 'POST', body });
         const next = await res.json();
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
-        render(next, { tickets: selection });
+        render(next, pickedNow);
+        if (provider === 'signin') {
+          notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
+          showToast(notice.textContent);
+          return;
+        }
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
-          : provider === 'linear' && next.tickets === 'github' ? 'Connected. Choose Linear above and apply to start importing tickets.'
+          : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
           const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
           if (rowStatus) rowStatus.textContent = 'Saved';
           await loadSettings();
           const field = $('#f-default_model');
-          if (field && S.settings) {
-            field.value = S.settings.default_model || '';
-            field.readOnly = field.disabled = Boolean(S.settings.model_provider);
-          }
+          if (field && S.settings) field.value = S.settings.default_model || '';
         }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
@@ -2951,8 +3048,8 @@ function providerSetup() {
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
-      const specs = providerSpecs();
-      const active = kind === 'tickets' ? (data.tickets === 'linear' ? 'linear' : 'github') : options[0];
+      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
+        : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
       const picker = h('select.in', { 'aria-label': aria },
         ...options.map((name) => h('option', { value: name, selected: name === initial },
@@ -2962,25 +3059,24 @@ function providerSetup() {
       const rowStatus = h('span', { 'data-provider-status': '' });
       const forms = {};
       let open = null, apply = null;
-      const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
+      const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); }, false, { 'aria-expanded': 'false' });
       const row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
       for (const name of options) {
-        const state = data[name], status = h('p.hint', { role: 'status' });
+        const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
-        const form = h('form.provider-form.field', ...(!shared ? specs[name][1] : [
+        const form = Object.assign(h('form.provider-form.field', ...(!shared ? specs[name][1] : [
           h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
           h('p', '2. Select the labels that start work under Repository and save changes.'),
-          h('p', '3. To switch, choose Linear in Tickets, connect your team, then select Use Linear for tickets.')
-        ]));
-        form.onsubmit = (e) => e.preventDefault();
+          h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
+        ])), { onsubmit: (e) => e.preventDefault(), hidden: true });
         const inputs = {}, members = h('div.provider-members');
         const addMember = (id = '', login = '') => {
-          const memberLabel = name === 'slack' ? 'Slack member ID' : 'Linear member ID';
+          const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
+          const loginLabel = name === 'jira' ? 'Factory login' : 'GitHub login';
           const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': 'GitHub login' },
-            h('option', { value: '' }, 'GitHub login'),
+          const select = h('select.in', { 'aria-label': loginLabel }, h('option', { value: '' }, loginLabel),
             ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = h('div.provider-actions',
+          const memberRow = actionBar(
             h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
             select, button('Remove', () => memberRow.remove()));
           members.append(memberRow);
@@ -2997,9 +3093,9 @@ function providerSetup() {
             form.append(h('label', fieldLabel, file));
             continue;
           }
-          const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
-            placeholder: secret && state.configured ? 'Leave blank to keep saved value' : placeholder,
-            value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
+          const input = inputs[key] = fieldInput({ type: secret ? 'password' : 'text', autocapitalize: 'none',
+            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
+            value: state.fields[key] || '' });
           if (key === 'users') {
             const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
             if (!saved.length) addMember();
@@ -3024,34 +3120,74 @@ function providerSetup() {
         if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
           () => send('connect'), true));
         if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
-        form.append(h('div.provider-actions', ...actions), status);
-        form.hidden = true;
+        form.append(actionBar(...actions), status);
         forms[name] = form;
       }
-      if (kind === 'tickets') {
-        apply = button('Apply', () => submit('tickets', 'select', { choice: picker.value }, notice));
+      if (kind === 'tickets' || kind === 'code') {
+        apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice));
         row.append(apply);
       }
       const sync = () => {
-        const choice = options.includes(picker.value) ? picker.value : active, state = data[choice];
+        const choice = options.includes(picker.value) ? picker.value : active;
+        const state = data[choice] || { configured: false, mounted: false, fields: {} };
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
-        rowStatus.title = state.mounted ? 'Configured when the factory was installed.' : '';
-        rowStatus.textContent = state.configured ? 'Configured' : 'Not set up';
+        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.'
+          : state.mounted ? 'Configured when the factory was installed.' : '';
+        rowStatus.textContent = state.env
+          ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
+          : state.configured ? 'Configured' : 'Not set up';
         toggle.textContent = state.configured ? 'Configure' : 'Set up';
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
         if (apply) {
-          apply.hidden = choice === data.tickets || !state.configured;
-          apply.textContent = 'Use ' + (choice === 'github' ? 'GitHub Issues' : 'Linear') + ' for tickets';
+          const cur = kind === 'code' ? (data.code || 'github') : data.tickets;
+          apply.hidden = choice === cur || !state.configured;
+          apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : specs[choice][0].split(' · ').pop()) + ' for ' + kind;
         }
       };
       picker.addEventListener('change', () => { open = null; sync(); });
       sync();
       return h('div.provider-card', { 'data-provider-row': kind }, row, ...Object.values(forms));
     });
-    rows.replaceChildren(...cards);
-    if (!data.github.configured) notice.textContent = 'Set up GitHub for code before starting work.';
-    else if (data.tickets === 'linear' && !data.linear.configured) notice.textContent = 'Set up Linear or switch tickets to GitHub Issues.';
+    const signin = data.signin;
+    const signinCard = signin && (() => {
+      const configured = signin.configured;
+      const stateLabel = signin.state || (signin.disabled ? 'Disabled'
+        : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
+      const rowStatus = h('span', { 'data-provider-status': '' }, stateLabel);
+      const form = Object.assign(h('form.provider-form.field'), { onsubmit: (e) => e.preventDefault(), hidden: true });
+      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true,
+        'aria-label': 'Callback URL', autocomplete: null });
+      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '',
+        placeholder: 'GitHub OAuth Client ID' });
+      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
+        autocomplete: 'new-password' });
+      const status = h('p.hint', { role: 'status' });
+      const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
+      const save = button('Save', () => submit('signin', 'save',
+        { client_id: clientId.value, client_secret: secret.value }, status), true);
+      form.append(
+        h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
+        actionBar(extLink('https://github.com/settings/developers', 'a.btn.sm', 'GitHub OAuth settings', icon('external')),
+          copy('Copy callback', signin.callback || '')), h('label', 'Callback URL', callback),
+        h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
+        h('label', 'Client ID', clientId), h('label', 'Client secret', secret),
+        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
+        actionBar(save, disable), status);
+      const toggle = button(configured || signin.disabled ? 'Configure' : 'Set up', () => {
+        form.hidden = !form.hidden;
+        toggle.setAttribute('aria-expanded', String(!form.hidden));
+      }, false, { 'aria-expanded': 'false' });
+      const headIcon = h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' }));
+      const row = h('div.provider-row', headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
+      return h('div.provider-card', { 'data-provider-row': 'signin' }, row, form);
+    })();
+    rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
+    const code = data.code || 'github';
+    if (!(data[code] && data[code].configured)) notice.textContent = 'Set up a code host before starting work.';
+    else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured)) {
+      notice.textContent = 'Set up the selected ticket source or switch tickets to GitHub Issues.';
+    }
   }
   fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => {
     rows.textContent = 'Connections unavailable. Reload to retry.';
@@ -3116,9 +3252,7 @@ function analyticsMetrics() {
 }
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
-  const cell = (key, label, title) => h('div.field',
-    h('span.col-label', { text: label }),
-    h('div.fixed-value', { 'data-metric': key, title, text: m[key] }));
+  const cell = (key, label, title) => fixedField(label, m[key], { 'data-metric': key, title });
   return h('section.form-sec.analytics', { 'data-analytics-panel': '' },
     adminSecHead('Analytics', 'Current tickets · spend covers the latest recorded run per ticket, excluding active runs.'),
     h('div.form-grid.analytics-grid',
@@ -3160,11 +3294,9 @@ function buildAdminView() {
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
-      showRepo && h('div.field.wide',
-        h('span.col-label', { text: 'Repo' }), h('div.fixed-value', { 'data-admin-repo': '', text: set.repo }),
-        h('p.hint', { text: 'Set at install.' })),
+      showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.', '.wide'),
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
-        h('div.label-options', {role:'group', 'aria-label':'Labels that start work'}),
+        buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
     sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
@@ -3172,23 +3304,20 @@ function buildAdminView() {
         h('div.field.wide.switch-field',
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
-          h('p.hint', hint))))),
-    set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
+          h('p.hint', hint))))), set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
       !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
         : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
         : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
           extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
             severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
     sec('People', 'Only these people can start or answer work.', [
-      h('div.people',
-        h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
+      h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
       h('div.people-foot',
         btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
-    buildWorkflowSection(set),
-    h('div.form-foot',
+    buildWorkflowSection(set), h('div.form-foot',
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
@@ -3209,8 +3338,7 @@ function renderAdmin() {
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
-        icon('arrowLeft'), h('span', { text: 'Back' })),
-      h('div.thread-head-main',
+        icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
         h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
         h('div.det-meta', 'admin / ', h('span', { 'data-repo': '', text: S.data?.repo || S.settings.repo }),
           h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
@@ -3223,8 +3351,7 @@ function renderAdmin() {
       h('span.discard-text', { text: 'Discard changes?' }),
       btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
-    h('div.admin-wrap',
-      panel('settings', providerSetup(), buildAdminView()),
+    h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()),
       panel('analytics', buildAnalyticsSection())))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
@@ -3293,7 +3420,7 @@ async function onSaveSettings(e) {
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
   params.set('workflow_revision', set.workflow_revision);
-  params.set('default_model', val('default_model') || (set.model_provider ? set.default_model : ''));
+  params.set('default_model', val('default_model'));
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
   const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
   if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {
@@ -3408,7 +3535,12 @@ function bindEvents() {
     S.foldState[d.dataset.fold] = !!d.open;
     storeSetJson(KEYS.folds, S.foldState);
   }, true);
+  document.addEventListener('click', (e) => {
+    const picker = $('.label-picker');
+    if (picker && !picker.contains(e.target)) labelPickerApi?.close(false);
+  });
   document.addEventListener('input', (e) => {
+    if (e.target.matches?.('.label-picker-search')) return;
     const form = e.target.closest?.('#settings-form');
     if (!form) return;
     setAdminDirty(true);
@@ -3460,7 +3592,7 @@ async function init() {
   initThemeUI();
   initQuickUI();
   initShellUI();
-  loadShelfState();
+  SHELF_KEYS.forEach(([p, k]) => { S.shelves[p] = storeGet(k) !== '0'; });
   S.foldState = storeJson(KEYS.folds);
   S.workOpen = storeJson(KEYS.workOpen);
   S.tabSelected = storeGet(KEYS.tab) || 'chat';

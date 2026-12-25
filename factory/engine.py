@@ -14,9 +14,9 @@ def safe(text):
 
 
 class Engine:
-    def __init__(self, store, tracker, host, publisher, cluster, config, linear=None, notifications=False, slack=False):
+    def __init__(self, store, tracker, host, publisher, cluster, config, external=None, notifications=False, slack=False):
         self.ticket_source = "both"
-        self.linear, self.notifications, self.slack = linear, notifications, bool(slack)
+        self.external, self.notifications, self.slack = external, notifications, bool(slack)
         self.slack_coalesce = max(0, int(config.get("TF_SLACK_COALESCE_SECONDS", "2")))
         self.store, self.tracker, self.host = store, tracker, host
         self.publisher, self.cluster = publisher, cluster
@@ -77,16 +77,22 @@ class Engine:
                   or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
         self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, self.slack_coalesce)
 
+    def _external_match(self, t):
+        return bool(self.external and getattr(self.external, "source", None) == t.get("external_source"))
+
     def _comment_reply(self, t, number, login, text, identity, token=None):
-        if t.get("linear_id"):
-            if not self.linear:
-                raise ValueError("Linear is disconnected.")
+        external = t.get("external_id")
+        tracker = self.external if external else self.tracker
+        if (external and not self._external_match(t)) or not tracker:
+            raise ValueError("External ticket tracker is disconnected." if external else "Ticket tracker is disconnected.")
+        if external:
             marker = f"<!-- tf:local:{identity} -->"
-            reply = self.linear.comment(t["linear_id"], f"{safe(login)}\n{safe(text)}", marker)
+            reply = tracker.comment(external, f"{safe(login)}\n{safe(text)}", marker)
         else:
             marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
             body = text if token else f"local:{safe(login)}\n{safe(text)}"
-            reply = self.tracker.comment(t.get("pr_number") or number, body, marker, token)
+            target = (t.get("pr_number") or number) if tracker is self.host else number
+            reply = tracker.comment(target, body, marker, token)
         t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
         t["sent"] = (t.get("sent", []) + [identity])[-100:]
         t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
@@ -108,7 +114,7 @@ class Engine:
                 if not self.store.delivered(c, event_key):
                     return None
                 t = self.store.ticket(c, ticket_num)
-                if not t:
+                if not t or (t.get("external_id") and not self._external_match(t)):
                     return None
                 v = view(t)
                 if t["status"] == "failed" and text.casefold() == "retry":
@@ -118,8 +124,6 @@ class Engine:
                     self.change(c, t, cmd, {"id": event_key, "text": text}, login, None)
                 elif t["status"] not in ("merged", "closed", "merging"):
                     identity = hashlib.sha256(f"{login}:{ticket_num}:{event_key}".encode()).hexdigest()
-                    if t.get("linear_id") and not self.linear:
-                        return None
                     self._comment_reply(t, ticket_num, login, text, identity)
                 t["updated_at"] = now()
                 self.save(c, t)
@@ -134,7 +138,10 @@ class Engine:
             title = (lines[0] if lines else "Slack request")[:120]
             marker = f"<!-- tf:local:slack:{channel}:{ts} -->"
             body = f"{safe(login)}\n{safe(text)}"
-            issue = self.tracker.create_issue(title, body, settings["labels"][:1], marker)
+            creator = self.external if self.ticket_source in ("linear", "jira") else self.tracker
+            if not creator or not hasattr(creator, "create_issue"):
+                raise ValueError("The configured ticket source cannot create tickets from Slack.")
+            issue = creator.create_issue(title, body, settings["labels"][:1], marker)
         n = issue["number"]
         with self.store.lock(n) as c:
             if not self.store.delivered(c, event_key):
@@ -144,15 +151,18 @@ class Engine:
                 t = dict(number=n, title=issue["title"], body=issue.get("body") or "",
                          created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"],
                          started_by=login, run=0, updated_at=now(), status="no_pr", summary="",
-                         messages=thread(issue, [], self.tracker.login))
+                         messages=thread(issue, [], creator.login))
+                if issue.get("external_id"):
+                    t.update(external_id=issue["external_id"], external_source=issue.get("external_source"),
+                             identifier=issue["identifier"])
             self.store.bind_slack_thread(c, channel, thread_ts or ts, n)
             self.queue(c, t, login, text)
             self.save(c, t)
             return n
 
     def label_options(self, c=None):
-        source = "linear" if self.ticket_source == "linear" else "github"
-        tracker = self.linear if source == "linear" else self.tracker
+        source = self.ticket_source if self.ticket_source in ("linear", "jira") else "github"
+        tracker = self.external if source in ("linear", "jira") else self.tracker
         if not tracker:
             raise ValueError("Connect the ticket source first.")
         return dict(source=source, labels=tracker.labels(), selected=self.settings(c)["labels"])
@@ -167,7 +177,7 @@ class Engine:
         provider = getattr(self, "providers", None)
         version, model = provider.model_config(c) if provider else (None, None)
         settings["model_provider"] = bool(model)
-        if model:
+        if model and model.get("model"):
             settings["default_model"] = model["model"]
         settings["workflow_revision"] = hashlib.sha256(repr((
             settings["workflow"], custom, settings["default_model"], version if model else None)).encode()).hexdigest()
@@ -179,10 +189,13 @@ class Engine:
         return settings
 
     def state(self):
-        contacts = self.store.contacts()
+        contacts, can_reopen = self.store.contacts(), getattr(self.host, "can_reopen", True)
+        ext_src = getattr(self.external, "source", "")
         return dict(repo=self.repo, now=now(), base_branch=self.store.get("base", "main"),
-                    paused=self.store.get("paused", False), sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.linear and self.store.get("linear_delayed")),
-                    tickets=[view(t, t.get("status") == "running" and not contacts.get(t["number"], True)) for t in self.store.tickets()])
+                    paused=self.store.get("paused", False),
+                    sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.external and self.store.get(f"external_delayed:{ext_src}")),
+                    tickets=[view(t, t.get("status") == "running" and not contacts.get(t["number"], True), can_reopen)
+                             for t in self.store.tickets()])
 
     def action(self, cmd, number, fields, login, token=None):
         with self.store.lock(number or 0) as c:
@@ -192,8 +205,8 @@ class Engine:
                 self.store.model_lock(c)
                 s = self.settings(c)
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
-                if not 1 <= maximum <= 3:
-                    raise ValueError("Choose one to three concurrent agents.")
+                if maximum < 1:
+                    raise ValueError("Enter a whole number of at least one.")
                 custom = self.store.get("settings", {}, c=c).get("custom_steps")
                 if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")
@@ -204,20 +217,17 @@ class Engine:
                     elif not isinstance(custom, list):
                         raise ValueError("Provide a list of workflow steps.")
                     workflow(s["workflow"], custom)
-                requested = fields.get("default_model", s["default_model"]).strip()
-                if s["model_provider"] and requested != s["default_model"]:
-                    raise ValueError("The default model is set in Connections → Model.")
-                new_steps = workflow(s["workflow"], custom)["steps"][:-1] if (custom is not None or s["workflow_custom"]) else []
-                model_changed = requested != s["default_model"] or (
-                    "workflow_edit" in fields and [x.get("model", "") for x in new_steps] != [x.get("model", "") for x in s["workflow_steps"]])
-                if model_changed and self.store.active(c):
-                    raise ValueError("Wait for active runs to finish before changing models.")
+                old_default = s["default_model"]
                 s["custom_steps"] = custom
                 for key in ("default_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
                 if not valid_model(s["default_model"]):
                     raise ValueError("Enter a default model name.")
+                if s["model_provider"] and s["default_model"] != old_default:
+                    provider = getattr(self, "providers", None)
+                    if provider:
+                        provider.set_model(c, s["default_model"])
                 s["start_labels"] = self.store.get("settings", {}, c=c).get("start_labels", {})
                 if "labels" in fields:
                     options, labels = self.label_options(c), fields["labels"]
@@ -239,8 +249,7 @@ class Engine:
                 self.store.put(c, "dirty", time.time())
                 self.store.put(c, "settings", {k: v for k, v in s.items() if not k.startswith("workflow")})
             elif cmd in ("dismiss", "undo"):
-                skip = (lambda ticket: is_decline(ticket)) if cmd == "dismiss" else None
-                self.store.dismiss(c, fields["tickets"], cmd == "dismiss", skip=skip)
+                self.store.dismiss(c, fields["tickets"], cmd == "dismiss", skip=is_decline if cmd == "dismiss" else None)
             else:
                 t = self.store.ticket(c, number)
                 if not t:
@@ -248,7 +257,7 @@ class Engine:
                 self.change(c, t, cmd, fields, login, token)
                 t["updated_at"] = now()
                 self.save(c, t)
-                return {"ticket": view(t)}
+                return {"ticket": view(t, can_reopen=getattr(self.host, "can_reopen", True))}
         return {}
 
     def change(self, c, t, cmd, fields, login, token):
@@ -272,13 +281,13 @@ class Engine:
             if job:
                 self.cluster.delete(job["id"], job["attempt"])
             self.store.cancel(c, n)
+            t.pop("resume", None)
             t.update(status="stopped", ended_at=now())
         elif cmd == "acknowledge":
             decision = decline_id(t)
-            submitted = str(fields.get("id", "")).strip()
             if not decision:
                 raise ValueError("There is no declined decision to acknowledge.")
-            if not submitted or submitted != decision:
+            if str(fields.get("id", "")).strip() != decision:
                 raise ValueError("This decision changed. Refresh before acknowledging.")
             t["acknowledged_id"] = decision
         elif cmd == "retry" and view(t)["can_retry"]:
@@ -286,7 +295,7 @@ class Engine:
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
             t.pop("approval")
             t.update(status="waiting_ci")
-        elif pr and cmd == "reopen" and view(t)["can_reopen"]:
+        elif pr and cmd == "reopen" and view(t, can_reopen=getattr(self.host, "can_reopen", True))["can_reopen"]:
             self.host.reopen(pr)
             project_pr(t, self.host.pr(pr))
         elif pr and view(t)["can_close"]:
@@ -300,12 +309,13 @@ class Engine:
             project_pr(t, current)
             if cmd == "close":
                 self.host.close(pr, sha)
+                t.pop("resume", None)
                 t["status"] = "closed"
             elif cmd == "merge" and view(t)["can_merge"]:
                 if current["ci"] == "running":
-                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, at=now()))
+                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, base=current["base"]["ref"], at=now()))
                     return
-                self.host.merge(pr, sha)
+                self.host.merge(pr, sha, base=current["base"]["ref"])
                 t.update(status="merged", merged_by=login)
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
                 self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
@@ -317,9 +327,18 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
-        t.pop("decision_id", None)
-        t.pop("acknowledged_id", None)
-        t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
+        for key in ("decision_id", "acknowledged_id", "prior_question", "prior_summary", "recent_messages"):
+            t.pop(key, None)
+        ctx = {}
+        if question := str(t.get("question") or "").strip():
+            ctx["prior_question"] = question
+        if summary := str(t.get("summary") or t.get("plan") or "").strip():
+            ctx["prior_summary"] = summary
+        if messages := [dict(m, text=str(m.get("text") or "")[:1000]) for m in (t.get("messages") or [])[-10:]]:
+            ctx["recent_messages"] = messages
+        if not (ctx.get("prior_question") or ctx.get("prior_summary") or t.get("run", 0) > 0 or kind == "message"):
+            ctx = {}
+        t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
     def sync(self):
@@ -341,7 +360,7 @@ class Engine:
                         if not prior or (row.get("label_id") and row["label_id"] > prior):
                             rows[row["number"]] = row
                 return rows.values()
-            issues = [] if self.ticket_source == "linear" else matching(self.tracker)
+            issues = [] if self.ticket_source in ("linear", "jira") or not self.tracker else matching(self.tracker)
             pulls = {}
             for p in self.host.pulls():
                 match = re.fullmatch(r"teeny-tiny/(\d+)-\d+", p["head"]["ref"])
@@ -352,55 +371,64 @@ class Engine:
             self.store.put(sync, "workflow", self.host.workflow())
             if pulls:
                 self.store.put(sync, "base", next(iter(pulls.values()))["base"]["ref"])
+            refreshed = set()
             for issue in issues:
                 n = issue["number"]
+                pull = pulls.get(n)
                 try:
-                    self.refresh(issue, pulls.get(n), settings, importing)
+                    self.refresh(issue, pull, settings, importing)
                 except Exception:
                     continue
-            # GitHub can close the linked issue as part of an external merge.
-            visible = {issue["number"] for issue in issues}
+                if pull:
+                    refreshed.add(n)
+            # Reconcile tracked pull requests that no longer match an active issue label.
             for row in self.store.pending_reviews(sync):
                 n = row["number"]
-                pull = pulls.get(n)
-                if n in visible or not pull or pull["state"] != "closed":
+                if n in refreshed:
                     continue
                 try:
                     with self.store.lock(n) as c:
                         ticket = self.store.ticket(c, n)
-                        if (ticket.get("pr_number") == pull["number"]
-                                and ticket["status"] in ("pr_open", "waiting_ci", "merging", "no_pr")):
-                            project_pr(ticket, pull)
+                        number = ticket.get("pr_number") if ticket else None
+                        if not number or ticket["status"] not in ("pr_open", "waiting_ci", "merging", "no_pr"):
+                            continue
+                        current = self.host.pr(number)
+                        if not (is_decline(ticket) and current["state"] == "open"
+                                and ticket.get("head_sha") == current["head"]["sha"]):
+                            project_pr(ticket, current)
+                        if ticket["status"] in ("merged", "closed"):
                             ticket.pop("approval", None)
-                            self.save(c, ticket)
+                        self.save(c, ticket)
                 except Exception:
                     continue
-            if self.linear and self.ticket_source != "github":
-                initial = not self.store.get("linear_synced")
+            external = self.external
+            if external and self.ticket_source != "github":
+                src = getattr(external, "source", "external")
                 try:
-                    for issue in matching(self.linear):
+                    for issue in matching(external):
                         try:
-                            self.refresh(issue, pulls.get(issue["number"]), settings, initial)
+                            self.refresh(issue, pulls.get(issue["number"]), settings,
+                                         not self.store.get(f"external_synced:{src}"), external=external)
                         except Exception:
                             continue
                 except RuntimeError:
-                    self.store.put(sync, "linear_delayed", True)
+                    self.store.put(sync, f"external_delayed:{src}", True)
                 else:
-                    self.store.put(sync, "linear_delayed", False)
-                    self.store.put(sync, "linear_synced", started)
+                    self.store.put(sync, f"external_delayed:{src}", False)
+                    self.store.put(sync, f"external_synced:{src}", started)
             self.store.put(sync, "failures", 0)
             self.store.put(sync, "synced", started)
 
-    def refresh(self, issue, pull, settings, importing):
+    def refresh(self, issue, pull, settings, importing, external=None):
         n = issue["number"]
         with self.store.lock(n) as c:
             t = self.store.ticket(c, n)
             first = not t
-            linear_id = issue.get("linear_id")
-            if t and t.get("linear_id") != linear_id:
+            external_id, external_source = issue.get("external_id"), issue.get("external_source")
+            if t and (t.get("external_id") != external_id or t.get("external_source") != external_source):
                 raise ValueError("Ticket identity mismatch.")
-            if linear_id:
-                t.update(linear_id=linear_id, identifier=issue["identifier"])
+            if external_id:
+                t.update(external_id=external_id, external_source=external_source, identifier=issue["identifier"])
             actor = issue.get("label_actor", "")
             allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
             t.update(number=n, title=issue["title"], body=issue.get("body") or "",
@@ -410,7 +438,10 @@ class Engine:
                          status="no_pr", summary=WAITING_LABEL)
             if t["status"] in ACTIVE:
                 return
-            comments = self.linear.comments(linear_id) if linear_id else (
+            ext = external or self.external
+            if external_id and (not ext or getattr(ext, "source", None) != external_source):
+                raise ValueError("External ticket tracker is disconnected.")
+            comments = ext.comments(external_id) if external_id else (
                 self.tracker.comments(n) if issue.get("comments") else [])
             if pull:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
@@ -427,24 +458,25 @@ class Engine:
                     for step in t.get("steps", []):
                         step["state"] = "done"
                     project_pr(t, pr)
-                preserved_decline = (is_decline(t) and pr["state"] == "open"
-                                     and t.get("head_sha") == pr["head"]["sha"])
-                if not recovered and not preserved_decline and not (
+                if not recovered and not (is_decline(t) and pr["state"] == "open"
+                        and t.get("head_sha") == pr["head"]["sha"]) and not (
                         t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
                         and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
                     project_pr(t, pr)
-                replies = self.host.comments(pull["number"])
-                if linear_id:
-                    replies = [dict(r, id=epoch(r["created_at"]) * 1000000) for r in replies]
-                comments += replies
+                if external_id or self.tracker is self.host:
+                    replies = self.host.comments(pull["number"])
+                    if external_id:
+                        replies = [dict(r, id=epoch(r["created_at"]) * 1000000) for r in replies]
+                    comments += replies
             if approval := t.pop("approval", None):
                 if not pull:
                     t.update(status="failed", failure="The approved pull request is missing.")
                 elif (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
+                      and approval.get("base") and t.get("base_branch") == approval.get("base")
                       and now() - approval["at"] < 86400 and not t["conflict"]):
                     if t["ci"] == "passed" and view(t)["can_merge"]:
                         try:
-                            self.host.merge(t["pr_number"], t["head_sha"])
+                            self.host.merge(t["pr_number"], t["head_sha"], base=approval["base"])
                         except (ValueError, RuntimeError) as exc:
                             self.fail(c, t, f"Merge refused: {exc}")
                         else:
@@ -452,7 +484,7 @@ class Engine:
                     elif t["status"] == "waiting_ci":
                         t.update(status="merging", approval=approval)
             comments.sort(key=lambda x: x["id"])
-            bot = self.linear.login if linear_id else self.tracker.login
+            bot = ext.login if external_id else self.tracker.login
             t["messages"] = thread(issue, comments, bot)
             previous = restore(comments, bot)
             if first:
@@ -464,8 +496,7 @@ class Engine:
                     elif actor.lower() in allowed and issue.get("label_id"):
                         self.queue(c, t, actor)
             if is_decline(t) and not t.get("decision_id"):
-                marker = previous.get("decision_id") if previous.get("status") == "no_pr" else ""
-                t["decision_id"] = marker or f"run:{t.get('run', 0)}"
+                t["decision_id"] = (previous.get("decision_id") if previous.get("status") == "no_pr" else "") or f"run:{t.get('run', 0)}"
             for comment in reversed(comments):
                 user = comment["user"]["login"]
                 text = comment.get("body") or ""
@@ -480,13 +511,18 @@ class Engine:
                     break
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
-                enabled = settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]
-                if kind and enabled and t.get("auto_repair") != t["pr_number"]:
-                    t["auto_repair"] = t["pr_number"]
-                    request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
-                               "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
-                               + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(c, t, actor if imported else t["started_by"], request, kind)
+                if kind and (settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]):
+                    base_sha = (pr.get("base") or {}).get("sha", "")
+                    state = ([t["pr_number"], t["head_sha"], base_sha] if kind == "conflict"
+                             else [t["pr_number"], t["head_sha"]])
+                    repairs = t.get("auto_repairs") or []
+                    if (state not in repairs and len(repairs) < 5
+                            and float(t.get("cost_usd") or 0) < settings["spend_limit_usd"]):
+                        t["auto_repairs"] = repairs + [state]
+                        request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
+                                   "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
+                                   + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
+                        self.queue(c, t, actor if imported else t["started_by"], request, kind)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 
@@ -512,7 +548,14 @@ class Engine:
             except Exception:
                 continue
 
+    def keep_resume(self, t, job):
+        checkpoint, meta = (job or {}).get("checkpoint"), (job or {}).get("meta")
+        if isinstance(checkpoint, dict) and isinstance(meta, dict) and (checkpoint.get("index") or 0) > 0:
+            t["resume"] = dict(branch=meta.get("branch"), head=meta.get("head"),
+                               default_sha=meta.get("default_sha"), checkpoint=checkpoint)
+
     def fail(self, c, t, reason):
+        self.keep_resume(t, self.store.job(c, t["number"]))
         self.store.cancel(c, t["number"])
         for step in t.get("steps", []):
             if step["state"] == "live":
@@ -521,8 +564,8 @@ class Engine:
 
     def advance(self, c, t):
         n = t["number"]
-        if t.get("linear_id") and not self.linear:
-            raise ValueError("Linear is disconnected.")
+        if t.get("external_id") and not self._external_match(t):
+            raise ValueError("External ticket tracker is disconnected.")
         if t["status"] == "queued":
             if self.store.get("paused", c=c):
                 return
@@ -532,15 +575,19 @@ class Engine:
                 raise ValueError(s["workflow_error"])
             plan = workflow(s["workflow"])
             plan["steps"][:-1] = s["workflow_steps"]
-            models = [step.get("model") or s["default_model"] for step in s["workflow_steps"]]
             job_id = self.store.claim(c, n, s["max_concurrent"], now())
             if not job_id:
                 return
             t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
-                     steps=plan["steps"], models=list(dict.fromkeys(models)))
+                     steps=plan["steps"], models=list(dict.fromkeys(
+                         step.get("model") or s["default_model"] for step in s["workflow_steps"])))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
-            t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                         **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            task = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
+                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            for key in ("prior_question", "prior_summary", "recent_messages"):
+                if t.get(key):
+                    task[key] = t[key]
+            t["task"] = task
             return
         job = self.store.job(c, n)
         if not job:
@@ -566,6 +613,11 @@ class Engine:
                                                  t["kind"] == "conflict", deadline=deadline)
             meta["repair_ci"] = t["kind"] == "ci"
             task = t.pop("task")
+            resume = t.pop("resume", None)
+            if (isinstance(resume, dict) and isinstance(resume.get("checkpoint"), dict)
+                    and (resume.get("branch"), resume.get("head"), resume.get("default_sha"))
+                    == (meta.get("branch"), meta.get("head"), meta.get("default_sha"))):
+                task["checkpoint"] = resume["checkpoint"]
             task["conflict_files"] = meta["conflict_files"]
             self.store.prepare(c, n, source, meta, task, deadline)
             return
@@ -599,7 +651,7 @@ class Engine:
         t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []),
                  ended_at=now(), updated_at=now())
         if status == "pr":
-            closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("linear_id") else f"Closes #{n}"
+            closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("external_id") else f"Closes #{n}"
             try:
                 pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
                                             safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
@@ -617,12 +669,11 @@ class Engine:
             if status == "failed" and job["task"].get("budget_blocked"):
                 text = "Spending limit reached. The next model request exceeds the remaining budget."
             marker = f"<!-- tf:run:{job['id']}:{status} -->"
-            if t.get("linear_id"):
-                if not self.linear:
-                    raise ValueError("Linear is disconnected.")
-                self.linear.comment(t["linear_id"], marker + "\n" + text, marker)
-            else:
-                self.tracker.comment(n, marker + "\n" + text, marker)
+            external = t.get("external_id")
+            tracker = self.external if external else self.tracker
+            if (external and not self._external_match(t)) or not tracker:
+                raise ValueError("External ticket tracker is disconnected." if external else "Ticket tracker is disconnected.")
+            tracker.comment(external or n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
             if status == "no_pr":
@@ -630,4 +681,5 @@ class Engine:
             else:
                 t.pop("decision_id", None)
             t.pop("acknowledged_id", None)
+        self.keep_resume(t, job) if status == "failed" else t.pop("resume", None)
         self.store.cancel(c, n)

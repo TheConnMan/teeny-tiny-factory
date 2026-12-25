@@ -248,13 +248,19 @@ def create_gate(db, config, providers=None):
         if scheme.lower() != "bearer" or not token or len(token) > 512:
             abort(401)
         g.digest = hashlib.sha256(token.encode()).hexdigest()
-        fields = "source" if request.endpoint == "source" else "task, checkpoint, deadline"
+        fields = "source, model_route" if request.endpoint == "source" else "task, checkpoint, deadline, model_route"
         with db.connection() as conn:
             g.job = conn.execute(f"UPDATE jobs SET contacted=coalesce(contacted,{NOW}) WHERE {LIVE} RETURNING {fields}", (g.digest,)).fetchone()
         if not g.job:
             abort(401)
-        g.provider = model_provider()
-        g.secrets = sorted(filter(None, (key, token, g.provider["key"] if g.provider else "")), key=len, reverse=True)
+        current = model_provider()
+        if g.job.get("model_route"):
+            pinned = providers.route(g.job["model_route"]) if providers else {}
+            g.provider = pinned or None
+        else:
+            g.provider = current
+        g.secrets = sorted(filter(None, {key, token, current["key"] if current else "",
+                                         g.provider["key"] if g.provider else ""}), key=len, reverse=True)
 
     def write(change, params=(), condition="", extra=(), conflict=409, log=None):
         with db.connection() as conn, conn.transaction():
@@ -279,7 +285,7 @@ def create_gate(db, config, providers=None):
 
     @app.get("/task")
     def task():
-        return scrub(dict(g.job["task"], checkpoint=g.job["checkpoint"]))
+        return scrub(dict(g.job["task"], checkpoint=g.job["checkpoint"], deadline=g.job["deadline"]))
 
     @app.get("/source")
     def source():
@@ -321,10 +327,14 @@ def create_gate(db, config, providers=None):
             index = data.get("index")
             if type(index) is not int or not 0 <= index <= 2**31 - 1:
                 abort(400)
+            partial = data.get("partial") is True
             return write(
                 ", checkpoint=%s, task=jsonb_set(task,'{step_totals}',"
                 "coalesce(task->'step_totals','{}'::jsonb) || jsonb_build_object(%s::text,spent))",
-                (Jsonb(data), index), "AND coalesce((checkpoint->>'index')::int,-1)<%s", (index,)
+                (Jsonb(data), index),
+                "AND (coalesce((checkpoint->>'index')::int,-1)<%s OR "
+                "(coalesce((checkpoint->>'index')::int,-1)=%s AND %s::boolean))",
+                (index, index, partial)
             )
         if data.get("status") not in ("pr", "failed", "question", "no_pr"):
             abort(400)
