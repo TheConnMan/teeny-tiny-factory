@@ -205,8 +205,8 @@ class Engine:
                 self.store.model_lock(c)
                 s = self.settings(c)
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
-                if not 1 <= maximum <= 3:
-                    raise ValueError("Choose one to three concurrent agents.")
+                if maximum < 1:
+                    raise ValueError("Enter a whole number of at least one.")
                 custom = self.store.get("settings", {}, c=c).get("custom_steps")
                 if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")

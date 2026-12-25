@@ -3004,7 +3004,7 @@ function providerSetup() {
             continue;
           }
           const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
-            placeholder: secret && state.configured ? 'Leave blank to keep saved value' : placeholder,
+            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
             value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
           if (key === 'users') {
             const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
@@ -3042,8 +3042,11 @@ function providerSetup() {
         const choice = options.includes(picker.value) ? picker.value : active;
         const state = data[choice] || { configured: false, mounted: false, fields: {} };
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
-        rowStatus.title = state.mounted ? 'Configured when the factory was installed.' : '';
-        rowStatus.textContent = state.configured ? 'Configured' : 'Not set up';
+        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.'
+          : state.mounted ? 'Configured when the factory was installed.' : '';
+        rowStatus.textContent = state.env
+          ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
+          : state.configured ? 'Configured' : 'Not set up';
         toggle.textContent = state.configured ? 'Configure' : 'Set up';
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);

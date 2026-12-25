@@ -1004,6 +1004,7 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
             workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
             card.get_by_text("Set up", exact=True).click()
             assert card.get_by_label("Default model", exact=True).count() == 0
             card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
@@ -1060,6 +1061,51 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             assert providers.model()["key"] == "browser-model-key-2"
             assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+def test_admin_model_env_provider_status_and_override(system, tmp_path, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    secret = "mounted-browser-model-secret"
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32,
+                                          TF_MODEL_UPSTREAM="https://openrouter.ai/api/v1"),
+                               lambda name: secret if name == "model-key" else "")
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text(
+                "Configured (env · OpenRouter/openrouter.ai)")
+            card.get_by_text("Configure", exact=True).click()
+            assert secret not in page.content()
+            card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            card.get_by_label("API key", exact=True).fill("browser-override-key")
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            assert secret not in page.content() and "browser-override-key" not in page.content()
+            page.reload()
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Configured")
+            assert "env" not in providers.status()["model"]
+            assert providers.model()["key"] == "browser-override-key"
+            assert secret not in page.content()
             assert not errors
         finally:
             browser.close()
