@@ -23,11 +23,12 @@ COOKIE = "tf_session"
 OAUTH = "tf_github_state"
 FLAGS = dict(secure=True, httponly=True, samesite="Lax")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
-       "img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+       "img-src 'self' data: https://avatars.githubusercontent.com/u/; connect-src 'self'; form-action 'self'; "
+       "frame-ancestors 'none'; base-uri 'none'")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS web_sessions (
     sid text PRIMARY KEY, login text NOT NULL, csrf text NOT NULL, github bytea,
-    expires timestamptz NOT NULL);
+    github_id bigint, expires timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS web_streams (
     id text PRIMARY KEY, sid text REFERENCES web_sessions ON DELETE CASCADE, expires timestamptz);
 CREATE TABLE IF NOT EXISTS web_attempts (
@@ -46,11 +47,8 @@ CREATE TABLE IF NOT EXISTS web_tokens (
 class Snapshot:
     revision: tuple
     shared: dict
-    rows: list
     tickets: str
     checksum: str
-    base: tuple | None
-    delta: str | None
 
 
 MD_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "a", "code", "pre", "em", "strong", "blockquote", "hr", "br"}
@@ -192,6 +190,7 @@ def create_app(engine, db, config, providers=None):
     with db.connection() as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(74129001)")
         conn.execute(SCHEMA)
+        conn.execute("ALTER TABLE web_sessions ADD COLUMN IF NOT EXISTS github_id bigint")
         conn.execute("ALTER TABLE web_oauth ADD COLUMN IF NOT EXISTS signin_version bigint NOT NULL DEFAULT 0")
 
     @app.after_request
@@ -276,10 +275,11 @@ def create_app(engine, db, config, providers=None):
         return ((STATIC / "login.html").read_text().replace("{{github}}", link)
                 .replace("{{hidden}}", "").replace("{{error}}", message)), status
 
-    def signed_in(name, token=None, ttl=43200, github=False, version=None):
+    def signed_in(name, token=None, ttl=43200, github=False, version=None, github_id=None):
         # Only the browser holds the random key needed to decrypt this session's GitHub token.
         key = secrets.token_hex(32)
         encrypted = Fernet(base64.urlsafe_b64encode(bytes.fromhex(key))).encrypt(token.encode()) if token else None
+        account = github_id if type(github_id) is int and 0 < github_id < 2**53 else None
         with db.connection() as conn, conn.transaction():
             if github:
                 conn.execute("SELECT pg_advisory_xact_lock(74129005)")
@@ -288,8 +288,9 @@ def create_app(engine, db, config, providers=None):
                     return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
             conn.execute("DELETE FROM web_sessions WHERE expires<=now() OR sid=%s",
                          (digest(request.cookies.get(COOKIE, "")),))
-            conn.execute("INSERT INTO web_sessions VALUES (%s,%s,%s,%s,now()+%s*interval '1 second')",
-                         (digest(key), name, secrets.token_hex(32), encrypted, ttl))
+            conn.execute("""INSERT INTO web_sessions(sid,login,csrf,github,github_id,expires)
+                            VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second')""",
+                         (digest(key), name, secrets.token_hex(32), encrypted, account, ttl))
         response = redirect("/", 303)
         response.set_cookie(COOKIE, key, max_age=ttl, **FLAGS)
         return response
@@ -377,12 +378,14 @@ def create_app(engine, db, config, providers=None):
             if not isinstance(token, str) or not token or ttl <= 0:
                 raise ValueError
             url = config.get("TF_GITHUB_API", "https://api.github.com").rstrip("/") + "/user"
-            name = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()["login"]
+            profile = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()
+            name = profile["login"]
+            account = profile.get("id")
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return login_page("GitHub sign-in was refused.", 400)
         if not isinstance(name, str) or name.lower() not in allowed:
             return login_page("This GitHub account is not allowed here.", 403)
-        return signed_in(name, token, ttl, github=True, version=row["signin_version"])
+        return signed_in(name, token, ttl, github=True, version=row["signin_version"], github_id=account)
 
     def online():
         with db.connection() as conn:
@@ -402,11 +405,7 @@ def create_app(engine, db, config, providers=None):
                 data.pop("now", None)
                 tickets = [render_ticket(t) for t in data.pop("tickets")]
                 encoded = app.json.dumps(tickets, separators=(",", ":"))
-                old = {t["number"]: t for t in cached.rows} if cached else {}
-                changed = [t for t in tickets if old.get(t["number"]) != t]
-                delta = app.json.dumps(changed, separators=(",", ":")) if changed else None
-                cached = Snapshot(revision, data, tickets, encoded, digest(encoded),
-                                  cached.revision if cached else None, delta)
+                cached = Snapshot(revision, data, encoded, digest(encoded))
             return cached
 
     @app.get("/api/state")
@@ -414,7 +413,8 @@ def create_app(engine, db, config, providers=None):
         user = g.user
         current = snapshot()
         data = dict(current.shared, me=user["login"], role=user["role"], csrf=user["csrf"],
-                    comment_author=user["author"], online=online(), version=version)
+                    comment_author=user["author"], online=online(), version=version,
+                    code=providers.status().get("code", "github") if providers is not None else "github")
         tag = digest(current.checksum + app.json.dumps(data, sort_keys=True))
         if request.if_none_match.contains_weak(tag):
             response = Response(status=304)
@@ -493,16 +493,15 @@ def create_app(engine, db, config, providers=None):
         else:
             fields = {k: v for k, v in fields.items() if k != "csrf"}
         if cmd == "settings":
-            if isinstance(fields.get("labels"), str):
-                try: fields["labels"] = json.loads(fields["labels"])
-                except (ValueError, RecursionError): return fail(400, "Invalid labels.")
-            if isinstance(fields.get("workflow_edit"), str) and fields["workflow_edit"] != "reset":
-                try:
-                    fields["workflow_edit"] = json.loads(fields["workflow_edit"])
-                    if not isinstance(fields["workflow_edit"], list):
-                        raise ValueError
-                except (ValueError, RecursionError):
-                    return fail(400, "Invalid workflow steps.")
+            for key, message in (("labels", "Invalid labels."), ("workflow_edit", "Invalid workflow steps.")):
+                if key in fields and not (key == "workflow_edit" and fields[key] == "reset"):
+                    if isinstance(fields[key], str):
+                        try:
+                            fields[key] = json.loads(fields[key])
+                        except (ValueError, RecursionError):
+                            return fail(400, message)
+                    if key == "workflow_edit" and not isinstance(fields[key], list):
+                        return fail(400, message)
             problem = validate_settings(fields, config["TF_REPO"])
             if problem: return fail(200, problem[1], problem[0])
         elif cmd in ("dismiss", "undo"):
@@ -524,8 +523,10 @@ def create_app(engine, db, config, providers=None):
                 key = base64.urlsafe_b64encode(bytes.fromhex(request.cookies[COOKIE]))
                 token = Fernet(key).decrypt(user["github"]).decode()
             try:
-                result = engine.action(cmd, ticket, fields, user["login"], token=token)
-            except ValueError as exc: return fail(200, str(exc))
+                extra = {"github_id": gid} if github and type(gid := user.get("github_id")) is int and 0 < gid < 2**53 else {}
+                result = engine.action(cmd, ticket, fields, user["login"], token=token, **extra)
+            except ValueError as exc:
+                return fail(200, str(exc))
             except BlockingIOError:
                 outcome = "conflict"
                 return fail(409, "Someone is already acting on this. Refresh before trying again.")
@@ -546,8 +547,7 @@ def create_app(engine, db, config, providers=None):
         cmd = {"merge/cancel": "cancel_merge", "undismiss": "undo"}.get(route, route.replace("-", "_"))
         app.add_url_rule("/api/" + route, view_func=action, defaults={"cmd": cmd}, methods=["POST"])
     for cmd in ("dismiss", "run_ci"):
-        app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action,
-                         defaults={"cmd": cmd}, methods=["POST"])
+        app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action, defaults={"cmd": cmd}, methods=["POST"])
 
     def rpc(rid, result=None, error=None):
         return jsonify(jsonrpc="2.0", id=rid, **({"error": error} if error else {"result": result}))
@@ -637,13 +637,10 @@ def create_app(engine, db, config, providers=None):
                             yield f"event: output\nid: {after}\ndata: {app.json.dumps(line)}\n\n"
                 current = snapshot()
                 if current.revision != previous:
-                    payload = current.delta if previous is not None and previous == current.base else current.tickets
-                    if payload:
-                        yield f"event: tickets\ndata: {payload}\n\n"
+                    yield "event: tickets\ndata: {}\n\n"
                     if current.shared != shared and current.shared:
                         yield f"event: factory\ndata: {app.json.dumps(current.shared)}\n\n"
                     previous, shared = current.revision, current.shared
-                    del payload
                 del current
                 names = online()
                 if names != presence:

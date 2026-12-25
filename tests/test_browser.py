@@ -1,4 +1,5 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
+import base64
 import hashlib
 import json
 import time
@@ -24,7 +25,8 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             login_page = browser.new_page(viewport={"width": 1280, "height": 800}, color_scheme="light")
             login_page.on("pageerror", lambda error: errors.append(str(error)))
             login_page.goto(a + "/login")
-            expect(login_page.locator("svg.horizon")).to_have_count(0)
+            expect(login_page.locator("img.horizon")).to_have_count(1)
+            expect(login_page.locator("img.horizon")).to_have_attribute("src", "/static/horizon.svg")
             expect(login_page.locator('script[src="/static/mode.js"]')).to_have_count(0)
             expect(login_page.locator("html")).to_have_attribute("data-look", "dusk")
             assert login_page.evaluate("() => getComputedStyle(document.documentElement).colorScheme") == "dark"
@@ -51,7 +53,23 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             desktop.keyboard.press("Escape")
             expect(desktop.locator("dialog")).to_be_hidden()
             desktop.keyboard.press("Control+k")
-            desktop.get_by_role("combobox").fill("Change")
+            desktop.get_by_role("combobox").fill("Chnge")
+            expect(desktop.locator(".quick-empty")).to_have_text("No matches")
+            expect(desktop.locator(".quick-item")).to_have_count(0)
+            desktop.get_by_role("combobox").fill("cHaNg")
+            expect(desktop.locator(".quick-item-title")).to_have_text("Change")
+            expect(desktop.locator(".quick-hl")).to_have_count(0)
+            desktop.get_by_role("combobox").fill("iNbOx")
+            expect(desktop.locator(".quick-item-title")).to_have_text("Inbox")
+            expect(desktop.locator(".quick-hl")).to_have_count(0)
+            desktop.keyboard.press("Escape")
+            desktop.keyboard.press("Control+k")
+            desktop.get_by_role("combobox").fill("#7")
+            desktop.keyboard.press("Enter")
+            expect(desktop).to_have_url(a + "/t/7")
+            desktop.goto(a + "/")
+            desktop.keyboard.press("Control+k")
+            desktop.get_by_role("combobox").fill("github.com/org/project/issues/7")
             desktop.keyboard.press("Enter")
             expect(desktop).to_have_url(a + "/t/7")
             phone = login(browser, b, "reader", 360, errors)
@@ -99,8 +117,8 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
             expect(page.locator("[data-tracker] .tracker-compact-line")).to_have_count(0)
             expect(page.locator("[data-tracker] canvas")).to_have_count(0)
             expect(page.locator("[data-tracker] .tracker-steps")).to_be_visible()
-            assert page.locator("[data-tracker] .tracker-label-line").first.evaluate(
-                "el => getComputedStyle(el).textOverflow") == "ellipsis"
+            expect(page.locator("[data-tracker] .tracker-label-line").first).to_have_css(
+                "text-overflow", "ellipsis")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-label')).to_have_text("Plan")
             expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "done")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-time')).to_have_text("$0.010")
@@ -496,6 +514,88 @@ def test_deferred_merge_can_be_cancelled(system, tmp_path):
             browser.close()
 
 
+
+def test_running_conflict_row_shows_live_indicator(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 81, "title": "Running conflict", "status": "running", "updated_at": now + 5},
+        {"number": 82, "title": "Queued conflict", "status": "queued", "updated_at": now + 4},
+        {"number": 83, "title": "Open conflict", "status": "pr_open", "updated_at": now + 3},
+        {"number": 84, "title": "Queued CI", "status": "queued", "updated_at": now + 2},
+        {"number": 85, "title": "Running CI", "status": "running", "updated_at": now + 1},
+    ])
+    save_ticket(node, 81, conflict=True, ci="passed", additions=3, deletions=1)
+    save_ticket(node, 82, conflict=True, ci="passed", additions=3, deletions=1)
+    save_ticket(node, 83, conflict=True, ci="passed", mergeable=False)
+    save_ticket(node, 84, conflict=False, ci="failed")
+    save_ticket(node, 85, conflict=False, ci="failed")
+
+    def assert_row_fits(row):
+        layout = row.evaluate("""el => {
+          const link = el.querySelector('.row-link');
+          const sub = el.querySelector('.row-subline');
+          const live = el.querySelector('.row-live-state.is-live');
+          const lr = link.getBoundingClientRect();
+          const rr = live.getBoundingClientRect();
+          return {
+            link: link.scrollWidth <= link.clientWidth + 1,
+            subline: sub.scrollWidth <= sub.clientWidth + 1,
+            inside: rr.left >= lr.left - 1 && rr.right <= lr.right + 1,
+          };
+        }""")
+        assert all(layout.values()), layout
+
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/81")
+            working = page.locator('.shelf[data-shelf="working"]')
+            conflict_row = working.locator('.row[data-ticket="81"]')
+            expect(conflict_row).to_have_count(1)
+            indicator = conflict_row.locator(".row-live-state.is-live")
+            expect(indicator).to_be_visible()
+            expect(indicator).to_have_text("Fixing conflict")
+            assert conflict_row.locator(".row-ico .is-spinning").count() == 0
+            icon_style = conflict_row.locator(".row-ico svg").evaluate(
+                "el => { const s = getComputedStyle(el); return [s.animationName, s.transform]; }")
+            assert icon_style == ["none", "none"], icon_style
+            dot = indicator.evaluate(
+                "el => { const s = getComputedStyle(el, '::before'); return [s.content, s.width, s.animationName]; }")
+            assert dot[0] not in ("none", "normal") and dot[1] == "6px" and dot[2] == "pulse", dot
+            assert_row_fits(conflict_row)
+
+            for number in (82, 83, 84):
+                row = page.locator(f'.sidebar .row[data-ticket="{number}"]')
+                expect(row).to_have_count(1)
+                expect(row.locator(".row-live-state.is-live")).to_have_count(0)
+
+            ci_row = working.locator('.row[data-ticket="85"]')
+            expect(ci_row).to_have_count(1)
+            expect(ci_row.locator(".row-live-state.is-live")).to_be_visible()
+            expect(ci_row.locator(".row-live-state")).to_have_text("Fixing CI")
+            assert_row_fits(ci_row)
+
+            page.emulate_media(reduced_motion="reduce")
+            expect(indicator).to_be_visible()
+            assert indicator.evaluate("el => getComputedStyle(el, '::before').animationName") == "none"
+            assert_row_fits(conflict_row)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/")
+            fits(phone)
+            phone_row = phone.locator('.sidebar .row[data-ticket="81"]')
+            expect(phone_row.locator(".row-live-state.is-live")).to_be_visible()
+            assert_row_fits(phone_row)
+            fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_ticket_markdown_on_phone(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -730,8 +830,8 @@ def test_pinned_current_respects_filter_and_mobile(system, tmp_path):
             expect(phone.locator('.sidebar .row[data-ticket="30"]')).to_have_count(0)
             phone.locator(".back").click()
             expect(phone).to_have_url(origin + "/")
-            expect(p_done.locator(".row")).to_have_count(1)
-            expect(p_done.locator(".row")).to_have_attribute("data-ticket", "31")
+            expect(p_done.locator(".row")).to_have_count(0)
+            expect(phone.locator("img.horizon")).to_have_count(1)
             fits(phone)
             assert not errors
         finally:
@@ -1596,8 +1696,11 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
             box.fill("Keep this reply")
             box.evaluate("el => el.setSelectionRange(2, 5)")
             expect(box).to_be_focused()
-            save_ticket(node, 70, title="Live refreshed title")
+            with page.expect_response(lambda response: response.url.endswith("/api/state")) as state_response:
+                save_ticket(node, 70, title="Live refreshed title")
             expect(page.locator(".thread-title")).to_have_text("Live refreshed title", timeout=10000)
+            assert state_response.value.status == 200
+            assert state_response.value.request.headers.get("if-none-match")
             expect(box).to_be_focused()
             expect(box).to_have_value("Keep this reply")
             assert box.evaluate("el => [el.selectionStart, el.selectionEnd]") == [2, 5]
@@ -1663,6 +1766,183 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
             browser.close()
 
 
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def avatar_route(seen, failed=(), blocked=()):
+    def install(page):
+        def handle(route):
+            url = route.request.url
+            headers = route.request.headers
+            assert not any(k.lower() in ("authorization", "referer") for k in headers)
+            seen.append(url)
+            if any(f"/u/{ident}?" in url for ident in failed):
+                route.fulfill(status=404, body="missing")
+                return
+            if any(f"/u/{ident}?" in url for ident in blocked):
+                route.abort("blockedbyclient")
+                return
+            route.fulfill(status=200, headers={"Content-Type": "image/png",
+                                               "Access-Control-Allow-Origin": "*"}, body=PNG)
+        page.route("https://avatars.githubusercontent.com/**", handle)
+    return install
+
+
+def badge_geometry(badge, img):
+    deadline = time.time() + 3
+    ib = bb = None
+    while time.time() < deadline:
+        ib = img.bounding_box()
+        bb = badge.bounding_box()
+        if ib and bb:
+            break
+        time.sleep(0.05)
+    assert ib and bb
+    assert abs(ib["width"] - 16) <= 0.5 and abs(ib["height"] - 16) <= 0.5
+    assert abs(ib["x"] - bb["x"]) <= 0.5 and abs(ib["y"] - bb["y"]) <= 0.5
+
+
+def test_github_avatar_badge_desktop_phone_collapsed_and_starter_change(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 40, "title": "Selected done", "status": "stopped", "started_by": "alex",
+         "updated_at": now + 20},
+        {"number": 41, "title": "Other done", "status": "stopped", "started_by": "bob",
+         "updated_at": now + 10},
+    ])
+    save_ticket(node, 40, started_by_id=101)
+    errors, seen = [], []
+    install = avatar_route(seen)
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors, setup=install)
+            page.goto(origin + "/t/40")
+            done = page.locator('.shelf[data-shelf="done"]')
+            expect(done.locator(".row")).to_have_count(1)
+            expect(done.locator(".row")).to_have_attribute("data-ticket", "40")
+            expect(page.locator('.sidebar .row[data-ticket="41"]')).to_have_count(0)
+            row = done.locator('.row[data-ticket="40"]')
+            badge, img = row.locator(".row-badge"), row.locator("img.row-avatar")
+            expect(badge).to_have_attribute("aria-label", "Started by alex")
+            expect(badge).to_contain_text("AL")
+            expect(img).to_be_visible()
+            expect(img).to_have_attribute("src", "https://avatars.githubusercontent.com/u/101?s=32&v=4")
+            expect(img).to_have_attribute("crossorigin", "anonymous")
+            expect(img).to_have_attribute("referrerpolicy", "no-referrer")
+            assert img.evaluate("el => el.complete && el.naturalWidth > 0")
+            badge_geometry(badge, img)
+
+            save_ticket(node, 40, started_by="carol", started_by_id=303)
+            expect(badge).to_have_attribute("aria-label", "Started by carol", timeout=10000)
+            expect(badge).to_contain_text("CA")
+            expect(row.locator('img[data-key="avatar-303"]')).to_be_visible(timeout=10000)
+            expect(row.locator('img[data-key="avatar-101"]')).to_have_count(0)
+            badge_geometry(badge, row.locator('img[data-key="avatar-303"]'))
+
+            phone = login(browser, origin, "alex", 360, errors, setup=install)
+            phone.goto(origin + "/t/40")
+            p_done = phone.locator('.shelf[data-shelf="done"]')
+            expect(p_done.locator(".row")).to_have_count(1)
+            expect(p_done.locator(".row")).to_have_attribute("data-ticket", "40")
+            expect(phone.locator('.sidebar .row[data-ticket="41"]')).to_have_count(0)
+            p_row = p_done.locator('.row[data-ticket="40"]')
+            p_badge = p_row.locator(".row-badge")
+            p_img = p_row.locator('img[data-key="avatar-303"]')
+            expect(p_img).to_be_visible()
+            badge_geometry(p_badge, p_img)
+            fits(phone)
+
+            save_ticket(node, 40, started_by="carol", started_by_id=None)
+            for target, b in ((row, badge), (p_row, p_badge)):
+                expect(b).to_have_attribute("aria-label", "Started by carol", timeout=10000)
+                expect(b).to_contain_text("CA")
+                expect(target.locator("img.row-avatar")).to_have_count(0, timeout=10000)
+            assert seen and all(url.startswith("https://avatars.githubusercontent.com/u/") for url in seen)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 50, "title": "Verified", "status": "question", "started_by": "alex",
+         "updated_at": now + 60},
+        {"number": 51, "title": "Local same name", "status": "question", "started_by": "alex",
+         "updated_at": now + 59},
+        {"number": 52, "title": "Missing starter", "status": "question", "started_by": "",
+         "updated_at": now + 58},
+        {"number": 53, "title": "Failed image", "status": "question", "started_by": "fail",
+         "updated_at": now + 57},
+        {"number": 54, "title": "Blocked image", "status": "question", "started_by": "blocked",
+         "updated_at": now + 56},
+        {"number": 55, "title": "Invalid text", "status": "question", "started_by": "invalid",
+         "updated_at": now + 55},
+        {"number": 56, "title": "Invalid zero", "status": "question", "started_by": "bob",
+         "updated_at": now + 54},
+    ])
+    save_ticket(node, 50, started_by_id=501)
+    save_ticket(node, 53, started_by_id=503)
+    save_ticket(node, 54, started_by_id=504)
+    save_ticket(node, 55, started_by_id="501/evil")
+    save_ticket(node, 56, started_by_id=0)
+    errors, seen = [], []
+    install = avatar_route(seen, failed=(503,), blocked=(504,))
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors, setup=install)
+            deadline = time.time() + 5
+            while not {"501", "503", "504"} <= {url.split("/u/")[1].split("?")[0]
+                                                   for url in seen if "/u/" in url} and time.time() < deadline:
+                page.wait_for_timeout(50)
+            assert {"501", "503", "504"} <= {url.split("/u/")[1].split("?")[0] for url in seen if "/u/" in url}
+            rows = page.locator("#side-main .row")
+            expect(page.locator("#side-main .row img.row-avatar:visible")).to_have_count(1)
+            vrow = page.locator('#side-main .row[data-ticket="50"]')
+            expect(vrow.locator("img.row-avatar")).to_be_visible()
+            expect(vrow.locator(".row-badge")).to_have_attribute("aria-label", "Started by alex")
+            expect(vrow.locator(".row-badge")).to_contain_text("AL")
+
+            local = page.locator('#side-main .row[data-ticket="51"]')
+            expect(local.locator(".row-badge")).to_contain_text("AL")
+            expect(local.locator("img.row-avatar")).to_have_count(0)
+
+            missing = page.locator('#side-main .row[data-ticket="52"]')
+            expect(missing.locator(".row-badge")).to_be_hidden()
+            expect(missing.locator("img.row-avatar")).to_have_count(0)
+
+            failed = page.locator('#side-main .row[data-ticket="53"]')
+            expect(failed.locator(".row-badge")).to_contain_text("FA")
+            expect(failed.locator("img.row-avatar")).to_have_count(0)
+
+            blocked = page.locator('#side-main .row[data-ticket="54"]')
+            expect(blocked.locator(".row-badge")).to_contain_text("BL")
+            expect(blocked.locator("img.row-avatar")).to_have_count(0)
+
+            for number, initials in ((55, "IN"), (56, "BO")):
+                row = page.locator(f'#side-main .row[data-ticket="{number}"]')
+                expect(row.locator(".row-badge")).to_contain_text(initials)
+                expect(row.locator("img.row-avatar")).to_have_count(0)
+
+            heights = {round(row.bounding_box()["height"], 1) for row in rows.all()}
+            assert len(heights) == 1
+            for badge in page.locator("#side-main .row-badge:visible").all():
+                box = badge.bounding_box()
+                assert box and abs(box["width"] - 16) <= 0.5 and abs(box["height"] - 16) <= 0.5
+            fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_github_signin_admin_desktop_and_phone(system, tmp_path):
     from factory.main import provider_store
 
@@ -1713,8 +1993,12 @@ def test_github_signin_admin_desktop_and_phone(system, tmp_path):
             expect(mobile.get_by_label("Client secret")).to_have_value("")
             mobile.get_by_label("Client ID").fill("browser-client-2")
             mobile.get_by_label("Client secret").fill("browser-secret-2")
-            mobile.get_by_role("button", name="Save", exact=True).click()
+            with phone.expect_response(
+                lambda r: r.url.endswith("/api/providers") and r.request.method == "POST" and r.status == 200
+            ):
+                mobile.get_by_role("button", name="Save", exact=True).click()
             expect(mobile.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(phone.locator(".providers > .hint")).to_contain_text("GitHub sign-in saved")
             assert providers.status()["signin"]["fields"]["client_id"] == "browser-client-2"
             expect(mobile.get_by_label("Client secret")).to_have_value("")
             fits(phone)
@@ -1743,6 +2027,7 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
         try:
             for width in (1280, 360):
                 page = login(browser, origin, "alex", width, errors)
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
                 version = page.locator(".side-brand .side-version")
                 brand = page.locator(".side-top .brand")
@@ -1761,12 +2046,14 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
                 page.locator('#side-main .row[data-ticket="70"]').click()
                 expect(page).to_have_url(origin + "/t/70")
                 expect(page.locator("#view")).to_contain_text("Version check")
+                expect(page).to_have_title("#70 Version check · Tiny Factory")
                 fits(page)
                 if width > 859:
                     brand.click()
                 else:
                     page.locator("a.back").click()
                 expect(page).to_have_url(origin + "/")
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
             assert not errors
         finally:
@@ -1880,7 +2167,7 @@ def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
             count = page.locator("#side-main .grp-needs .grp-count")
             expect(count).to_have_text("30")
             expect(count.locator("svg")).to_have_count(0)
-            for _ in range(29):
+            for _ in range(30):
                 page.keyboard.press("j")
             last = page.locator('#side-main .row[data-ticket="1"]')
             expect(last.locator(".row-link")).to_be_focused()
@@ -1930,5 +2217,151 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path):
                 fits(page)
                 page.close()
             assert not errors
+        finally:
+            browser.close()
+
+
+def test_home_horizon_logo_and_manual_ticket_selection(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Home logo ticket", "status": "failed", "updated_at": now + 2},
+        {"number": 71, "title": "Direct link ticket", "status": "stopped", "updated_at": now + 1},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            anonymous = browser.new_page(viewport={"width": 1280, "height": 800}, color_scheme="dark")
+            anonymous.goto(origin + "/login")
+            logo = anonymous.locator("img.horizon")
+            expect(logo).to_have_count(1)
+            expect(logo).to_have_attribute("src", "/static/horizon.svg")
+            assert logo.evaluate("el => el.complete && el.naturalWidth > 0")
+            anonymous.close()
+
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/")
+            expect(page).to_have_url(origin + "/")
+            expect(page.locator(".sidebar")).to_be_visible()
+            expect(page.locator(".shelf")).to_have_count(5)
+            expect(page.locator("#side-main .row")).to_have_count(1)
+            expect(page.locator(".row.is-selected")).to_have_count(0)
+            home_logo = page.locator(".detail-pane img.horizon")
+            expect(home_logo).to_be_visible()
+            expect(home_logo).to_have_attribute("src", "/static/horizon.svg")
+            assert home_logo.evaluate("el => el.complete && el.naturalWidth > 0")
+            expect(page.locator(".detail-pane")).to_contain_text("Tiny Factory")
+            expect(page.locator(".detail-pane")).not_to_contain_text("Home logo ticket")
+
+            page.locator('#side-main .row[data-ticket="70"]').click()
+            expect(page).to_have_url(origin + "/t/70")
+            expect(page.locator(".detail-pane")).to_contain_text("Home logo ticket")
+            page.go_back()
+            expect(page).to_have_url(origin + "/")
+            expect(page.locator(".detail-pane img.horizon")).to_be_visible()
+            expect(page.locator(".detail-pane")).not_to_contain_text("Home logo ticket")
+            expect(page.locator(".row.is-selected")).to_have_count(0)
+
+            page.goto(origin + "/t/71")
+            expect(page).to_have_url(origin + "/t/71")
+            expect(page.locator(".detail-pane")).to_contain_text("Direct link ticket")
+
+            page.goto(origin + "/t/999")
+            expect(page.locator(".detail-pane")).to_contain_text("Ticket #999 is not in this inbox.")
+
+            page.goto(origin + "/")
+            page.keyboard.press("Control+k")
+            page.get_by_role("combobox").fill("Home logo ticket")
+            page.keyboard.press("Enter")
+            expect(page).to_have_url(origin + "/t/70")
+            expect(page.locator(".detail-pane")).to_contain_text("Home logo ticket")
+
+            phone = login(browser, origin, "alex", 360, errors)
+            expect(phone).to_have_url(origin + "/")
+            expect(phone.locator(".sidebar")).to_be_visible()
+            expect(phone.locator(".shelf")).to_have_count(5)
+            expect(phone.locator(".app-shell.detail-open")).to_have_count(0)
+            expect(phone.locator(".row.is-selected")).to_have_count(0)
+            expect(phone.locator("img.horizon")).to_have_count(1)
+            phone.goto(origin + "/")
+            expect(phone).to_have_url(origin + "/")
+            phone.locator('#side-main .row[data-ticket="70"]').click()
+            expect(phone).to_have_url(origin + "/t/70")
+            expect(phone.locator(".detail-pane")).to_be_visible()
+            expect(phone.locator(".detail-pane")).to_contain_text("Home logo ticket")
+            fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_repo_links_github_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = login(browser, origin, "alex", width, errors)
+                side = page.locator(".side-repo")
+                expect(side).to_have_text("org/project")
+                expect(side).to_have_attribute("href", "https://github.com/org/project")
+                expect(side).to_have_attribute("target", "_blank")
+                expect(side).to_have_attribute("rel", "noopener noreferrer")
+                fits(page)
+                page.goto(origin + "/admin")
+                admin = page.locator(".admin-head [data-repo]")
+                expect(admin).to_have_text("org/project")
+                expect(admin).to_have_attribute("href", "https://github.com/org/project")
+                expect(admin).to_have_attribute("target", "_blank")
+                expect(admin).to_have_attribute("rel", "noopener noreferrer")
+                fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path):
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    providers = provider_store(
+        pool,
+        dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32, TF_BITBUCKET_USER="bot@org.com"),
+        lambda name: "btok" if name == "bitbucket-token" else "",
+    )
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            with serve(node, pool, tmp_path, providers) as origin:
+                page = login(browser, origin, "alex", 1280, errors)
+                side = page.locator(".side-repo")
+                expect(side).to_have_attribute("href", "https://bitbucket.org/org/project")
+                expect(side).to_have_attribute("target", "_blank")
+                expect(side).to_have_attribute("rel", "noopener noreferrer")
+                page.goto(origin + "/admin")
+                admin = page.locator(".admin-head [data-repo]")
+                expect(admin).to_have_attribute("href", "https://bitbucket.org/org/project")
+                expect(admin).to_have_attribute("target", "_blank")
+                expect(admin).to_have_attribute("rel", "noopener noreferrer")
+            for slug in ("org/..", "not-a-slug", ""):
+                node.repo = slug
+                with serve(node, pool, tmp_path) as origin:
+                    page = login(browser, origin, "alex", 360, errors)
+                    side = page.locator(".side-repo")
+                    expect(side).to_have_text(slug)
+                    assert side.evaluate("el => el.tagName === 'SPAN' && !el.hasAttribute('href')")
+                    fits(page)
+                    page.goto(origin + "/admin")
+                    admin = page.locator(".admin-head [data-repo]")
+                    expect(admin).to_have_text(slug)
+                    assert admin.evaluate("el => el.tagName === 'SPAN' && !el.hasAttribute('href')")
+                    fits(page)
+                    assert not errors
         finally:
             browser.close()

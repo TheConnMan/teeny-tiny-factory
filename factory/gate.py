@@ -23,6 +23,18 @@ PRICE_TTL, PRICE_RETRY = 3600, 60
 PRICE_KEYS = {"prompt", "completion", "input_cache_read", "input_cache_write", "request",
               "overrides", "discount", "min_prompt_tokens", "input_cache_write_1h", "internal_reasoning"}
 OPTIONAL_PRICE_KEYS = {"web_search", "image", "image_output", "image_token", "audio", "audio_output", "input_audio_cache"}
+CHAT_FIELDS = ("model", "messages", "temperature", "tools", "tool_choice", "response_format",
+               "stop", "top_p")
+REJECTION_REASONS = {
+    400: "invalid request",
+    401: "unauthorized or expired grant",
+    403: "model not allowed",
+    409: "stale checkpoint",
+    413: "payload exceeds size limit",
+    429: "upstream rate limited",
+    502: "upstream model error",
+    503: "model provider not configured",
+}
 
 
 class SpendLimit(HTTPException):
@@ -150,17 +162,6 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
 
 
-def _upstream_setup(key, auth, deadline):
-    headers = {"Accept-Encoding": "identity"}
-    if auth:
-        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-    end = min(time.time() + 120, deadline)
-    remaining = end - time.time()
-    if remaining <= 0:
-        abort(401)
-    return headers, end, remaining
-
-
 def _read_upstream(status, end, read, before=None):
     if not 200 <= status < 300:
         abort(429 if status == 429 else 502)
@@ -229,8 +230,8 @@ def create_gate(db, config, providers=None):
                 catalog["busy"] = True
             try:
                 end = min(deadline, time.time() + 10)
-                raw = (upstream_public(providers, base, None, None, end, "GET", "/api/v1/models", False)
-                       if provider else upstream(base, None, None, end, "GET", "/models", False))
+                raw = upstream(providers if provider else None, base, None, None, end, "GET",
+                               "/api/v1/models" if provider else "/models", False)
                 result = json.loads(raw)
                 if not isinstance(result, dict) or not isinstance(result.get("data"), list):
                     raise ValueError
@@ -276,8 +277,7 @@ def create_gate(db, config, providers=None):
             conn.execute("SELECT id FROM jobs WHERE grant_hash=%s FOR UPDATE", (g.digest,))
             row = conn.execute(
                 f"UPDATE jobs SET touched={NOW}{change} WHERE {LIVE} {condition} RETURNING ticket,id,touched",
-                (*params, g.digest, *extra),
-            ).fetchone()
+                (*params, g.digest, *extra)).fetchone()
             if not row:
                 if not conn.execute(f"SELECT id FROM jobs WHERE {LIVE}", (g.digest,)).fetchone():
                     abort(401)
@@ -285,10 +285,8 @@ def create_gate(db, config, providers=None):
                     raise SpendLimit
                 abort(conflict)
             if log:
-                conn.execute(
-                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
-                    (row["ticket"], row["id"], row["touched"], *log),
-                )
+                conn.execute("INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                             (row["ticket"], row["id"], row["touched"], *log))
         return {"ok": True}
 
     @app.get("/task")
@@ -342,13 +340,11 @@ def create_gate(db, config, providers=None):
                 (Jsonb(data), index),
                 "AND (coalesce((checkpoint->>'index')::int,-1)<%s OR "
                 "(coalesce((checkpoint->>'index')::int,-1)=%s AND %s::boolean))",
-                (index, index, partial)
-            )
+                (index, index, partial))
         if data.get("status") not in ("pr", "failed", "question", "no_pr"):
             abort(400)
-        if not isinstance(data.get("question", ""), str) or not strings(data.get("tested", [])):
-            abort(400)
-        if data["status"] == "question" and not data.get("question", "").strip():
+        if (not isinstance(data.get("question", ""), str) or not strings(data.get("tested", []))
+                or data["status"] == "question" and not data.get("question", "").strip()):
             abort(400)
         return write(", result=%s", (Jsonb(data),))
 
@@ -356,8 +352,7 @@ def create_gate(db, config, providers=None):
     def chat():
         data, task = body(), g.job["task"]
         model = data.get("model")
-        allowed = {model_id(step.get("model") or task["default_model"])
-                   for step in [*task["steps"], {}]}
+        allowed = {model_id(step.get("model") or task["default_model"]) for step in [*task["steps"], {}]}
         if not isinstance(model, str) or model not in allowed:
             abort(403)
         provider = getattr(g, "provider", None)
@@ -372,12 +367,10 @@ def create_gate(db, config, providers=None):
         # The worker uses text and function calls. Remote media cannot be priced by request size.
         for message in messages:
             content = message.get("content")
-            if isinstance(content, list):
-                if not all(isinstance(part, dict) and part.get("type") == "text" for part in content):
-                    abort(400)
-            elif content is not None and not isinstance(content, str):
-                abort(400)
-            if "audio" in message or "attachments" in message:
+            parts = content if isinstance(content, list) else []
+            if ((content is not None and not isinstance(content, (str, list)))
+                    or not all(isinstance(p, dict) and p.get("type") == "text" for p in parts)
+                    or "audio" in message or "attachments" in message):
                 abort(400)
         if openrouter and (
                 any(k in data and data[k] not in (None, False, []) for k in ("plugins", "web_search_options", "transforms", "models", "route"))
@@ -389,20 +382,7 @@ def create_gate(db, config, providers=None):
         if type(tokens) is not int or tokens <= 0 or data.get("n", 1) != 1:
             abort(400)
         tokens = min(tokens, ceiling)
-        payload = {
-            k: data[k]
-            for k in (
-                "model",
-                "messages",
-                "temperature",
-                "tools",
-                "tool_choice",
-                "response_format",
-                "stop",
-                "top_p",
-            )
-            if k in data
-        }
+        payload = {k: data[k] for k in CHAT_FIELDS if k in data}
         payload.update(max_tokens=tokens)
         if openrouter:
             payload["usage"] = {"include": True}
@@ -427,18 +407,12 @@ def create_gate(db, config, providers=None):
         write(", task=task-'budget_blocked', reserved=reserved+%s", (reserve,),
               "AND spent+reserved+%s<=%s", (reserve, cap), 402)
         try:
-            raw = upstream_public(providers, up_base, up_key, encoded, g.job["deadline"]) if provider else upstream(
-                up_base, up_key, encoded, g.job["deadline"])
+            raw = upstream(providers if provider else None, up_base, up_key, encoded, g.job["deadline"])
             if stream:
-                chunks = [
-                    json.loads(s[5:])
-                    for s in raw.splitlines()
-                    if s.startswith(b"data:") and s[5:].strip() != b"[DONE]"
-                ]
-                reply = Response(
-                    "".join(f"data: {json.dumps(scrub(c))}\n\n" for c in chunks) + "data: [DONE]\n\n",
-                    mimetype="text/event-stream",
-                )
+                chunks = [json.loads(s[5:]) for s in raw.splitlines()
+                          if s.startswith(b"data:") and s[5:].strip() != b"[DONE]"]
+                reply = Response("".join(f"data: {json.dumps(scrub(c))}\n\n" for c in chunks)
+                                 + "data: [DONE]\n\n", mimetype="text/event-stream")
             else:
                 chunks = [json.loads(raw)]
                 reply = scrub(chunks[0])
@@ -462,27 +436,25 @@ def create_gate(db, config, providers=None):
     return app
 
 
-def upstream(base, key, encoded, deadline, method="POST", path="/chat/completions", auth=True):
-    headers, end, remaining = _upstream_setup(key, auth, deadline)
-    with httpx.stream(
-        method,
-        base + path,
-        content=encoded,
-        headers=headers,
-        timeout=remaining,
-        trust_env=False,
-    ) as response:
-        chunks = iter(response.iter_bytes())
-        return _read_upstream(response.status_code, end, lambda: next(chunks, b""))
-
-
-def upstream_public(provider, base, key, encoded, deadline, method="POST", path=None, auth=True):
-    try:
-        host, port, target = provider.model_target(base)
-        ips = provider.model_addresses(host, port)
-    except provider.invalid:
-        abort(502)
-    headers, end, remaining = _upstream_setup(key, auth, deadline)
+def upstream(providers, base, key, encoded, deadline, method="POST", path=None, auth=True):
+    if providers is not None:
+        try:
+            host, port, target = providers.model_target(base)
+            ips = providers.model_addresses(host, port)
+        except providers.invalid:
+            abort(502)
+    headers = {"Accept-Encoding": "identity"}
+    if auth:
+        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    end = min(time.time() + 120, deadline)
+    remaining = end - time.time()
+    if remaining <= 0:
+        abort(401)
+    if providers is None:
+        with httpx.stream(method, base + ("/chat/completions" if path is None else path), content=encoded,
+                          headers=headers, timeout=remaining, trust_env=False) as response:
+            chunks = iter(response.iter_bytes())
+            return _read_upstream(response.status_code, end, lambda: next(chunks, b""))
     conn = None
     try:
         for ip in ips:
@@ -497,11 +469,13 @@ def upstream_public(provider, base, key, encoded, deadline, method="POST", path=
             abort(502)
         conn.request(method, path or target, body=encoded, headers=headers)
         response = conn.getresponse()
+
         def before():
             if time.time() >= end:
                 abort(502)
             if conn.sock:
                 conn.sock.settimeout(max(0.001, end - time.time()))
+
         return _read_upstream(response.status, end, lambda: response.read1(65536), before)
     except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
         abort(502)
