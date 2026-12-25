@@ -187,3 +187,11 @@ def test_self_test_build_context_contains_only_dependency_inputs():
         assert lines and all("==" in line for line in lines)
     play = (ROOT / "tests/requirements.txt").read_text(encoding="utf-8")
     assert "playwright==" in play and "pgserver==" in play and "pytest==" in play
+
+
+def test_engine_image_declares_version_build_arg_and_env():
+    steps = instructions(ROOT / "deploy/Dockerfile")
+    assert steps[0] == "FROM python:3.12-slim"
+    assert "ARG TF_VERSION=dev" in steps
+    assert "ENV TF_VERSION=${TF_VERSION}" in steps
+    assert steps.index("ARG TF_VERSION=dev") < steps.index("ENV TF_VERSION=${TF_VERSION}")

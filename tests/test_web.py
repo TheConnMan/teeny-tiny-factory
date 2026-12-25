@@ -460,3 +460,19 @@ def test_github_signin_disable_requires_local_admin(web, tmp_path):
     with pytest.raises(InvalidSetup, match="local administrator"):
         providers.update_signin(dict(provider="signin", action="disable", version="1"))
     assert providers.signin()["version"] == 1 and providers.signin()["configured"]
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [(" v0.3.1 ", "v0.3.1"), (None, "dev"), ("", "dev"), ("   ", "dev")],
+)
+def test_state_version_from_config(web, configured, expected):
+    _, node, _, _, config = web
+    if configured is None:
+        config.pop("TF_VERSION", None)
+    else:
+        config["TF_VERSION"] = configured
+    client = node()
+    login(client)
+    state = client.get("/api/state")
+    assert state.json["version"] == expected

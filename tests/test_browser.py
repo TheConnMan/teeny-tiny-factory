@@ -1290,3 +1290,46 @@ def test_github_signin_admin_desktop_and_phone(system, tmp_path):
             assert not errors
         finally:
             browser.close()
+
+
+def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Version check", "status": "failed", "updated_at": now},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path, TF_VERSION=" v0.3.1 ") as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = login(browser, origin, "alex", width, errors)
+                fits(page)
+                version = page.locator(".side-brand .side-version")
+                brand = page.locator(".side-top .brand")
+                expect(version).to_have_text("v0.3.1")
+                assert version.evaluate(
+                    "el => el.tagName === 'SPAN' && !el.closest('a,button')"
+                    " && !el.hasAttribute('href') && !el.hasAttribute('tabindex')"
+                )
+                brand_box = brand.bounding_box()
+                version_box = version.bounding_box()
+                assert version_box["x"] >= brand_box["x"] + brand_box["width"]
+                assert abs(
+                    (version_box["y"] + version_box["height"] / 2)
+                    - (brand_box["y"] + brand_box["height"] / 2)
+                ) < 6
+                page.locator('#side-main .row[data-ticket="70"]').click()
+                expect(page).to_have_url(origin + "/t/70")
+                expect(page.locator("#view")).to_contain_text("Version check")
+                fits(page)
+                if width > 859:
+                    brand.click()
+                else:
+                    page.locator("a.back").click()
+                expect(page).to_have_url(origin + "/")
+                fits(page)
+            assert not errors
+        finally:
+            browser.close()
