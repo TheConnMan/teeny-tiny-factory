@@ -1,0 +1,4 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"tool_use","part":{"type":"tool","tool":"read","state":{"input":{"path":"a.txt"}}}}
+{"type":"text","part":{"type":"text","text":"{\"decision\":\"build\",\"summary\":\"Resolve a.txt conflict\",\"plan\":\"Keep both sides and the shared line once.\",\"test_command\":\"grep -q left a.txt && grep -q right a.txt && test $(grep -c shared a.txt) -eq 1\"}"}}
+{"type":"step_finish","part":{"reason":"stop"}}

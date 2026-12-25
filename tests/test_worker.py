@@ -1125,3 +1125,223 @@ def test_worker_prompt_renders_prior_context(tmp_path):
     assert "Request:\nB" in prompt
     assert "Prior summary:\nPrior plan: pick a letter" in prompt
     assert "Recent conversation:\nalex: B" in prompt
+
+
+def test_live_conflict_single_shot_and_check(tmp_path):
+    conflict = "top\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\nbottom\n"
+    archive = make_tar_gz([("a.txt", conflict, "file")])
+    for label, conflict_files in [("explicit", ["a.txt"]), ("scan", [])]:
+        root = tmp_path / label
+        root.mkdir()
+        calls = root / "calls.txt"
+        prompt_dump = root / "prompt.txt"
+        marker = root / "check-ran"
+        fake = write_fake_opencode(root / "fake-opencode", "\n".join([
+            f'echo 1 >> "{calls}"',
+            f'printf "%s\\n" "$8" > "{prompt_dump}"',
+            "printf 'top\\nleft\\nright\\nbottom\\n' > a.txt",
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "resolved conflict", "tested": ["manual"]})}}),
+            event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        ]))
+        check = f'touch "{marker}" && grep -q left a.txt && grep -q right a.txt && ! grep -q "<<<<<<<" a.txt'
+        srv = FakeServer(base_task(kind="conflict", conflict_files=conflict_files, check=check), archive)
+        try:
+            proc = run_worker(srv, root / "run", {"OPENCODE_BIN": str(fake)})
+        finally:
+            srv.close()
+        assert proc.returncode == 0, proc.stderr
+        assert len(calls.read_text().splitlines()) == 1
+        prompt = prompt_dump.read_text()
+        assert "Resolve only the merge conflicts in: a.txt" in prompt
+        assert "Step: Plan" not in prompt and "Step: Implement" not in prompt
+        assert marker.exists()
+        assert len(srv.results) == 1
+        res = srv.results[0]
+        assert res["status"] == "pr"
+        resolved = base64.b64decode(res["files"]["a.txt"]).decode()
+        assert "<<<<<<<" not in resolved and "left" in resolved and "right" in resolved
+        assert any("model-reported (unverified): manual" in t for t in res["tested"])
+
+
+def test_live_conflict_repair_and_early_outcomes(tmp_path):
+    conflict = "top\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\nbottom\n"
+    archive = make_tar_gz([("a.txt", conflict, "file")])
+    state = tmp_path / "repair-calls.txt"
+    check = "grep -q fixed a.txt"
+    repair_script = "\n".join([
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        "printf 'still broken\\n' > a.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "first conflict resolution"})}}),
+        "else",
+        "printf 'fixed\\n' > a.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired conflict"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "repair-opencode", repair_script)
+    srv = FakeServer(base_task(kind="conflict", conflict_files=["a.txt"], check=check), archive)
+    try:
+        proc = run_worker(srv, tmp_path / "repair", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert int(state.read_text().strip()) == 2
+    res = srv.results[-1]
+    assert res["status"] == "pr"
+    assert base64.b64decode(res["files"]["a.txt"]) == b"fixed\n"
+    assert any("ran `grep -q fixed a.txt`: passed" in t for t in res["tested"])
+
+    for early in ("question", "no_pr"):
+        root = tmp_path / early
+        root.mkdir()
+        calls = root / "calls.txt"
+        marker = root / "check-ran"
+        ans = {"outcome": early, "summary": f"conflict {early}"}
+        ans.update({"question": "Which side wins?"} if early == "question" else {"reason": "already resolved"})
+        fake2 = write_fake_opencode(root / "fake-opencode", "\n".join([
+            f'echo 1 >> "{calls}"',
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps(ans)}}),
+            event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        ]))
+        srv2 = FakeServer(base_task(kind="conflict", conflict_files=["a.txt"], check=f'touch "{marker}"'), archive)
+        try:
+            proc2 = run_worker(srv2, root / "run", {"OPENCODE_BIN": str(fake2)})
+        finally:
+            srv2.close()
+        assert proc2.returncode == 0, proc2.stderr
+        assert len(calls.read_text().splitlines()) == 1
+        assert not marker.exists()
+        assert len(srv2.results) == 1
+        assert srv2.results[0]["status"] == early
+        assert srv2.results[0]["files"] == {}
+        if early == "question":
+            assert srv2.results[0]["question"] == "Which side wins?"
+        else:
+            assert srv2.results[0]["summary"] == "already resolved"
+
+
+def test_review_step_approves_read_only_reverts_and_uses_model_override(tmp_path):
+    archive = make_tar_gz([("README.md", "# Original\n", "file")])
+    state = tmp_path / "calls.txt"
+    models = tmp_path / "models.txt"
+    script = "\n".join([
+        "set -e",
+        f'echo "$7" >> "{models}"',
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "add new.txt", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'updated\n' > new.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented"})}}),
+        "else",
+        "printf 'corrupted\n' > README.md",
+        "printf 'extra\n' > extra.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "approve", "impact": "high", "findings": ["Touches runtime path"]})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="test -f new.txt", review_model="cpa/reviewer")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    repo = tmp_path / "work" / "repo"
+    assert (repo / "README.md").read_text() == "# Original\n"
+    assert not (repo / "extra.txt").exists()
+    assert any("reverted" in log["text"].lower() for log in srv.logs)
+    assert models.read_text().splitlines() == [
+        "factory/cpa/fw-deepseek-v4.1-flash-ultrafast",
+        "factory/cpa/fw-deepseek-v4.1-flash-ultrafast",
+        "factory/cpa/reviewer",
+    ]
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["impact"] == "high"
+    assert result["review"] == {"verdict": "approve", "impact": "high", "findings": ["Touches runtime path"], "model": "cpa/reviewer"}
+    assert result["checks"] == ["test -f new.txt"]
+    assert "Reviewer raised impact to high." in result["impact_reasons"]
+
+
+def test_reviewer_revise_repairs_once_rechecks_and_publishes_second_revise(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    marker = tmp_path / "checks.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'first\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented"})}}),
+        'elif [ "$n" -eq 3 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Fix behavior"]})}}),
+        'elif [ "$n" -eq 4 ]; then',
+        "printf 'fixed\n' > app.txt",
+        "printf 'repaired\n' > repair.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired after review"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Still uncertain"]})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check=f'echo check >> "{marker}"; test -f app.txt')
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True, model="cpa/reviewer"),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert int(state.read_text().strip()) == 5
+    assert len(marker.read_text().splitlines()) == 2
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["review"] == {"verdict": "revise", "impact": "low", "findings": ["Still uncertain"], "model": "cpa/reviewer"}
+    assert base64.b64decode(result["files"]["app.txt"]) == b"fixed\n"
+    assert base64.b64decode(result["files"]["repair.txt"]) == b"repaired\n"
+
+
+def test_no_review_step_skips_reviewer_and_classifies_pr(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        "else",
+        "printf 'done\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(check="test -f app.txt"), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert int(state.read_text().strip()) == 2
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["impact"] == "low"
+    assert "review" not in result
+    assert result["checks"] == ["test -f app.txt"]
