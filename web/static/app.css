@@ -713,8 +713,12 @@ dialog.quick-overlay{
 .admin-wrap .providers .provider-row select.in,
 .admin-wrap .tokens-list .provider-row .btn,
 .admin-wrap .tokens-list .provider-row select.in{height:42px; min-height:42px}
-.impact-badge{display:inline-flex;align-items:center;flex:none;padding:1px 6px;border:1px solid var(--line-strong);border-radius:999px;font:600 10px/1.4 var(--font-data);color:var(--muted);text-transform:uppercase;letter-spacing:.02em}
-.impact-badge[data-impact="low"]{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,var(--line-strong))} .impact-badge[data-impact="medium"]{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,var(--line-strong))} .impact-badge[data-impact="high"]{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--line-strong))}
+.impact-badge{display:inline-flex;align-items:center;align-self:center;flex:none;line-height:0}
+.impact-badge svg{display:block;width:14px;height:12px}
+.impact-badge .impact-bar{fill:var(--muted);opacity:.25}
+.impact-badge[data-impact="low"] .impact-bar.is-on{fill:var(--ok);opacity:1}
+.impact-badge[data-impact="medium"] .impact-bar.is-on{fill:var(--warn);opacity:1}
+.impact-badge[data-impact="high"] .impact-bar.is-on{fill:var(--bad);opacity:1}
 
 @media (max-width:859px){
   .btn:where(:not(.merge-btn)),.admin-wrap .form-foot .btn{min-height:44px; padding:0 14px}

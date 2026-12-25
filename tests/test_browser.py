@@ -1106,13 +1106,78 @@ def test_admin_analytics_readout(system, tmp_path):
             page.set_viewport_size({"width": 360, "height": 700})
             fits(page)
             page.goto(origin + "/t/40")
-            expect(page.locator(".det-meta .impact-badge")).to_have_text("low")
+            badge = page.locator(".det-meta .impact-badge")
+            expect(badge).to_have_attribute("data-impact", "low")
+            expect(badge).to_have_attribute("title", "Impact: low")
+            expect(badge).to_have_attribute("aria-label", "Impact: low")
+            expect(badge).to_have_text("")
+            expect(badge.locator(".impact-bar.is-on")).to_have_count(1)
             fits(page)
             page.goto(origin + "/admin")
             page.locator("#f-auto_merge_level").select_option("low")
             page.locator(".admin-save").click()
             expect(page.locator(".toast")).to_contain_text("Settings saved")
             assert node.settings()["auto_merge_level"] == "low"
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_impact_badges_render_accessible_three_bar_svg(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    cases = [("low", 1, "--ok"), ("medium", 2, "--warn"), ("high", 3, "--bad")]
+    seed_tickets(node, [
+        {"number": 61 + i, "title": f"{level.title()} impact", "status": "pr_open", "updated_at": now + i}
+        for i, (level, _, _) in enumerate(cases)
+    ])
+    for i, (level, _, _) in enumerate(cases):
+        save_ticket(node, 61 + i, impact=level)
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+
+            def css_color(name):
+                return page.evaluate(
+                    "(name) => { const el = document.createElement('span'); el.style.color = `var(${name})`;"
+                    " document.body.append(el); const color = getComputedStyle(el).color; el.remove(); return color; }",
+                    name)
+
+            def check_badge(badge, level, active, color_var):
+                expect(badge).to_be_visible()
+                expect(badge).to_have_attribute("data-impact", level)
+                expect(badge).to_have_attribute("role", "img")
+                expect(badge).to_have_attribute("title", f"Impact: {level}")
+                expect(badge).to_have_attribute("aria-label", f"Impact: {level}")
+                expect(badge).to_have_text("")
+                expect(badge.locator("svg")).to_have_count(1)
+                bars = badge.locator(".impact-bar")
+                expect(bars).to_have_count(3)
+                heights = bars.evaluate_all("els => els.map(el => Number(el.getAttribute('height')))")
+                assert heights == sorted(heights) and len(set(heights)) == 3
+                on = badge.locator(".impact-bar.is-on")
+                expect(on).to_have_count(active)
+                active_color = css_color(color_var)
+                for i in range(active):
+                    expect(on.nth(i)).to_have_css("fill", active_color)
+                    expect(on.nth(i)).to_have_css("opacity", "1")
+                off = badge.locator(".impact-bar:not(.is-on)")
+                expect(off).to_have_count(3 - active)
+                if active < 3:
+                    muted = css_color("--muted")
+                    expect(off.first).to_have_css("fill", muted)
+                    expect(off.first).to_have_css("opacity", "0.25")
+
+            for i, (level, active, color_var) in enumerate(cases):
+                number = 61 + i
+                check_badge(page.locator(f'.sidebar .row[data-ticket="{number}"] .impact-badge'),
+                            level, active, color_var)
+            for i, (level, active, color_var) in enumerate(cases):
+                page.goto(origin + f"/t/{61 + i}")
+                check_badge(page.locator(".det-meta .impact-badge"), level, active, color_var)
             assert not errors
         finally:
             browser.close()
