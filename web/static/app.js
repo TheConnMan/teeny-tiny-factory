@@ -2846,270 +2846,159 @@ function buildWorkflowSection(set) {
 function providerSetup() {
   const repo = S.settings.repo;
   const manifest = JSON.stringify({
-    display_information: { name: 'Tiny Factory' },
-    features: { bot_user: { display_name: 'Factory', always_online: true } },
-    oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
-      'channels:history', 'groups:history'] } },
-    settings: { socket_mode_enabled: true, event_subscriptions: {
-      bot_events: ['app_mention', 'message.channels', 'message.groups'] } }
-  }, null, 2);
-  const github = 'https://github.com/settings/apps/new?' + new URLSearchParams({
-    name: 'Tiny Factory ' + repo.split('/').pop(), url: location.origin, webhook_active: 'false',
-    contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read'
-  });
-  const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.'));
-  const rows = h('div', 'Loading connections…');
-  const notice = h('p.hint', { role: 'status' });
+    display_information: { name: 'Tiny Factory' }, features: { bot_user: { display_name: 'Factory', always_online: true } },
+    oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read', 'channels:history', 'groups:history'] } },
+    settings: { socket_mode_enabled: true, event_subscriptions: { bot_events: ['app_mention', 'message.channels', 'message.groups'] } } }, null, 2);
+  const github = 'https://github.com/settings/apps/new?' + new URLSearchParams({ name: 'Tiny Factory ' + repo.split('/').pop(),
+    url: location.origin, webhook_active: 'false', contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read' });
+  const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.')), rows = h('div', 'Loading connections…'), notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false) => {
-    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), title);
-    b.onclick = run;
-    return b;
-  };
+  const button = (title, run, primary = false) => Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), title), { onclick: run });
   const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
-  const copy = (title, value) => button(title, async () => {
-    try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
-    catch { window.prompt('Copy this value', value); }
-  });
+  const copy = (title, value) => button(title, async () => { try { await navigator.clipboard.writeText(value); showToast('Copied.'); } catch { window.prompt('Copy this value', value); } });
   const providerSpecs = () => ({
-    github: ['Code · GitHub', [
-      h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
-      h('div.provider-actions', link('Create GitHub App', github),
-        link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
-      h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
-      h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
-    ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
-    bitbucket: ['Code · Bitbucket', [
-      h('p', 'Use a Bitbucket service account email and API token with account read, repository write and pull request write scopes for ' + repo + '.')
-    ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
-    linear: ['Tickets · Linear', [
-      h('p', '1. Create a personal API key with read and comment access.'),
-      h('div.provider-actions', link('Create API key', 'https://linear.app/settings/api'),
-        link('Workspace members', 'https://linear.app/settings/members')),
-      h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
-      h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
-    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'],
-      ['key', 'API key', 'lin_api_…', true]]],
-    jira: ['Tickets · Jira', [
-      h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
-    ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
-      ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
-    slack: ['Chat · Slack', [
-      h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
-      h('div.provider-actions', copy('Copy manifest', manifest),
-        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
-        link('Manage Slack apps', 'https://api.slack.com/apps')),
-      h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
-      copy('Copy scope', 'connections:write'),
-      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
-    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
-      ['app_token', 'App token', 'xapp-…', true]]],
-    model: ['Model', [
-      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
-      h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
-    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
+    github: ['Code · GitHub', [h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
+      h('div.provider-actions', link('Create GitHub App', github), link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
+      h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'), h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')],
+      [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
+    bitbucket: ['Code · Bitbucket', [h('p', 'Use a Bitbucket service account email and API token with account read, repository write and pull request write scopes for ' + repo + '.')], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
+    linear: ['Tickets · Linear', [h('p', '1. Create a personal API key with read and comment access.'),
+      h('div.provider-actions', link('Create API key', 'https://linear.app/settings/api'), link('Workspace members', 'https://linear.app/settings/members')),
+      h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'), h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')],
+      [['team', 'Team key', 'ENG'], ['users', 'Team members'], ['key', 'API key', 'lin_api_…', true]]],
+    jira: ['Tickets · Jira', [h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')],
+      [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'], ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
+    slack: ['Chat · Slack', [h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
+      h('div.provider-actions', copy('Copy manifest', manifest), link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)), link('Manage Slack apps', 'https://api.slack.com/apps')),
+      h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'), copy('Copy scope', 'connections:write'),
+      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')],
+      [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true], ['app_token', 'App token', 'xapp-…', true]]],
+    model: ['Model', [h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'), h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')],
+      [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
   });
-  const rowDefs = [
-    ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
-    ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
-  ];
+  const rowDefs = [['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'], ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']];
+  const stateOf = (data, name) => data[name] || { configured: false, mounted: false, fields: {} };
+  const shortName = (specs, name) => specs[name][0].split(' · ').pop();
+  const input = (attrs) => h('input.in', { autocomplete: 'off', spellcheck: 'false', ...attrs });
+  const addMember = (members, name, id = '', login = '') => {
+    const [idLabel, loginLabel] = name === 'slack' ? ['Slack member ID', 'GitHub login'] : name === 'jira' ? ['Jira account ID', 'Factory login'] : ['Linear member ID', 'GitHub login'],
+      logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
+    const select = h('select.in', { 'aria-label': loginLabel }, h('option', { value: '' }, loginLabel), ...logins.map((x) => h('option', { value: x, selected: x === login }, x)));
+    const row = h('div.provider-actions', h('input.in', { value: id, placeholder: idLabel, 'aria-label': idLabel }), select, button('Remove', () => row.remove()));
+    members.append(row);
+  };
+  const buildForm = (specs, kind, name, data, submit) => {
+    const state = stateOf(data, name), status = h('p.hint', { role: 'status' }), shared = name === 'github' && kind === 'tickets' && state.configured;
+    const content = shared ? [h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
+      h('p', '2. Select the labels that start work under Repository and save changes.'), h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')] : specs[name][1];
+    const form = Object.assign(h('form.provider-form.field', { hidden: true }, ...content), { onsubmit: (e) => e.preventDefault() });
+    const inputs = {}, members = h('div.provider-members');
+    let pem = '';
+    if (!shared) for (const [key, label, placeholder, secret] of specs[name][2]) {
+      if (key === 'pem') {
+        const file = h('input.in', { type: 'file', accept: '.pem', 'aria-label': label });
+        file.onchange = async () => {
+          pem = '';
+          try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } } catch { status.textContent = 'Could not read the key file.'; }
+        };
+        form.append(h('label', label, file));
+      } else {
+        const field = inputs[key] = input({ type: secret ? 'password' : 'text', autocapitalize: 'none', placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder, value: state.fields[key] || '' });
+        if (key !== 'users') form.append(h('label', label, field));
+        else {
+          const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
+          for (const [id, login] of saved.length ? saved : [['', '']]) addMember(members, name, id, login);
+          form.append(members, button('Add member', () => addMember(members, name)));
+        }
+      }
+    }
+    const send = (action) => {
+      const fields = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
+      if (name === 'github') fields.pem = pem;
+      if (inputs.users) {
+        const pairs = [...members.children].map((r) => [$('input', r).value.trim(), $('select', r).value]);
+        if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length)
+          return status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
+        fields.users = JSON.stringify(Object.fromEntries(pairs));
+      }
+      submit(name, action, fields, status);
+    };
+    const actions = [name !== 'model' && button('Test connection', () => send('test')), !shared && button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect', () => send('connect'), true), state.configured && !shared && name !== 'model' && button('Disconnect', () => submit(name, 'disconnect', {}, status))].filter(Boolean);
+    form.append(h('div.provider-actions', ...actions), status);
+    return form;
+  };
   function render(data, picked = {}) {
     async function submit(provider, action, fields, status) {
-      if (provider === 'signin' && action === 'disable' &&
-          !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
-      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
-          '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
-      const controls = $$('button', rows), previous = data.tickets;
-      const selection = $('select[aria-label="Ticket source"]', rows)?.value;
-      const codeSel = $('select[aria-label="Code provider"]', rows)?.value;
+      if (provider === 'signin' && action === 'disable' && !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
+      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] + '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
+      const controls = $$('button', rows), previous = data.tickets, [selection, codeSel] = ['Ticket source', 'Code provider'].map((label) => $('select[aria-label="' + label + '"]', rows)?.value);
       controls.forEach((b) => { b.disabled = true; });
-      status.textContent = action === 'disconnect' ? 'Disconnecting…'
-        : action === 'disable' ? 'Disabling…'
-        : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
+      status.textContent = action === 'disconnect' ? 'Disconnecting…' : action === 'disable' ? 'Disabling…' : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
       try {
-        const version = provider === 'signin' ? data.signin.version : data.version;
-        const body = new URLSearchParams({ ...fields, provider, action, version, csrf: S.data.csrf });
-        const res = await fetch('/api/providers', { method: 'POST', body });
+        const version = provider === 'signin' ? data.signin.version : data.version, res = await fetch('/api/providers', { method: 'POST', body: new URLSearchParams({ ...fields, provider, action, version, csrf: S.data.csrf }) });
         const next = await res.json();
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
-        if (provider === 'signin') {
-          render(next, { tickets: selection, code: codeSel });
-          notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
-          showToast(notice.textContent);
-          return;
-        }
         render(next, { tickets: selection, code: codeSel });
-        notice.textContent = action === 'disconnect' ? 'Disconnected.'
-          : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
-          : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
+        if (provider === 'signin') return showToast(notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.');
+        notice.textContent = action === 'disconnect' ? 'Disconnected.' : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.' : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
-          const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
-          if (rowStatus) rowStatus.textContent = 'Saved';
+          setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
           await loadSettings();
-          const field = $('#f-default_model');
-          if (field && S.settings) field.value = S.settings.default_model || '';
+          if (S.settings) setIf($('#f-default_model'), 'value', S.settings.default_model || '');
         }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
-      } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
-      finally { controls.forEach((b) => { b.disabled = false; }); }
+      } catch { status.textContent = 'Could not confirm the result. Reload to check.'; } finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
-      const specs = providerSpecs();
-      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
-        : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
-      const initial = options.includes(picked[kind]) ? picked[kind] : active;
-      const picker = h('select.in', { 'aria-label': aria },
-        ...options.map((name) => h('option', { value: name, selected: name === initial },
-          kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specs[name][0].split(' · ').pop())));
+      const specs = providerSpecs(), active = kind === 'tickets' || kind === 'code' ? (options.includes(data[kind]) ? data[kind] : 'github') : options[0], initial = options.includes(picked[kind]) ? picked[kind] : active;
+      const picker = h('select.in', { 'aria-label': aria }, ...options.map((name) => h('option', { value: name, selected: name === initial }, kind === 'tickets' && name === 'github' ? 'GitHub Issues' : shortName(specs, name))));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
-      const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label }));
-      const rowStatus = h('span', { 'data-provider-status': '' });
+      const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label })), rowStatus = h('span', { 'data-provider-status': '' });
       const forms = {};
       let open = null, apply = null;
-      const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
-      const row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
-      for (const name of options) {
-        const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
-        const shared = name === 'github' && kind === 'tickets' && state.configured;
-        const form = h('form.provider-form.field', ...(!shared ? specs[name][1] : [
-          h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
-          h('p', '2. Select the labels that start work under Repository and save changes.'),
-          h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
-        ]));
-        form.onsubmit = (e) => e.preventDefault();
-        const inputs = {}, members = h('div.provider-members');
-        const addMember = (id = '', login = '') => {
-          const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
-          const loginLabel = name === 'jira' ? 'Factory login' : 'GitHub login';
-          const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': loginLabel },
-            h('option', { value: '' }, loginLabel),
-            ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = h('div.provider-actions',
-            h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
-            select, button('Remove', () => memberRow.remove()));
-          members.append(memberRow);
-        };
-        let pem = '';
-        if (!shared) for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
-          if (key === 'pem') {
-            const file = h('input.in', { type: 'file', accept: '.pem', 'aria-label': fieldLabel });
-            file.onchange = async () => {
-              pem = '';
-              try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
-              catch { status.textContent = 'Could not read the key file.'; }
-            };
-            form.append(h('label', fieldLabel, file));
-            continue;
-          }
-          const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
-            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-            value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
-          if (key === 'users') {
-            const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
-            if (!saved.length) addMember();
-            for (const [id, login] of saved) addMember(id, login);
-            form.append(members, button('Add member', () => addMember()));
-          } else form.append(h('label', fieldLabel, input));
-        }
-        const send = (action) => {
-          const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
-          if (name === 'github') fields.pem = pem;
-          if (inputs.users) {
-            const pairs = [...members.children].map((memberRow) => [$('input', memberRow).value.trim(), $('select', memberRow).value]);
-            if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
-              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
-              return;
-            }
-            fields.users = JSON.stringify(Object.fromEntries(pairs));
-          }
-          submit(name, action, fields, status);
-        };
-        const actions = name === 'model' ? [] : [button('Test connection', () => send('test'))];
-        if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
-          () => send('connect'), true));
-        if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
-        form.append(h('div.provider-actions', ...actions), status);
-        form.hidden = true;
-        forms[name] = form;
-      }
-      if (kind === 'tickets' || kind === 'code') {
-        apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice));
-        row.append(apply);
-      }
       const sync = () => {
-        const choice = options.includes(picker.value) ? picker.value : active;
-        const state = data[choice] || { configured: false, mounted: false, fields: {} };
+        const choice = options.includes(picker.value) ? picker.value : active, state = stateOf(data, choice);
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
-        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.'
-          : state.mounted ? 'Configured when the factory was installed.' : '';
-        rowStatus.textContent = state.env
-          ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
-          : state.configured ? 'Configured' : 'Not set up';
+        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.' : state.mounted ? 'Configured when the factory was installed.' : '';
+        rowStatus.textContent = state.env ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})` : state.configured ? 'Configured' : 'Not set up';
         toggle.textContent = state.configured ? 'Configure' : 'Set up';
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
-        if (apply) {
-          const cur = kind === 'code' ? (data.code || 'github') : data.tickets;
-          apply.hidden = choice === cur || !state.configured;
-          apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : specs[choice][0].split(' · ').pop()) + ' for ' + kind;
-        }
+        if (!apply) return;
+        apply.hidden = choice === (kind === 'code' ? (data.code || 'github') : data.tickets) || !state.configured;
+        apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : shortName(specs, choice)) + ' for ' + kind;
       };
+      const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); }), row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
+      for (const name of options) forms[name] = buildForm(specs, kind, name, data, submit);
+      if (kind === 'tickets' || kind === 'code') row.append(apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice)));
       picker.addEventListener('change', () => { open = null; sync(); });
       sync();
       return h('div.provider-card', { 'data-provider-row': kind }, row, ...Object.values(forms));
     });
-    const signin = data.signin;
-    const signinCard = signin && (() => {
-      const configured = signin.configured;
-      const stateLabel = signin.state || (signin.disabled ? 'Disabled'
-        : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
-      const rowStatus = h('span', { 'data-provider-status': '' }, stateLabel);
-      const form = h('form.provider-form.field');
-      form.onsubmit = (e) => e.preventDefault();
-      const callback = h('input.in', { value: signin.callback || '', readOnly: true,
-        'aria-label': 'Callback URL', spellcheck: 'false' });
-      const clientId = h('input.in', { value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID',
-        autocomplete: 'off', spellcheck: 'false' });
-      const secret = h('input.in', { type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
-        autocomplete: 'new-password', spellcheck: 'false' });
-      const status = h('p.hint', { role: 'status' });
-      const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
-      const save = button('Save', () => submit('signin', 'save',
-        { client_id: clientId.value, client_secret: secret.value }, status), true);
-      form.append(
-        h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
-        h('div.provider-actions', link('GitHub OAuth settings', 'https://github.com/settings/developers'),
-          copy('Copy callback', signin.callback || '')),
-        h('label', 'Callback URL', callback),
-        h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
-        h('label', 'Client ID', clientId),
-        h('label', 'Client secret', secret),
-        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
-        h('div.provider-actions', save, disable),
-        status);
-      form.hidden = true;
-      const toggle = button(configured || signin.disabled ? 'Configure' : 'Set up', () => {
-        form.hidden = !form.hidden;
-        toggle.setAttribute('aria-expanded', String(!form.hidden));
-      });
+    const signin = data.signin, signinCard = signin && (() => {
+      const configured = signin.configured, status = h('p.hint', { role: 'status' });
+      const stateLabel = signin.state || (signin.disabled ? 'Disabled' : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
+      const form = Object.assign(h('form.provider-form.field', { hidden: true }), { onsubmit: (e) => e.preventDefault() });
+      const callback = input({ value: signin.callback || '', readOnly: true, 'aria-label': 'Callback URL', autocomplete: null }), clientId = input({ value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID' });
+      const secret = input({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret', autocomplete: 'new-password' });
+      const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null, save = button('Save', () => submit('signin', 'save', { client_id: clientId.value, client_secret: secret.value }, status), true);
+      form.append(h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
+        h('div.provider-actions', link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', signin.callback || '')), h('label', 'Callback URL', callback),
+        h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'), h('label', 'Client ID', clientId), h('label', 'Client secret', secret),
+        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'), h('div.provider-actions', save, disable), status);
+      const toggle = button(configured || signin.disabled ? 'Configure' : 'Set up', () => toggle.setAttribute('aria-expanded', String(!(form.hidden = !form.hidden))));
       toggle.setAttribute('aria-expanded', 'false');
-      const headIcon = h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' }));
-      const row = h('div.provider-row', headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
-      return h('div.provider-card', { 'data-provider-row': 'signin' }, row, form);
+      return h('div.provider-card', { 'data-provider-row': 'signin' }, h('div.provider-row', h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' })), h('span', { text: 'OAuth login' }), h('span', { 'data-provider-status': '' }, stateLabel), toggle), form);
     })();
     rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
     const code = data.code || 'github';
     if (!(data[code] && data[code].configured)) notice.textContent = 'Set up a code host before starting work.';
-    else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured)) {
+    else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured))
       notice.textContent = 'Set up the selected ticket source or switch tickets to GitHub Issues.';
-    }
   }
-  fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => {
-    rows.textContent = 'Connections unavailable. Reload to retry.';
-  });
+  fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => { rows.textContent = 'Connections unavailable. Reload to retry.'; });
   return root;
 }
 

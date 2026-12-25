@@ -1151,6 +1151,64 @@ def test_provider_form_switch_preserves_draft(system, tmp_path):
             browser.close()
 
 
+def test_provider_cards_keep_hooks_labels_and_shared_github_form(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    empty = {"configured": False, "mounted": False, "fields": {}}
+    payload = {
+        "version": 0, "tickets": "github", "writable": True,
+        "github": {"configured": True, "mounted": False, "fields": {"app_id": "123", "pem": ""}},
+        "bitbucket": {**empty, "fields": {"username": "", "token": ""}},
+        "linear": {**empty, "fields": {"team": "", "users": "", "key": ""}},
+        "jira": {**empty, "fields": {"base_url": "", "project": "", "email": "", "users": "", "token": ""}},
+        "slack": {**empty, "fields": {"channel": "", "users": "", "bot_token": "", "app_token": ""}},
+        "model": {**empty, "fields": {"base_url": "", "key": ""}},
+        "signin": {"configured": False, "disabled": False, "mounted": False,
+                   "fields": {"client_id": ""}, "callback": "https://factory.test/auth/github/callback", "version": 0},
+    }
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.route("**/api/providers", lambda route: route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(payload)))
+            page.goto(origin + "/admin")
+            expect(page.locator("[data-provider-row]")).to_have_count(5)
+            for kind, picker in [("chat", "Chat provider"), ("tickets", "Ticket source"),
+                                 ("code", "Code provider"), ("model", "Model provider")]:
+                card = page.locator(f"[data-provider-row={kind}]")
+                expect(card.locator("[data-provider-status]")).to_be_visible()
+                expect(card.get_by_label(picker, exact=True)).to_be_visible()
+            tickets = page.locator("[data-provider-row=tickets]")
+            tickets.get_by_text("Configure", exact=True).click()
+            expect(tickets).to_contain_text("GitHub Issues uses the GitHub App under Code below")
+            expect(tickets.get_by_label("App ID", exact=True)).to_have_count(0)
+            code = page.locator("[data-provider-row=code]")
+            code.get_by_text("Configure", exact=True).click()
+            expect(code.get_by_label("App ID", exact=True)).to_have_value("123")
+            expect(code.get_by_label("Private key (.pem)", exact=True)).to_have_attribute("accept", ".pem")
+            expect(code.get_by_role("link", name="Create GitHub App", exact=True)).to_be_visible()
+            slack = page.locator("[data-provider-row=chat]")
+            slack.get_by_text("Set up", exact=True).click()
+            expect(slack.get_by_label("Slack member ID", exact=True)).to_be_visible()
+            expect(slack.get_by_label("GitHub login", exact=True)).to_be_visible()
+            expect(slack.get_by_role("button", name="Copy scope", exact=True)).to_be_visible()
+            model = page.locator("[data-provider-row=model]")
+            model.get_by_text("Set up", exact=True).click()
+            expect(model.get_by_label("Base URL", exact=True)).to_be_visible()
+            expect(model.get_by_role("button", name="Save", exact=True)).to_be_visible()
+            expect(model.get_by_role("button", name="Test connection", exact=True)).to_have_count(0)
+            signin = page.locator("[data-provider-row=signin]")
+            expect(signin.locator("[data-provider-status]")).to_have_text("Not set up")
+            signin.get_by_text("Set up", exact=True).click()
+            expect(signin.get_by_label("Callback URL")).to_have_value("https://factory.test/auth/github/callback")
+            expect(signin.get_by_label("Client secret")).to_have_attribute("type", "password")
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_settings_error_correction_by_keyboard(system, tmp_path):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
