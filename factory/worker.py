@@ -23,11 +23,6 @@ from pathlib import Path
 EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".venv"}
 EXCLUDED_NAMES = {".coverage", ".DS_Store"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
-DEFAULT_STEPS = [
-    {"name": "Plan", "read_only": True, "do": "Read the ticket and repo, decide build, question or no_pr, and return the plan."},
-    {"name": "Implement", "read_only": False, "do": "Implement the plan with the smallest complete change and run tests."},
-    {"name": "Check", "read_only": False, "do": ""},
-]
 TOOL_KINDS = {
     **dict.fromkeys(("read", "read_file", "view", "cat", "glob", "grep", "ls", "list"), "read"),
     **dict.fromkeys(("edit", "write", "apply_patch", "patch", "edit_file", "write_file"), "edit"),
@@ -452,22 +447,6 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
             cfg_path.unlink(missing_ok=True)
 
 
-def _resolve_conflict(text: str) -> str:
-    out, buf, side = [], [], 0
-    for line in text.splitlines():
-        head = line.split(" ", 1)[0]
-        if head == "<<<<<<<":
-            buf, side = [], 1
-        elif head == "=======" and side == 1:
-            side = 2
-        elif head == ">>>>>>>":
-            out.extend(x for x in buf if x not in out)
-            buf, side = [], 0
-        else:
-            (out if side == 0 else buf).append(line)
-    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
-
-
 def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str, str] | None:
     val = str(ans.get(key) or "").strip().lower().replace("-", "_")
     if not val:
@@ -490,7 +469,7 @@ def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str,
 def execute_task(client: Client, work_dir: Path) -> int:
     task = json.loads(client.req("GET", "/task").decode("utf-8"))
     deadline = task.get("deadline")
-    kind, check_cmd, steps = (task.get("kind") or "").strip(), (task.get("check") or "").strip(), task.get("steps") or DEFAULT_STEPS
+    kind, check_cmd, steps = (task.get("kind") or "").strip(), (task.get("check") or "").strip(), task.get("steps") or []
     is_check = lambda s: s.get("key") == "check" or (s.get("name", "").strip().lower() == "check" and not s.get("do", "").strip())
     is_review = lambda s: s.get("review") is True or s.get("name", "").strip().lower() == "pr review"
     repo, home, tested = work_dir / "repo", Path(os.environ.get("HOME") or str(work_dir / "home")), []
@@ -583,55 +562,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
     if kind == "check":
         run_check(check_cmd)
         return client.result("pr", summary="Check passed." if check_cmd else "No check command configured.", tested=tested)
-
-    if task.get("scripted"):
-        planner_cmd = check_cmd
-        try:
-            marker = f"{task.get('body') or ''}\n{task.get('request') or ''}".lower()
-            if "scripted: question" in marker:
-                return finish_early(("question", "Scripted run asked one question.", f"Should ticket #{task.get('number', 0)} be handled as requested?"))
-            if "scripted: no_pr" in marker:
-                return finish_early(("no_pr", "Scripted run declined to open a PR.", ""))
-            if kind == "conflict":
-                targets = list(task.get("conflict_files") or []) or [r for r, d in scan_repo(repo).items() if b"<<<<<<< " in d and b">>>>>>> " in d]
-                for rel in sorted(targets):
-                    p = safe_rel_path(repo, rel)
-                    p.write_text(_resolve_conflict(p.read_text(encoding="utf-8")), encoding="utf-8")
-                    client.log("edit", f"Resolved conflict in {rel}")
-                run_check(check_cmd, label="Conflict check")
-                files = current_diff()
-                impact, reasons = impact_for(files)
-                return client.result("pr", summary=f"Resolved conflicts in {', '.join(targets)}.", files=files,
-                                     tested=tested, impact=impact, impact_reasons=reasons, checks=executed)
-            edited = "NOTE.md"
-            for i in range(start_index, len(steps)):
-                step = steps[i]
-                if is_check(step):
-                    run_check(check_cmd)
-                    summary = "Scripted check passed." if check_cmd else "No check command configured."
-                elif step.get("read_only"):
-                    summary = plan = f"Scripted plan from {step.get('name', 'Plan')}."
-                    client.log("plan", summary)
-                else:
-                    mds = sorted(p for p in repo.glob("*.md") if p.is_file() and not p.is_symlink())
-                    target = repo / "README.md" if (repo / "README.md").is_file() and not (repo / "README.md").is_symlink() else (mds[0] if mds else repo / "NOTE.md")
-                    content = target.read_text(encoding="utf-8") if target.exists() else ""
-                    note = f"\nScripted agent run: ticket #{task.get('number', 0)} ({task.get('title', '')}).\n"
-                    if not content.endswith(note):
-                        target.write_text(content + ("" if not content or content.endswith("\n") else "\n") + note, encoding="utf-8")
-                    edited = target.relative_to(repo).as_posix()
-                    summary = f"Scripted edit applied to {edited}."
-                    client.log("edit", f"Edited {edited}")
-                    tested.append(f"scripted edit applied to {edited}")
-                completed = i + 1
-                client.checkpoint(i + 1, summary, current_diff(), plan, check_cmd)
-            files = current_diff()
-            impact, reasons = impact_for(files)
-            return client.result("pr", summary=f"Scripted change to {edited}.", files=files, tested=tested,
-                                 impact=impact, impact_reasons=reasons, checks=executed)
-        except Exception:
-            checkpoint_partial()
-            raise
 
     try:
         ticket = f"#{task.get('number', 0)}: {task.get('title', '')}\n\n{task.get('body') or ''}"

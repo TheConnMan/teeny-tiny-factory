@@ -93,7 +93,7 @@ def workspace(pg_server, tmp_path, *, issues=None, files=None, workflow="check: 
     gh.main(**(files or {"README.md": "original\n"}))
     publisher = Publisher(gh)
     jobs = EvalCluster()
-    cfg = {**dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="false"), **(config or {})}
+    cfg = {**dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex"), **(config or {})}
     with ConnectionPool(uri, kwargs={"row_factory": dict_row}, min_size=1, max_size=4) as pool:
         engine = Engine(Store(pool), gh, gh, publisher, jobs, cfg)
         yield Workspace(repo_path, pool, engine, gh, jobs)
@@ -176,7 +176,7 @@ def test_replay_fixtures_are_sanitized_jsonl():
 
 
 def test_replay_quoted_json_uses_final_decision(pg_server, tmp_path):
-    with workspace(pg_server, tmp_path, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path) as ws:
         key = start_job(ws)
         proc = run_replay_worker(
             ws, key,
@@ -193,7 +193,7 @@ def test_replay_quoted_json_uses_final_decision(pg_server, tmp_path):
 
 
 def test_replay_tool_logs_and_step_stop(pg_server, tmp_path):
-    with workspace(pg_server, tmp_path, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path) as ws:
         key = start_job(ws)
         proc = run_replay_worker(
             ws, key,
@@ -212,7 +212,7 @@ def test_replay_tool_logs_and_step_stop(pg_server, tmp_path):
 
 
 def test_replay_malformed_json_retries_before_build(pg_server, tmp_path):
-    with workspace(pg_server, tmp_path, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path) as ws:
         key = start_job(ws)
         proc = run_replay_worker(
             ws, key,
@@ -232,7 +232,7 @@ def test_replay_malformed_json_retries_before_build(pg_server, tmp_path):
 
 
 def test_replay_question_then_answer_publishes(pg_server, tmp_path):
-    with workspace(pg_server, tmp_path, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path) as ws:
         key = start_job(ws)
         proc = run_replay_worker(ws, key, [fixture("question_plan.jsonl")])
         assert proc.returncode == 0, proc.stderr
@@ -262,7 +262,7 @@ def test_replay_question_then_answer_publishes(pg_server, tmp_path):
 
 
 def test_replay_no_pr_skips_publication(pg_server, tmp_path):
-    with workspace(pg_server, tmp_path, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path) as ws:
         key = start_job(ws)
         proc = run_replay_worker(ws, key, [fixture("no_pr_plan.jsonl")])
         assert proc.returncode == 0, proc.stderr
@@ -277,7 +277,7 @@ def test_replay_no_pr_skips_publication(pg_server, tmp_path):
 
 def test_replay_conflict_resolution_is_not_concatenative(pg_server, tmp_path):
     files = {"README.md": "# Demo\n", "a.txt": "top\nbase\nbottom\n"}
-    with workspace(pg_server, tmp_path, files=files, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path, files=files) as ws:
         branch = "teeny-tiny/7-1"
         ws.gh.git("branch", branch)
         ws.gh.git("checkout", branch)
@@ -319,7 +319,7 @@ def test_replay_conflict_resolution_is_not_concatenative(pg_server, tmp_path):
 def test_replay_internal_review_revises_then_approves(pg_server, tmp_path):
     workflow = "check: grep -q good app.txt\nreview_model: cpa/reviewer"
     files = {"app.txt": "bad\n", "README.md": "# Demo\n"}
-    with workspace(pg_server, tmp_path, files=files, workflow=workflow, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path, files=files, workflow=workflow) as ws:
         key = start_job(ws)
         proc = run_replay_worker(
             ws, key,
@@ -344,7 +344,7 @@ def test_replay_internal_review_revises_then_approves(pg_server, tmp_path):
 
 
 def test_replay_github_review_followup_updates_pr(pg_server, tmp_path):
-    with workspace(pg_server, tmp_path, config={"TF_SCRIPTED": "false"}) as ws:
+    with workspace(pg_server, tmp_path) as ws:
         key = start_job(ws)
         proc = run_replay_worker(
             ws, key,
