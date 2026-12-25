@@ -578,7 +578,7 @@ function buildTokensSection() {
     showToast('Token revoked.');
     await load();
   });
-  const section = adminSection('API tokens', 'Create a [redacted] for scripts and the MCP endpoint. Copy it when shown; it is never shown again.',
+  const section = adminSection('API tokens', 'Create an API token for scripts and the MCP endpoint. Copy it when shown; it is never shown again.',
     [h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name), h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)),
       h('div.provider-actions', create), secret, list], 'tokens-sec', { 'data-tokens-section': '' });
   load();

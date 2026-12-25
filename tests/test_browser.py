@@ -2387,6 +2387,11 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path):
                 fits(page)
                 section = page.locator(".tokens-sec")
                 expect(section).to_be_visible()
+                assert "[redacted]" not in section.locator(".form-sec-head p").inner_text()
+                name_box = section.get_by_label("Token name").bounding_box()
+                create_box = section.get_by_role("button", name="Create token", exact=True).bounding_box()
+                assert name_box and create_box
+                assert create_box["y"] >= name_box["y"] + name_box["height"] + 8
                 section.get_by_label("Token name").fill(f"agent-{width}")
                 section.get_by_label("Role").select_option("member")
                 section.get_by_role("button", name="Create token", exact=True).click()

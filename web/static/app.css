@@ -607,6 +607,7 @@ dialog.quick-overlay{
 
 .providers,.tokens-list {font:13px/1.5 var(--font-data); color:var(--fg-2); overflow-wrap:anywhere; container-type:inline-size}
 .provider-actions {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.tokens-sec > .provider-actions{margin-top:12px}
 .provider-row{display:grid; grid-template-columns:1fr 158px 100px 96px; align-items:center; gap:8px; flex-wrap:wrap}
 .provider-row .btn:last-child:not(:nth-child(4)){grid-column:2/-1}
 @container(max-width:480px){
