@@ -1934,6 +1934,7 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
         try:
             for width in (1280, 360):
                 page = login(browser, origin, "alex", width, errors)
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
                 version = page.locator(".side-brand .side-version")
                 brand = page.locator(".side-top .brand")
@@ -1952,12 +1953,14 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
                 page.locator('#side-main .row[data-ticket="70"]').click()
                 expect(page).to_have_url(origin + "/t/70")
                 expect(page.locator("#view")).to_contain_text("Version check")
+                expect(page).to_have_title("#70 Version check · Tiny Factory")
                 fits(page)
                 if width > 859:
                     brand.click()
                 else:
                     page.locator("a.back").click()
                 expect(page).to_have_url(origin + "/")
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
             assert not errors
         finally:
