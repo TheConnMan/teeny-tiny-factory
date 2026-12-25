@@ -53,7 +53,8 @@ def test_boundary(gate, pool):
     assert gate.application.test_client().get("/task").status_code == 401
     assert gate.get("/source", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert gate.get("/source").data == b"archive"
-    assert gate.get("/task").json["checkpoint"] is None
+    task = gate.get("/task").json
+    assert task["checkpoint"] is None and task["deadline"] > int(time.time())
     step = {"index": 2, "summary": "done", "files": {"a": None}}
     assert gate.post("/checkpoint", json=step).status_code == 200
     for index, code in [(1, 409), (2, 409), (True, 400), (-1, 400)]:
@@ -70,6 +71,18 @@ def test_boundary(gate, pool):
         row = c.execute("SELECT * FROM jobs JOIN logs ON run=id AND logs.ticket=jobs.ticket").fetchone()
         assert row["ticket"] == 7 and row["body"] == "[redacted]" * 2
         assert row["result"]["summary"] == "[redacted]"
+
+
+def test_partial_checkpoint_replaces_same_index_only(gate):
+    step = {"index": 2, "summary": "plan", "files": {}}
+    assert gate.post("/checkpoint", json=step).status_code == 200
+    partial = dict(step, summary="partial", files={"a": "YQ=="}, partial=True)
+    assert gate.post("/checkpoint", json=partial).status_code == 200
+    assert gate.get("/task").json["checkpoint"]["summary"] == "partial"
+    assert gate.post("/checkpoint", json=dict(step, index=1, partial=True)).status_code == 409
+    assert gate.post("/checkpoint", json=dict(step, index=2)).status_code == 409
+    assert gate.post("/checkpoint", json=dict(step, index=3)).status_code == 200
+    assert gate.post("/checkpoint", json=dict(step, index=3, partial=True)).status_code == 200
 
 
 def test_revoked_while_waiting(gate, pool, monkeypatch):
@@ -317,6 +330,127 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(
         200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))
     assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 200
+
+
+def test_pinned_provider_route_keeps_running_job_on_old_endpoint_and_key(pool, monkeypatch):
+    import socket
+
+    import factory.gate as module
+    from factory.providers import Providers
+
+    def resolve(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    providers = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    with pool.connection() as c:
+        c.execute("UPDATE provider_settings SET version=0,payload=NULL")
+        c.execute("TRUNCATE jobs,logs")
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="connect", version=str(version),
+                          base_url="https://provider.test/v1", key="old-provider-key",
+                          model="openai/gpt-4.1"))
+    task = {"default_model": "openai/gpt-4.1", "steps": [], "spend_limit_usd": 10}
+    with pool.connection() as c:
+        c.execute("INSERT INTO jobs(ticket,grant_hash,deadline,task,source) VALUES(8,%s,%s,%s,%s)",
+                  (hashlib.sha256(GRANT.encode()).hexdigest(), int(time.time()) + 300, Jsonb(task), b"archive"))
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="save", version=str(version),
+                          base_url="https://new.test/v1", key="new-provider-key"))
+    with pool.connection() as c:
+        token = c.execute("SELECT model_route FROM jobs").fetchone()["model_route"]
+    assert providers.route(token) == {"base_url": "https://provider.test/v1", "key": "old-provider-key"}
+
+    seen = []
+
+    class RawSocket:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def makefile(self, *args, **kwargs):
+            return io.BufferedReader(io.BytesIO(self.raw))
+
+    class Connection:
+        def __init__(self, host, port, ip, timeout):
+            self.host, self.port, self.ip, self.sock = host, port, ip, None
+            seen.append(("connect", host, port, ip))
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            seen.append((method, path, body, headers))
+
+        def getresponse(self):
+            body = json.dumps({"choices": [{"message": {"content": "old-provider-key new-provider-key"}}],
+                               "usage": {"prompt_tokens": 2, "completion_tokens": 1}}).encode()
+            raw = (b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode()
+                   + b"\r\n\r\n" + body)
+            response = http.client.HTTPResponse(RawSocket(raw))
+            response.begin()
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(module, "PinnedHTTPSConnection", Connection)
+    gate = create_gate(pool, dict(TF_PROVIDER_KEY="provider-secret-" * 3, TF_MODEL_KEY=KEY,
+                                  TF_MODEL_UPSTREAM="https://legacy.invalid/v1"), providers).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
+    reply = gate.post(CHAT, json={"model": "openai/gpt-4.1",
+                                  "messages": [{"role": "user", "content": "hello"}]})
+    assert reply.status_code == 200
+    assert b"old-provider-key" not in reply.data and b"new-provider-key" not in reply.data
+    assert b"[redacted]" in reply.data
+    assert seen[0] == ("connect", "provider.test", 443, "93.184.216.34")
+    method, path, body, headers = seen[1]
+    assert method == "POST" and path == "/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer " + "old-provider-key"
+    assert json.loads(body)["model"] == "openai/gpt-4.1"
+
+
+def test_pinned_deployment_route_survives_first_provider_setup(pool, monkeypatch):
+    import socket
+
+    from factory.providers import Providers
+
+    def resolve(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    providers = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    with pool.connection() as c:
+        c.execute("UPDATE provider_settings SET version=0,payload=NULL")
+        c.execute("TRUNCATE jobs,logs")
+    version, _ = providers.read()
+    task = {"default_model": "openai/gpt-4.1", "steps": [], "spend_limit_usd": 10}
+    with pool.connection() as c:
+        c.execute("INSERT INTO jobs(ticket,grant_hash,deadline,task,source) VALUES(8,%s,%s,%s,%s)",
+                  (hashlib.sha256(GRANT.encode()).hexdigest(), int(time.time()) + 300, Jsonb(task), b"archive"))
+    providers.update(dict(provider="model", action="connect", version=str(version),
+                          base_url="https://provider.test/v1", key="saved-provider-key"))
+    with pool.connection() as c:
+        token = c.execute("SELECT model_route FROM jobs").fetchone()["model_route"]
+    assert token and providers.route(token) == {}
+
+    calls = []
+
+    def stream(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return nullcontext(httpx.Response(200, json={
+            "choices": [{"message": {"content": "saved-provider-key " + KEY}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}))
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    gate = create_gate(pool, dict(TF_MODEL_KEY=KEY, TF_MODEL_UPSTREAM="https://legacy.invalid/v1"),
+                       providers).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
+    reply = gate.post(CHAT, json={"model": "openai/gpt-4.1",
+                                  "messages": [{"role": "user", "content": "hello"}]})
+    assert reply.status_code == 200
+    assert calls[0][0] == "POST" and calls[0][1] == "https://legacy.invalid/v1/chat/completions"
+    assert calls[0][2]["headers"]["Authorization"] == "Bearer " + KEY
+    assert b"saved-provider-key" not in reply.data and KEY.encode() not in reply.data
 
 
 def test_pinned_transport_enforces_body_limit_and_headers(pool, monkeypatch):

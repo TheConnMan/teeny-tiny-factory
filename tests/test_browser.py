@@ -327,6 +327,58 @@ def test_mobile_merge_rejects_new_head(system, tmp_path):
             browser.close()
 
 
+def test_sse_head_change_requires_ack(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    node.sync()
+    old_sha = repo.pull()["head"]["sha"]
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+
+            save_ticket(node, 7, title="Unchanged revision")
+            expect(page.locator(".thread-title")).to_have_text("Unchanged revision", timeout=10000)
+            expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+
+            repo.git("commit", "--allow-empty", "-m", "Unreviewed change")
+            new_sha = repo.git("rev-parse", repo.branch)
+            save_ticket(node, 7, title="New revision", head_sha=new_sha)
+            expect(page.locator(".thread-title")).to_have_text("New revision", timeout=10000)
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_be_disabled()
+            expect(page.locator(".thread-head-sub")).to_contain_text(
+                "New revision pushed while viewing. Review it, then acknowledge to merge.")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            posts = []
+            page.on("request", lambda request: posts.append(request.url) if "/api/merge" in request.url else None)
+            merge.click(force=True)
+            page.wait_for_timeout(200)
+            assert not posts and repo.merged == 0
+
+            page.get_by_role("button", name="Acknowledge new revision").click()
+            expect(page.locator(".reviewed-sha")).to_contain_text(new_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+            with page.expect_response("**/api/merge?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"] is True
+            assert parse_qs(response.value.request.post_data)["sha"] == [new_sha]
+            assert repo.merged == 1
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_run_ci_button_for_member_and_hidden_for_viewer_or_ineligible(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -1200,6 +1252,11 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
 
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 7, "title": "Queued", "status": "queued", "updated_at": now},
+        {"number": 8, "title": "Running", "status": "running", "updated_at": now},
+    ])
     providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32), lambda _: "")
     original = socket.getaddrinfo
 
@@ -1215,44 +1272,114 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
         try:
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/admin")
+            expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
+            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
             card.get_by_text("Set up", exact=True).click()
+            assert card.get_by_label("Default model", exact=True).count() == 0
             card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
             card.get_by_label("API key", exact=True).fill("browser-model-key")
-            card.get_by_label("Default model", exact=True).fill("openai/gpt-4.1")
             fits(page)
             card.get_by_role("button", name="Save", exact=True).click()
             expect(card.locator("[data-provider-status]")).to_have_text("Saved")
             status = providers.status()["model"]
             assert status["configured"] and status["key_present"]
-            assert status["fields"] == {"base_url": "https://provider.test/v1", "model": "openai/gpt-4.1"}
+            assert status["fields"]["base_url"] == "https://provider.test/v1"
             assert "browser-model-key" not in page.content()
+            assert providers.model()["key"] == "browser-model-key"
+            fireworks = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+            assert not workflow.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
+            workflow.locator("#f-default_model").fill(fireworks)
+            page.locator(".admin-save").click()
+            expect(page.locator(".save-state")).to_contain_text("Saved")
+            assert node.settings()["default_model"] == fireworks
+            assert providers.model()["model"] == fireworks
+            assert providers.model()["key"] == "browser-model-key"
+            assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             page.reload()
+            expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
+            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            expect(workflow.locator("#f-default_model")).to_have_value(fireworks)
+            assert not workflow.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
             card = page.locator("[data-provider-row=model]")
             expect(card).to_contain_text("Configured")
             card.get_by_text("Configure", exact=True).click()
+            assert card.get_by_label("Default model", exact=True).count() == 0
             expect(card.get_by_label("API key", exact=True)).to_have_value("")
-            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
-            expect(workflow.locator("#f-default_model")).to_have_value("openai/gpt-4.1")
-            assert workflow.locator("#f-default_model").evaluate("el => el.readOnly")
 
             phone = login(browser, origin, "alex", 360, errors)
             phone.goto(origin + "/admin")
+            expect(phone.get_by_label("Default model", exact=True)).to_have_count(1)
             fits(phone)
             model = phone.locator("[data-provider-row=model]")
             model.get_by_text("Configure", exact=True).click()
             fits(phone)
-            model.get_by_label("Default model", exact=True).fill("anthropic/claude-3.5-sonnet")
+            model.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            model.get_by_label("API key", exact=True).fill("browser-model-key-2")
             model.get_by_role("button", name="Save", exact=True).click()
             expect(model.locator("[data-provider-status]")).to_have_text("Saved")
-            expect(phone.locator(".providers > .hint")).to_contain_text("Saved")
-            assert providers.status()["model"]["fields"]["model"] == "anthropic/claude-3.5-sonnet"
-            assert providers.model()["key"] == "browser-model-key"
+            assert providers.model()["key"] == "browser-model-key-2"
+            assert providers.model()["model"] == fireworks
+            assert node.settings()["default_model"] == fireworks
+            wf = phone.locator("section").filter(has=phone.get_by_role("heading", name="Workflow"))
+            assert not wf.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
+            wf.locator("#f-default_model").fill("anthropic/claude-3.5-sonnet")
+            phone.locator(".admin-save").click()
+            expect(phone.locator(".save-state")).to_contain_text("Saved")
+            assert node.settings()["default_model"] == "anthropic/claude-3.5-sonnet"
+            assert providers.model()["model"] == "anthropic/claude-3.5-sonnet"
+            assert providers.model()["key"] == "browser-model-key-2"
+            assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             fits(phone)
             assert not errors
         finally:
             browser.close()
 
+def test_admin_model_env_provider_status_and_override(system, tmp_path, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    secret = "mounted-browser-model-secret"
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32,
+                                          TF_MODEL_UPSTREAM="https://openrouter.ai/api/v1"),
+                               lambda name: secret if name == "model-key" else "")
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text(
+                "Configured (env · OpenRouter/openrouter.ai)")
+            card.get_by_text("Configure", exact=True).click()
+            assert secret not in page.content()
+            card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            card.get_by_label("API key", exact=True).fill("browser-override-key")
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            assert secret not in page.content() and "browser-override-key" not in page.content()
+            page.reload()
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Configured")
+            assert "env" not in providers.status()["model"]
+            assert providers.model()["key"] == "browser-override-key"
+            assert secret not in page.content()
+            assert not errors
+        finally:
+            browser.close()
 
 def test_provider_form_switch_preserves_draft(system, tmp_path):
     (node, _), _, _, pool = system
@@ -1477,6 +1604,136 @@ def test_github_signin_admin_desktop_and_phone(system, tmp_path):
             expect(phone.locator(".providers > .hint")).to_contain_text("GitHub sign-in disabled")
             assert providers.status()["signin"]["state"] == "Disabled"
             fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Version check", "status": "failed", "updated_at": now},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path, TF_VERSION=" v0.3.1 ") as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = login(browser, origin, "alex", width, errors)
+                fits(page)
+                version = page.locator(".side-brand .side-version")
+                brand = page.locator(".side-top .brand")
+                expect(version).to_have_text("v0.3.1")
+                assert version.evaluate(
+                    "el => el.tagName === 'SPAN' && !el.closest('a,button')"
+                    " && !el.hasAttribute('href') && !el.hasAttribute('tabindex')"
+                )
+                brand_box = brand.bounding_box()
+                version_box = version.bounding_box()
+                assert version_box["x"] >= brand_box["x"] + brand_box["width"]
+                assert abs(
+                    (version_box["y"] + version_box["height"] / 2)
+                    - (brand_box["y"] + brand_box["height"] / 2)
+                ) < 6
+                page.locator('#side-main .row[data-ticket="70"]').click()
+                expect(page).to_have_url(origin + "/t/70")
+                expect(page.locator("#view")).to_contain_text("Version check")
+                fits(page)
+                if width > 859:
+                    brand.click()
+                else:
+                    page.locator("a.back").click()
+                expect(page).to_have_url(origin + "/")
+                fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 71, "title": "Running work", "status": "running", "updated_at": now},
+        {"number": 72, "title": "Finished work", "status": "stopped", "updated_at": now - 1},
+        {"number": 73, "title": "Fresh work", "status": "running", "updated_at": now - 2},
+    ])
+    save_ticket(node, 71, run=1, started_at=now - 30)
+    save_ticket(node, 72, run=1, started_at=now - 120, ended_at=now - 60)
+    save_ticket(node, 73, run=1, started_at=now - 5)
+    with pool.connection() as conn:
+        for ticket in (71, 72, 73):
+            for offset, kind, body in (
+                (0, "run", "Ran pytest"),
+                (1, "run", "Ran npm test"),
+                (2, "read", "Read app.js"),
+                (3, "read", "Read mode.js"),
+            ):
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (ticket, 1, now - 20 + offset, kind, body),
+                )
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/71")
+            line = page.locator('.work-line[data-ticket="71"]')
+            expect(line).to_have_count(1)
+            expect(line).to_contain_text("Working")
+            toggle = line.locator(".work-toggle")
+            body = line.locator(".work-body")
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+            expect(line.locator(".live-step-group")).to_have_count(2)
+
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            group = line.locator(".live-step-group").first
+            expect(group).to_have_js_property("open", False)
+            expect(group.locator(".live-step-group-body")).to_be_hidden()
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            with pool.connection() as conn:
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (71, 1, int(time.time()), "say", "Still working"),
+                )
+            save_ticket(node, 71, summary="Live update while open")
+            expect(line).to_contain_text("Still working")
+            expect(page.locator(".detail-pane")).to_contain_text("Live update while open")
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", False)
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+
+            page.goto(origin + "/t/72")
+            finished = page.locator('.work-line[data-ticket="72"]')
+            expect(finished).to_have_count(1)
+            expect(finished).to_contain_text("Worked")
+            expect(finished.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(finished.locator(".work-body")).to_be_hidden()
+            expect(finished.locator(".live-step-group")).to_have_count(2)
+
+            page.goto(origin + "/t/73")
+            fresh = page.locator('.work-line[data-ticket="73"]')
+            expect(fresh).to_have_count(1)
+            expect(fresh).to_contain_text("Working")
+            expect(fresh.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(fresh.locator(".work-body")).to_be_hidden()
             assert not errors
         finally:
             browser.close()

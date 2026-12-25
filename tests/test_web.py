@@ -129,9 +129,12 @@ def test_settings_and_stream(web):
     client, node, engine, *_ = web
     csrf = login(client)
     assert client.get("/api/settings").json == engine.settings.return_value
-    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("spend_limit_usd", "inf")):
+    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("max_concurrent", "-1"), ("spend_limit_usd", "inf")):
         result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, key: value})
         assert key in result.json["fields"]
+    for value in ("4", "10", "20"):
+        result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "max_concurrent": value})
+        assert result.json["ok"]
     for route in ("settings", "pause", "resume"):
         assert client.post("/api/" + route, headers=ORIGIN, data=dict(csrf=csrf)).json["ok"]
         engine.action.assert_called_with(route, None, {}, "root", token=None)
@@ -228,7 +231,7 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     config["TF_WORKER_SECRET"] = "w" * 32
     Store(pool)
     with pool.connection() as conn:
-        conn.execute("TRUNCATE provider_settings, inbox")
+        conn.execute("TRUNCATE provider_settings, inbox, jobs")
 
     def resolve(host, port, *args, **kwargs):
         ip = "127.0.0.1" if host == "private.test" else "93.184.216.34"
@@ -240,7 +243,7 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     app_a, app_b = create_app(engine, pool, config, first), create_app(engine, pool, config, second)
     url = "/api/providers"
     payload = dict(provider="model", action="connect", version="0",
-                   base_url="https://provider.test/v1", key="saved-model-key", model="openai/gpt-4.1")
+                   base_url="https://provider.test/v1", key="saved-model-key")
     for name in ("read", "write"):
         client = app_a.test_client()
         csrf = login(client, name)
@@ -251,14 +254,14 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     assert saved.status_code == 200 and b"saved-model-key" not in saved.data
     model = saved.json["model"]
     assert model["configured"] and model["key_present"]
-    assert model["fields"] == {"base_url": "https://provider.test/v1", "model": "openai/gpt-4.1"}
+    assert model["fields"] == {"base_url": "https://provider.test/v1"}
     with pool.connection() as conn:
         assert b"saved-model-key" not in conn.execute("SELECT payload FROM provider_settings").fetchone()["payload"]
     other = app_b.test_client()
     login(other)
     visible = other.get(url)
     assert visible.status_code == 200 and b"saved-model-key" not in visible.data
-    assert visible.json["model"]["fields"]["model"] == "openai/gpt-4.1"
+    assert visible.json["model"]["fields"] == {"base_url": "https://provider.test/v1"}
     assert second.model()["key"] == "saved-model-key"
 
     bad_cases = [
@@ -272,31 +275,93 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
         bad = {**payload, "version": "1", "key": "fresh-key", "csrf": csrf, **case}
         result = client.post(url, headers=ORIGIN, data=bad)
         assert result.status_code == 400 and b"saved-model-key" not in result.data
+    for bad_model in ("/foo", "foo/", "foo//bar", "bad model", "a" * 161):
+        bad = {**payload, "version": "1", "key": "fresh-key", "csrf": csrf, "model": bad_model}
+        result = client.post(url, headers=ORIGIN, data=bad)
+        assert result.status_code == 400 and b"fresh-key" not in result.data
+    fireworks = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    legacy = dict(payload, csrf=csrf, version="1", key="fresh-key", model=fireworks)
+    assert client.post(url, headers=ORIGIN, data=legacy).status_code == 200
+    assert second.model()["key"] == "fresh-key" and second.model()["model"] == fireworks
     stale = client.post(url, headers=ORIGIN, data=dict(payload, version="0", csrf=csrf))
     assert stale.status_code == 400 and "Reload" in stale.json["error"]
-    assert second.read()[0] == 1
-
-    rotate = dict(payload, csrf=csrf, version="1", key="", model="anthropic/claude-3.5-sonnet")
-    assert client.post(url, headers=ORIGIN, data=rotate).status_code == 200
-    assert second.model()["key"] == "saved-model-key"
-    assert second.model()["model"] == "anthropic/claude-3.5-sonnet"
-    changed = dict(rotate, csrf=csrf, version="2", base_url="https://other.test/v1")
-    assert client.post(url, headers=ORIGIN, data=changed).status_code == 400
     assert second.read()[0] == 2
-    changed.update(key="rotated-model-key", version="2")
+
+    rotate = dict(payload, csrf=csrf, version="2", key="")
+    assert client.post(url, headers=ORIGIN, data=rotate).status_code == 200
+    assert second.model()["key"] == "fresh-key"
+    assert second.model()["model"] == fireworks
+    changed = dict(rotate, csrf=csrf, version="3", base_url="https://other.test/v1")
+    assert client.post(url, headers=ORIGIN, data=changed).status_code == 400
+    assert second.read()[0] == 3
+    changed.update(key="rotated-model-key", version="3")
     assert client.post(url, headers=ORIGIN, data=changed).status_code == 200
     assert second.model()["key"] == "rotated-model-key"
+    assert second.model()["model"] == fireworks
     assert b"rotated-model-key" not in client.get(url).data
     with pool.connection() as conn:
         conn.execute("""INSERT INTO inbox(number,data) VALUES (9,'{"number":9,"status":"queued"}'::jsonb)""")
-    active_fields = dict(changed, csrf=csrf, version="3")
+    active_fields = dict(changed, csrf=csrf, version="4")
     active_fields["key"] = "next-key"
     active = client.post(url, headers=ORIGIN, data=active_fields)
-    assert active.status_code == 400 and "active" in active.json["error"]
-    assert second.read()[0] == 3
+    assert active.status_code == 200
+    assert second.read()[0] == 5
+    assert second.model()["key"] == "next-key" and second.model()["model"] == fireworks
     with pool.connection() as conn:
         conn.execute("DELETE FROM inbox WHERE number=9")
 
+
+def test_model_provider_env_status_precedence_and_redaction(web, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+    from factory.store import Store
+
+    _, _, engine, pool, config = web
+    config["TF_WORKER_SECRET"] = "w" * 32
+    Store(pool)
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+    empty = create_app(engine, pool, config, provider_store(pool, config, lambda _: "")).test_client()
+    login(empty)
+    model = empty.get("/api/providers").json["model"]
+    assert not model["configured"] and not model["key_present"] and "env" not in model
+
+    config.update(TF_MODEL_UPSTREAM="https://openrouter.ai/api/v1", TF_MODEL_KEY="")
+    secret_key = "mounted-model-secret-52"
+    env = provider_store(pool, config, lambda name: secret_key if name == "model-key" else "")
+    assert env.model() is None and env.model_config() == (0, None)
+    admin = create_app(engine, pool, config, env).test_client()
+    csrf = login(admin)
+    response = admin.get("/api/providers")
+    model = response.json["model"]
+    assert model["configured"] and model["mounted"] and model["key_present"]
+    assert model["env"] == {"host": "openrouter.ai", "name": "OpenRouter"}
+    assert secret_key.encode() not in response.data
+    assert b"openrouter.ai/api/v1" not in response.data
+
+    original = socket.getaddrinfo
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    saved = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, version="0", provider="model", action="connect",
+        base_url="https://provider.test/v1", key="override-model-key"))
+    assert saved.status_code == 200 and b"override-model-key" not in saved.data
+    assert secret_key.encode() not in saved.data
+    override = saved.json["model"]
+    assert override["configured"] and not override["mounted"] and override["key_present"]
+    assert "env" not in override and override["fields"] == {"base_url": "https://provider.test/v1"}
+    assert env.model()["key"] == "override-model-key"
+
+    with pool.connection() as conn:
+        conn.execute("TRUNCATE provider_settings")
+    config["TF_MODEL_KEY"] = "configured-env-key"
+    direct = provider_store(pool, config, lambda _: "")
+    assert direct.status()["model"]["env"] == {"host": "openrouter.ai", "name": "OpenRouter"}
+    assert "configured-env-key" not in repr(direct.status())
 
 def test_github_signin_admin_saves_rotation_across_replicas(web):
     from factory.main import provider_store
@@ -450,3 +515,19 @@ def test_github_signin_disable_requires_local_admin(web, tmp_path):
     with pytest.raises(InvalidSetup, match="local administrator"):
         providers.update_signin(dict(provider="signin", action="disable", version="1"))
     assert providers.signin()["version"] == 1 and providers.signin()["configured"]
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [(" v0.3.1 ", "v0.3.1"), (None, "dev"), ("", "dev"), ("   ", "dev")],
+)
+def test_state_version_from_config(web, configured, expected):
+    _, node, _, _, config = web
+    if configured is None:
+        config.pop("TF_VERSION", None)
+    else:
+        config["TF_VERSION"] = configured
+    client = node()
+    login(client)
+    state = client.get("/api/state")
+    assert state.json["version"] == expected

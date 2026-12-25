@@ -50,7 +50,7 @@ jobs:
           for part in engine worker; do
             file=deploy/Dockerfile
             if [ "$part" = worker ]; then file=deploy/agent/Dockerfile; fi
-            sudo buildah bud --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "localhost/$part" -f "$file" .
+            sudo buildah bud --build-arg "TF_VERSION=$GITHUB_REF_NAME" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "localhost/$part" -f "$file" .
           done
           sudo buildah bud --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" --build-arg WORKER_IMAGE=localhost/worker -t localhost/worker-self-test -f deploy/agent/Dockerfile.self-test .
           cid=$(sudo buildah from localhost/worker-self-test)

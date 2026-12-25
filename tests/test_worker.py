@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -425,6 +426,75 @@ def test_checkpoint_resume_skips_completed_steps_and_preserves_files(tmp_path):
     assert res["files"]["drop.txt"] is None
 
 
+def test_failed_run_checkpoints_partial_edits_and_resumes(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    check = "grep -q final app.txt"
+
+    def run_case(mode):
+        root = tmp_path / mode
+        root.mkdir()
+        state = root / "calls.txt"
+        prompt_dump = root / "prompt.txt"
+        lines = [
+            "set -e",
+            f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+            'if [ "$n" -eq 1 ]; then',
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app then finish", "test_command": check})}}),
+            'elif [ "$n" -eq 2 ]; then',
+            "printf 'partial\\n' > app.txt",
+        ]
+        if mode == "timeout":
+            lines.append("sleep 10")
+        else:
+            lines.append(event_line({"type": "error", "error": {"message": "Spending limit reached."}}))
+        lines += [
+            "else",
+            f'printf "%s\\n" "$8" > "{prompt_dump}"',
+            "printf 'final\\n' > app.txt",
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "finished partial work"})}}),
+            "fi",
+            event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        ]
+        fake = write_fake_opencode(root / "fake-opencode", "\n".join(lines))
+        env = {"OPENCODE_BIN": str(fake)}
+        if mode == "timeout":
+            env["TF_AGENT_OPENCODE_TIMEOUT_MS"] = "1000"
+        srv = FakeServer(base_task(check=check), archive)
+        try:
+            proc = run_worker(srv, root / "first", env)
+        finally:
+            srv.close()
+        assert proc.returncode == 1
+        assert srv.results[-1]["status"] == "failed"
+        assert [c["index"] for c in srv.checkpoints] == [1, 1]
+        cp = srv.checkpoints[-1]
+        assert cp.get("partial") is True
+        assert cp["plan"] == "edit app then finish"
+        assert cp["test_command"] == check
+        assert set(cp["files"]) == {"app.txt"}
+        assert base64.b64decode(cp["files"]["app.txt"]) == b"partial\n"
+
+        srv2 = FakeServer(base_task(check="", checkpoint=cp), archive)
+        try:
+            proc2 = run_worker(srv2, root / "second", {"OPENCODE_BIN": str(fake)})
+        finally:
+            srv2.close()
+        assert proc2.returncode == 0, proc2.stderr
+        assert int(state.read_text().strip()) == 3
+        result = srv2.results[-1]
+        assert result["status"] == "pr"
+        assert base64.b64decode(result["files"]["app.txt"]) == b"final\n"
+        assert [c["index"] for c in srv2.checkpoints] == [2, 3]
+        prompt = prompt_dump.read_text().lower()
+        assert "partial edits" in prompt
+        assert "restored" in prompt
+        assert "continue from them" in prompt
+        assert "finish cleanly" in prompt
+
+    for mode in ("timeout", "spend"):
+        run_case(mode)
+
+
 def test_test_failure_triggers_repair_and_passes(tmp_path):
     archive = make_tar_gz([("app.txt", "broken\n", "file")])
     state_file = tmp_path / "calls.txt"
@@ -457,6 +527,45 @@ printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
     assert int(state_file.read_text().strip()) == 3
     assert srv.results[-1]["status"] == "pr"
     assert base64.b64decode(srv.results[-1]["files"]["app.txt"]) == b"fixed\n"
+
+
+def test_opencode_timeout_default_override_and_deadline_cap(tmp_path, monkeypatch):
+    from factory import worker
+
+    seen = []
+
+    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None):
+        seen.append(timeout_s)
+        if on_line:
+            on_line(json.dumps({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build"})}}))
+            on_line(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
+        return 0, "", ""
+
+    monkeypatch.setattr(worker, "run_process", fake_run)
+    monkeypatch.delenv("TF_AGENT_OPENCODE_TIMEOUT_MS", raising=False)
+    client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner")
+    assert seen[-1] == 1800.0
+    monkeypatch.setenv("TF_AGENT_OPENCODE_TIMEOUT_MS", "45000")
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner")
+    assert seen[-1] == 45.0
+    monkeypatch.delenv("TF_AGENT_OPENCODE_TIMEOUT_MS", raising=False)
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", deadline=time.time() + 3600)
+    assert seen[-1] == 1800.0
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", deadline=time.time() + 5)
+    assert 0 < seen[-1] <= 5
+
+
+def test_opencode_timeout_is_capped_to_task_deadline(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    fake_oc = write_fake_opencode(tmp_path / "slow-opencode", "sleep 2\n")
+    srv = FakeServer(base_task(deadline=time.time() + 0.2), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+    assert proc.returncode == 1
+    assert "timed out" in srv.results[-1]["summary"].lower()
 
 
 def test_timeout_and_periodic_heartbeat_and_error_redaction(tmp_path):
@@ -801,3 +910,36 @@ def test_worker_replacement_after_implementation_keeps_both_edits_and_restores_c
     assert "keep implement edit and repair" in prompt
     assert "Prior summary: Implemented first edit" in prompt
     assert check in prompt
+
+
+def test_model_reported_tests_are_marked_unverified(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    state = tmp_path / "calls.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "add new.txt",
+            "test_command": "test -f new.txt"})}}),
+        "else",
+        "printf 'new\\n' > new.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "added new.txt",
+            "tested": ["ran `test -f new.txt`: passed", "unit"]})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0, proc.stderr
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["tested"].count("ran `test -f new.txt`: passed") == 1
+    assert "model-reported (unverified): ran `test -f new.txt`: passed" in result["tested"]
+    assert "model-reported (unverified): unit" in result["tested"]

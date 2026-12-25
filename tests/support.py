@@ -84,7 +84,7 @@ class SyntheticGitHub(Fake):
         self.comment_rows.append(row)
         return dict(id=row["id"])
 
-    def pull(self):
+    def pull(self, number=None, timeout=None):
         state = "closed" if self.merged or self.closed else "open"
         return dict(
             number=9,
@@ -108,20 +108,20 @@ class SyntheticGitHub(Fake):
     def pulls(self):
         return [self.pull()] if self.created else []
 
-    def _pages(self, path, **params):
-        return self.pulls()
+    def find_pull(self, branch):
+        return self.pull() if self.created else None
 
-    def _request(self, method, path, **kwargs):
-        if method == "GET":
-            return SimpleNamespace(json=lambda: {"default_branch": "main"})
-        assert method == "POST" and path == self._root + "/pulls" and not self.created
-        self.branch = kwargs["json"]["head"]
+    def create_pull(self, branch, base, title, body):
+        assert not self.created
+        self.branch = branch
         self.created = True
-        return SimpleNamespace(json=self.pull)
+        return self.pull()
 
-    def merge(self, number, sha):
+    def merge(self, number, sha, base=None):
         current = self.pull()
         assert current["state"] == "open" and current["head"]["sha"] == sha
+        if base is not None:
+            assert base == current["base"]["ref"]
         self.merged += 1
         self.merge_calls.append((number, sha))
 
@@ -173,11 +173,13 @@ EvalCluster = SyntheticCluster
 
 
 @contextmanager
-def serve(node, pool, directory, providers=None):
+def serve(node, pool, directory, providers=None, **config):
     server = make_server("127.0.0.1", 0, None, threaded=True)
     origin = f"http://127.0.0.1:{server.server_port}"
-    server.app = create_app(node, pool, dict(TF_ORIGINS=origin, TF_SECRETS_DIR=str(directory),
-                                              TF_REPO=node.repo, TF_PUBLIC_URL=origin), providers)
+    settings = dict(TF_ORIGINS=origin, TF_SECRETS_DIR=str(directory),
+                    TF_REPO=node.repo, TF_PUBLIC_URL=origin)
+    settings.update(config)
+    server.app = create_app(node, pool, settings, providers)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

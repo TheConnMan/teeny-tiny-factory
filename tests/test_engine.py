@@ -26,7 +26,9 @@ from test_publish import Fake, encode
 class Repo(Fake):
     merged = 0
     branch = None
+    base = "main"
     entries = []
+    pr_num = 9
 
     def labels(self):
         return ["teeny-tiny", "bug"]
@@ -42,30 +44,34 @@ class Repo(Fake):
     def pr(self, number):
         return dict(self.pull(), ci="passed", mergeable=True)
 
-    def pull(self):
-        return dict(number=9, state="closed" if self.merged else "open", merged=bool(self.merged),
+    def _make_pull(self):
+        return dict(number=self.pr_num, state="closed" if self.merged else "open", merged=bool(self.merged),
                     head=dict(ref=self.branch, sha=self.git("rev-parse", self.branch)),
-                    html_url="https://example.test/9", base=dict(ref="main"))
+                    html_url=f"https://example.test/{self.pr_num}", base=dict(ref=self.base))
+
+    def pull(self, number=None, timeout=None):
+        return self._make_pull()
 
     def pulls(self):
-        return [self.pull()] if self.created else []
+        return [self._make_pull()] if self.created else []
 
-    def _pages(self, path, **params):
-        return self.pulls()
+    def find_pull(self, branch):
+        return self._make_pull() if self.created else None
 
-    def _request(self, method, path, **kwargs):
-        if method == "GET":
-            return super()._request(method, path, **kwargs)
-        assert path.endswith("/pulls") and not self.created
-        self.branch = kwargs["json"]["head"]
+    def create_pull(self, branch, base, title, body):
+        assert not self.created
+        self.branch = branch
         self.created = True
-        return SimpleNamespace(json=self.pull)
+        return self._make_pull()
 
     def comments(self, number):
         return self.entries.copy() if number == 7 else []
 
-    def merge(self, number, sha):
-        assert self.pr(number)["head"]["sha"] == sha
+    def merge(self, number, sha, base=None):
+        pull = self.pr(number)
+        assert pull["head"]["sha"] == sha
+        if base is not None:
+            assert base == pull["base"]["ref"]
         self.merged += 1
 
 
@@ -94,7 +100,6 @@ def system(tmp_path):
     gh.git("init", "-b", "main")
     gh.main(**{"README.md": "original\n"})
     publisher = Publisher(gh)
-    publisher._url = str(tmp_path)
     jobs = Jobs()
     cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true")
     with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
@@ -123,6 +128,32 @@ def finish_pr(node, jobs, pool, files):
     node.tick()
 
 
+def run_gate_worker(gate, jobs, key, tmp_path):
+    server = make_server("127.0.0.1", 0, gate, threaded=True)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
+                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+        subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
+    finally:
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+
+
+def fail_with_checkpoint(node, jobs, pool, key):
+    gate = create_gate(pool, {}).test_client()
+    headers = {"Authorization": "Bearer " + jobs.token(*key)}
+    cp = dict(index=1, summary="Plan done", plan="saved plan", test_command="test -f README.md",
+              files={"partial.txt": encode("partial\n")})
+    assert gate.post("/checkpoint", json=cp, headers=headers).status_code == 200
+    assert gate.post("/result", json=dict(status="failed", summary="Spending limit reached."),
+                     headers=headers).status_code == 200
+    node.tick()
+    return cp
+
+
 def existing_pr(node, repo, jobs, pool):
     node.sync()
     start_worker(node, jobs)
@@ -140,18 +171,18 @@ def existing_pr(node, repo, jobs, pool):
 def test_stale_post_push_read_confirms_without_duplicate_work(system):
     (a, _), repo, jobs, pool = system
     old = existing_pr(a, repo, jobs, pool)
-    original = repo._pull
+    original = repo.pull
     reads = []
 
-    def stale_then_current(number, timeout=None):
+    def stale_then_current(number=None, timeout=None):
         reads.append(timeout)
         pull = original(number, timeout)
         if len(reads) == 1:
             return dict(pull, head=dict(pull["head"], sha=old))
         return pull
 
-    repo._pull = stale_then_current
-    repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
+    repo.pull = stale_then_current
+    repo.pr = lambda n: dict(original(), ci="running", mergeable=True)
     finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
     ticket = a.state()["tickets"][0]
     assert ticket["status"] == "pr_open" and not ticket["failure"]
@@ -168,13 +199,13 @@ def test_stale_post_push_read_confirms_without_duplicate_work(system):
 def test_persistent_stale_confirmation_recovers_only_exact_sync(system, monkeypatch):
     (a, b), repo, jobs, pool = system
     old = existing_pr(a, repo, jobs, pool)
-    original = repo._pull
+    original = repo.pull
 
-    def stale(number, timeout=None):
+    def stale(number=None, timeout=None):
         pull = original(number, timeout)
         return dict(pull, head=dict(pull["head"], sha=old))
 
-    repo._pull = stale
+    repo.pull = stale
     monkeypatch.setattr("factory.publish.time.sleep", lambda _: None)
     finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
     pushed = repo.git("rev-parse", repo.branch)
@@ -183,7 +214,7 @@ def test_persistent_stale_confirmation_recovers_only_exact_sync(system, monkeypa
     assert "unconfirmed" in ticket["failure"].lower()
     assert pushed != old and ticket["published_sha"] == pushed and ticket["head_sha"] == pushed
     assert all(step["state"] != "live" for step in ticket["steps"])
-    repo._pull = original
+    repo.pull = original
     repo.pr = lambda n: dict(repo.pull(), ci="running", mergeable=True)
     b.sync()
     ticket = a.state()["tickets"][0]
@@ -204,9 +235,9 @@ def test_persistent_stale_confirmation_recovers_only_exact_sync(system, monkeypa
 def test_post_push_confirmation_rejects_unexpected_state(system, mode):
     (a, _), repo, jobs, pool = system
     existing_pr(a, repo, jobs, pool)
-    original = repo._pull
+    original = repo.pull
 
-    def bad(number, timeout=None):
+    def bad(number=None, timeout=None):
         pull = original(number, timeout)
         if mode == "owner":
             repo.bot = False
@@ -214,7 +245,7 @@ def test_post_push_confirmation_rejects_unexpected_state(system, mode):
             pull = dict(pull, head=dict(pull["head"], sha="f" * 40))
         return pull
 
-    repo._pull = bad
+    repo.pull = bad
     finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
     ticket = a.state()["tickets"][0]
     assert ticket["status"] == "failed"
@@ -228,9 +259,10 @@ def test_stopped_linear_ticket_projects_new_pr(system):
 
     class LinearFake:
         login = "factory[bot]"
+        source = "linear"
 
         def issues(self, label):
-            return [dict(number=77, linear_id="linear-77", identifier="SHOP-77", title="Linear task",
+            return [dict(number=77, external_id="linear-77", external_source="linear", identifier="SHOP-77", title="Linear task",
                          html_url="https://linear.test/77", body="Do it", label_id=1, label_actor="alex",
                          user={"login": "alex"},
                          created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")]
@@ -238,7 +270,7 @@ def test_stopped_linear_ticket_projects_new_pr(system):
         def comments(self, issue_id):
             return []
 
-    a.linear, a.ticket_source, a.import_existing = LinearFake(), "linear", True
+    a.external, a.ticket_source, a.import_existing = LinearFake(), "linear", True
     a.sync()
     with a.store.lock(77) as c:
         ticket = a.store.ticket(c, 77)
@@ -474,6 +506,32 @@ def test_merge_waits_for_matching_checks_and_can_cancel(system):
     assert gh.merged == 1
 
 
+def test_deferred_merge_rejects_base_change(system):
+    (a, b), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    a.sync()
+    sha = gh.pull()["head"]["sha"]
+    assert a.action("merge", 7, {"sha": sha}, "alex")["ticket"]["status"] == "merging"
+    gh.base = "release"
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True)
+    b.sync()
+    assert not gh.merged
+    assert b.state()["tickets"][0]["status"] == "pr_open"
+    with b.store.lock(7) as c:
+        stored = b.store.ticket(c, 7)
+    assert "approval" not in stored and stored["base_branch"] == "release"
+    gh.base = "main"
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    a.sync()
+    assert a.action("merge", 7, {"sha": sha}, "alex")["ticket"]["status"] == "merging"
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True)
+    b.sync()
+    assert gh.merged == 1
+
+
 def test_refused_deferred_merge_is_isolated_and_next_ticket_imports(system):
     (a, _), gh, _, _ = system
     gh.branch = "teeny-tiny/7-1"
@@ -484,7 +542,7 @@ def test_refused_deferred_merge_is_isolated_and_next_ticket_imports(system):
     fields = {"sha": gh.pull()["head"]["sha"]}
     a.action("merge", 7, fields, "alex")
 
-    def refuse(number, sha):
+    def refuse(number, sha, base=None):
         raise ValueError("Branch protection blocked the merge.")
 
     gh.merge = refuse
@@ -520,7 +578,7 @@ def test_blocked_pull_request_is_not_merged(system):
     checks = "passed"
     gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True, mergeable_state="blocked")
     calls = []
-    gh.merge = lambda number, sha: calls.append((number, sha))
+    gh.merge = lambda number, sha, base=None: calls.append((number, sha))
     b.sync()
     assert not calls
     ticket = a.state()["tickets"][0]
@@ -666,15 +724,16 @@ def test_linear_reply_tracks_history_and_rejects_disconnected(system):
 
     class LinearFake:
         login = "factory[bot]"
+        source = "linear"
 
         def comment(self, issue_id, body, marker):
             calls.append((issue_id, body, marker))
             return {"id": 55}
 
-    a.linear = LinearFake()
+    a.external = LinearFake()
     with a.store.lock(7) as c:
         ticket = a.store.ticket(c, 7)
-        ticket.update(linear_id="linear-7", status="question", question="Need input")
+        ticket.update(external_id="linear-7", external_source="linear", status="question", question="Need input")
         a.save(c, ticket)
     fields = dict(id="linear-1", text="Answer @alex")
     assert a.action("answer", 7, fields, "alex", "user-token")["ticket"]["status"] == "queued"
@@ -689,8 +748,8 @@ def test_linear_reply_tracks_history_and_rejects_disconnected(system):
         ticket = a.store.ticket(c, 7)
         ticket["status"] = "question"
         a.save(c, ticket)
-    a.linear = None
-    with pytest.raises(ValueError, match="Linear is disconnected"):
+    a.external = None
+    with pytest.raises(ValueError, match="disconnected"):
         a.action("answer", 7, dict(id="linear-2", text="Another reply"), "alex", None)
     assert len(calls) == 1
 
@@ -702,15 +761,16 @@ def test_slack_reply_routes_linear_and_keeps_disconnected_guard(system):
 
     class LinearFake:
         login = "factory[bot]"
+        source = "linear"
 
         def comment(self, issue_id, body, marker):
             calls.append((issue_id, body, marker))
             return {"id": 321}
 
-    a.linear = LinearFake()
+    a.external = LinearFake()
     with a.store.lock(7) as c:
         ticket = a.store.ticket(c, 7)
-        ticket.update(linear_id="linear-7", status="running")
+        ticket.update(external_id="linear-7", external_source="linear", status="running")
         a.save(c, ticket)
         a.store.bind_slack_thread(c, "C1", "100.1", 7)
     msg = dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="Hello from Slack")
@@ -722,7 +782,7 @@ def test_slack_reply_routes_linear_and_keeps_disconnected_guard(system):
     assert ticket["sent"] == [identity]
     assert ticket["last_comment"] == 321
     assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Hello from Slack"
-    a.linear = None
+    a.external = None
     assert a.handle_slack(dict(msg, ts="100.3", text="Again")) is None
     assert len(calls) == 1
 
@@ -758,6 +818,123 @@ def test_cache_across_nodes(system):
     b.action("stop", 7, {}, "alex")
     changed = client.get("/api/state", headers=headers)
     assert changed.status_code == 200 and changed.json["tickets"][0]["status"] == "stopped"
+
+
+def test_retry_restores_checkpoint_and_skips_plan(system, tmp_path):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    cp = fail_with_checkpoint(a, jobs, pool, key)
+    with pool.connection() as c:
+        stored = a.store.ticket(c, 7)
+        assert not a.store.job(c, 7)
+    assert stored["status"] == "failed"
+    assert stored["resume"]["branch"] == stored["branch"]
+    assert stored["resume"]["checkpoint"] == cp
+    assert "resume" not in a.state()["tickets"][0]
+
+    a.action("retry", 7, {}, "alex")
+    start_worker(a, jobs)
+    new_key = max(jobs.started)
+    assert new_key[0] > key[0]
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        assert job["task"]["checkpoint"] == cp
+        assert job["checkpoint"] == cp and job["progress"] == 1
+        assert "resume" not in a.store.ticket(c, 7)
+    gate = create_gate(pool, {})
+    run_gate_worker(gate, jobs, new_key, tmp_path)
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    assert repo.git("show", repo.branch + ":partial.txt") == "partial"
+    assert "Scripted agent run" in repo.git("show", repo.branch + ":README.md")
+    assert not any(row["text"].startswith("Scripted plan") for row in a.output(7, 0))
+    with pool.connection() as c:
+        stored = a.store.ticket(c, 7)
+    assert "resume" not in stored and "resume" not in ticket
+
+
+@pytest.mark.parametrize("moved", ["base", "head"])
+def test_retry_discards_checkpoint_when_base_or_head_moved(system, moved):
+    (a, _), repo, jobs, pool = system
+    if moved == "head":
+        repo.git("checkout", "-b", "teeny-tiny/7-1")
+        (repo.path / "README.md").write_text("branch\n")
+        repo.git("add", "README.md")
+        repo.git("commit", "-m", "Branch change")
+        branch_sha = repo.git("rev-parse", "HEAD")
+        repo.git("checkout", "main")
+    a.sync()
+    if moved == "head":
+        with a.store.lock(7) as c:
+            ticket = a.store.ticket(c, 7)
+            ticket.update(branch="teeny-tiny/7-1", head_sha=branch_sha)
+            a.save(c, ticket)
+    start_worker(a, jobs)
+    fail_with_checkpoint(a, jobs, pool, max(jobs.started))
+    with pool.connection() as c:
+        assert a.store.ticket(c, 7)["resume"]["checkpoint"]["index"] == 1
+    if moved == "base":
+        (repo.path / "README.md").write_text("moved base\n")
+        repo.git("add", "README.md")
+        repo.git("commit", "-m", "Move base")
+    else:
+        repo.git("checkout", "teeny-tiny/7-1")
+        (repo.path / "README.md").write_text("moved head\n")
+        repo.git("add", "README.md")
+        repo.git("commit", "-m", "Move head")
+        new_sha = repo.git("rev-parse", "HEAD")
+        repo.git("checkout", "main")
+        with a.store.lock(7) as c:
+            ticket = a.store.ticket(c, 7)
+            ticket["head_sha"] = new_sha
+            a.save(c, ticket)
+    a.action("retry", 7, {}, "alex")
+    start_worker(a, jobs)
+    new_key = max(jobs.started)
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        stored = a.store.ticket(c, 7)
+    assert "resume" not in stored
+    assert job["task"].get("checkpoint") is None
+    assert job["checkpoint"] is None and job["progress"] is None
+    gate = create_gate(pool, {})
+    response = gate.test_client().get(
+        "/task", headers={"Authorization": "Bearer " + jobs.token(*new_key)})
+    assert response.status_code == 200 and response.json["checkpoint"] is None
+
+
+def test_stop_clears_saved_resume(system):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    fail_with_checkpoint(a, jobs, pool, max(jobs.started))
+    a.action("retry", 7, {}, "alex")
+    a.action("stop", 7, {}, "alex")
+    with pool.connection() as c:
+        assert "resume" not in a.store.ticket(c, 7)
+    assert a.state()["tickets"][0]["status"] == "stopped"
+
+
+def test_close_clears_saved_resume(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    with a.store.lock(7) as c:
+        stored = a.store.ticket(c, 7)
+        stored["resume"] = dict(branch=stored["branch"], head=stored["head_sha"], default_sha="x",
+                                checkpoint=dict(index=1))
+        a.save(c, stored)
+    repo.close = lambda number, sha: None
+    a.action("close", 7, {"sha": ticket["head_sha"]}, "alex")
+    with pool.connection() as c:
+        stored = a.store.ticket(c, 7)
+    assert stored["status"] == "closed" and "resume" not in stored
 
 
 def test_declined_work_is_done_and_retryable():
@@ -843,6 +1020,28 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_settings_concurrency_requires_at_least_one(system):
+    (a, _), _, _, _ = system
+    assert a.settings()["max_concurrent"] == 3
+    for value in ("4", "10", "20"):
+        a.action("settings", None, {"max_concurrent": value}, "alex")
+        assert a.settings()["max_concurrent"] == int(value)
+    for value in ("0", "-1"):
+        with pytest.raises(ValueError, match="Enter a whole number of at least one."):
+            a.action("settings", None, {"max_concurrent": value}, "alex")
+
+
+def test_valid_model_accepts_multi_segment_ids():
+    from factory.domain import valid_model
+
+    for value in ("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+                  "openai/gpt-4.1", "deepseek-chat", "a" * 160):
+        assert valid_model(value)
+    for value in ("", "/foo", "foo/", "foo//bar", "bad model", "foo/ bar",
+                  "foo@bar", "a" * 161, None, 4):
+        assert not valid_model(value)
+
+
 def test_workflow_model_overrides_are_snapshotted(system):
     (a, b), repo, _, pool = system
     repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
@@ -870,15 +1069,12 @@ def test_workflow_model_overrides_are_snapshotted(system):
     assert task["default_model"] == "cpa/base"
     assert task["steps"][1]["model"] == "cpa/review"
     assert task["timeout"] == 7200 and task["check"] == "test -f README.md"
-    with pytest.raises(ValueError, match="active"):
-        save("reset", a.settings()["workflow_revision"])
-    assert a.settings()["workflow_custom"]
-    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Plan review", "Implement"]
+    save("reset", a.settings()["workflow_revision"])
+    assert not a.settings()["workflow_custom"]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     with pool.connection() as c:
         assert a.store.job(c, 7)["task"] == task
     a.action("stop", 7, {}, "alex")
-    save("reset", a.settings()["workflow_revision"])
-    assert not a.settings()["workflow_custom"]
     assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     assert a.state()["tickets"][0]["models"] == ["cpa/base", "cpa/review"]
 
@@ -886,7 +1082,7 @@ def test_workflow_model_overrides_are_snapshotted(system):
 def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, monkeypatch):
     import socket
 
-    from factory.providers import InvalidSetup, Providers
+    from factory.providers import Providers
 
     (a, b), repo, _, pool = system
     original_resolve = socket.getaddrinfo
@@ -941,7 +1137,7 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
         saving.set()
         try:
             first.update(dict(provider="model", action="save", version=str(version),
-                              base_url="https://provider.test/v1", key="new-key", model="openai/gpt-4.1"))
+                              base_url="https://provider.test/v1", key="new-key"))
         except Exception as exc:
             save_errors.append(exc)
         finally:
@@ -955,20 +1151,23 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
     claim_thread.join(5)
     save_thread.join(5)
     assert not claim_thread.is_alive() and not save_thread.is_alive()
-    assert not claim_errors
-    assert len(save_errors) == 1 and isinstance(save_errors[0], InvalidSetup)
-    assert "active" in str(save_errors[0])
+    assert not claim_errors and not save_errors
     with pool.connection() as c:
         ticket = b.store.ticket(c, 7)
+        route = c.execute("SELECT model_route FROM jobs WHERE ticket=7").fetchone()["model_route"]
     assert ticket["status"] == "running"
     assert ticket["task"]["default_model"] == "openai/gpt-4.1"
     assert ticket["task"]["steps"][1]["model"] == "anthropic/claude-3.5-sonnet"
     assert ticket["models"] == ["openai/gpt-4.1", "anthropic/claude-3.5-sonnet"]
-    assert second.read()[0] == version and second.model()["key"] == "old-key"
+    assert second.read()[0] == version + 1 and second.model()["key"] == "new-key"
+    assert second.model()["model"] == "openai/gpt-4.1"
+    assert second.route(route) == {"base_url": "https://provider.test/v1", "key": "old-key"}
     a.action("stop", 7, {}, "alex")
+    version, _ = second.read()
     first.update(dict(provider="model", action="save", version=str(version),
-                      base_url="https://provider.test/v1", key="rotated-key", model="openai/gpt-4.1"))
+                      base_url="https://provider.test/v1", key="rotated-key"))
     assert second.model()["key"] == "rotated-key" and second.read()[0] == version + 1
+    assert second.model()["model"] == "openai/gpt-4.1"
     with pytest.raises(ValueError, match="changed"):
         a.action("settings", None, dict(workflow_edit="reset", workflow_revision=stale_revision,
                                         default_model="openai/gpt-4.1"), "alex")
@@ -976,6 +1175,88 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
     a.action("settings", None, dict(workflow_edit="reset", workflow_revision=a.settings()["workflow_revision"],
                                     default_model="openai/gpt-4.1"), "alex")
     assert not a.settings()["workflow_custom"]
+
+
+def test_running_job_keeps_models_and_route_while_model_settings_save(system, monkeypatch):
+    import socket
+
+    from factory.providers import Providers
+
+    (a, _), _, _, pool = system
+    original_resolve = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host.endswith(".test"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original_resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    providers = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    a.providers = providers
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="connect", version=str(version),
+                          base_url="https://old.test/v1", key="old-key", model="openai/gpt-4.1"))
+    a.sync()
+    a.tick()
+    a.tick()
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert task["default_model"] == "openai/gpt-4.1"
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="save", version=str(version),
+                          base_url="https://new.test/v1", key="new-key"))
+    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    a.action("settings", None, dict(default_model=default,
+                                    workflow_revision=a.settings()["workflow_revision"]), "alex")
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        route = c.execute("SELECT model_route FROM jobs WHERE ticket=7").fetchone()["model_route"]
+    assert job["task"] == task
+    assert a.state()["tickets"][0]["models"] == ["openai/gpt-4.1"]
+    assert providers.route(route) == {"base_url": "https://old.test/v1", "key": "old-key"}
+    assert a.settings()["default_model"] == default
+    assert providers.model()["model"] == default and providers.model()["key"] == "new-key"
+
+
+def test_queued_ticket_picks_up_model_changes_on_claim(system, monkeypatch):
+    import socket
+
+    from factory.providers import Providers
+
+    (a, b), _, _, pool = system
+    original_resolve = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host.endswith(".test"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original_resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    providers = Providers(pool, "provider-secret-" * 3, {}, None, None)
+    a.providers = b.providers = providers
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="connect", version=str(version),
+                          base_url="https://old.test/v1", key="old-key"))
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    version, _ = providers.read()
+    providers.update(dict(provider="model", action="save", version=str(version),
+                          base_url="https://new.test/v1", key="new-key"))
+    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    steps = [dict(name="Plan", do="Read", read_only=True, model=default),
+             dict(name="Implement", do="Build", model="openai/gpt-4.1")]
+    a.action("settings", None, dict(workflow_edit=steps, workflow_revision=a.settings()["workflow_revision"],
+                                    default_model=default), "alex")
+    assert providers.model()["model"] == default and providers.model()["key"] == "new-key"
+    b.tick()
+    b.tick()
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        route = c.execute("SELECT model_route FROM jobs WHERE ticket=7").fetchone()["model_route"]
+    assert job["task"]["default_model"] == default
+    assert job["task"]["steps"][0]["model"] == default
+    assert job["task"]["steps"][1]["model"] == "openai/gpt-4.1"
+    assert route is None
 
 
 def test_multi_label_and_bounded_repair(system):
@@ -1022,6 +1303,65 @@ def test_output_uses_ticket_run_numbers_even_with_other_jobs_and_paging(system):
     assert a.output(7,first["seq"])[0]["run"] == 1
 
 
+def queue_ticket(node, number, kind, updated_at):
+    with node.store.lock(number) as c:
+        node.store.save(c, dict(number=number, title=f"Ticket {number}", body="Change",
+                                created_at=updated_at, updated_at=updated_at, status="queued",
+                                started_by="alex", run=0, request="", kind=kind,
+                                steps=[], messages=[]))
+
+
+def claimed_ticket(pool):
+    with pool.connection() as c:
+        row = c.execute("SELECT ticket FROM jobs").fetchone()
+    return row["ticket"] if row else None
+
+
+def test_queued_conflict_repair_precedes_older_work(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 5, "work", 100)
+    queue_ticket(a, 44, "conflict", 200)
+    a.tick()
+    assert claimed_ticket(pool) == 44
+
+
+def test_queued_ci_repair_precedes_older_work(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 5, "work", 100)
+    queue_ticket(a, 44, "ci", 200)
+    a.tick()
+    assert claimed_ticket(pool) == 44
+
+
+def test_queued_conflict_repair_precedes_ci_repair(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 44, "ci", 100)
+    queue_ticket(a, 45, "conflict", 200)
+    a.tick()
+    assert claimed_ticket(pool) == 45
+
+
+def test_queued_tickets_same_tier_keep_updated_at_order(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 5, "work", 200)
+    queue_ticket(a, 9, "work", 100)
+    a.tick()
+    assert claimed_ticket(pool) == 9
+
+
+def test_queued_tickets_same_tier_keep_number_order(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 8, "work", 100)
+    queue_ticket(a, 7, "work", 100)
+    a.tick()
+    assert claimed_ticket(pool) == 7
+
+
 def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     (a,b), repo, _, _ = system
     a.action("settings", None, {"repair_conflicts":"true"}, "alex")
@@ -1037,6 +1377,60 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     b.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     assert a.state()["tickets"][0]["kind"] == "conflict"
+
+
+def test_sync_reconciles_tracked_pulls_without_label(system):
+    (a, b), repo, _, _ = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="pr_open", run=1, pr_number=9, head_sha="a" * 40,
+                      published_sha="a" * 40, approval=dict(sha="a" * 40, actor="alex", pr=9, at=1))
+        a.save(c, ticket)
+    calls = []
+
+    def current(number, state="open", ci="running"):
+        calls.append(number)
+        return dict(number=9, state=state, merged_at="2026-01-01T00:00:00Z" if state == "merged" else None,
+                    head=dict(ref="teeny-tiny/7-1", sha="a" * 40), base=dict(ref="main"),
+                    html_url="https://example.test/9", ci=ci, mergeable=True)
+
+    repo.issues = lambda label: []
+    repo.pulls = lambda: []
+    repo.pr = lambda number: current(number)
+    b.sync()
+    assert calls == [9]
+    assert a.state()["tickets"][0]["status"] == "waiting_ci"
+    assert a.state()["tickets"][0]["ci"] == "running"
+    repo.pr = lambda number: current(number, state="closed", ci="passed")
+    b.sync()
+    assert calls == [9, 9]
+    assert a.state()["tickets"][0]["status"] == "closed"
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert "approval" not in ticket
+        ticket.update(status="pr_open", approval=dict(sha="a" * 40, actor="alex", pr=9, at=1))
+        a.save(c, ticket)
+    repo.pr = lambda number: current(number, state="merged", ci="passed")
+    b.sync()
+    assert calls == [9, 9, 9]
+    assert a.state()["tickets"][0]["status"] == "merged"
+    with a.store.lock(7) as c:
+        assert "approval" not in a.store.ticket(c, 7)
+
+    # An open PR already refreshed through the active issue label is not fetched twice.
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="pr_open", approval=dict(sha="a" * 40, actor="alex", pr=9, at=1))
+        a.save(c, ticket)
+    repo.issues = lambda label: repo.__class__.issues(repo, label)
+    repo.pulls = lambda: [dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="a" * 40),
+                              base=dict(ref="main"), html_url="https://example.test/9")]
+    calls.clear()
+    repo.pr = lambda number: current(number, ci="passed")
+    b.sync()
+    assert calls == [9]
+    assert a.state()["tickets"][0]["status"] == "pr_open"
 
 
 def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):

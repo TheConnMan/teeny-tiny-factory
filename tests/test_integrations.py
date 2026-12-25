@@ -103,7 +103,7 @@ def test_linear_with_github_pr_and_separate_authorities(system):
             result = {kind: page} if kind == "issues" else {"issue": {kind: page}}
         return httpx.Response(200, json={"data": result})
 
-    engine.linear = Linear("test", "SHOP", {"mapped": "alex"}, httpx.Client(transport=httpx.MockTransport(respond)))
+    engine.external = Linear("test", "SHOP", {"mapped": "alex"}, httpx.Client(transport=httpx.MockTransport(respond)))
     engine.sync()
     linear, github = engine.state()["tickets"]
     n = linear["number"]
@@ -164,8 +164,8 @@ def test_linear_personal_account_distinguishes_owner_and_factory(system):
             result = {kind: page} if kind == "issues" else {"issue": {kind: page}}
         return httpx.Response(200, json={"data": result})
 
-    engine.linear = Linear("personal-key", "SHOP", {owner_id: "alex"},
-                           httpx.Client(transport=httpx.MockTransport(respond)))
+    engine.external = Linear("personal-key", "SHOP", {owner_id: "alex"},
+                             httpx.Client(transport=httpx.MockTransport(respond)))
     engine.sync()
     ticket = engine.state()["tickets"][0]
     n = ticket["number"]
@@ -174,7 +174,7 @@ def test_linear_personal_account_distinguishes_owner_and_factory(system):
 
     # Factory run comment (question) posted via owner's key restores state and never loops.
     run_marker = "<!-- tf:run:1:question -->"
-    engine.linear.comment(issue_id, run_marker + "\nWhich port?", run_marker)
+    engine.external.comment(issue_id, run_marker + "\nWhich port?", run_marker)
     with pool.connection() as c:
         c.execute("DELETE FROM inbox WHERE number=%s", (n,))
     engine.sync()
@@ -192,7 +192,7 @@ def test_linear_personal_account_distinguishes_owner_and_factory(system):
     assert ticket["messages"][-1]["text"] == "Use 8080"
 
     # Factory comment starting with @factory must not trigger a loop.
-    engine.linear.comment(issue_id, "@factory echoed text", "<!-- tf:run:2:no_pr -->")
+    engine.external.comment(issue_id, "@factory echoed text", "<!-- tf:run:2:no_pr -->")
     engine.sync()
     assert engine.state()["tickets"][0]["status"] == "stopped"
 
@@ -316,7 +316,7 @@ def test_provider_changes_across_nodes(system, monkeypatch):
     monkeypatch.setattr(GitHub, "_jwt", lambda self: "synthetic")
     providers.update(dict(provider="github", version="0", action="connect", app_id="123", pem="synthetic"))
     refresh_providers(second, other)
-    assert second.host is second.tracker is second.publisher.github
+    assert second.host is second.tracker is second.publisher.host
     assert second.host.repo == "org/repo" and "/repos/org/repo" in calls
     permissions["issues"] = "read"
     with pytest.raises(InvalidSetup, match="write access"):
