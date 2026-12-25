@@ -271,6 +271,24 @@ def test_worker_guide_documents_base_contract_and_offline_recipes():
     assert "AGENT_IMAGE" in guide
 
 
+def test_tiny_factory_yaml():
+    from factory.domain import workflow
+
+    text = (ROOT / "tiny-factory.yaml").read_text(encoding="utf-8")
+    config = workflow(text)
+    steps = {step["name"]: step for step in config["steps"]}
+    assert "Check" in steps
+    assert steps["PR Review"]["review"] is True
+    assert steps["PR Review"]["read_only"] is True
+    assert steps["Plan"]["read_only"] is True
+    for command in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
+                    'for f in web/static/*.js; do node --input-type=module --check < "$f" || exit 1; done',
+                    "python3 -m pytest -q"):
+        assert command in config["check"]
+    assert "model" not in text and "review_model" not in text
+    assert not re.search(r"https?://|@|curie-eng|github\.com", text)
+
+
 def test_ci_runs_size_boundaries_and_full_suite():
     workflow = (ROOT / ".github/workflows/check.yml").read_text(encoding="utf-8")
     for command in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
