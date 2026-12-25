@@ -795,14 +795,21 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         card.get_by_text("Set up", exact=True).click()
         fits(page)
         card.get_by_label("Team key").fill("ENG")
-        card.get_by_label("Linear member ID").fill("one")
-        card.get_by_label("GitHub login").select_option("alex")
+        members = card.locator(".provider-form:visible").get_by_label("Team members")
+        members.fill("one=")
+        card.get_by_role("button", name="Test connection", exact=True).click()
+        expect(card).to_contain_text("Pair each unique member ID with a GitHub login")
+        members.fill("one=alex\none=alex")
+        card.get_by_role("button", name="Test connection", exact=True).click()
+        expect(card).to_contain_text("Pair each unique member ID with a GitHub login")
+        members.fill("one=alex")
         card.get_by_label("API key", exact=True).fill("synthetic-key")
         card.get_by_role("button", name="Test connection", exact=True).click()
         expect(card).to_contain_text("Nothing saved")
         assert not providers.status()["linear"]["configured"]
         card.get_by_role("button", name="Connect", exact=True).click()
         expect(card).to_contain_text("Configured")
+        assert json.loads(providers.status()["linear"]["fields"]["users"]) == {"one": "alex"}
         page.get_by_label("Ticket source").select_option("linear")
         page.locator(".providers").get_by_text("Use Linear for tickets", exact=True).click()
         expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
@@ -810,6 +817,7 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         expect(page.get_by_label("Ticket source")).to_have_value("linear")
         card.get_by_text("Configure", exact=True).click()
         expect(card.get_by_label("API key", exact=True)).to_have_value("")
+        expect(card.locator(".provider-form:visible").get_by_label("Team members")).to_have_value("one=alex")
         page.on("dialog", lambda dialog: dialog.accept())
         card.get_by_role("button", name="Disconnect", exact=True).click()
         expect(card).to_contain_text("Not set up")
@@ -1137,6 +1145,7 @@ def test_provider_form_switch_preserves_draft(system, tmp_path):
             picker.select_option("linear")
             card.get_by_text("Set up", exact=True).click()
             card.get_by_label("Team key", exact=True).fill("ENG")
+            card.locator(".provider-form:visible").get_by_label("Team members").fill("one=alex")
             picker.select_option("github")
             card.get_by_text("Set up", exact=True).click()
             expect(card.get_by_label("App ID", exact=True)).to_have_value("12345")
@@ -1144,6 +1153,7 @@ def test_provider_form_switch_preserves_draft(system, tmp_path):
             picker.select_option("linear")
             card.get_by_text("Set up", exact=True).click()
             expect(card.get_by_label("Team key", exact=True)).to_have_value("ENG")
+            expect(card.locator(".provider-form:visible").get_by_label("Team members")).to_have_value("one=alex")
             expect(card.get_by_label("App ID", exact=True)).to_be_hidden()
             fits(page)
             assert not errors
@@ -1189,6 +1199,13 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
     seed_tickets(node, [
         {"number": 70, "title": "Scroll ticket", "status": "stopped", "updated_at": now},
     ])
+    save_ticket(node, 70, run=1, started_at=now - 120, ended_at=now - 5,
+                steps=[dict(key="s0", name="Plan", state="done"),
+                       dict(key="s1", name="Implement", state="done")])
+    with pool.connection() as conn:
+        for offset, body in ((0, "Ran pytest"), (1, "Ran npm test")):
+            conn.execute("INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                         (70, 1, now - 20 + offset, "run", body))
     messages = [{"at": now - 100, "who": "ticket", "name": "Ticket",
                  "text": "Please review the long conversation below."}]
     for i in range(24):
@@ -1203,17 +1220,28 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/t/70")
             pane = page.locator(".detail-pane")
+            line = page.locator('.work-line[data-ticket="70"]')
+            expect(line.locator(".live-step-group")).to_have_count(1)
+            line.locator(".work-toggle").click()
+            group = line.locator(".live-step-group").first
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", True)
             pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
             expect(page.locator(".chat-latest")).to_be_visible()
             box = page.locator("textarea.composer-input")
             box.fill("Keep this reply")
+            box.evaluate("el => el.setSelectionRange(2, 5)")
             expect(box).to_be_focused()
             save_ticket(node, 70, title="Live refreshed title")
             expect(page.locator(".thread-title")).to_have_text("Live refreshed title", timeout=10000)
             expect(box).to_be_focused()
             expect(box).to_have_value("Keep this reply")
+            assert box.evaluate("el => [el.selectionStart, el.selectionEnd]") == [2, 5]
             assert abs(pane.evaluate("el => el.scrollTop") - 120) <= 2
             expect(page.locator(".chat-latest")).to_be_visible()
+            expect(page.locator('.work-line[data-ticket="70"] .work-toggle')).to_have_attribute("aria-expanded", "true")
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
             assert not errors
         finally:
             browser.close()
@@ -1463,6 +1491,34 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             expect(fresh).to_contain_text("Working")
             expect(fresh.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
             expect(fresh.locator(".work-body")).to_be_hidden()
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": i, "title": f"Needs ticket {i}", "status": "failed", "updated_at": now - i}
+        for i in range(1, 31)
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 960, errors)
+            expect(page.locator("#side-main .row")).to_have_count(30)
+            for _ in range(29):
+                page.keyboard.press("j")
+            last = page.locator('#side-main .row[data-ticket="1"]')
+            expect(last.locator(".row-link")).to_be_focused()
+            clip = page.locator("#side-main").bounding_box()
+            row = last.bounding_box()
+            assert row["y"] >= clip["y"] - 1
+            assert row["y"] + row["height"] <= clip["y"] + clip["height"] + 1
+            assert page.locator("#side-main").evaluate("el => el.scrollTop") > 0
             assert not errors
         finally:
             browser.close()

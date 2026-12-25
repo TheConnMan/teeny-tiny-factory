@@ -794,8 +794,6 @@ dialog.quick-overlay{
 .provider-form label {width:100%}
 .provider-form .in {margin-top:5px}
 .providers .hint:empty {display:none}
-.provider-members {width:100%; display:grid; gap:8px}
-.provider-members .in {flex:1 1 155px; min-width:0}
 
 /* ---------- admin scrolling, spacing and readability ---------- */
 .admin-wrap{flex:1; min-height:0; width:100%; max-width:900px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:22px 24px 60px}
