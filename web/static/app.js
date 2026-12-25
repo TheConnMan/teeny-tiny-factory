@@ -2692,6 +2692,10 @@ const ADMIN_SECS = [
   ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
 ];
 const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
+const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
+const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.field' + cls,
+  h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }),
+  hint && h('p.hint', { text: hint }));
 const adminSecHead = (title, desc) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
   h('p', { text: desc }));
@@ -2713,51 +2717,42 @@ async function refreshStartLabels() {
 
 function adminField(f, value) {
   const id = 'f-' + f.name;
-  return h('div.field', { class: f.wide ? 'wide' : null },
-    h('label', { for: id, text: f.label }),
+  return h('div.field', { class: f.wide ? 'wide' : null }, h('label', { for: id, text: f.label }),
     h('div.input-wrap', f.prefix && h('span.prefix', { text: f.prefix }),
-      h('input.in', {
-        class: f.prefix ? 'has-prefix' : null, id, name: f.name, type: 'text',
+      fieldInput({
+        class: f.prefix ? 'has-prefix' : null, id, name: f.name,
         value: value == null ? '' : String(value), inputmode: f.inputmode || null,
-        autocomplete: 'off', spellcheck: 'false',
         'aria-describedby': `${f.hint ? id + '-hint ' : ''}err-${f.name}`
-      })),
-    f.hint && h('p.hint', { id: id + '-hint', text: f.hint }),
+      })), f.hint && h('p.hint', { id: id + '-hint', text: f.hint }),
     h('p.field-error', { id: 'err-' + f.name, 'data-err': f.name, hidden: true }));
 }
 
 const personRow = (p, i) => h('div.person',
-  h('input.in', {
-    type: 'text', value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
-    'aria-label': `GitHub login for person ${i + 1}`, autocomplete: 'off',
-    spellcheck: 'false', 'aria-describedby': 'err-people'
+  fieldInput({
+    value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
+    'aria-label': `GitHub login for person ${i + 1}`, 'aria-describedby': 'err-people'
   }),
   h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
 const WF_MAX = 8;
 const wfReadStep = (st = {}) => ({
-  name: String(st.name ?? st.key ?? '').trim(),
-  do: String(st.do ?? '').trim(),
-  read_only: st.read_only === true,
-  model: typeof st.model === 'string' ? st.model.trim() : ''
+  name: String(st.name ?? st.key ?? '').trim(), do: String(st.do ?? '').trim(),
+  read_only: st.read_only === true, model: typeof st.model === 'string' ? st.model.trim() : ''
 });
 const wfReadSteps = (set) => (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
   .filter((s) => s && typeof s === 'object').map(wfReadStep);
 const wfReadRow = (row) => ({
-  name: $('[data-wf="name"]', row).value.trim(),
-  do: $('[data-wf="do"]', row).value.trim(),
-  read_only: $('[data-wf="read_only"]', row).checked,
-  model: $('[data-wf="model"]', row).value.trim()
+  name: $('[data-wf="name"]', row).value.trim(), do: $('[data-wf="do"]', row).value.trim(),
+  read_only: $('[data-wf="read_only"]', row).checked, model: $('[data-wf="model"]', row).value.trim()
 });
 
 function wfRow(st, i, total) {
   const n = i + 1;
-  return h('li.wf-row', { 'data-wf-row': '' },
-    h('div.wf-row-head',
+  return h('li.wf-row', { 'data-wf-row': '' }, h('div.wf-row-head',
       h('span.wf-step-num', { text: n + '.' }),
-      h('input.in.wf-name', { type: 'text', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
-        'aria-label': `Step ${n} name`, autocomplete: 'off' }),
+      fieldInput({ class: 'wf-name', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
+        'aria-label': `Step ${n} name`, spellcheck: null }),
       h('div.wf-row-tools',
         btn('button.icon-btn', { 'data-wf-up': '', 'aria-label': `Move step ${n} up`, disabled: i === 0 }, icon('arrowUp', 14)),
         btn('button.icon-btn.is-down', { 'data-wf-down': '', 'aria-label': `Move step ${n} down`, disabled: i === total - 1 }, icon('arrowUp', 14)),
@@ -2769,8 +2764,8 @@ function wfRow(st, i, total) {
       h('label.wf-check', h('input', { type: 'checkbox', 'data-wf': 'read_only', checked: st.read_only }),
         h('span', { text: 'Read only' })),
       h('label.wf-model-label', h('span', { text: 'Model (optional)' }),
-        h('input.in.wf-model', { type: 'text', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
-          'aria-label': `Step ${n} model (optional)`, autocomplete: 'off', spellcheck: 'false' }))));
+        fieldInput({ class: 'wf-model', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
+          'aria-label': `Step ${n} model (optional)` }))));
 }
 
 function buildWorkflowSection(set) {
@@ -2788,11 +2783,9 @@ function buildWorkflowSection(set) {
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
-  const defaultModel = h('div.field.wf-default',
-    h('label', { for: 'f-default_model', text: 'Default model' }),
-    h('div.input-wrap', h('input.in', { id: 'f-default_model', name: 'default_model', type: 'text',
-      value: set.default_model, placeholder: 'provider/model', autocomplete: 'off', spellcheck: 'false',
-      'aria-describedby': 'f-default_model-hint' })),
+  const defaultModel = h('div.field.wf-default', h('label', { for: 'f-default_model', text: 'Default model' }),
+    h('div.input-wrap', fieldInput({ id: 'f-default_model', name: 'default_model', value: set.default_model,
+      placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' })),
     h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
@@ -2860,8 +2853,7 @@ function buildWorkflowSection(set) {
   editor.append(defaultModel,
     h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
     list, checkRow, resetNote, h('div.wf-editor-actions', addBtn, resetBtn));
-  section.append(editor,
-    wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
+  section.append(editor, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
       h('div.code-box', h('pre', { text: wfText }))));
   sync();
   return section;
@@ -2869,8 +2861,7 @@ function buildWorkflowSection(set) {
 
 function providerSetup() {
   const repo = S.settings.repo;
-  const manifest = JSON.stringify({
-    display_information: { name: 'Tiny Factory' },
+  const manifest = JSON.stringify({ display_information: { name: 'Tiny Factory' },
     features: { bot_user: { display_name: 'Factory', always_online: true } },
     oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
       'channels:history', 'groups:history'] } },
@@ -2885,8 +2876,8 @@ function providerSetup() {
   const rows = h('div', 'Loading connections…');
   const notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false) => {
-    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), title);
+  const button = (title, run, primary = false, attrs = {}) => {
+    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title);
     b.onclick = run;
     return b;
   };
@@ -2895,10 +2886,17 @@ function providerSetup() {
     try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
     catch { window.prompt('Copy this value', value); }
   });
+  const actionBar = (...kids) => h('div.provider-actions', ...kids);
+  const statusLine = (text) => h('span', { 'data-provider-status': '' }, text);
+  const formShell = (...kids) => Object.assign(
+    h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
+  const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
+  const providerRow = (head, middle, status, toggle) => h('div.provider-row', head, middle, status, toggle);
+  const providerCard = (kind, ...kids) => h('div.provider-card', { 'data-provider-row': kind }, ...kids);
   const providerSpecs = () => ({
     github: ['Code · GitHub', [
       h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
-      h('div.provider-actions', link('Create GitHub App', github),
+      actionBar(link('Create GitHub App', github),
         link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
       h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
       h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
@@ -2908,19 +2906,18 @@ function providerSetup() {
     ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
     linear: ['Tickets · Linear', [
       h('p', '1. Create a personal API key with read and comment access.'),
-      h('div.provider-actions', link('Create API key', 'https://linear.app/settings/api'),
+      actionBar(link('Create API key', 'https://linear.app/settings/api'),
         link('Workspace members', 'https://linear.app/settings/members')),
       h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
       h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
-    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'],
-      ['key', 'API key', 'lin_api_…', true]]],
+    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'], ['key', 'API key', 'lin_api_…', true]]],
     jira: ['Tickets · Jira', [
       h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
     ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
       ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
     slack: ['Chat · Slack', [
       h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
-      h('div.provider-actions', copy('Copy manifest', manifest),
+      actionBar(copy('Copy manifest', manifest),
         link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
         link('Manage Slack apps', 'https://api.slack.com/apps')),
       h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
@@ -2957,13 +2954,12 @@ function providerSetup() {
         const next = await res.json();
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
+        render(next, { tickets: selection, code: codeSel });
         if (provider === 'signin') {
-          render(next, { tickets: selection, code: codeSel });
           notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
           showToast(notice.textContent);
           return;
         }
-        render(next, { tickets: selection, code: codeSel });
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
@@ -2989,29 +2985,27 @@ function providerSetup() {
           kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specs[name][0].split(' · ').pop())));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
       const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label }));
-      const rowStatus = h('span', { 'data-provider-status': '' });
+      const rowStatus = statusLine();
       const forms = {};
       let open = null, apply = null;
-      const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
-      const row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
+      const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
+      const row = providerRow(headIcon, picker, rowStatus, toggle);
       for (const name of options) {
         const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
-        const form = h('form.provider-form.field', ...(!shared ? specs[name][1] : [
+        const form = formShell(...(!shared ? specs[name][1] : [
           h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
           h('p', '2. Select the labels that start work under Repository and save changes.'),
           h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
         ]));
-        form.onsubmit = (e) => e.preventDefault();
         const inputs = {}, members = h('div.provider-members');
         const addMember = (id = '', login = '') => {
           const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
           const loginLabel = name === 'jira' ? 'Factory login' : 'GitHub login';
           const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': loginLabel },
-            h('option', { value: '' }, loginLabel),
+          const select = h('select.in', { 'aria-label': loginLabel }, h('option', { value: '' }, loginLabel),
             ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = h('div.provider-actions',
+          const memberRow = actionBar(
             h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
             select, button('Remove', () => memberRow.remove()));
           members.append(memberRow);
@@ -3028,9 +3022,9 @@ function providerSetup() {
             form.append(h('label', fieldLabel, file));
             continue;
           }
-          const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
+          const input = inputs[key] = fieldInput({ type: secret ? 'password' : 'text', autocapitalize: 'none',
             placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-            value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
+            value: state.fields[key] || '' });
           if (key === 'users') {
             const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
             if (!saved.length) addMember();
@@ -3055,8 +3049,7 @@ function providerSetup() {
         if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
           () => send('connect'), true));
         if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
-        form.append(h('div.provider-actions', ...actions), status);
-        form.hidden = true;
+        form.append(actionBar(...actions), status);
         forms[name] = form;
       }
       if (kind === 'tickets' || kind === 'code') {
@@ -3083,46 +3076,40 @@ function providerSetup() {
       };
       picker.addEventListener('change', () => { open = null; sync(); });
       sync();
-      return h('div.provider-card', { 'data-provider-row': kind }, row, ...Object.values(forms));
+      return providerCard(kind, row, ...Object.values(forms));
     });
     const signin = data.signin;
     const signinCard = signin && (() => {
       const configured = signin.configured;
       const stateLabel = signin.state || (signin.disabled ? 'Disabled'
         : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
-      const rowStatus = h('span', { 'data-provider-status': '' }, stateLabel);
-      const form = h('form.provider-form.field');
-      form.onsubmit = (e) => e.preventDefault();
-      const callback = h('input.in', { value: signin.callback || '', readOnly: true,
-        'aria-label': 'Callback URL', spellcheck: 'false' });
-      const clientId = h('input.in', { value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID',
-        autocomplete: 'off', spellcheck: 'false' });
-      const secret = h('input.in', { type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
-        autocomplete: 'new-password', spellcheck: 'false' });
+      const rowStatus = statusLine(stateLabel);
+      const form = formShell();
+      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true,
+        'aria-label': 'Callback URL', autocomplete: null });
+      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '',
+        placeholder: 'GitHub OAuth Client ID' });
+      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
+        autocomplete: 'new-password' });
       const status = h('p.hint', { role: 'status' });
       const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
       const save = button('Save', () => submit('signin', 'save',
         { client_id: clientId.value, client_secret: secret.value }, status), true);
       form.append(
         h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
-        h('div.provider-actions', link('GitHub OAuth settings', 'https://github.com/settings/developers'),
-          copy('Copy callback', signin.callback || '')),
-        h('label', 'Callback URL', callback),
+        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'),
+          copy('Copy callback', signin.callback || '')), h('label', 'Callback URL', callback),
         h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
-        h('label', 'Client ID', clientId),
-        h('label', 'Client secret', secret),
+        h('label', 'Client ID', clientId), h('label', 'Client secret', secret),
         h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
-        h('div.provider-actions', save, disable),
-        status);
-      form.hidden = true;
-      const toggle = button(configured || signin.disabled ? 'Configure' : 'Set up', () => {
+        actionBar(save, disable), status);
+      const toggle = toggleButton(configured || signin.disabled ? 'Configure' : 'Set up', () => {
         form.hidden = !form.hidden;
         toggle.setAttribute('aria-expanded', String(!form.hidden));
       });
-      toggle.setAttribute('aria-expanded', 'false');
       const headIcon = h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' }));
-      const row = h('div.provider-row', headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
-      return h('div.provider-card', { 'data-provider-row': 'signin' }, row, form);
+      const row = providerRow(headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
+      return providerCard('signin', row, form);
     })();
     rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
     const code = data.code || 'github';
@@ -3194,9 +3181,7 @@ function analyticsMetrics() {
 }
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
-  const cell = (key, label, title) => h('div.field',
-    h('span.col-label', { text: label }),
-    h('div.fixed-value', { 'data-metric': key, title, text: m[key] }));
+  const cell = (key, label, title) => fixedField(label, m[key], { 'data-metric': key, title });
   return h('section.form-sec.analytics', { 'data-analytics-panel': '' },
     adminSecHead('Analytics', 'Current tickets · spend covers the latest recorded run per ticket, excluding active runs.'),
     h('div.form-grid.analytics-grid',
@@ -3238,9 +3223,7 @@ function buildAdminView() {
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
-      showRepo && h('div.field.wide',
-        h('span.col-label', { text: 'Repo' }), h('div.fixed-value', { 'data-admin-repo': '', text: set.repo }),
-        h('p.hint', { text: 'Set at install.' })),
+      showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.', '.wide'),
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
         h('div.label-options', {role:'group', 'aria-label':'Labels that start work'}),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
@@ -3250,23 +3233,20 @@ function buildAdminView() {
         h('div.field.wide.switch-field',
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
-          h('p.hint', hint))))),
-    set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
+          h('p.hint', hint))))), set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
       !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
         : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
         : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
           extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
             severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
     sec('People', 'Only these people can start or answer work.', [
-      h('div.people',
-        h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
+      h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
       h('div.people-foot',
         btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
-    buildWorkflowSection(set),
-    h('div.form-foot',
+    buildWorkflowSection(set), h('div.form-foot',
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
@@ -3287,8 +3267,7 @@ function renderAdmin() {
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
-        icon('arrowLeft'), h('span', { text: 'Back' })),
-      h('div.thread-head-main',
+        icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
         h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
         h('div.det-meta', 'admin / ', h('span', { 'data-repo': '', text: S.data?.repo || S.settings.repo }),
           h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
@@ -3301,8 +3280,7 @@ function renderAdmin() {
       h('span.discard-text', { text: 'Discard changes?' }),
       btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
-    h('div.admin-wrap',
-      panel('settings', providerSetup(), buildAdminView()),
+    h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()),
       panel('analytics', buildAnalyticsSection())))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
