@@ -320,7 +320,18 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
-        t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
+        ctx = {}
+        if question := str(t.get("question") or "").strip():
+            ctx["prior_question"] = question
+        if summary := str(t.get("summary") or t.get("plan") or "").strip():
+            ctx["prior_summary"] = summary
+        if messages := [dict(m, text=str(m.get("text") or "")[:1000]) for m in (t.get("messages") or [])[-10:]]:
+            ctx["recent_messages"] = messages
+        if not (ctx.get("prior_question") or ctx.get("prior_summary") or t.get("run", 0) > 0 or kind == "message"):
+            ctx = {}
+        for key in ("prior_question", "prior_summary", "recent_messages"):
+            t.pop(key, None)
+        t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
     def sync(self):
@@ -551,8 +562,12 @@ class Engine:
             t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
-            t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                         **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            task = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
+                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            for key in ("prior_question", "prior_summary", "recent_messages"):
+                if t.get(key):
+                    task[key] = t[key]
+            t["task"] = task
             return
         job = self.store.job(c, n)
         if not job:
