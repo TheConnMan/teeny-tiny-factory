@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import re
 import time
 from urllib.parse import parse_qs
 
@@ -597,6 +598,56 @@ def test_running_conflict_row_shows_live_indicator(system, tmp_path):
             expect(phone_row.locator(".row-live-state.is-live")).to_be_visible()
             assert_row_fits(phone_row)
             fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_sidebar_running_rows_show_live_clock(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 86, "title": "Running started", "status": "running", "updated_at": now - 10},
+        {"number": 87, "title": "Running fallback", "status": "running", "updated_at": now - 70},
+        {"number": 88, "title": "Running conflict", "status": "running", "updated_at": now - 20},
+        {"number": 89, "title": "Running fixing ci", "status": "running", "updated_at": now - 30},
+        {"number": 90, "title": "Stopped row", "status": "stopped", "updated_at": now - 180},
+        {"number": 91, "title": "Queued row", "status": "queued", "updated_at": now - 360},
+    ])
+    save_ticket(node, 86, started_at=now - 125)
+    save_ticket(node, 88, conflict=True, ci="passed", started_at=now - 95)
+    save_ticket(node, 89, ci="failed", started_at=now - 45)
+    updated = {86: now - 10, 87: now - 70, 88: now - 20, 89: now - 30, 90: now - 180, 91: now - 360}
+    with node.store.lock(0) as conn:
+        for number, updated_at in updated.items():
+            ticket = node.store.ticket(conn, number)
+            ticket["updated_at"] = updated_at
+            node.store.save(conn, ticket)
+    expected_since = {86: now - 125, 87: now - 70, 88: now - 95, 89: now - 45}
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/86")
+            working = page.locator('.shelf[data-shelf="working"]')
+            for number, since in expected_since.items():
+                row = working.locator(f'.row[data-ticket="{number}"]')
+                expect(row).to_have_count(1)
+                age = row.locator(".row-age")
+                expect(age).to_have_attribute("data-live-clock", "1")
+                expect(age).to_have_attribute("data-live-since", str(since))
+                expect(age).to_have_text(re.compile(r"^\d+:\d{2}$"))
+
+            page.locator('[data-shelf-toggle="done"]').click()
+            for number, age_text in ((90, "3m"), (91, "6m")):
+                row = page.locator(f'.sidebar .row[data-ticket="{number}"]')
+                expect(row).to_have_count(1)
+                age = row.locator(".row-age")
+                assert age.get_attribute("data-live-clock") is None
+                expect(age).to_have_attribute("data-age-at", str(updated[number]))
+                expect(age).to_have_text(age_text)
             assert not errors
         finally:
             browser.close()

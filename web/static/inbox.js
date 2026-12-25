@@ -259,7 +259,7 @@ function buildRow(t) {
     : c ? countsNode(t, 'row-counts', 'counts')
     : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
-  const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0) : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
+  const since = t.status === 'running' ? Number(t.started_at || t.updated_at || 0) : t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0) : 0;
   const login = String(t.started_by || ''), err = S.rowErrors.get(t.number), avatarId = startedById(t);
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
