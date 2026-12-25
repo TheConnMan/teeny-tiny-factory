@@ -272,10 +272,12 @@ def serve(node, pool, directory, providers=None, **config):
         thread.join(2)
 
 
-def login(browser, origin, name, width, errors):
+def login(browser, origin, name, width, errors, setup=None):
     page = browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
     page.set_default_timeout(5000)
     page.on("pageerror", lambda error: errors.append(str(error)))
+    if setup:
+        setup(page)
     page.goto(origin)
     expect(page).to_have_url(origin + "/login")
     fits(page)
@@ -297,13 +299,16 @@ def seed_tickets(node, tickets):
     now = int(time.time())
     with node.store.lock(0) as conn:
         for item in tickets:
-            node.store.save(conn, {
+            ticket = {
                 "number": item["number"], "title": item["title"], "body": item.get("body", item["title"]),
                 "created_at": now, "updated_at": item.get("updated_at", now),
                 "status": item.get("status", "stopped"), "started_by": item.get("started_by", "alex"),
                 "run": 0, "messages": [{"at": now, "who": "ticket", "text": item.get("body", item["title"])}],
                 "summary": "", "steps": [],
-            })
+            }
+            if "started_by_id" in item:
+                ticket["started_by_id"] = item["started_by_id"]
+            node.store.save(conn, ticket)
 
 
 def save_ticket(node, number, **changes):
