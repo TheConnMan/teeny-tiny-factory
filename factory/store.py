@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS jobs(
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS heartbeat bigint;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS contacted bigint;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reserved double precision DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS model_route bytea;
 CREATE INDEX IF NOT EXISTS active_tickets ON inbox ((data->>'updated_at'),number)
  WHERE data->>'status' IN ('running','queued','publishing');
 CREATE TABLE IF NOT EXISTS logs(seq bigserial PRIMARY KEY, ticket bigint, run bigint,

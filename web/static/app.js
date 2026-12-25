@@ -2763,14 +2763,12 @@ function buildWorkflowSection(set) {
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
-  const managed = set.model_provider === true;
   const defaultModel = h('div.field.wf-default',
     h('label', { for: 'f-default_model', text: 'Default model' }),
     h('div.input-wrap', h('input.in', { id: 'f-default_model', name: 'default_model', type: 'text',
       value: set.default_model, placeholder: 'provider/model', autocomplete: 'off', spellcheck: 'false',
-      readOnly: managed, disabled: managed, 'aria-describedby': 'f-default_model-hint' })),
-    h('p.hint', { id: 'f-default_model-hint',
-      text: managed ? 'Set in Connections → Model. Steps can override it.' : 'Used for steps that leave their model blank.' }));
+      'aria-describedby': 'f-default_model-hint' })),
+    h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
   const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
@@ -2908,8 +2906,7 @@ function providerSetup() {
     model: ['Model', [
       h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
       h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
-    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true],
-      ['model', 'Default model', 'provider/model']]]
+    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
   });
   const rowDefs = [
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
@@ -2950,10 +2947,7 @@ function providerSetup() {
           if (rowStatus) rowStatus.textContent = 'Saved';
           await loadSettings();
           const field = $('#f-default_model');
-          if (field && S.settings) {
-            field.value = S.settings.default_model || '';
-            field.readOnly = field.disabled = Boolean(S.settings.model_provider);
-          }
+          if (field && S.settings) field.value = S.settings.default_model || '';
         }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
@@ -3349,7 +3343,7 @@ async function onSaveSettings(e) {
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
   params.set('workflow_revision', set.workflow_revision);
-  params.set('default_model', val('default_model') || (set.model_provider ? set.default_model : ''));
+  params.set('default_model', val('default_model'));
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
   const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
   if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {

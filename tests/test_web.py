@@ -228,7 +228,7 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     config["TF_WORKER_SECRET"] = "w" * 32
     Store(pool)
     with pool.connection() as conn:
-        conn.execute("TRUNCATE provider_settings, inbox")
+        conn.execute("TRUNCATE provider_settings, inbox, jobs")
 
     def resolve(host, port, *args, **kwargs):
         ip = "127.0.0.1" if host == "private.test" else "93.184.216.34"
@@ -240,7 +240,7 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     app_a, app_b = create_app(engine, pool, config, first), create_app(engine, pool, config, second)
     url = "/api/providers"
     payload = dict(provider="model", action="connect", version="0",
-                   base_url="https://provider.test/v1", key="saved-model-key", model="openai/gpt-4.1")
+                   base_url="https://provider.test/v1", key="saved-model-key")
     for name in ("read", "write"):
         client = app_a.test_client()
         csrf = login(client, name)
@@ -251,14 +251,14 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     assert saved.status_code == 200 and b"saved-model-key" not in saved.data
     model = saved.json["model"]
     assert model["configured"] and model["key_present"]
-    assert model["fields"] == {"base_url": "https://provider.test/v1", "model": "openai/gpt-4.1"}
+    assert model["fields"] == {"base_url": "https://provider.test/v1"}
     with pool.connection() as conn:
         assert b"saved-model-key" not in conn.execute("SELECT payload FROM provider_settings").fetchone()["payload"]
     other = app_b.test_client()
     login(other)
     visible = other.get(url)
     assert visible.status_code == 200 and b"saved-model-key" not in visible.data
-    assert visible.json["model"]["fields"]["model"] == "openai/gpt-4.1"
+    assert visible.json["model"]["fields"] == {"base_url": "https://provider.test/v1"}
     assert second.model()["key"] == "saved-model-key"
 
     bad_cases = [
@@ -272,28 +272,38 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
         bad = {**payload, "version": "1", "key": "fresh-key", "csrf": csrf, **case}
         result = client.post(url, headers=ORIGIN, data=bad)
         assert result.status_code == 400 and b"saved-model-key" not in result.data
+    for bad_model in ("/foo", "foo/", "foo//bar", "bad model", "a" * 161):
+        bad = {**payload, "version": "1", "key": "fresh-key", "csrf": csrf, "model": bad_model}
+        result = client.post(url, headers=ORIGIN, data=bad)
+        assert result.status_code == 400 and b"fresh-key" not in result.data
+    fireworks = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    legacy = dict(payload, csrf=csrf, version="1", key="fresh-key", model=fireworks)
+    assert client.post(url, headers=ORIGIN, data=legacy).status_code == 200
+    assert second.model()["key"] == "fresh-key" and second.model()["model"] == fireworks
     stale = client.post(url, headers=ORIGIN, data=dict(payload, version="0", csrf=csrf))
     assert stale.status_code == 400 and "Reload" in stale.json["error"]
-    assert second.read()[0] == 1
-
-    rotate = dict(payload, csrf=csrf, version="1", key="", model="anthropic/claude-3.5-sonnet")
-    assert client.post(url, headers=ORIGIN, data=rotate).status_code == 200
-    assert second.model()["key"] == "saved-model-key"
-    assert second.model()["model"] == "anthropic/claude-3.5-sonnet"
-    changed = dict(rotate, csrf=csrf, version="2", base_url="https://other.test/v1")
-    assert client.post(url, headers=ORIGIN, data=changed).status_code == 400
     assert second.read()[0] == 2
-    changed.update(key="rotated-model-key", version="2")
+
+    rotate = dict(payload, csrf=csrf, version="2", key="")
+    assert client.post(url, headers=ORIGIN, data=rotate).status_code == 200
+    assert second.model()["key"] == "fresh-key"
+    assert second.model()["model"] == fireworks
+    changed = dict(rotate, csrf=csrf, version="3", base_url="https://other.test/v1")
+    assert client.post(url, headers=ORIGIN, data=changed).status_code == 400
+    assert second.read()[0] == 3
+    changed.update(key="rotated-model-key", version="3")
     assert client.post(url, headers=ORIGIN, data=changed).status_code == 200
     assert second.model()["key"] == "rotated-model-key"
+    assert second.model()["model"] == fireworks
     assert b"rotated-model-key" not in client.get(url).data
     with pool.connection() as conn:
         conn.execute("""INSERT INTO inbox(number,data) VALUES (9,'{"number":9,"status":"queued"}'::jsonb)""")
-    active_fields = dict(changed, csrf=csrf, version="3")
+    active_fields = dict(changed, csrf=csrf, version="4")
     active_fields["key"] = "next-key"
     active = client.post(url, headers=ORIGIN, data=active_fields)
-    assert active.status_code == 400 and "active" in active.json["error"]
-    assert second.read()[0] == 3
+    assert active.status_code == 200
+    assert second.read()[0] == 5
+    assert second.model()["key"] == "next-key" and second.model()["model"] == fireworks
     with pool.connection() as conn:
         conn.execute("DELETE FROM inbox WHERE number=9")
 

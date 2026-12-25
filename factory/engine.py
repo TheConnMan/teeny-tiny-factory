@@ -177,7 +177,7 @@ class Engine:
         provider = getattr(self, "providers", None)
         version, model = provider.model_config(c) if provider else (None, None)
         settings["model_provider"] = bool(model)
-        if model:
+        if model and model.get("model"):
             settings["default_model"] = model["model"]
         settings["workflow_revision"] = hashlib.sha256(repr((
             settings["workflow"], custom, settings["default_model"], version if model else None)).encode()).hexdigest()
@@ -217,20 +217,17 @@ class Engine:
                     elif not isinstance(custom, list):
                         raise ValueError("Provide a list of workflow steps.")
                     workflow(s["workflow"], custom)
-                requested = fields.get("default_model", s["default_model"]).strip()
-                if s["model_provider"] and requested != s["default_model"]:
-                    raise ValueError("The default model is set in Connections → Model.")
-                new_steps = workflow(s["workflow"], custom)["steps"][:-1] if (custom is not None or s["workflow_custom"]) else []
-                model_changed = requested != s["default_model"] or (
-                    "workflow_edit" in fields and [x.get("model", "") for x in new_steps] != [x.get("model", "") for x in s["workflow_steps"]])
-                if model_changed and self.store.active(c):
-                    raise ValueError("Wait for active runs to finish before changing models.")
+                old_default = s["default_model"]
                 s["custom_steps"] = custom
                 for key in ("default_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
                 if not valid_model(s["default_model"]):
                     raise ValueError("Enter a default model name.")
+                if s["model_provider"] and s["default_model"] != old_default:
+                    provider = getattr(self, "providers", None)
+                    if provider:
+                        provider.set_model(c, s["default_model"])
                 s["start_labels"] = self.store.get("settings", {}, c=c).get("start_labels", {})
                 if "labels" in fields:
                     options, labels = self.label_options(c), fields["labels"]
