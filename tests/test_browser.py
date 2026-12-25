@@ -1,4 +1,5 @@
 """Drive the shipped UI against two web apps sharing real PostgreSQL."""
+import base64
 import hashlib
 import json
 import time
@@ -1730,6 +1731,177 @@ def test_declined_ticket_acknowledges_on_desktop_and_phone(system, tmp_path):
             browser.close()
 
 
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def avatar_route(seen, failed=(), blocked=()):
+    def install(page):
+        def handle(route):
+            url = route.request.url
+            headers = route.request.headers
+            assert not any(k.lower() in ("authorization", "referer") for k in headers)
+            seen.append(url)
+            if any(f"/u/{ident}?" in url for ident in failed):
+                route.fulfill(status=404, body="missing")
+                return
+            if any(f"/u/{ident}?" in url for ident in blocked):
+                route.abort("blockedbyclient")
+                return
+            route.fulfill(status=200, headers={"Content-Type": "image/png",
+                                               "Access-Control-Allow-Origin": "*"}, body=PNG)
+        page.route("https://avatars.githubusercontent.com/**", handle)
+    return install
+
+
+def badge_geometry(badge, img):
+    ib = img.bounding_box()
+    bb = badge.bounding_box()
+    assert ib and bb
+    assert abs(ib["width"] - 16) <= 0.5 and abs(ib["height"] - 16) <= 0.5
+    assert abs(ib["x"] - bb["x"]) <= 0.5 and abs(ib["y"] - bb["y"]) <= 0.5
+
+
+def test_github_avatar_badge_desktop_phone_collapsed_and_starter_change(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 40, "title": "Selected done", "status": "stopped", "started_by": "alex",
+         "updated_at": now + 20},
+        {"number": 41, "title": "Other done", "status": "stopped", "started_by": "bob",
+         "updated_at": now + 10},
+    ])
+    save_ticket(node, 40, started_by_id=101)
+    errors, seen = [], []
+    install = avatar_route(seen)
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors, setup=install)
+            page.goto(origin + "/t/40")
+            done = page.locator('.shelf[data-shelf="done"]')
+            expect(done.locator(".row")).to_have_count(1)
+            expect(done.locator(".row")).to_have_attribute("data-ticket", "40")
+            expect(page.locator('.sidebar .row[data-ticket="41"]')).to_have_count(0)
+            row = done.locator('.row[data-ticket="40"]')
+            badge, img = row.locator(".row-badge"), row.locator("img.row-avatar")
+            expect(badge).to_have_attribute("aria-label", "Started by alex")
+            expect(badge).to_contain_text("AL")
+            expect(img).to_be_visible()
+            expect(img).to_have_attribute("src", "https://avatars.githubusercontent.com/u/101?s=32&v=4")
+            expect(img).to_have_attribute("crossorigin", "anonymous")
+            expect(img).to_have_attribute("referrerpolicy", "no-referrer")
+            assert img.evaluate("el => el.complete && el.naturalWidth > 0")
+            badge_geometry(badge, img)
+
+            save_ticket(node, 40, started_by="carol", started_by_id=303)
+            expect(badge).to_have_attribute("aria-label", "Started by carol", timeout=10000)
+            expect(badge).to_contain_text("CA")
+            expect(row.locator('img[data-key="avatar-303"]')).to_be_visible(timeout=10000)
+            expect(row.locator('img[data-key="avatar-101"]')).to_have_count(0)
+            badge_geometry(badge, row.locator('img[data-key="avatar-303"]'))
+
+            phone = login(browser, origin, "alex", 360, errors, setup=install)
+            phone.goto(origin + "/t/40")
+            p_done = phone.locator('.shelf[data-shelf="done"]')
+            expect(p_done.locator(".row")).to_have_count(1)
+            expect(p_done.locator(".row")).to_have_attribute("data-ticket", "40")
+            expect(phone.locator('.sidebar .row[data-ticket="41"]')).to_have_count(0)
+            p_row = p_done.locator('.row[data-ticket="40"]')
+            p_badge = p_row.locator(".row-badge")
+            p_img = p_row.locator('img[data-key="avatar-303"]')
+            expect(p_img).to_be_visible()
+            badge_geometry(p_badge, p_img)
+            fits(phone)
+
+            save_ticket(node, 40, started_by="carol", started_by_id=None)
+            for target, b in ((row, badge), (p_row, p_badge)):
+                expect(b).to_have_attribute("aria-label", "Started by carol", timeout=10000)
+                expect(b).to_contain_text("CA")
+                expect(target.locator("img.row-avatar")).to_have_count(0, timeout=10000)
+            assert seen and all(url.startswith("https://avatars.githubusercontent.com/u/") for url in seen)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 50, "title": "Verified", "status": "question", "started_by": "alex",
+         "updated_at": now + 60},
+        {"number": 51, "title": "Local same name", "status": "question", "started_by": "alex",
+         "updated_at": now + 59},
+        {"number": 52, "title": "Missing starter", "status": "question", "started_by": "",
+         "updated_at": now + 58},
+        {"number": 53, "title": "Failed image", "status": "question", "started_by": "fail",
+         "updated_at": now + 57},
+        {"number": 54, "title": "Blocked image", "status": "question", "started_by": "blocked",
+         "updated_at": now + 56},
+        {"number": 55, "title": "Invalid text", "status": "question", "started_by": "invalid",
+         "updated_at": now + 55},
+        {"number": 56, "title": "Invalid zero", "status": "question", "started_by": "bob",
+         "updated_at": now + 54},
+    ])
+    save_ticket(node, 50, started_by_id=501)
+    save_ticket(node, 53, started_by_id=503)
+    save_ticket(node, 54, started_by_id=504)
+    save_ticket(node, 55, started_by_id="501/evil")
+    save_ticket(node, 56, started_by_id=0)
+    errors, seen = [], []
+    install = avatar_route(seen, failed=(503,), blocked=(504,))
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors, setup=install)
+            deadline = time.time() + 5
+            while not {"501", "503", "504"} <= {url.split("/u/")[1].split("?")[0]
+                                                   for url in seen if "/u/" in url} and time.time() < deadline:
+                page.wait_for_timeout(50)
+            assert {"501", "503", "504"} <= {url.split("/u/")[1].split("?")[0] for url in seen if "/u/" in url}
+            rows = page.locator("#side-main .row")
+            expect(page.locator("#side-main .row img.row-avatar:visible")).to_have_count(1)
+            vrow = page.locator('#side-main .row[data-ticket="50"]')
+            expect(vrow.locator("img.row-avatar")).to_be_visible()
+            expect(vrow.locator(".row-badge")).to_have_attribute("aria-label", "Started by alex")
+            expect(vrow.locator(".row-badge")).to_contain_text("AL")
+
+            local = page.locator('#side-main .row[data-ticket="51"]')
+            expect(local.locator(".row-badge")).to_contain_text("AL")
+            expect(local.locator("img.row-avatar")).to_have_count(0)
+
+            missing = page.locator('#side-main .row[data-ticket="52"]')
+            expect(missing.locator(".row-badge")).to_be_hidden()
+            expect(missing.locator("img.row-avatar")).to_have_count(0)
+
+            failed = page.locator('#side-main .row[data-ticket="53"]')
+            expect(failed.locator(".row-badge")).to_contain_text("FA")
+            expect(failed.locator("img.row-avatar")).to_have_count(0)
+
+            blocked = page.locator('#side-main .row[data-ticket="54"]')
+            expect(blocked.locator(".row-badge")).to_contain_text("BL")
+            expect(blocked.locator("img.row-avatar")).to_have_count(0)
+
+            for number, initials in ((55, "IN"), (56, "BO")):
+                row = page.locator(f'#side-main .row[data-ticket="{number}"]')
+                expect(row.locator(".row-badge")).to_contain_text(initials)
+                expect(row.locator("img.row-avatar")).to_have_count(0)
+
+            heights = {round(row.bounding_box()["height"], 1) for row in rows.all()}
+            assert len(heights) == 1
+            for badge in page.locator("#side-main .row-badge:visible").all():
+                box = badge.bounding_box()
+                assert box and abs(box["width"] - 16) <= 0.5 and abs(box["height"] - 16) <= 0.5
+            fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_github_signin_admin_desktop_and_phone(system, tmp_path):
     from factory.main import provider_store
 
@@ -1810,6 +1982,7 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
         try:
             for width in (1280, 360):
                 page = login(browser, origin, "alex", width, errors)
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
                 version = page.locator(".side-brand .side-version")
                 brand = page.locator(".side-top .brand")
@@ -1828,12 +2001,14 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
                 page.locator('#side-main .row[data-ticket="70"]').click()
                 expect(page).to_have_url(origin + "/t/70")
                 expect(page.locator("#view")).to_contain_text("Version check")
+                expect(page).to_have_title("#70 Version check · Tiny Factory")
                 fits(page)
                 if width > 859:
                     brand.click()
                 else:
                     page.locator("a.back").click()
                 expect(page).to_have_url(origin + "/")
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
             assert not errors
         finally:

@@ -1,5 +1,5 @@
 """PostgreSQL owns cross-node exclusion and the disposable GitHub cache."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from psycopg.types.json import Jsonb
 
 SCHEMA = """
@@ -49,6 +49,11 @@ class Store:
                 c.execute("DELETE FROM meta WHERE key=%s", (old,))
 
     @contextmanager
+    def _conn(self, c=None):
+        with (self.pool.connection() if c is None else nullcontext(c)) as conn:
+            yield conn
+
+    @contextmanager
     def lock(self, key):
         with self.pool.connection() as c:
             if not c.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok", (key,)).fetchone()["ok"]:
@@ -56,10 +61,8 @@ class Store:
             yield c
 
     def get(self, key, default=None, c=None):
-        if c is None:
-            with self.pool.connection() as c:
-                return self.get(key, default, c)
-        row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
+        with self._conn(c) as c:
+            row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
         return row["value"] if row else default
 
     def put(self, c, key, value):
@@ -138,10 +141,8 @@ class Store:
         c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=NULL,contacted=NULL WHERE ticket=%s", (digest, n))
 
     def contacts(self, c=None):
-        if c is None:
-            with self.pool.connection() as c:
-                return self.contacts(c)
-        return {r["ticket"]: r["contacted"] for r in c.execute("SELECT ticket,contacted FROM jobs")}
+        with self._conn(c) as c:
+            return {r["ticket"]: r["contacted"] for r in c.execute("SELECT ticket,contacted FROM jobs")}
 
     def pending_reviews(self, c):
         return c.execute("""SELECT number FROM inbox
@@ -153,10 +154,8 @@ class Store:
                "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
                "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 ELSE 2 END END,"
                "data->>'updated_at',number LIMIT 32")
-        if c is None:
-            with self.pool.connection() as c:
-                return [r["number"] for r in c.execute(sql)]
-        return [r["number"] for r in c.execute(sql)]
+        with self._conn(c) as c:
+            return [r["number"] for r in c.execute(sql)]
 
     def prune(self, c, before):
         c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")

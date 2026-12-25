@@ -74,7 +74,7 @@ const S = {
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(), reviewed: new Map(),
   mergePending: new Set(), mergeCancelPending: new Set(),
-  closePending: new Set(), trackerPrev: {}
+  closePending: new Set(), trackerPrev: {}, failedAvatars: new Set()
 };
 
 /* ---------- core helpers ---------- */
@@ -927,7 +927,7 @@ const updateDocTitle = () => {
   const t = S.selected != null ? findTicket(S.selected) : null;
   setIf(document, 'title', S.route === 'admin' ? 'Admin · Tiny Factory'
     : (S.detailOpen && t) ? `${ticketRef(t)} ${t.title || ''} · Tiny Factory`
-    : 'Decision inbox · Tiny Factory');
+    : 'Tiny Factory');
 };
 
 function announceChange(prev, next) {
@@ -1675,24 +1675,13 @@ function buildMergeButton(t, pending) {
 }
 
 function buildCloseButton(t) {
-  const n = t.number;
-  const pending = S.closePending.has(n) || S.pending.has(n);
-  if (!hasOpenPr(t)) {
-    return btn('button.btn.sm.quiet.close-btn', {
-      'data-key': 'close-btn', 'data-action': 'close-ticket',
-      'data-ticket': String(n), 'data-focus': 'close-' + n, disabled: pending, title: 'Close'
-    }, actionLabel('Close', 'Close'));
-  }
-  const hasField = Object.hasOwn(t, 'can_close') && t.can_close != null;
-  const canClose = t.can_close === true;
-  const title = !hasField ? 'Coming in a few minutes'
-    : canClose ? 'Close the pull request'
-    : 'Closing not available';
+  const n = t.number, open = hasOpenPr(t), pending = S.closePending.has(n) || S.pending.has(n);
+  const title = !open ? 'Close' : (Object.hasOwn(t, 'can_close') && t.can_close != null)
+    ? (t.can_close === true ? 'Close the pull request' : 'Closing not available') : 'Coming in a few minutes';
   return btn('button.btn.sm.close-btn', {
-    class: 'quiet',
-    'data-key': 'close-btn', 'data-action': 'close',
+    class: 'quiet', 'data-key': 'close-btn', 'data-action': open ? 'close' : 'close-ticket',
     'data-ticket': String(n), 'data-focus': 'close-' + n,
-    disabled: pending || !canClose, title
+    disabled: pending || (open && t.can_close !== true), title
   }, actionLabel('Close', 'Close'));
 }
 
@@ -1903,6 +1892,14 @@ function buildNeedsHeading(rows) {
       btn('button.mine-btn', { class: S.mineOnly ? 'is-on' : null, 'data-mine': 'mine', 'aria-pressed': String(S.mineOnly) }, h('span', { text: 'Mine' }))));
 }
 
+function avatarNode(id) {
+  if (S.failedAvatars.has(String(id))) return null;
+  const img = h('img.row-avatar', { 'data-key': 'avatar-' + id, src: `https://avatars.githubusercontent.com/u/${id}?s=32&v=4`, alt: '', 'aria-hidden': 'true', crossorigin: 'anonymous', referrerpolicy: 'no-referrer', decoding: 'async', draggable: 'false', hidden: true });
+  img.addEventListener('load', () => { img.hidden = false; });
+  img.addEventListener('error', () => { S.failedAvatars.add(String(id)); img.remove(); });
+  return img;
+}
+
 function buildRow(t) {
   const title = t.title || '(untitled)', selected = S.selected === t.number;
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
@@ -1924,7 +1921,7 @@ function buildRow(t) {
   const cls = (group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
     + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
-      'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
+      'aria-label': 'Started by ' + login }, login.slice(0, 2).toUpperCase(), Number.isSafeInteger(t.started_by_id) && t.started_by_id > 0 ? avatarNode(t.started_by_id) : null)
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
   const age = since > 0
     ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
