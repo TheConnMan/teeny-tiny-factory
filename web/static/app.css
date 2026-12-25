@@ -223,7 +223,6 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 :root .status-ico[data-state="failed"]{color:var(--bad)}
 :root .status-ico[data-state="stopped"]{color:var(--muted)}
 .status-ico .ico path{stroke:currentColor}
-.merge-note{font:11.5px/1.4 var(--font-data); max-width:36ch; color:var(--muted)}
 .merge-error{font:11.5px/1.4 var(--font-data); max-width:36ch; color:var(--bad)}
 .checks-line{display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; margin:10px 0 0; font:var(--fs-small)/var(--lh-tight) var(--font-data); color:var(--muted); max-width:none}
 .checks-item{display:inline-flex; align-items:center; gap:5px; min-width:0; max-width:100%}
@@ -359,8 +358,6 @@ dialog.quick-overlay{
 .answer-input{font:var(--fs-base)/1.45 var(--font-body)}
 .answer-error{margin:0}
 
-.quick-item.is-exact{background:color-mix(in srgb, var(--accent) 10%, transparent); color:var(--fg)}
-.quick-item.is-exact .quick-item-num{color:var(--fg); opacity:1}
 .quick-item.is-notice{cursor:default; color:var(--muted)}
 .quick-item.is-notice:hover{background:transparent}
 .thread-head-wrap{position:relative; flex:none; display:flex; flex-direction:column; background:var(--bg); border-bottom:1px solid var(--line); z-index:6}
@@ -368,7 +365,6 @@ dialog.quick-overlay{
 .al-short{display:none}
 :root .status-ico.is-conflict{color:var(--warn)}
 .status-ico .status-mark{position:absolute; right:-1px; top:-1px; width:5px; height:5px; border-radius:50%; background:var(--warn); box-shadow:0 0 0 1px var(--bg)}
-.conflict-line{color:var(--warn)}
 .merge-btn{position:relative; overflow:hidden; flex:none; justify-content:center; gap:5px; font-size:var(--fs-small); line-height:var(--lh-tight);
   width:130px; min-width:130px; max-width:130px; height:30px; min-height:30px; padding:0 8px}
 .merge-btn .action-label{display:inline-flex; align-items:center; justify-content:center; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
@@ -388,7 +384,6 @@ dialog.quick-overlay{
 .outcome.failure .md{color:var(--fg)}
 .pill.hold{color:var(--warn);cursor:pointer}
 .pill.hold:hover{border-color:var(--warn)}
-.person-head{grid-template-columns:minmax(0,1fr) 34px}
 
 /* ---------- admin switch ---------- */
 .switch-row{position:relative;display:inline-flex;align-items:center;gap:10px;margin:0;cursor:pointer;min-height:28px;font-size:var(--fs-small);line-height:var(--lh-tight);color:var(--fg)}

@@ -140,7 +140,6 @@ class Providers:
         data = self.defaults | changes
         result = dict(version=version, tickets=data["tickets"], code=data.get("code", "github"), writable=bool(self.box))
         result["signin"] = self.signin_public()
-        result["signin_version"] = result["signin"]["version"]
         for name, fields in self.public.items():
             values = data.get(name) or {}
             result[name] = dict(configured=bool(values), mounted=name not in changes and bool(values),

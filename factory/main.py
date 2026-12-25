@@ -82,7 +82,6 @@ def provider_store(pool, config, secret):
         else:
             env_model = dict(host=host, name="OpenRouter" if host == "openrouter.ai" else host)
     key = config.get("TF_PROVIDER_KEY") or secret("provider-key") or config["TF_WORKER_SECRET"]
-    config["TF_PROVIDER_KEY"] = key
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
 
     def local_admin():
@@ -110,10 +109,8 @@ def refresh_providers(engine, providers, public_url=""):
     bitbucket = providers.bitbucket(values["bitbucket"]) if values.get("bitbucket") else None
     host = (bitbucket if code == "bitbucket" else github) or Disconnected()
     tracker = github
-    external = (providers.jira(values["jira"]) if tickets == "jira" and values.get("jira")
-                else providers.linear(values["linear"]) if tickets == "linear" and values.get("linear")
-                else providers.linear(values["linear"]) if tickets == "both" and values.get("linear")
-                else providers.jira(values["jira"]) if tickets == "both" and values.get("jira") else None)
+    external = (providers.linear(values["linear"]) if tickets in ("linear", "both") and values.get("linear")
+                else providers.jira(values["jira"]) if tickets in ("jira", "both") and values.get("jira") else None)
     engine.host, engine.tracker, engine.external, engine.ticket_source = host, tracker, external, tickets
     engine.publisher = Publisher(host) if not isinstance(host, Disconnected) else host
     if getattr(engine, "slack_bot", None):

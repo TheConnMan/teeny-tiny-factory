@@ -78,12 +78,15 @@ class Store:
             return tuple((r["key"], r["value"]) for r in c.execute(
                 "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
 
+    def _bump_revision(self, c):
+        self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
+
     def save(self, c, t):
         changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)
                              DO UPDATE SET data=excluded.data WHERE inbox.data IS DISTINCT FROM excluded.data""",
                             (t["number"], Jsonb(t)))
         if changed.rowcount:
-            self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
+            self._bump_revision(c)
 
     def tickets(self):
         with self.pool.connection() as c:
@@ -246,7 +249,7 @@ class Store:
         changed = c.execute("INSERT INTO decision_events(at,event_key,ticket,interface,actor,kind,data) VALUES"
                             "(COALESCE(%s,extract(epoch from now())::bigint),%s,%s,%s,%s,%s,%s) ON CONFLICT(event_key) DO NOTHING",
                             (at, event_key, ticket, interface, actor, kind, Jsonb(data or {})))
-        if changed.rowcount: self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
+        if changed.rowcount: self._bump_revision(c)
         return bool(changed.rowcount)
 
     def decisions(self):

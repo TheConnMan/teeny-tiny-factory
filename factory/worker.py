@@ -51,8 +51,7 @@ def _classify_impact(diff_paths, added, deleted, executed_checks_passed, kind=""
     if total > 150: reasons.append(f"{total} changed lines exceeds 150.")
     if passed < 1: reasons.append("No executed check passed.")
     if reasons: return "high", reasons
-    if files <= 5 and total <= 150 and passed >= 1: return "low", [f"{files} changed files and {total} changed lines within limits; {passed} check(s) passed."]
-    return "medium", ["Changes fall between low and high risk thresholds."]
+    return "low", [f"{files} changed files and {total} changed lines within limits; {passed} check(s) passed."]
 
 
 def _validate_review(data):
@@ -441,7 +440,6 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
                 )
             else:
                 raise RuntimeError(f"model returned {issue} from {role}")
-        raise RuntimeError(f"model returned malformed JSON from {role}")
     finally:
         if cfg_path:
             cfg_path.unlink(missing_ok=True)
@@ -522,6 +520,15 @@ def execute_task(client: Client, work_dir: Path) -> int:
             paths = ", ".join(sorted(pending))
             return client.result("failed", summary=f"Unpublished edits in {paths}; {early[0]} cannot accept them. The change was not published.", tested=tested)
         return client.result(early[0], summary=early[1], question=early[2], tested=tested)
+
+    def implementer_answer(ans, ok_val):
+        nonlocal summary
+        if isinstance(ans.get("tested"), list):
+            tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
+        early = _check_early(ans, "outcome", ok_val, "implementer")
+        if not early:
+            summary = str(ans.get("summary") or summary)
+        return early
 
     def run_check(cmd: str, ticket: str = "", repair: bool = False, label: str = "Check") -> tuple[str, str, str] | None:
         if not cmd:
@@ -629,11 +636,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                         f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
                     )
                     ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
-                    if isinstance(ans.get("tested"), list):
-                        tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
-                    if early := _check_early(ans, "outcome", "pr", "implementer"):
+                    if early := implementer_answer(ans, "pr"):
                         return finish_early(early)
-                    summary = str(ans.get("summary") or summary)
                     if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
                         return finish_early(early)
                     final_files = current_diff()
@@ -657,11 +661,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     f"Ticket:\n{ticket}\n\nReply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested."
                 )
                 ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
-                if isinstance(ans.get("tested"), list):
-                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
-                if early := _check_early(ans, "outcome", "pr", "implementer"):
+                if early := implementer_answer(ans, "pr"):
                     return finish_early(early)
-                summary = str(ans.get("summary") or summary)
             if early := run_check(check_cmd, ticket, repair=True, label="Conflict check"):
                 return finish_early(early)
             if not summary.strip():
@@ -696,11 +697,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 prior += ' If prior-step edits on disk already satisfy the plan, return outcome: "pr" (or "continue" if later edit steps remain), never "no_pr".'
                 prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
                 ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", deadline=deadline)
-                if isinstance(ans.get("tested"), list):
-                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
-                if early := _check_early(ans, "outcome", outcome, "implementer"):
+                if early := implementer_answer(ans, outcome):
                     return finish_early(early)
-                summary = str(ans.get("summary") or summary)
             completed = i + 1
             client.checkpoint(i + 1, summary, current_diff(), plan, planner_cmd)
         if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):

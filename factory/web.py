@@ -446,14 +446,16 @@ def create_app(engine, db, config, providers=None):
     def settings():
         return jsonify(engine.settings())
 
+    def output_page(ticket, after):
+        lines = engine.output(ticket, after)
+        return dict(lines=lines, next=max((line["seq"] for line in lines), default=after))
+
     @app.get("/api/output")
     def output():
         ticket = number(request.args.get("ticket"))
         if not ticket:
             return error(400, "A ticket number is required.")
-        after = number(request.args.get("after"), 0)
-        lines = engine.output(ticket, after)
-        return jsonify(lines=lines, next=max((line["seq"] for line in lines), default=after))
+        return jsonify(output_page(ticket, number(request.args.get("after"), 0)))
 
     def audit(action, ids, outcome):
         user = g.user
@@ -563,8 +565,7 @@ def create_app(engine, db, config, providers=None):
         if name == "get_output":
             n, after = number(args.get("ticket", args.get("number"))), number(args.get("after"), 0) if args.get("after") is not None else 0
             if not n: raise ValueError("A ticket number is required.")
-            lines = engine.output(n, after)
-            return dict(lines=lines, next=max((line["seq"] for line in lines), default=after))
+            return output_page(n, after)
         if name == "get_settings":
             settings, status = dict(engine.settings()), redact(providers.status()) if providers is not None else {}
             return dict(settings, settings=settings, providers=status, provider_status=status)
