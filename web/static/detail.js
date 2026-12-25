@@ -23,19 +23,16 @@ function sayStepText(raw) {
 function stepActionText(ln) {
   const kind = String(ln?.kind || '');
   const raw = stripAnsi(ln?.text).trim();
-  if (kind === 'run') {
-    if (/^Running\s+/i.test(raw)) {
-      const s = stripRepoPrefix(raw);
-      return { kind, label: s, full: s, icon: 'run' };
-    }
+  let s = stripRepoPrefix(raw), icon = kind === 'run' ? 'run' : 'steps';
+  if (kind === 'run' && !/^Running\s+/i.test(raw)) {
     const noPrefix = raw.replace(/^Ran\s+/i, '');
     const cut = noPrefix.indexOf(': ');
-    const s = 'Ran ' + stripRepoPrefix(cut > 0 ? noPrefix.slice(0, cut) : noPrefix).trim();
-    return { kind, label: s, full: s, icon: 'run' };
+    s = 'Ran ' + stripRepoPrefix(cut > 0 ? noPrefix.slice(0, cut) : noPrefix).trim();
+  } else if (kind !== 'run') {
+    const meta = { read: [/^Read\s+/i, 'Read ', 'repo'], edit: [/^Edit(?:ed)?\s+/i, 'Edited ', ''] }[kind];
+    if (meta) { s = meta[1] + (stripRepoPrefix(raw.replace(meta[0], '')).trim() || meta[2]); icon = kind; }
   }
-  const meta = { read: [/^Read\s+/i, 'Read ', 'repo'], edit: [/^Edit(?:ed)?\s+/i, 'Edited ', ''] }[kind];
-  const s = meta ? meta[1] + (stripRepoPrefix(raw.replace(meta[0], '')).trim() || meta[2]) : stripRepoPrefix(raw);
-  return { kind, label: s, full: s, icon: meta ? kind : 'steps' };
+  return { kind, label: s, full: s, icon };
 }
 
 function buildStepItems(lines, live) {
@@ -464,30 +461,22 @@ function buildThread(t) {
 }
 
 function mergeButtonState(t, pending) {
-  const n = t.number;
-  const branch = baseBranch();
+  const n = t.number, branch = baseBranch();
+  const base = { cls: 'btn primary merge-btn', icon: 'prOpen', disabled: true, title: 'Merging pull request', action: '' };
   if (isMergingQueue(t)) {
     const cancelling = S.mergeCancelPending.has(n);
-    return {
-      cls: 'btn merge-btn merging-btn', label: cancelling ? 'Merging' : 'Cancel merge', icon: 'merged',
+    return { ...base, cls: 'btn merge-btn merging-btn', label: cancelling ? 'Merging' : 'Cancel merge', icon: 'merged',
       disabled: cancelling, title: cancelling ? 'Cancelling merge' : 'Cancel merge',
-      action: cancelling ? '' : 'merge-cancel', cancelX: !cancelling
-    };
+      action: cancelling ? '' : 'merge-cancel', cancelX: !cancelling };
   }
-  if (S.mergePending.has(n)) {
-    return { cls: 'btn primary merge-btn', label: 'Merging', icon: 'prOpen', disabled: true, title: 'Merging pull request', action: '' };
-  }
-  if (mergeChecking(t)) {
-    return { cls: 'btn merge-btn checking-btn', label: 'Checking…', icon: 'prOpen', disabled: true, title: 'Checking for conflicts…', action: '' };
-  }
-  const hasSha = mergeShaReady(t);
-  const canMerge = mergeCanArm(t);
-  const conflict = hasMergeConflict(t);
+  if (S.mergePending.has(n)) return { ...base, label: 'Merging' };
+  if (mergeChecking(t)) return { ...base, cls: 'btn merge-btn checking-btn', label: 'Checking…', title: 'Checking for conflicts…' };
+  const hasSha = mergeShaReady(t), canMerge = mergeCanArm(t), conflict = hasMergeConflict(t);
   const title = !hasSha ? 'Ready in a few minutes'
     : canMerge ? (conflict ? `Fix the conflict with ${branch}` : 'Merge this pull request')
     : (conflict ? 'Fix conflict not available' : 'Merge not available');
-  return { cls: 'btn primary merge-btn', label: conflict ? 'Fix conflict' : 'Merge PR', icon: 'prOpen',
-    disabled: pending || !canMerge, title, action: canMerge ? 'merge' : '' };
+  return { ...base, label: conflict ? 'Fix conflict' : 'Merge PR', disabled: pending || !canMerge, title,
+    action: canMerge ? 'merge' : '' };
 }
 
 function headerButton(t, spec, ...kids) {

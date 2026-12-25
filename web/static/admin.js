@@ -25,8 +25,9 @@ const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', '
 const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
 const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.field' + cls,
   h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }), hint && h('p.hint', { text: hint }));
-const adminSecHead = (title, desc) => h('div.form-sec-head',
-  h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })), h('p', { text: desc }));
+const adminSecHead = (title, desc, extra) => h('div.form-sec-head',
+  h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })), desc && h('p', { text: desc }), extra);
+const adminSection = (title, desc, body, cls = '', attrs = {}, extra = null) => h('section.form-sec' + (cls ? '.' + cls : ''), attrs, adminSecHead(title, desc, extra), body);
 export let labelPickerApi = null;
 
 function buildLabelPicker() {
@@ -176,11 +177,10 @@ function buildWorkflowSection(set) {
   const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, ''), base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
   const checkRow = h('div.wf-check-row', h('span.wf-step-num', { 'data-wf-check-num': '', text: `${steps.length + 1}.` }),
     h('span.wf-step-name', { text: 'Check' }), h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }));
-  const section = h('section.form-sec.wf-sec',
-    h('div.form-sec-head', h('h2.sec-label', icon('steps', 15), h('span', { text: 'Workflow' })),
-      repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
+  const section = adminSection('Workflow', '', [
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
-    wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
+    wfErr && h('p.wf-error', { role: 'alert', text: wfErr })], 'wf-sec', {},
+    repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: 'Edit on GitHub' })));
   const defaultModel = h('div.field.wf-default', h('label', { for: 'f-default_model', text: 'Default model' }),
     h('div.input-wrap', fieldInput({ id: 'f-default_model', name: 'default_model', value: set.default_model, placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' })),
     h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
@@ -476,13 +476,13 @@ function analyticsMetrics() {
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
   const cell = (key, label, title) => fixedField(label, m[key], { 'data-metric': key, title });
-  return h('section.form-sec.analytics', { 'data-analytics-panel': '' },
-    adminSecHead('Analytics', 'North-star decisions from recorded events.'),
+  return adminSection('Analytics', 'North-star decisions from recorded events.',
     h('div.form-grid.analytics-grid', { 'data-north-star': '' },
       cell('decisions_per_merged_pr', 'Decisions / merged PR', 'Human decisions per merged pull request'), cell('stopped_declined', 'Stopped / declined', 'Tickets stopped or finished without a PR'),
       cell('shadow_agreement_streak', 'Shadow agreement streak', 'Consecutive shadow merges matching a human merge'), cell('circuit_breaker', 'Circuit breaker', 'Tripped after a revert of a factory auto-merge'),
       cell('first_try_ci_pass_rate', 'First-try CI pass', 'Passed CI results before any auto repair'), cell('auto_repair_count', 'Auto repairs', 'Recorded automatic CI or conflict repairs'),
-      cell('review_revision_rate', 'Review revisions', 'Reviewed pull requests with a changes-requested review'), cell('cost_per_merged_pr', 'Cost / merged PR', 'Average run spend per merged pull request')));
+      cell('review_revision_rate', 'Review revisions', 'Reviewed pull requests with a changes-requested review'), cell('cost_per_merged_pr', 'Cost / merged PR', 'Average run spend per merged pull request')),
+    'analytics', { 'data-analytics-panel': '' });
 }
 
 export function selectAdminTab(name, focus) {
@@ -507,17 +507,16 @@ const rules = [
 
 function buildAdminView() {
   const set = S.settings;
-  const sec = (title, desc, body) => h('section.form-sec', adminSecHead(title, desc), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
-    ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
+    ...ADMIN_SECS.map(([title, desc, names, showRepo]) => adminSection(title, desc, h('div.form-grid',
       showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.', '.wide'),
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
         buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
-    sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
+    adminSection('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
       h('div.form-grid',
         h('div.field.wide', h('label', { for: 'f-auto_merge_level', text: 'Auto-merge impact level' }),
           h('select.in', { id: 'f-auto_merge_level', name: 'auto_merge_level' },
@@ -528,7 +527,7 @@ function buildAdminView() {
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
           h('p.hint', hint))))),
-    sec('People', 'Only these people can start or answer work.', [
+    adminSection('People', 'Only these people can start or answer work.', [
       h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
       h('div.people-foot',
@@ -577,9 +576,9 @@ function buildTokensSection() {
     showToast('Token revoked.');
     await load();
   });
-  const section = h('section.form-sec.tokens-sec', { 'data-tokens-section': '' }, adminSecHead('API tokens', 'Create a [redacted] for scripts and the MCP endpoint. Copy it when shown; it is never shown again.'),
-    h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name), h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)),
-    h('div.provider-actions', create), secret, list);
+  const section = adminSection('API tokens', 'Create a [redacted] for scripts and the MCP endpoint. Copy it when shown; it is never shown again.',
+    [h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name), h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)),
+      h('div.provider-actions', create), secret, list], 'tokens-sec', { 'data-tokens-section': '' });
   load();
   return section;
 }

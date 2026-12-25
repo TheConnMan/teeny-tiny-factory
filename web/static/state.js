@@ -105,8 +105,6 @@ export const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admi
 function showInbox(opts = {}) {
   if (!S.data) return;
   renderInbox({ preserve: true, ...opts });
-  updateNav();
-  updateDocTitle();
 }
 export const setMineOnly = (on) => {
   S.mineOnly = !!on;
@@ -268,10 +266,7 @@ export function safeUrl(u) {
   if (typeof u !== 'string') return null;
   const s = u.trim();
   if (!/^https?:\/\//i.test(s)) return null;
-  try {
-    const p = new URL(s);
-    return (p.protocol === 'http:' || p.protocol === 'https:') ? p.href : null;
-  } catch { return null; }
+  try { return new URL(s).href; } catch { return null; }
 }
 
 export function placeName(url) {
@@ -283,14 +278,11 @@ export function placeName(url) {
 }
 
 export const fmtCost = (n) => '$' + Number(n).toFixed(2);
-export const fmtTime = (ts) => (ts
-  ? new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
-  : '');
-export const fmtFull = (ts) => (ts
-  ? new Date(ts * 1000).toLocaleString([], {
-    weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
-  })
-  : '');
+const fmtDate = (ts, method, opts) => (ts ? new Date(ts * 1000)[method]([], opts) : '');
+export const fmtTime = (ts) => fmtDate(ts, 'toLocaleTimeString', { hour: '2-digit', minute: '2-digit', hour12: false });
+export const fmtFull = (ts) => fmtDate(ts, 'toLocaleString', {
+  weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+});
 export const fmtAge = (ts) => {
   if (!ts) return '';
   const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
@@ -746,16 +738,11 @@ function parsePath() {
 }
 
 function selectRouteTicket(ticket) {
-  if (ticket === null) {
-    S.missingTicket = null;
-    S.selected = null;
-  } else if (findTicket(ticket)) {
-    S.missingTicket = null;
-    S.selected = ticket;
-  } else {
-    S.missingTicket = ticket;
-    if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
-  }
+  const found = ticket !== null && findTicket(ticket);
+  S.missingTicket = ticket !== null && !found ? ticket : null;
+  if (ticket === null) S.selected = null;
+  else if (found) S.selected = ticket;
+  else if (!findTicket(S.selected)) S.selected = pickDefault();
 }
 
 function resetInboxRoute(push) {
@@ -777,8 +764,7 @@ export function openTicket(n, push) {
 
 function goBackToList() {
   if (S.canGoBack) return history.back();
-  history.pushState({}, '', '/');
-  resetInboxRoute(false);
+  resetInboxRoute(true);
   showInbox();
   setSr('Back to the inbox list.');
 }
@@ -797,8 +783,6 @@ export function setFilter(f) {
 export function navigateInbox() {
   resetInboxRoute(true);
   if (S.data) renderInbox({ preserve: true, resetWindow: isMobile() });
-  updateNav();
-  updateDocTitle();
 }
 
 export async function navigateAdmin() {
