@@ -1,5 +1,5 @@
 import { $, $$, ADMIN_TABS, S, baseBranch, brandIcon, btn, cycleIndex, errorView, extLink, fetchJson,
-  fmtTime, h, hideDiscardBar, icon, postAction, repoLink, setAlert, setIf, setSr, showToast, syncLive,
+  fmtCost, fmtTime, h, hideDiscardBar, icon, postAction, repoLink, setAlert, setIf, setSr, showToast, syncLive,
   syncTabSet, tabButton, tabPanel, updateChrome, updateDocTitle, updateNav } from './state.js';
 import { renderInbox } from './inbox.js';
 /* ---------- admin ---------- */
@@ -467,8 +467,11 @@ function providerSetup() {
 
 function analyticsMetrics() {
   const ns = S.data?.north_star || {};
+  const pct = (v) => ((Number(v) || 0) * 100).toFixed(1) + '%';
   return { decisions_per_merged_pr: (Number(ns.decisions_per_merged_pr) || 0).toFixed(1), stopped_declined: String(ns.stopped_declined ?? 0),
-    shadow_agreement_streak: String(ns.shadow_agreement_streak ?? 0), circuit_breaker: ns.circuit_breaker || 'clear' };
+    shadow_agreement_streak: String(ns.shadow_agreement_streak ?? 0), circuit_breaker: ns.circuit_breaker || 'clear',
+    first_try_ci_pass_rate: pct(ns.first_try_ci_pass_rate), auto_repair_count: String(ns.auto_repair_count ?? 0),
+    review_revision_rate: pct(ns.review_revision_rate), cost_per_merged_pr: fmtCost(ns.cost_per_merged_pr ?? 0) };
 }
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
@@ -477,7 +480,9 @@ function buildAnalyticsSection() {
     adminSecHead('Analytics', 'North-star decisions from recorded events.'),
     h('div.form-grid.analytics-grid', { 'data-north-star': '' },
       cell('decisions_per_merged_pr', 'Decisions / merged PR', 'Human decisions per merged pull request'), cell('stopped_declined', 'Stopped / declined', 'Tickets stopped or finished without a PR'),
-      cell('shadow_agreement_streak', 'Shadow agreement streak', 'Consecutive shadow merges matching a human merge'), cell('circuit_breaker', 'Circuit breaker', 'Tripped after a revert of a factory auto-merge')));
+      cell('shadow_agreement_streak', 'Shadow agreement streak', 'Consecutive shadow merges matching a human merge'), cell('circuit_breaker', 'Circuit breaker', 'Tripped after a revert of a factory auto-merge'),
+      cell('first_try_ci_pass_rate', 'First-try CI pass', 'Passed CI results before any auto repair'), cell('auto_repair_count', 'Auto repairs', 'Recorded automatic CI or conflict repairs'),
+      cell('review_revision_rate', 'Review revisions', 'Reviewed pull requests with a changes-requested review'), cell('cost_per_merged_pr', 'Cost / merged PR', 'Average run spend per merged pull request')));
 }
 
 export function selectAdminTab(name, focus) {

@@ -207,9 +207,27 @@ class Engine:
             if key not in outcomes: continue
             if outcomes[key] != "merge": break
             streak += 1
+        ci = [e for e in events if e["kind"] == "ci_result"]
+        def passed(e):
+            data = e.get("data") or {}
+            return bool(data["passed"] if "passed" in data else data.get("status") == "passed")
+        def pr_of(e):
+            return (e.get("data") or {}).get("pr_number") or e.get("ticket")
+        reviewed = {pr_of(e) for e in events if e["kind"] in ("review", "review_revision")} - {None}
+        revised = {pr_of(e) for e in events if e["kind"] == "review_revision"} - {None}
+        by_number = {t["number"]: t for t in tickets}
+        costs = []
+        for number in merged:
+            spends = [float((e.get("data") or {}).get("spend")) for e in events
+                      if e.get("ticket") == number and isinstance((e.get("data") or {}).get("spend"), (int, float))]
+            costs.append(sum(spends) if spends else float((by_number.get(number) or {}).get("cost_usd") or 0))
         return dict(decisions=decisions, merged_prs=len(merged), decisions_per_merged_pr=decisions / len(merged) if merged else 0.0,
                     stopped_declined=len(stopped), shadow_agreement_streak=streak,
-                    circuit_breaker="tripped" if self.store.get("circuit_breaker") else "clear")
+                    circuit_breaker="tripped" if self.store.get("circuit_breaker") else "clear",
+                    first_try_ci_pass_rate=sum(bool((e.get("data") or {}).get("first_try")) and passed(e) for e in ci) / len(ci) if ci else 0.0,
+                    auto_repair_count=sum(e["kind"] == "auto_repair" for e in events),
+                    review_revision_rate=len(revised & reviewed) / len(reviewed) if reviewed else 0.0,
+                    cost_per_merged_pr=sum(costs) / len(merged) if merged else 0.0)
 
     def state(self):
         contacts, can_reopen = self.store.contacts(), self._can_reopen()
@@ -594,6 +612,14 @@ class Engine:
                 if not recovered and not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
                         and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
                     project_pr(t, pr)
+                if owned and t.get("ci") in ("passed", "failed") and t.get("head_sha"):
+                    repaired = any(e["kind"] == "auto_repair" and e["ticket"] == n
+                                   and (e.get("data") or {}).get("run") == t.get("run")
+                                   and (e.get("data") or {}).get("pr_number") == t.get("pr_number")
+                                   for e in self.store.decisions())
+                    self._log(c, "ci_result", f"ci_result:{n}:{t.get('run', 0)}:{t['head_sha']}", n,
+                              data=dict(run=t.get("run", 0), pr_number=t.get("pr_number"), head_sha=t["head_sha"],
+                                        status=t["ci"], passed=t["ci"] == "passed", first_try=not repaired))
                 if external_id or self.tracker is self.host:
                     replies = self.host.comments(pull["number"])
                     if external_id:
@@ -624,6 +650,9 @@ class Engine:
                 u, login = r.get("user") or {}, (r.get("user") or {}).get("login", "")
                 if login and u.get("type") != "Bot" and login.casefold() != str(bot).casefold():
                     self._log(c, "review", f"decision:review:github:{pr['number']}:{r.get('id') or login + r.get('created_at', '')}", n, "github", login, dict(state=r.get("state", ""), pr_number=pr["number"], head_sha=pr["head"]["sha"]))
+                    if r.get("state") == "CHANGES_REQUESTED":
+                        self._log(c, "review_revision", f"review_revision:{n}:{pr['number']}:{r.get('id') or login + r.get('created_at', '')}", n, "github", login,
+                                  dict(pr_number=pr["number"], review_id=r.get("id") or 0, head_sha=pr["head"]["sha"]))
             if pull and prior_status in ("pr_open", "waiting_ci") and pr.get("state") != "open" and t.get("merged_by") != "factory-auto":
                 kind = "merge" if t.get("status") == "merged" else "close"
                 actor = ((pr.get("merged_by") if kind == "merge" else pr.get("closed_by")) or {}).get("login", "")
@@ -671,6 +700,11 @@ class Engine:
                                    + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
                         self.queue(c, t, actor if imported else t["started_by"], request, kind,
                                    github_id=issue.get("label_actor_id") if imported else t.get("started_by_id"))
+                        self._log(c, "auto_repair",
+                                  f"auto_repair:{n}:{t.get('run', 0)}:{kind}:{t.get('pr_number')}:{t.get('head_sha')}:{base_sha}",
+                                  n, data=dict(run=t.get("run", 0), kind=kind, pr_number=t.get("pr_number"),
+                                               head_sha=t.get("head_sha"), base=base_sha,
+                                               base_ref=(pr.get("base") or {}).get("ref", "")))
             if pull and owned and pr.get("state") == "open" and not self.store.get("paused", c=c): self._auto_merge(c, t, pr, settings, reviews)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments + reviews + inline])
             self.save(c, t)

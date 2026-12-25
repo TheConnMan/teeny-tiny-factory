@@ -2141,3 +2141,77 @@ def test_revert_demotes_to_shadow_notifies_and_is_idempotent(system, reference):
     with pool.connection() as c:
         row = c.execute("SELECT data FROM decision_events WHERE kind='circuit_breaker' ORDER BY id DESC LIMIT 1").fetchone()
     assert row and row["data"]["demoted"] is False
+
+
+def test_north_star_quality_metrics_and_idempotent_sync(system):
+    (a, _), repo, jobs, pool = system
+    empty = a.state()["north_star"]
+    assert empty["first_try_ci_pass_rate"] == 0.0
+    assert empty["auto_repair_count"] == 0
+    assert empty["review_revision_rate"] == 0.0
+    assert empty["cost_per_merged_pr"] == 0.0
+
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="head-1"),
+                base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda number: pull
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-1", published_sha="head-1", started_by="alex")
+    a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["status"] == "queued" and ticket["kind"] == "ci"
+    metrics = a.state()["north_star"]
+    assert metrics["auto_repair_count"] == 1
+    assert metrics["first_try_ci_pass_rate"] == 0.0
+
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-1", published_sha="head-1", started_by="alex")
+    a.sync()
+    assert next(t for t in a.state()["tickets"] if t["number"] == 7)["status"] == "pr_open"
+    assert a.state()["north_star"]["auto_repair_count"] == 1
+
+    pull = dict(pull, head=dict(ref="teeny-tiny/7-1", sha="head-2"), ci="passed")
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    with pool.connection() as c:
+        rows = c.execute("SELECT event_key, data FROM decision_events WHERE kind='ci_result' ORDER BY id").fetchall()
+    assert [(r["data"]["first_try"], r["data"]["passed"]) for r in rows] == [(True, False), (False, True)]
+
+    review = {"id": 501, "state": "CHANGES_REQUESTED", "body": "Fix it",
+              "submitted_at": "2026-01-01T00:03:00Z", "user": {"login": "alex", "type": "User"}}
+    repo.reviews = lambda number: [review]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+
+    with pool.connection() as c:
+        a.store.save(c, dict(number=8, title="Fallback cost", body="", created_at=1, updated_at=1,
+                             status="merged", run=1, cost_usd=1.5, messages=[]))
+        a.store.save(c, dict(number=9, title="Recorded cost", body="", created_at=1, updated_at=1,
+                             status="merged", run=1, cost_usd=99.0, messages=[]))
+        a.store.record_decision(c, "ci_result", "ci_result:8:1:sha-a", 8, data=dict(
+            run=1, pr_number=10, head_sha="sha-a", status="passed", passed=True, first_try=True))
+        a.store.record_decision(c, "review", "decision:review:github:10:70", 9, "github", "alex",
+                                dict(state="APPROVED", pr_number=10, head_sha="sha-b"))
+        a.store.record_decision(c, "pr", "run:900:pr", 9, data=dict(status="pr", spend=2.5))
+    metrics = a.state()["north_star"]
+    assert metrics["first_try_ci_pass_rate"] == pytest.approx(1 / 3)
+    assert metrics["auto_repair_count"] == 1
+    assert metrics["review_revision_rate"] == 0.5
+    assert metrics["cost_per_merged_pr"] == pytest.approx(2.0)
+    assert metrics["merged_prs"] == 2
+
+    def event_counts():
+        with pool.connection() as c:
+            return {r["kind"]: r["n"] for r in c.execute(
+                "SELECT kind, count(*) AS n FROM decision_events GROUP BY kind")}
+    before = event_counts()
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    assert event_counts() == before
