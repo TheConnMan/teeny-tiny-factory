@@ -1221,6 +1221,56 @@ def test_live_conflict_repair_and_early_outcomes(tmp_path):
             assert srv2.results[0]["summary"] == "already resolved"
 
 
+def test_planner_and_review_prompts_require_full_verification(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    planner_prompt = tmp_path / "planner-prompt.txt"
+    reviewer_prompt = tmp_path / "reviewer-prompt.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        f'printf "%s\\n" "$8" > "{planner_prompt}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'done\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "implemented"})}}),
+        "else",
+        f'printf "%s\\n" "$8" > "{reviewer_prompt}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="test -f app.txt")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    planner = planner_prompt.read_text()
+    assert "full relevant test and lint suite" in planner
+    assert "never narrow it to a single -k test filter or omit tests" in planner
+    reviewer = reviewer_prompt.read_text()
+    for phrase in (
+        "unverified external API endpoints",
+        "silent exception swallowing",
+        "code minification or line-packing",
+        "tests that assert source substrings instead of behavior",
+    ):
+        assert phrase in reviewer
+
+
 def test_review_step_approves_read_only_reverts_and_uses_model_override(tmp_path):
     archive = make_tar_gz([("README.md", "# Original\n", "file")])
     state = tmp_path / "calls.txt"
