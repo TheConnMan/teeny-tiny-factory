@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS slack_runs(
  message_ts text, payload jsonb NOT NULL, digest text NOT NULL, sent_digest text DEFAULT '',
  attempts int DEFAULT 0, due timestamptz DEFAULT now(), sent_at timestamptz,
  PRIMARY KEY(ticket, run));
+CREATE TABLE IF NOT EXISTS decision_events(id bigserial PRIMARY KEY, at bigint NOT NULL,
+ event_key text UNIQUE NOT NULL, ticket bigint, interface text, actor text, kind text NOT NULL,
+ data jsonb NOT NULL DEFAULT '{}'::jsonb);
 """
 
 
@@ -241,6 +244,17 @@ class Store:
 
     def notify(self, c, ticket, reference, message):
         c.execute("INSERT INTO notices(ticket,reference,message) VALUES(%s,%s,%s)", (ticket, reference, message))
+
+    def record_decision(self, c, kind, event_key, ticket=None, interface="", actor="", data=None, at=None):
+        changed = c.execute("INSERT INTO decision_events(at,event_key,ticket,interface,actor,kind,data) VALUES"
+                            "(COALESCE(%s,extract(epoch from now())::bigint),%s,%s,%s,%s,%s,%s) ON CONFLICT(event_key) DO NOTHING",
+                            (at, event_key, ticket, interface, actor, kind, Jsonb(data or {})))
+        if changed.rowcount: self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
+        return bool(changed.rowcount)
+
+    def decisions(self):
+        with self.pool.connection() as c:
+            return [dict(r) for r in c.execute("SELECT * FROM decision_events ORDER BY id")]
 
     def deliver(self, slack):
         with self.pool.connection() as c:

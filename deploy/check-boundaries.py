@@ -23,8 +23,10 @@ for file in root.glob("*.py"):
             if file.stem in allowed:
                 forbidden = name not in allowed[file.stem]
             elif file.stem in adapters:
-                forbidden = name in (modules | {"factory"}) - {"adapter"}
+                forbidden = name in (modules | {"factory"}) - {"adapter", "domain"}
             else:
                 forbidden = name in modules | {"factory"}
+                if file.stem in adapters and name == "domain":
+                    forbidden = False
             if forbidden:
                 raise SystemExit(f"{file.name}:{node.lineno} cannot import {name}")

@@ -4,7 +4,9 @@ import re
 from threading import Lock
 from urllib.parse import quote, urlsplit
 
-from .adapter import HTTPAdapter, check_revision, marker_comment, paginate, positive_int, timestamp_us
+from .adapter import HTTPAdapter, check_revision, paginate, positive_int, timestamp_us
+
+from .domain import dedupe_comment, member_user
 
 STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 
@@ -82,11 +84,10 @@ class Bitbucket:
 
     def _user_dict(self, user):
         auuid = (user or {}).get("uuid") or ""
+        fallback = (user or {}).get("nickname") or (user or {}).get("display_name") or "Bitbucket"
         if self._owned_author(user):
             return dict(type="Bot", login=self.login, uuid=auuid)
-        if auuid in self.users:
-            return dict(type="User", login=self.users[auuid], uuid=auuid)
-        return dict(type="Unmapped", login=(user or {}).get("nickname") or (user or {}).get("display_name") or "Bitbucket", uuid=auuid)
+        return member_user(self.users, auuid, fallback, extra=dict(uuid=auuid))
 
     def _norm_pr(self, data, repo=None, *, full=False, resolve_sha=False):
         src, dst = data.get("source") or {}, data.get("destination") or {}
@@ -202,16 +203,20 @@ class Bitbucket:
         return [self._norm_comment(c) for c in rows if not (c or {}).get("deleted")]
 
     def comment(self, number, body, marker, token=None):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
         with self._comment_lock:
-            existing = next((c for c in self.comments(number)
-                             if c["user"]["type"] == "Bot" and marker in c["body"]), None)
+            existing, full = dedupe_comment(
+                lambda: self.comments(number), body, marker, lambda: self.login, True)
             if existing:
                 return existing
             created = self._post(f"repositories/{self._ws}/{self._slug}/pullrequests/{_id(number)}/comments",
-                                 dict(content=dict(raw=marker_comment(body, marker))))
+                                 dict(content=dict(raw=full)))
             return self._norm_comment(created)
+
+    def commits(self, branch=None):
+        rev = branch or ((self._repository().get("mainbranch") or {}).get("name")) or "main"
+        return [dict(sha=row.get("hash", ""), message=row.get("message", "")) for row in
+                self._pages(f"repositories/{self._ws}/{self._slug}/commits/{rev}",
+                            params={"pagelen": 100}) if isinstance(row, dict)]
 
     def workflow(self):
         repo = self._repository()
@@ -224,5 +229,3 @@ class Bitbucket:
                 return ""
             raise RuntimeError("Bitbucket request failed.") from None
         return response.content.decode("utf-8")
-
-    alerts = staticmethod(lambda: [])

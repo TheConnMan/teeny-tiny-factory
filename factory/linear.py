@@ -3,7 +3,9 @@ import hashlib
 import re
 from uuid import NAMESPACE_URL, uuid5
 
-from .adapter import HTTPAdapter, marker_comment, timestamp_us
+from .adapter import HTTPAdapter, timestamp_us
+
+from .domain import dedupe_comment, member_user
 
 MARKER = re.compile(r"<!--[^>]{1,200}-->")
 
@@ -55,11 +57,8 @@ class Linear:
 
     def user(self, user):
         uid = (user or {}).get("id")
-        if uid in self.users:
-            return dict(login=self.users[uid], type="User")
-        if uid and uid == self.viewer:
-            return dict(login=self.login, type="Bot")
-        return dict(login=(user or {}).get("displayName") or "Linear", type="Unmapped")
+        return member_user(self.users, uid, (user or {}).get("displayName") or "Linear",
+                           bool(uid and uid == self.viewer), self.login)
 
     def _factory_comment(self, row, issue_id):
         uid = (row.get("user") or {}).get("id")
@@ -121,15 +120,12 @@ class Linear:
         return [self.normalize(row, uid) for row in self.pages("comments", "id body createdAt user{id displayName}", id=uid)]
 
     def comment(self, uid, body, marker):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
-        self._viewer()
-        for comment in self.comments(uid):
-            if comment["user"]["type"] == "Bot" and marker in comment["body"]:
-                return comment
+        existing, full = dedupe_comment(lambda: self.comments(uid), body, marker, self.login, True)
+        if existing:
+            return existing
         doc = """mutation($input:CommentCreateInput!){
           commentCreate(input:$input){success comment{id body createdAt user{id displayName}}}}"""
-        payload = dict(issueId=uid, id=str(uuid5(NAMESPACE_URL, uid + marker)), body=marker_comment(body, marker))
+        payload = dict(issueId=uid, id=str(uuid5(NAMESPACE_URL, uid + marker)), body=full)
         result = self.query(doc, input=payload)["commentCreate"]
         if not result["success"]:
             raise RuntimeError("Linear did not accept the comment.")

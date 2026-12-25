@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 
 from .adapter import HTTPAdapter, marker_body, marker_comment, paginate, timestamp_us
 
+from .domain import dedupe_comment, member_user
+
 JIRA_URL = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
 
 
@@ -61,11 +63,8 @@ class JiraTracker:
 
     def _user(self, user):
         aid = (user or {}).get("accountId")
-        if aid in self.users:
-            return dict(login=self.users[aid], type="User")
-        if aid and aid == self._me:
-            return dict(login=self.login, type="Bot")
-        return dict(login=(user or {}).get("displayName") or "Jira", type="Unmapped")
+        return member_user(self.users, aid, (user or {}).get("displayName") or "Jira",
+                           bool(aid and aid == self._me), self.login)
 
     def _is_bot_comment(self, row):
         aid = (row.get("author") or {}).get("accountId")
@@ -162,12 +161,9 @@ class JiraTracker:
                 return items
 
     def comment(self, uid, body, marker):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
-        self._myself()
-        for existing in self.comments(uid):
-            if existing["user"]["type"] == "Bot" and marker in existing["body"]:
-                return existing
+        existing, full = dedupe_comment(lambda: self.comments(uid), body, marker, self.login, True)
+        if existing:
+            return existing
         props = [dict(key="tf_bot", value=dict(marker=marker))]
         created = self._call("POST", f"rest/api/2/issue/{uid}/comment",
                              json=dict(body=marker_comment(body, marker), properties=props))
