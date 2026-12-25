@@ -656,7 +656,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
             prompt = (
                 f"PR reviewer in {repo} (read-only).\nStep: {review_step.get('name', 'PR Review')}\nDo: {review_step.get('do', '')}\n"
                 f"Deterministic impact: {det_impact} ({'; '.join(reasons)}).\nChanged paths: {', '.join(paths)}\n"
-                f"Diff:\n{preview}\n\nTicket:\n{ticket}\n\nReply with ONLY strict JSON: "
+                f"Diff:\n{preview}\n\nTicket:\n{ticket}\n\n"
+                "Flag unverified external API endpoints, silent exception swallowing, code minification or line-packing, "
+                "and tests that assert source substrings instead of behavior.\n\nReply with ONLY strict JSON: "
                 "{\"verdict\":\"approve|revise|escalate\",\"impact\":\"low|medium|high\",\"findings\":[\"short finding\"]}."
             )
             ans = call_readonly(review_step, prompt, "reviewer", model)
@@ -694,7 +696,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     return finish_early(early)
                 summary = "Tests passed." if cmd else "No check command configured."
             elif step.get("read_only"):
-                prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
+                prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper. test_command must run the repository's full relevant test and lint suite; never narrow it to a single -k test filter or omit tests."
                 ans = call_readonly(step, prompt, "planner", step.get("model") or task["default_model"])
                 if early := _check_early(ans, "decision", "build", "planner"):
                     return finish_early(early)
