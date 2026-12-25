@@ -402,7 +402,7 @@ dialog.quick-overlay{
 .quick-item.is-exact .quick-item-num{color:var(--fg); opacity:1}
 .quick-item.is-notice{cursor:default; color:var(--muted)}
 .quick-item.is-notice:hover{background:transparent}
-.thread-head-wrap{position:relative; flex:none; display:flex; flex-direction:column; background:var(--bg); border-bottom:1px solid var(--line); z-index:6}
+.thread-head-wrap{position:relative; flex:none; display:flex; flex-direction:column; background:var(--bg); border-bottom:1px solid var(--line); z-index:8}
 .thread-head-wrap .thread-head{border-bottom:0}
 .al-short{display:none}
 :root .status-ico.is-conflict{color:var(--warn)}

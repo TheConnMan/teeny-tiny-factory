@@ -1918,6 +1918,7 @@ def test_two_tracks_costs_checks_and_no_placeholder_on_desktop_and_phone(system,
 
             phone = login(browser, origin, "alex", 360, errors)
             phone.goto(origin + "/t/90")
+            expect(phone.locator(".tracker-tracks-grid")).to_be_visible()
             fits(phone)
             pc = phone.locator('.tracker-track[data-track="current"]').bounding_box()
             pp = phone.locator('.tracker-track[data-track="pr"]').bounding_box()
