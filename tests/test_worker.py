@@ -1125,3 +1125,97 @@ def test_worker_prompt_renders_prior_context(tmp_path):
     assert "Request:\nB" in prompt
     assert "Prior summary:\nPrior plan: pick a letter" in prompt
     assert "Recent conversation:\nalex: B" in prompt
+
+
+def test_live_conflict_single_shot_and_check(tmp_path):
+    conflict = "top\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\nbottom\n"
+    archive = make_tar_gz([("a.txt", conflict, "file")])
+    for label, conflict_files in [("explicit", ["a.txt"]), ("scan", [])]:
+        root = tmp_path / label
+        root.mkdir()
+        calls = root / "calls.txt"
+        prompt_dump = root / "prompt.txt"
+        marker = root / "check-ran"
+        fake = write_fake_opencode(root / "fake-opencode", "\n".join([
+            f'echo 1 >> "{calls}"',
+            f'printf "%s\\n" "$8" > "{prompt_dump}"',
+            "printf 'top\\nleft\\nright\\nbottom\\n' > a.txt",
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "resolved conflict", "tested": ["manual"]})}}),
+            event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        ]))
+        check = f'touch "{marker}" && grep -q left a.txt && grep -q right a.txt && ! grep -q "<<<<<<<" a.txt'
+        srv = FakeServer(base_task(kind="conflict", conflict_files=conflict_files, check=check), archive)
+        try:
+            proc = run_worker(srv, root / "run", {"OPENCODE_BIN": str(fake)})
+        finally:
+            srv.close()
+        assert proc.returncode == 0, proc.stderr
+        assert len(calls.read_text().splitlines()) == 1
+        prompt = prompt_dump.read_text()
+        assert "Resolve only the merge conflicts in: a.txt" in prompt
+        assert "Step: Plan" not in prompt and "Step: Implement" not in prompt
+        assert marker.exists()
+        assert len(srv.results) == 1
+        res = srv.results[0]
+        assert res["status"] == "pr"
+        resolved = base64.b64decode(res["files"]["a.txt"]).decode()
+        assert "<<<<<<<" not in resolved and "left" in resolved and "right" in resolved
+        assert any("model-reported (unverified): manual" in t for t in res["tested"])
+
+
+def test_live_conflict_repair_and_early_outcomes(tmp_path):
+    conflict = "top\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\nbottom\n"
+    archive = make_tar_gz([("a.txt", conflict, "file")])
+    state = tmp_path / "repair-calls.txt"
+    check = "grep -q fixed a.txt"
+    repair_script = "\n".join([
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        "printf 'still broken\\n' > a.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "first conflict resolution"})}}),
+        "else",
+        "printf 'fixed\\n' > a.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired conflict"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "repair-opencode", repair_script)
+    srv = FakeServer(base_task(kind="conflict", conflict_files=["a.txt"], check=check), archive)
+    try:
+        proc = run_worker(srv, tmp_path / "repair", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert int(state.read_text().strip()) == 2
+    res = srv.results[-1]
+    assert res["status"] == "pr"
+    assert base64.b64decode(res["files"]["a.txt"]) == b"fixed\n"
+    assert any("ran `grep -q fixed a.txt`: passed" in t for t in res["tested"])
+
+    for early in ("question", "no_pr"):
+        root = tmp_path / early
+        root.mkdir()
+        calls = root / "calls.txt"
+        marker = root / "check-ran"
+        ans = {"outcome": early, "summary": f"conflict {early}"}
+        ans.update({"question": "Which side wins?"} if early == "question" else {"reason": "already resolved"})
+        fake2 = write_fake_opencode(root / "fake-opencode", "\n".join([
+            f'echo 1 >> "{calls}"',
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps(ans)}}),
+            event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        ]))
+        srv2 = FakeServer(base_task(kind="conflict", conflict_files=["a.txt"], check=f'touch "{marker}"'), archive)
+        try:
+            proc2 = run_worker(srv2, root / "run", {"OPENCODE_BIN": str(fake2)})
+        finally:
+            srv2.close()
+        assert proc2.returncode == 0, proc2.stderr
+        assert len(calls.read_text().splitlines()) == 1
+        assert not marker.exists()
+        assert len(srv2.results) == 1
+        assert srv2.results[0]["status"] == early
+        assert srv2.results[0]["files"] == {}
+        if early == "question":
+            assert srv2.results[0]["question"] == "Which side wins?"
+        else:
+            assert srv2.results[0]["summary"] == "already resolved"
