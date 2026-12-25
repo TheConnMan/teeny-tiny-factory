@@ -10,7 +10,7 @@ Start with a disposable GitHub repository containing a README. The goal is one s
 
 **Installing from scratch?** You need the infrastructure above, a model key for a tool-calling Chat Completions endpoint, and permission to create a GitHub App. Use a shell with Git, Python 3, Docker, OpenSSL and kubectl. The factory sends repository content to the model, so use a project approved for that endpoint.
 
-1. In a fresh Bash shell at the repository root, create the four required secret files outside the checkout. Paste values at the hidden prompts. Use a URL of the form `postgresql://USER:PASSWORD@HOST/DB?sslmode=require` with a host reachable from the cluster.
+1. In a fresh Bash shell, create the four required secret files outside the checkout. Paste values at the hidden prompts. Use a URL of the form `postgresql://USER:PASSWORD@HOST/DB?sslmode=require` with a host reachable from the cluster.
 
 ```bash
 umask 077
@@ -24,7 +24,9 @@ for key in database-url model-key admin-login; do
 done
 ```
 
-2. Run the [build and install commands](#build-and-install) below. Replace the example settings, including your GitHub login in `TF_ALLOWED_LOGINS`. Preserve the worker secret in your secret manager before removing the temporary files. Check that both pods are ready and your private HTTPS address returns `ok` at `/ready`. A disconnected factory can be ready for setup.
+For non-interactive setup, prepare the same four files in a protected directory yourself, for example from your secret manager. Step 2 creates the Secret from `SECRET_DIR` without prompts after the namespace exists.
+
+2. Run the [install from a published release](#install-from-a-published-release) commands below. Replace the example settings, including your GitHub login in `TF_ALLOWED_LOGINS`. Preserve the worker secret in your secret manager before removing the temporary files. Check that both pods are ready and your private HTTPS address returns `ok` at `/ready`. A disconnected factory can be ready for setup.
 
 ### Connect GitHub and run a ticket
 
@@ -41,7 +43,7 @@ done
 
 ### Using OpenRouter
 
-Create an [API key](https://openrouter.ai/settings/keys) with a credit limit and enter it at the `model-key` prompt. Set `TF_MODEL_UPSTREAM=https://openrouter.ai/api/v1` in the build example below. Choose a [model with tool support](https://openrouter.ai/models?supported_parameters=tools) and paste its full ID, for example `openai/gpt-4.1-mini`, into **Workflow → Default model**. Each step can use a different ID. Use the same provider endpoint for all steps.
+Create an [API key](https://openrouter.ai/settings/keys) with a credit limit and enter it at the `model-key` prompt. Set `TF_MODEL_UPSTREAM=https://openrouter.ai/api/v1` in the install example below. Choose a [model with tool support](https://openrouter.ai/models?supported_parameters=tools) and paste its full ID, for example `openai/gpt-4.1-mini`, into **Workflow → Default model**. Each step can use a different ID. Use the same provider endpoint for all steps.
 
 For the official OpenRouter endpoint, the gate fetches the public model catalog (without credentials), caches valid prices for at most one hour, refreshes on a missing or expired model, and throttles failed or repeated misses. Before sending a request it reserves conservatively using the encoded input bound, capped output tokens, the highest applicable rates across the base and reachable long-context tiers including cache reads and writes, and any flat request fee. Missing cache rates use normal input, and an unpriceable model or enabled feature is refused before a paid call with an actionable error that omits keys and payloads. OpenRouter requests ask for usage explicitly; final spend uses the reported `usage.cost` in USD (including zero), adds `cost_details.upstream_inference_cost` for BYOK responses, and falls back to validated token usage and the applicable tier when cost is unavailable.
 
@@ -49,16 +51,198 @@ Pending reservations are tracked separately from reported spend. `spent + reserv
 
 Other OpenAI-compatible endpoints keep the static rate card. Set `TF_PRICE_INPUT_PER_M`, `TF_PRICE_CACHED_INPUT_PER_M` and `TF_PRICE_OUTPUT_PER_M` on the engine to cover the most expensive model in use for those providers. The provider credit limit protects against differences from actual charges.
 
-### Build and install
+### Install from a published release
 
-1. From the checkout root set these example values to your own. Use a clean commit and immutable image tags. Build in an authorized build environment. Record both image digests and the configuration revision with the release.
+1. Clone the requested release tag. The checkout supplies `deploy/ship.sh` and `deploy/k8s.yaml`; the container images come from GHCR. Set these example values to your own, including your GitHub login in `TF_ALLOWED_LOGINS`, then pull the published engine and worker images for that tag.
 
 ```sh
 set -eu
+export RELEASE_TAG=v0.5.1
+git clone --branch "$RELEASE_TAG" --depth 1 https://github.com/curie-eng/tiny-factory.git
+cd tiny-factory
 export KUBECTL_CONTEXT=example-context NAMESPACE=factory-team
 export TF_REPO=example/project TF_ALLOWED_LOGINS=example-maintainer
 export TF_ORIGINS=https://factory.example.org TF_PUBLIC_URL=https://factory.example.org
 export TF_MODEL_UPSTREAM=https://model.example.org/v1 TF_IMPORT_EXISTING=true
+export IMAGE="ghcr.io/curie-eng/tiny-factory-engine:$RELEASE_TAG"
+export AGENT_IMAGE="ghcr.io/curie-eng/tiny-factory-worker:$RELEASE_TAG"
+docker pull "$IMAGE"
+docker pull "$AGENT_IMAGE"
+```
+
+To build your own images instead of pulling the release images, follow [Build from source](#build-from-source).
+
+2. Keep the same shell so `SECRET_DIR` still points to your four files. Confirm the target context. The create commands intentionally fail on an existing namespace or Secret. Use the upgrade procedure for an existing installation. The `kubectl create secret` line creates the Secret non-interactively from the prepared files in `SECRET_DIR` after the namespace exists.
+
+```sh
+kubectl --context "$KUBECTL_CONTEXT" create namespace "$NAMESPACE"
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" create secret generic factory \
+  --from-file="${SECRET_DIR:?}/"
+factoryctl() {
+  kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" "$@"
+}
+deploy/ship.sh
+factoryctl get pods -l app=factory -o wide
+factoryctl get endpointslices -l kubernetes.io/service-name=factory
+```
+
+3. Route the private HTTPS origin to Service `factory` port 8080 via a proxy pod labeled `factory-access=web` in that namespace. Session cookies require HTTPS. Preserve Origin and allow unbuffered event streams. See [HTTPS proxy](#https-proxy) for a copy-paste example. Agents alone reach 8081. The Service must exist before engine Pods start because they use its injected host address. Allow engine access to DNS, Kubernetes API, PostgreSQL, GitHub, the model and any enabled providers. Agent egress goes only to the gate. Do not add a broader policy that grants other access.
+4. Check both pods are Ready and on distinct nodes if host availability matters. Verify `curl -fsS "$TF_PUBLIC_URL/ready"` returns `ok`. With GitHub configured, readiness means a sync has succeeded at least once. Check current sync time separately. Sign in, verify repository, models, spend and people in Admin. Import mode suppresses existing GitHub labels on first sync only. New authorized labels can start immediately. On the disposable repo apply the label to one new issue, verify one Job, one outcome and the expected PR head. Confirm viewer access in a second browser. Keep merges manual.
+5. For webhooks follow [provider setup](#events-and-integrations). Only forward the signed POST paths to 8083 from a separate same-namespace proxy labeled `factory-access=hooks`. The listener starts only with a signing secret. Verify a provider ping, the next sync and rejection of unsigned requests before relying on events.
+
+Return to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
+
+#### In-cluster PostgreSQL 16
+
+For a plain in-cluster PostgreSQL 16 database use `sslmode=disable` in `database-url`; use `sslmode=require` when PostgreSQL terminates TLS. Create a password Secret, then apply this StatefulSet and Service:
+
+```sh
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" create secret generic factory-postgres \
+  --from-literal=password="$(openssl rand -hex 24)"
+```
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: factory-postgres
+spec:
+  serviceName: factory-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: factory-postgres
+  template:
+    metadata:
+      labels:
+        app: factory-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: factory
+            - name: POSTGRES_DB
+              value: factory
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: factory-postgres
+                  key: password
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: factory-postgres
+spec:
+  selector:
+    app: factory-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+```
+
+Use `postgresql://factory:<password>@factory-postgres.<namespace>.svc:5432/factory?sslmode=disable` for this plain in-cluster example, or `sslmode=require` with a TLS-enabled endpoint.
+
+#### HTTPS proxy
+
+The default NetworkPolicy allows Service `factory` port 8080 only from pods labeled `factory-access=web` in the same namespace. Deploy a TLS-terminating proxy with that label that preserves the browser `Origin` header and streams responses without buffering. Create a TLS Secret named `factory-tls` containing `tls.crt` and `tls.key`, then apply the example below. Its proxy Service is `ClusterIP` so it stays private: expose it only through an internal ingress or internal load balancer in your cluster. If you change the Service to `LoadBalancer`, add your provider's internal-only annotation (for example `service.beta.kubernetes.io/aws-load-balancer-scheme: internal` on AWS or `networking.gke.io/loadBalancerType: Internal` on GKE); never use a public load balancer.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: factory-web-proxy
+data:
+  default.conf: |
+    server {
+      listen 8443 ssl;
+      ssl_certificate /tls/tls.crt;
+      ssl_certificate_key /tls/tls.key;
+      location / {
+        proxy_pass http://factory:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-web-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: factory-web-proxy
+  template:
+    metadata:
+      labels:
+        app: factory-web-proxy
+        factory-access: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - name: https
+              containerPort: 8443
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: factory-web-proxy
+        - name: tls
+          secret:
+            secretName: factory-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: factory-web-proxy
+spec:
+  type: ClusterIP
+  selector:
+    app: factory-web-proxy
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8443
+```
+
+### Build from source
+
+To run unreleased changes or build your own images, clone the repository and check out the commit or branch you want to build instead of the release tag, keep the same configuration from the install path, and replace the image pull commands with a build from that clean checkout. Build in an authorized build environment. Record both image digests and the configuration revision with the release.
+
+```sh
+git clone https://github.com/curie-eng/tiny-factory.git
+cd tiny-factory
+git checkout <commit-or-branch>
 revision=$(git rev-parse HEAD)
 export IMAGE=registry.example.org/team/factory:$revision
 export AGENT_IMAGE=registry.example.org/team/agent:$revision
@@ -68,24 +252,7 @@ docker push "$IMAGE"
 docker push "$AGENT_IMAGE"
 ```
 
-2. Keep the same shell so `SECRET_DIR` still points to your four files. Confirm the target context. The create commands intentionally fail on an existing namespace or Secret. Use the upgrade procedure for an existing installation.
-
-```sh
-kubectl --context "$KUBECTL_CONTEXT" create namespace "$NAMESPACE"
-factoryctl() {
-  kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" "$@"
-}
-factoryctl create secret generic factory --from-file="${SECRET_DIR:?}/"
-deploy/ship.sh
-factoryctl get pods -l app=factory -o wide
-factoryctl get endpointslices -l kubernetes.io/service-name=factory
-```
-
-3. Route the private HTTPS origin to Service `factory` port 8080 via a proxy pod labeled `factory-access=web` in that namespace. Session cookies require HTTPS. Preserve Origin and allow unbuffered event streams. Agents alone reach 8081. The Service must exist before engine Pods start because they use its injected host address. Allow engine access to DNS, Kubernetes API, PostgreSQL, GitHub, the model and any enabled providers. Agent egress goes only to the gate. Do not add a broader policy that grants other access.
-4. Check both pods are Ready and on distinct nodes if host availability matters. Verify `curl -fsS "$TF_PUBLIC_URL/ready"` returns `ok`. With GitHub configured, readiness means a sync has succeeded at least once. Check current sync time separately. Sign in, verify repository, models, spend and people in Admin. Import mode suppresses existing GitHub labels on first sync only. New authorized labels can start immediately. On the disposable repo apply the label to one new issue, verify one Job, one outcome and the expected PR head. Confirm viewer access in a second browser. Keep merges manual.
-5. For webhooks follow [provider setup](#events-and-integrations). Only forward the signed POST paths to 8083 from a separate same-namespace proxy labeled `factory-access=hooks`. The listener starts only with a signing secret. Verify a provider ping, the next sync and rejection of unsigned requests before relying on events.
-
-Return to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
+Then continue with the namespace, Secret and `deploy/ship.sh` steps above. If you already cloned a release tag, fetch and check out the desired commit or branch before building.
 
 ### Optional preconfigured connections
 
@@ -158,7 +325,7 @@ After setup you can label an issue in GitHub, mention the app in a comment for a
 
 ## Run it
 
-Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforcement. Build both images from the root with the Dockerfiles in deploy and deploy/agent, or pull the published release images `ghcr.io/curie-eng/tiny-factory-engine` and `ghcr.io/curie-eng/tiny-factory-worker` by immutable version tag. Give the factory its own database and namespace. Two engine replicas serve the web app and coordinate work through PostgreSQL. Each agent runs in a separate Job without a Kubernetes service account token.
+Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforcement. For a tagged release, clone that tag for `deploy/ship.sh` and `deploy/k8s.yaml`, then pull the published images `ghcr.io/curie-eng/tiny-factory-engine` and `ghcr.io/curie-eng/tiny-factory-worker` by immutable version tag, as in [Install from a published release](#install-from-a-published-release). Build both images from the root with the Dockerfiles in deploy and deploy/agent only when [building from source](#build-from-source). Give the factory its own database and namespace. Two engine replicas serve the web app and coordinate work through PostgreSQL. Each agent runs in a separate Job without a Kubernetes service account token.
 
 Create a Secret named `factory` with these keys.
 

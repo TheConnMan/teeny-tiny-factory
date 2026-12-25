@@ -238,6 +238,42 @@ def test_docs_layout_and_local_markdown_links_resolve():
             )
 
 
+def test_deployment_cold_start_orders_release_install_and_keeps_proxy_private():
+    text = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    release_start = text.index("### Install from a published release")
+    release_end = text.index("#### In-cluster PostgreSQL 16")
+    release = text[release_start:release_end]
+    ordered = [
+        'git clone --branch "$RELEASE_TAG"',
+        'ghcr.io/curie-eng/tiny-factory-engine:$RELEASE_TAG',
+        'ghcr.io/curie-eng/tiny-factory-worker:$RELEASE_TAG',
+        'docker pull "$IMAGE"',
+        'docker pull "$AGENT_IMAGE"',
+        'create namespace "$NAMESPACE"',
+        'create secret generic factory',
+        '\ndeploy/ship.sh\n',
+    ]
+    positions = [release.index(command) for command in ordered]
+    assert positions == sorted(positions)
+    assert release.count("create secret generic factory") == 1
+    assert "create secret generic factory" not in text[text.index("## Try one ticket"):release_start]
+
+    proxy = text[text.index("#### HTTPS proxy"):text.index("### Build from source")]
+    assert "factory-access: web" in proxy
+    assert "proxy_set_header Origin $http_origin;" in proxy
+    assert "proxy_buffering off;" in proxy
+    assert "factory:8080" in proxy
+    assert "type: ClusterIP" in proxy
+    assert "type: LoadBalancer" not in proxy
+    assert "internal" in proxy.lower()
+
+    source = text[text.index("### Build from source"):text.index("### Optional preconfigured connections")]
+    assert "git clone https://github.com/curie-eng/tiny-factory.git" in source
+    assert "git checkout" in source
+    assert "docker build -f deploy/Dockerfile" in source
+    assert "docker build -f deploy/agent/Dockerfile" in source
+
+
 def test_worker_guide_documents_base_contract_and_offline_recipes():
     guide = (ROOT / "docs/WORKERS.md").read_text(encoding="utf-8")
     for keyword in ("ghcr.io/curie-eng/tiny-factory-worker", "USER agent", "--network=none",
