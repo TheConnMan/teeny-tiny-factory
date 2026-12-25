@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from authlib.integrations.httpx_client import OAuth2Client
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -165,11 +166,12 @@ def test_oauth(web, tmp_path, monkeypatch, admin, role):
     other.set_cookie(OAUTH, browser, path="/auth/github")
     fixture_token = secrets.token_hex(16)
 
-    def exchange(url, data, headers):
-        challenge = hashlib.sha256(data["code_verifier"].encode()).digest()
+    def exchange(client, url, code=None, code_verifier=None, **kwargs):
+        challenge = hashlib.sha256(code_verifier.encode()).digest()
         assert base64.urlsafe_b64encode(challenge).decode().rstrip("=") == query["code_challenge"][0]
-        return httpx.Response(200, json={"access_token": fixture_token}, request=httpx.Request("POST", url))
-    monkeypatch.setattr(httpx, "post", exchange)
+        assert client.client_id == "client" and client.client_secret == "synthetic"
+        return {"access_token": fixture_token}
+    monkeypatch.setattr(OAuth2Client, "fetch_token", exchange)
     monkeypatch.setattr(httpx, "get", lambda url, headers: httpx.Response(
         200, json={"login": "Alice"}, request=httpx.Request("GET", url)))
     assert other.get(path).status_code == 303
@@ -458,21 +460,21 @@ def test_github_signin_stale_callback_and_disable(web, monkeypatch):
     token = secrets.token_hex(16)
     rotated = []
 
-    def exchange(url, data, headers):
-        challenge = hashlib.sha256(data["code_verifier"].encode()).digest()
+    def exchange(client, url, code=None, code_verifier=None, **kwargs):
+        challenge = hashlib.sha256(code_verifier.encode()).digest()
         assert base64.urlsafe_b64encode(challenge).decode().rstrip("=") == query["code_challenge"][0]
         if not rotated:
-            assert data["client_id"] == "client-one" and data["client_secret"] == "secret-one"
+            assert client.client_id == "client-one" and client.client_secret == "secret-one"
             changed = admin.post("/api/providers", headers=ORIGIN, data=dict(
                 csrf=csrf, provider="signin", action="save", version="1",
                 client_id="client-two", client_secret="secret-two"))
             assert changed.status_code == 200
             rotated.append(changed.json["signin"]["version"])
         else:
-            assert data["client_id"] == "client-two" and data["client_secret"] == "secret-two"
-        return httpx.Response(200, json={"access_token": token}, request=httpx.Request("POST", url))
+            assert client.client_id == "client-two" and client.client_secret == "secret-two"
+        return {"access_token": token}
 
-    monkeypatch.setattr(httpx, "post", exchange)
+    monkeypatch.setattr(OAuth2Client, "fetch_token", exchange)
     monkeypatch.setattr(httpx, "get", lambda url, headers: httpx.Response(
         200, json={"login": "Alice"}, request=httpx.Request("GET", url)))
     refused = browser.get(callback)

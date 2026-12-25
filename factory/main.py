@@ -7,6 +7,7 @@ from time import sleep, time
 
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from waitress import serve
 
 from .bitbucket import Bitbucket
@@ -24,7 +25,6 @@ from .slack import SlackBot
 from .store import Store
 from .web import accounts, create_app
 
-
 def loop(step, delay):
     while True:
         try:
@@ -34,7 +34,6 @@ def loop(step, delay):
         except Exception as exc:
             print(f"{step.__name__} failed: {type(exc).__name__}", flush=True)
         sleep(delay)
-
 
 def provider_store(pool, config, secret):
     app_id = config.get("TF_GITHUB_APP_ID") or json.loads(secret("app.json") or "{}").get("id")
@@ -93,17 +92,14 @@ def provider_store(pool, config, secret):
 
     return Providers(pool, key, defaults, github, linear, local_admin, jira, bitbucket, env_model=env_model)
 
-
 class Disconnected:
     def __getattr__(self, name):
         raise ValueError("Connect a code host in Admin first.")
 
-
 def refresh_providers(engine, providers, public_url=""):
     engine.providers = providers
     version, changes = providers.read()
-    if version == getattr(engine, "provider_version", None):
-        return
+    if version == getattr(engine, "provider_version", None): return
     values = providers.defaults | changes
     code, tickets = values.get("code", "github"), values["tickets"]
     github = providers.github(values["github"]) if values.get("github") else None
@@ -127,6 +123,15 @@ def refresh_providers(engine, providers, public_url=""):
     with providers.pool.connection() as c:
         engine.store.put(c, "dirty", time())
 
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(extra="allow")
+    TF_DATABASE_URL: str
+    TF_WORKER_SECRET: str
+    TF_REPO: str
+    AGENT_IMAGE: str
+    TF_PUBLIC_URL: str = ""
+    FACTORY_SERVICE_HOST: str | None = None
+    TF_GATE_HOST: str | None = None
 
 def main():
     config = dict(os.environ)
@@ -139,6 +144,7 @@ def main():
     for name in ("worker-secret", "model-key", "database-url"):
         if value := secret(name):
             config["TF_" + name.upper().replace("-", "_")] = value
+    config = Settings(**config).model_dump()
     pool = ConnectionPool(config["TF_DATABASE_URL"], kwargs={"row_factory": dict_row},
                           min_size=2, max_size=16, timeout=5, check=ConnectionPool.check_connection)
     store = Store(pool)
@@ -171,12 +177,10 @@ def main():
         return ("ok", 200) if isinstance(engine.host, Disconnected) or (not engine.tracker and not engine.external) or store.get("synced") else ("Starting", 503)
 
     def sync():
-        if isinstance(engine.host, Disconnected):
-            return
+        if isinstance(engine.host, Disconnected): return
         last = store.get("synced", 0)
         interval = 300 if (webhook or bb_hook) and (not engine.external or linear_hook or jira_hook) else 90
-        if last >= store.get("dirty", 0) and time() - last < interval:
-            return
+        if last >= store.get("dirty", 0) and time() - last < interval: return
         try:
             engine.sync()
         except BlockingIOError:
@@ -201,7 +205,6 @@ def main():
     gate = create_gate(pool, config, providers)
     Thread(target=serve, args=(gate,), kwargs=dict(port=8081, threads=12), daemon=True).start()
     serve(app, port=8080, threads=144, connection_limit=512, expose_tracebacks=False)
-
 
 if __name__ == "__main__":
     main()

@@ -21,6 +21,8 @@ for file in root.glob("*.py"):
         for name in names:
             if file.stem in allowed:
                 forbidden = name not in allowed[file.stem]
+            elif file.stem == "github" and name == "github":
+                forbidden = False
             else:
                 forbidden = name in modules | {"factory"}
             if forbidden:

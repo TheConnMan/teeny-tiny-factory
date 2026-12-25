@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import tarfile
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -275,3 +276,77 @@ def test_automatic_repair_cannot_rewrite_verification(repo, path):
     with pytest.raises(ValueError, match="Automatic repair"):
         repo.publish(dict(meta, repair_ci=True), {path: encode("skip checks")})
     assert not repo.created
+
+
+def test_nested_gitignore_and_negation(repo):
+    (repo.path / "sub" / "deep").mkdir(parents=True)
+    (repo.path / "sub" / "build").mkdir()
+    (repo.path / ".gitignore").write_text("*.log\n!top.log\n")
+    (repo.path / "sub" / ".gitignore").write_text("*.log\n!keep.log\n!deep/keep.log\nbuild/\n")
+    repo.main()
+    _, meta = repo.prepare()
+    changes = {
+        "a.log": encode("omit"),
+        "top.log": encode("keep"),
+        "sub/a.log": encode("omit"),
+        "sub/keep.log": encode("keep"),
+        "sub/deep/a.log": encode("omit"),
+        "sub/deep/keep.log": encode("keep"),
+        "sub/build/x": encode("omit"),
+        "sub/keep.txt": encode("keep"),
+    }
+    pull = repo.publish(meta, changes)
+    names = set(repo.git("ls-tree", "-r", "--name-only", pull["head"]["sha"]).splitlines())
+    assert {"top.log", "sub/keep.log", "sub/deep/keep.log", "sub/keep.txt"} <= names
+    assert not ({"a.log", "sub/a.log", "sub/deep/a.log", "sub/build/x"} & names)
+
+
+def test_pr_confirmation_retries_until_new_head(repo, monkeypatch):
+    _, meta = repo.prepare()
+    first = repo.publish(meta, {"a": encode("one")})
+    old = first["head"]["sha"]
+    _, meta = repo.prepare(old)
+    real_pull = repo.pull
+    repo.find_pull = lambda branch: real_pull()
+    seen = []
+
+    def flaky(number=None, timeout=None):
+        seen.append(timeout)
+        current = real_pull(number, timeout)
+        if len(seen) < 3:
+            current = json.loads(json.dumps(current))
+            current["head"]["sha"] = old
+        return current
+
+    monkeypatch.setattr(repo, "pull", flaky)
+    monkeypatch.setattr("factory.publish.time", SimpleNamespace(time=time.time, sleep=lambda delay: None))
+    pull = repo.publish(meta, {"a": encode("two")})
+    assert len(seen) == 3 and all(0 < timeout <= 10 for timeout in seen)
+    assert pull["head"]["sha"] != old
+
+
+def test_pr_confirmation_deadline_and_unconfirmed(repo, monkeypatch):
+    from factory.publish import PublicationUnconfirmed
+
+    _, meta = repo.prepare()
+    first = repo.publish(meta, {"a": encode("one")})
+    old = first["head"]["sha"]
+    _, meta = repo.prepare(old)
+    real_pull = repo.pull
+    repo.find_pull = lambda branch: real_pull()
+    clock = [1000.0]
+    monkeypatch.setattr("factory.publish.time", SimpleNamespace(
+        time=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    seen = []
+
+    def stale(number=None, timeout=None):
+        seen.append(timeout)
+        current = json.loads(json.dumps(real_pull(number, timeout)))
+        current["head"]["sha"] = old
+        return current
+
+    monkeypatch.setattr(repo, "pull", stale)
+    with pytest.raises(PublicationUnconfirmed):
+        repo.publisher.publish(7, BRANCH, meta, {"a": encode("two")}, "Change", "Closes #7", True,
+                               deadline=clock[0] + 0.9)
+    assert 1 <= len(seen) <= 5

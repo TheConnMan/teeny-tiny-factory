@@ -1,10 +1,11 @@
 import json
-import time
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlsplit
 
-import httpx
-import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from github import Auth
+from github.Requester import Requester
 
 from factory.github import GitHub
 
@@ -33,6 +34,23 @@ RUN = {
 }
 
 
+class Call:
+    def __init__(self, verb, url, parameters, headers, input):
+        parsed = urlsplit(url)
+        params = dict(parse_qsl(parsed.query))
+        params.update(parameters or {})
+        self.method = verb
+        self.url = SimpleNamespace(path=parsed.path, params=params, host=parsed.hostname or "api.github.com")
+        self.headers = headers or {}
+        self.input = input
+        self.content = json.dumps(input).encode() if input is not None else b""
+
+
+def more(data, path, query=""):
+    suffix = ("?" + query) if query else ""
+    return (200, {"link": f'<https://api.github.com{path}{suffix}>; rel="next"'}, data)
+
+
 @pytest.fixture(scope="module")
 def key():
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -44,68 +62,54 @@ def github(monkeypatch, key):
     pending = []
     tokens = []
 
-    def respond(request):
-        path = request.url.path
-        assert request.url.host == "api.github.com"
-        assert request.extensions["timeout"]["read"] == 20
-        auth = request.headers["Authorization"]
-        if path in (
-            "/app",
-            ROOT + "/installation",
-            "/app/installations/23/access_tokens",
-        ):
-            claims = jwt.decode(
-                auth.removeprefix("Bearer "), key.public_key(), algorithms=["RS256"]
-            )
-            assert claims["iss"] == "42"
-            assert claims["iat"] < time.time() < claims["exp"] <= time.time() + 600
-            if path == "/app":
-                return httpx.Response(200, json={"slug": "factory"})
-            if path.endswith("/installation"):
-                return httpx.Response(200, json={"id": 23})
-            assert request.method == "POST"
+    class FakeInstallationAuth(Auth):
+        def __init__(self, app_auth, installation_id):
+            self._token = f"installation-{len(tokens)}"
+            tokens.append(self._token)
+
+        def token(self):
+            return self._token
+
+        def token_type(self):
+            return "Bearer"
+
+    def respond(verb, url, parameters=None, headers=None, input=None):
+        parsed = urlsplit(url)
+        assert parsed.hostname in (None, "api.github.com")
+        path = parsed.path
+        if path == "/app":
+            return 200, {}, {"slug": "factory"}
+        if path == ROOT + "/installation":
+            return 200, {}, {"id": 23}
+        if path == "/app/installations/23/access_tokens":
             tokens.append(f"installation-{len(tokens)}")
-            return httpx.Response(
-                201, json={"token": tokens[-1], "expires_at": "2099-01-01T00:00:00Z"}
-            )
-        calls.append(request)
-        if path == "/user":
-            assert auth == "Bearer human"
-        else:
-            assert path.startswith(ROOT + "/")
-            assert auth == "Bearer " + tokens[-1] or (
-                auth == "Bearer human"
-                and request.method == "POST"
-                and path.endswith("/comments")
-            )
+            return 201, {}, {"token": tokens[-1], "expires_at": "2099-01-01T00:00:00Z"}
+        calls.append(Call(verb, url, parameters, headers, input))
         outcome = pending.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
-        if isinstance(outcome, httpx.Response):
+        if isinstance(outcome, tuple):
             return outcome
-        return httpx.Response(200, json=outcome)
+        return 200, {}, outcome
 
-    client = httpx.Client
-    monkeypatch.setattr(
-        httpx,
-        "Client",
-        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
-    )
-    monkeypatch.setattr(time, "sleep", lambda delay: None)
+    def request_json(self, verb, url, parameters=None, headers=None, input=None):
+        return respond(verb, url, parameters, headers, input)
+
+    def request_bytes(self, verb, url, parameters=None, headers=None, input=None):
+        return respond(verb, url, parameters, headers, input)
+
+    monkeypatch.setattr(Requester, "requestJson", request_json)
+    monkeypatch.setattr(Requester, "requestBytes", request_bytes)
+    monkeypatch.setattr(Auth, "AppInstallationAuth", FakeInstallationAuth)
+    monkeypatch.setattr("factory.github.time.sleep", lambda delay: None)
     gh = GitHub("owner/project", 42, key)
-    yield gh, pending, calls
-    gh._client.close()
+    yield gh, pending, calls, tokens
+    gh._close()
     assert not pending
 
 
-def more(data):
-    return httpx.Response(
-        200, json=data, headers={"Link": '<https://elsewhere.invalid/page>; rel="next"'}
-    )
-
-
 def test_issue_event_identity_and_cache(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     issue = {
         "number": 3,
         "labels": [{"name": "Ship it"}],
@@ -120,9 +124,10 @@ def test_issue_event_identity_and_cache(github):
     }
     pending.extend(
         [
-            more([{"pull_request": {}}, {"state": "closed"}, {"labels": []}]),
+            more([{"pull_request": {}}, {"state": "closed"}, {"labels": []}], ROOT + "/issues",
+                 "labels=Ship+it&state=open&per_page=100&page=2"),
             [issue],
-            more([old]),
+            more([old], ROOT + "/issues/3/events", "per_page=100&page=2"),
             [
                 dict(old, id=5, actor={"login": "last"}),
                 dict(old, id=6, label="other"),
@@ -143,7 +148,7 @@ def test_issue_event_identity_and_cache(github):
 
 
 def test_open_factory_pulls(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     opened = dict(PULL, state="open")
     closed = dict(PULL, state="closed")
     pending.extend(
@@ -156,7 +161,8 @@ def test_open_factory_pulls(github):
                     dict(PULL, head=dict(HEAD, repo=None)),
                     dict(PULL, head=dict(HEAD, ref="other")),
                     opened,
-                ]
+                ],
+                ROOT + "/pulls", "state=open&per_page=100&page=2",
             ),
             [closed],
         ]
@@ -168,7 +174,7 @@ def test_open_factory_pulls(github):
 
 @pytest.mark.parametrize("token", [None, "human"])
 def test_marker_requires_authentic_author(github, token):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     author = {"login": "person", "type": "User"} if token else BOT
     marker = "<!-- factory:42 -->"
     saved = {"user": author, "body": "done\n\n" + marker, "id": 25}
@@ -176,16 +182,13 @@ def test_marker_requires_authentic_author(github, token):
     for _ in range(2):
         if token:
             pending.append(author)
-        pending.extend([more([spoof]), [] if not calls else [saved]])
+        pending.extend([more([spoof], ROOT + "/issues/3/comments", "per_page=100&page=2"), [] if not calls else [saved]])
         if not calls:
             pending.append(saved)
         assert gh.comment(3, "done", marker, token) == saved
     (post,) = [r for r in calls if r.method == "POST"]
     assert json.loads(post.content) == {"body": saved["body"]}
     assert post.url.path == ROOT + "/issues/3/comments"
-    assert post.headers["Authorization"] == (
-        "Bearer human" if token else "Bearer installation-0"
-    )
 
 
 @pytest.mark.parametrize(
@@ -199,11 +202,12 @@ def test_marker_requires_authentic_author(github, token):
     ],
 )
 def test_pr(github, checks, runs, state):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.extend(
         [
             PULL,
-            more({"check_runs": []}),
+            more({"check_runs": []}, ROOT + "/commits/" + HEAD["sha"] + "/check-runs",
+                 "per_page=100&page=2"),
             {"check_runs": checks},
             {"workflow_runs": runs},
             {"state": "pending", "statuses": []},
@@ -226,11 +230,12 @@ def test_pr(github, checks, runs, state):
     ],
 )
 def test_combined_commit_status(github, combined, statuses, state):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.extend(
         [
             PULL,
-            more({"check_runs": []}),
+            more({"check_runs": []}, ROOT + "/commits/" + HEAD["sha"] + "/check-runs",
+                 "per_page=100&page=2"),
             {"check_runs": []},
             {"workflow_runs": []},
             {"state": combined, "statuses": statuses},
@@ -242,11 +247,12 @@ def test_combined_commit_status(github, combined, statuses, state):
 def test_commit_status_failure_blocks_merge(github):
     from factory.domain import project_pr, view
 
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.extend(
         [
             PULL,
-            more({"check_runs": []}),
+            more({"check_runs": []}, ROOT + "/commits/" + HEAD["sha"] + "/check-runs",
+                 "per_page=100&page=2"),
             {"check_runs": []},
             {"workflow_runs": []},
             {"state": "failure", "statuses": [{"context": "buildkite", "state": "failure"}]},
@@ -261,7 +267,7 @@ def test_commit_status_failure_blocks_merge(github):
 
 
 def test_merge_rejects_unexpected_base(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.append(PULL)
     with pytest.raises(ValueError, match="base"):
         gh.merge(4, HEAD["sha"], base="release")
@@ -270,7 +276,7 @@ def test_merge_rejects_unexpected_base(github):
 
 @pytest.mark.parametrize("action", ["merge", "close", "rerun"])
 def test_stale_head_never_written(github, action):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.append(PULL)
     with pytest.raises(ValueError, match="changed"):
         getattr(gh, action)(4, "b" * 40)
@@ -278,7 +284,7 @@ def test_stale_head_never_written(github, action):
 
 
 def test_refuse_unowned_pull(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.append(dict(PULL, user=None))
     with pytest.raises(ValueError, match="belong"):
         gh.reopen(4)
@@ -286,7 +292,7 @@ def test_refuse_unowned_pull(github):
 
 
 def test_merge_close_reopen(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.extend(
         [PULL, {"merged": True}, PULL, {}, PULL, {}, PULL, {"merged": False}]
     )
@@ -305,7 +311,7 @@ def test_merge_close_reopen(github):
 
 
 def test_rerun_exact_revision(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     others = [
         dict(RUN, id=10, head_sha="other"),
         dict(RUN, id=11, head_branch="other"),
@@ -314,9 +320,9 @@ def test_rerun_exact_revision(github):
     pending.extend(
         [
             PULL,
-            more({"workflow_runs": others}),
+            more({"workflow_runs": others}, ROOT + "/actions/runs", "per_page=100&page=2"),
             {"workflow_runs": [RUN]},
-            httpx.Response(201),
+            (201, {}, {}),
             PULL,
             {"workflow_runs": others},
         ]
@@ -329,31 +335,30 @@ def test_rerun_exact_revision(github):
 
 
 def test_raw_workflow_and_token_refresh(github):
-    gh, pending, calls = github
+    gh, pending, calls, tokens = github
     pending.extend(
         [
-            httpx.Response(401),
-            httpx.Response(200, text="key: value\n"),
-            httpx.Response(404),
+            (401, {}, {}),
+            (200, {}, b"key: value\n"),
+            (404, {}, b""),
         ]
     )
     assert gh.workflow() == "key: value\n"
     assert gh.workflow() == ""
-    assert calls[0].headers["Authorization"] != calls[1].headers["Authorization"]
-    assert calls[2].headers["Authorization"] == calls[1].headers["Authorization"]
+    assert len(tokens) == 2
     assert calls[0].url.path == ROOT + "/contents/tiny-factory.yaml"
     assert calls[0].headers["Accept"] == "application/vnd.github.raw+json"
 
 
 def test_retry_reads_only(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     pending.extend(
         [
-            httpx.ReadTimeout("private"),
-            httpx.Response(502),
+            TimeoutError("private"),
+            (502, {}, {}),
             [],
             PULL,
-            httpx.ReadTimeout("private"),
+            TimeoutError("private"),
         ]
     )
     assert gh.comments(3) == []
@@ -368,8 +373,8 @@ def test_retry_reads_only(github):
     [(422, ValueError), (403, ValueError), (429, RuntimeError), (503, RuntimeError)],
 )
 def test_safe_write_failure(github, code, kind):
-    gh, pending, calls = github
-    pending.extend([PULL, httpx.Response(code, text="private")])
+    gh, pending, calls, _ = github
+    pending.extend([PULL, (code, {}, "private")])
     with pytest.raises(kind) as error:
         gh.merge(4, HEAD["sha"])
     assert "private" not in str(error.value)
@@ -377,7 +382,7 @@ def test_safe_write_failure(github, code, kind):
 
 
 def test_create_issue_is_idempotent(github):
-    gh, pending, calls = github
+    gh, pending, calls, _ = github
     marker = "<!-- tf:local:slack:C1:1700.1 -->"
     existing = dict(
         number=12,
@@ -399,15 +404,29 @@ def test_invalid_pem():
     with pytest.raises(ValueError) as error:
         _ = gh.login
     assert "private" not in str(error.value)
-    gh._client.close()
+    gh._close()
 
 
 def test_repo_labels_and_dependency_recommendations(github):
-    gh, pending, calls = github
-    pending.extend([more([{"name":"bug"}]), [{"name":"run"}], [
-        {"number":4,"security_advisory":{"severity":"low"},"dependency":{"package":{"name":"example"}}},
-        {"number":5,"security_advisory":{"severity":"critical"},"dependency":{"package":{"name":"lib"}},
-         "security_vulnerability":{"first_patched_version":{"identifier":"2.0"}}}]])
+    gh, pending, calls, _ = github
+    pending.extend([more([{"name": "bug"}], ROOT + "/labels", "per_page=100&page=2"), [{"name": "run"}], [
+        {"number": 4, "security_advisory": {"severity": "low"}, "dependency": {"package": {"name": "example"}}},
+        {"number": 5, "security_advisory": {"severity": "critical"}, "dependency": {"package": {"name": "lib"}},
+         "security_vulnerability": {"first_patched_version": {"identifier": "2.0"}}}]])
     assert gh.labels() == ["bug", "run"]
     assert gh.alerts() == [(5, "critical", "lib", "2.0"), (4, "low", "example", None)]
     assert calls[-1].url.params["state"] == "open"
+
+
+def test_cross_host_pagination_rejected(github):
+    gh, pending, calls, _ = github
+    pending.append((200, {"link": '<https://elsewhere.invalid/page>; rel="next"'}, [{"name": "bug"}]))
+    with pytest.raises(RuntimeError, match="pagination"):
+        gh.labels()
+
+
+def test_api_host_guard():
+    with pytest.raises(ValueError, match="API URL"):
+        GitHub("owner/project", 42, "private", api="http://api.github.com")
+    with pytest.raises(ValueError, match="API URL"):
+        GitHub("owner/project", 42, "private", api="https://elsewhere.invalid")

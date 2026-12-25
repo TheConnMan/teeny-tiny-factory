@@ -2,17 +2,19 @@
 import base64
 import hashlib
 import json
-import math
 import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
-from urllib.parse import urlencode
+from typing import Annotated
 
 import httpx
+from authlib.integrations.base_client import OAuthError
+from authlib.integrations.httpx_client import OAuth2Client
 from cryptography.fernet import Fernet
 from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from werkzeug.exceptions import HTTPException
 
 STATIC = Path(__file__).resolve().parents[1] / "web/static"
@@ -36,7 +38,6 @@ CREATE TABLE IF NOT EXISTS web_audit (
     at timestamptz DEFAULT now(), actor text, github boolean, action text, tickets bigint[], outcome text);
 """
 
-
 @dataclass(frozen=True)
 class Snapshot:
     revision: tuple
@@ -47,10 +48,8 @@ class Snapshot:
     base: tuple | None
     delta: str | None
 
-
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
-
 
 def accounts(config, directory):
     users = {}
@@ -62,8 +61,7 @@ def accounts(config, directory):
         users[admin.strip()] = ("admin", password.strip())
     team = directory / "team-logins"
     for line in team.read_text().splitlines() if team.exists() else ():
-        if not line.strip():
-            continue
+        if not line.strip(): continue
         name, _, rest = line.partition(":")
         role, _, password = rest.partition(":")
         name = name.strip()
@@ -73,32 +71,37 @@ def accounts(config, directory):
         users[name] = (role, password)
     return users
 
-
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
 
-
 def number(raw, default=None):
     value = (raw or "").strip()
-    if value.isascii() and value.isdecimal() and len(value) <= 19 and 0 < int(value) < 2**63:
-        return int(value)
+    if value.isascii() and value.isdecimal() and len(value) <= 19 and 0 < int(value) < 2**63: return int(value)
     return default
 
+class SettingsForm(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    repo: str | None = None
+    max_concurrent: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = None
+    spend_limit_usd: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+
+    @field_validator("repo")
+    @classmethod
+    def _repo(cls, value, info):
+        if value is not None and value.strip() != info.context["repo"]:
+            raise ValueError("The repository cannot be changed here.")
+        return value
 
 def validate_settings(fields, repo):
-    if fields.get("repo", repo).strip() != repo:
-        return "repo", "The repository cannot be changed here."
-    maximum = number(fields.get("max_concurrent", "1"))
-    if not maximum:
-        return "max_concurrent", "Enter a whole number of at least one."
     try:
-        limit = float(fields.get("spend_limit_usd", "1"))
-        if math.isfinite(limit) and limit > 0:
-            return None
-    except ValueError:
-        pass
-    return "spend_limit_usd", "Enter an amount above zero."
-
+        SettingsForm.model_validate(fields, context={"repo": repo})
+    except ValidationError as exc:
+        field = exc.errors()[0]["loc"][0]
+        message = {"repo": "The repository cannot be changed here.",
+                   "max_concurrent": "Enter a whole number of at least one.",
+                   "spend_limit_usd": "Enter an amount above zero."}[field]
+        return field, message
+    return None
 
 def create_app(engine, db, config, providers=None):
     app = Flask(__name__, static_folder=None)
@@ -119,13 +122,16 @@ def create_app(engine, db, config, providers=None):
     mounted_secret = secret_path.read_text().strip() if secret_path.exists() else ""
 
     def signin(c=None):
-        if providers is not None and hasattr(providers, "signin"):
-            return providers.signin(c)
+        if providers is not None and hasattr(providers, "signin"): return providers.signin(c)
         configured = bool(mounted_id and mounted_secret and public)
         return dict(version=0, configured=configured, mounted=configured, disabled=False,
                     state="Mounted" if configured else "Not set up", client_id=mounted_id,
                     secret=mounted_secret, public=public,
                     callback=public + "/auth/github/callback" if public else "")
+
+    def oauth(sig):
+        return OAuth2Client(sig["client_id"], sig["secret"], redirect_uri=sig["callback"],
+                            token_endpoint_auth_method="client_secret_post")
 
     if providers is not None and hasattr(providers, "local_admin"):
         providers.local_admin = lambda: any(role == "admin" for role, _ in users.values())
@@ -150,8 +156,7 @@ def create_app(engine, db, config, providers=None):
 
     @app.errorhandler(Exception)
     def unexpected(exc):
-        if isinstance(exc, HTTPException):
-            return exc
+        if isinstance(exc, HTTPException): return exc
         return error(500, "The request could not be completed.")
 
     def session(sid):
@@ -160,21 +165,18 @@ def create_app(engine, db, config, providers=None):
         if row:
             name = row["login"]
             if row["github"] is not None:
-                if not signin()["configured"] or name.lower() not in allowed:
-                    return None
+                if not signin()["configured"] or name.lower() not in allowed: return None
                 return dict(row, role="admin" if name.lower() == github_admin else "member", author=name)
             if name in users:
                 return dict(row, role=users[name][0], author="local:" + name)
 
     @app.before_request
     def authorize():
-        if request.endpoint in (None, "health", "ready", "asset", "login", "github_start", "github_callback"):
-            return
+        if request.endpoint in (None, "health", "ready", "asset", "login", "github_start", "github_callback"): return
         g.sid = digest(request.cookies.get(COOKIE, ""))
         g.user = session(g.sid)
         if not g.user:
-            if request.endpoint in ("page", "logout"):
-                return redirect("/login", 303)
+            if request.endpoint in ("page", "logout"): return redirect("/login", 303)
             return error(401, "Sign in required.")
         if request.method == "POST" or (request.endpoint == "stream" and "Origin" in request.headers):
             if request.headers.get("Origin", "").lower().rstrip("/") not in origins:
@@ -234,8 +236,7 @@ def create_app(engine, db, config, providers=None):
             conn.execute("DELETE FROM web_attempts WHERE greatest(expires,locked)<=now()")
             row = conn.execute("SELECT *,locked>now() AS blocked FROM web_attempts WHERE bucket=%s",
                                (bucket,)).fetchone()
-            if row and (row["blocked"] or (github and row["attempts"] >= 20)):
-                return False
+            if row and (row["blocked"] or (github and row["attempts"] >= 20)): return False
             if success:
                 conn.execute("DELETE FROM web_attempts WHERE bucket=%s", (bucket,))
             else:
@@ -247,8 +248,7 @@ def create_app(engine, db, config, providers=None):
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
-        if request.method != "POST":
-            return login_page()
+        if request.method != "POST": return login_page()
         if "Origin" in request.headers and request.headers["Origin"].lower().rstrip("/") not in origins:
             return login_page("Cross-site sign-in refused.", 403)
         name = request.form.get("username", "").strip()
@@ -271,18 +271,16 @@ def create_app(engine, db, config, providers=None):
         sig = signin()
         if not sig["configured"]:
             abort(404)
-        if not permit("start", github=True):
-            return login_page("Too many GitHub sign-in attempts.", 429)
+        if not permit("start", github=True): return login_page("Too many GitHub sign-in attempts.", 429)
         state, browser, verifier = (secrets.token_hex(32) for _ in range(3))
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         with db.connection() as conn:
             conn.execute("DELETE FROM web_oauth WHERE expires<=now()")
             conn.execute("""INSERT INTO web_oauth(state,browser,verifier,signin_version,expires)
                             VALUES (%s,%s,%s,%s,now()+interval '10 minutes')""",
                          (digest(state), digest(browser), verifier, sig["version"]))
-        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state,
-                               code_challenge=challenge, code_challenge_method="S256"))
-        response = redirect("https://github.com/login/oauth/authorize?" + query, 303)
+        url, _ = oauth(sig).create_authorization_url("https://github.com/login/oauth/authorize",
+                                                     state=state, code_verifier=verifier)
+        response = redirect(url, 303)
         response.set_cookie(OAUTH, browser, path="/auth/github", max_age=600, **FLAGS)
         return response
 
@@ -291,8 +289,7 @@ def create_app(engine, db, config, providers=None):
         sig = signin()
         if not sig["configured"]:
             abort(404)
-        if not permit("callback", github=True):
-            return login_page("Too many GitHub sign-in attempts.", 429)
+        if not permit("callback", github=True): return login_page("Too many GitHub sign-in attempts.", 429)
         with db.connection() as conn:
             row = conn.execute("""DELETE FROM web_oauth WHERE state=%s AND browser=%s AND expires>now()
                                 RETURNING verifier,signin_version""",
@@ -302,17 +299,15 @@ def create_app(engine, db, config, providers=None):
         if not row or not code or request.args.get("error") or row["signin_version"] != sig["version"]:
             return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
         try:
-            data = dict(client_id=sig["client_id"], client_secret=sig["secret"], redirect_uri=sig["callback"],
-                        code=code, code_verifier=row["verifier"])
-            result = httpx.post("https://github.com/login/oauth/access_token", data=data,
-                                headers={"Accept": "application/json"}).raise_for_status().json()
+            result = oauth(sig).fetch_token("https://github.com/login/oauth/access_token", code=code,
+                                            code_verifier=row["verifier"], redirect_uri=sig["callback"],
+                                            headers={"Accept": "application/json"})
             token = result["access_token"]
             ttl = min(43200, int(result.get("expires_in", 43200)))
-            if not isinstance(token, str) or not token or ttl <= 0:
-                raise ValueError
+            if not isinstance(token, str) or not token or ttl <= 0: raise ValueError
             url = config.get("TF_GITHUB_API", "https://api.github.com").rstrip("/") + "/user"
             name = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()["login"]
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        except (httpx.HTTPError, OAuthError, KeyError, TypeError, ValueError):
             return login_page("GitHub sign-in was refused.", 400)
         if not isinstance(name, str) or name.lower() not in allowed:
             return login_page("This GitHub account is not allowed here.", 403)
@@ -360,8 +355,7 @@ def create_app(engine, db, config, providers=None):
 
     @app.route("/api/providers", methods=["GET", "POST"])
     def provider_settings():
-        if providers is None:
-            return error(503, "Provider setup unavailable.")
+        if providers is None: return error(503, "Provider setup unavailable.")
         try:
             if request.method == "POST":
                 providers.update(request.form)
@@ -386,8 +380,7 @@ def create_app(engine, db, config, providers=None):
     @app.get("/api/output")
     def output():
         ticket = number(request.args.get("ticket"))
-        if not ticket:
-            return error(400, "A ticket number is required.")
+        if not ticket: return error(400, "A ticket number is required.")
         after = number(request.args.get("after"), 0)
         lines = engine.output(ticket, after)
         return jsonify(lines=lines, next=max((line["seq"] for line in lines), default=after))
@@ -407,8 +400,7 @@ def create_app(engine, db, config, providers=None):
             if "workflow_edit" in fields and fields["workflow_edit"] != "reset":
                 try:
                     fields["workflow_edit"] = json.loads(fields["workflow_edit"])
-                    if not isinstance(fields["workflow_edit"], list):
-                        raise ValueError
+                    if not isinstance(fields["workflow_edit"], list): raise ValueError
                 except (ValueError, RecursionError):
                     return error(400, "Invalid workflow steps.")
             problem = validate_settings(fields, config["TF_REPO"])
@@ -424,8 +416,7 @@ def create_app(engine, db, config, providers=None):
         elif cmd not in ("pause", "resume"):
             raw = n or request.args.get("t")
             ticket = number(fields.get("number", raw) if cmd == "message" else raw)
-            if not ticket:
-                return error(400, "A ticket number is required.")
+            if not ticket: return error(400, "A ticket number is required.")
             if cmd in ("merge", "close", "fix_conflict") and not fields.get("sha", "").strip():
                 return error(400, "A commit id is required.")
         user = g.user
@@ -465,8 +456,7 @@ def create_app(engine, db, config, providers=None):
     @app.get("/api/stream")
     def stream():
         ticket = number(request.args.get("ticket"))
-        if "ticket" in request.args and not ticket:
-            return error(400, "A valid ticket number is required.")
+        if "ticket" in request.args and not ticket: return error(400, "A valid ticket number is required.")
         sid, stream_id = g.sid, secrets.token_hex(16)
         cursor = number(request.headers.get("Last-Event-ID"), 0)
         with db.connection() as conn, conn.transaction():

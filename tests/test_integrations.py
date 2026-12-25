@@ -6,6 +6,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import pytest
+from github import Auth
+from github.Requester import Requester
 
 from factory.hooks import hooks
 from factory.linear import Linear
@@ -312,8 +314,18 @@ def test_provider_changes_across_nodes(system, monkeypatch):
         }
         return httpx.Response(200, json=data[request.url.path], request=request)
 
+    def github_json(self, verb, url, parameters=None, headers=None, input=None):
+        path = url.split("?")[0]
+        calls.append(path)
+        return 200, {}, {
+            "/repos/org/repo/installation": dict(id=1, permissions=permissions),
+            "/app/installations/1/access_tokens": dict(token="synthetic", expires_at="2099-01-01T00:00:00Z"),
+            "/repos/org/repo": dict(full_name="org/repo"),
+        }[path]
+
     monkeypatch.setattr(httpx.Client, "send", respond)
-    monkeypatch.setattr(GitHub, "_jwt", lambda self: "synthetic")
+    monkeypatch.setattr(Requester, "requestJson", github_json)
+    monkeypatch.setattr(Auth.AppAuth, "token", lambda self: "synthetic")
     providers.update(dict(provider="github", version="0", action="connect", app_id="123", pem="synthetic"))
     refresh_providers(second, other)
     assert second.host is second.tracker is second.publisher.host

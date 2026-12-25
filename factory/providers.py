@@ -7,24 +7,47 @@ import re
 import socket
 from contextlib import nullcontext
 from urllib.parse import urlsplit
-
 import httpx
 from cryptography.fernet import Fernet
-
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 class InvalidSetup(Exception):
     pass
 
-
 def _require(ok, message):
-    if not ok:
-        raise InvalidSetup(message)
+    if not ok: raise InvalidSetup(message)
 
+class Form(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    action: str = ""
+    version: str = ""
+    base_url: str = ""
+    model: str = ""
+    key: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    secret: str = ""
 
-def valid_model(value):
-    return isinstance(value, str) and len(value) <= 160 and bool(
-        re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
+    @field_validator("base_url")
+    @classmethod
+    def _url(cls, value):
+        if value:
+            model_url(value)
+        return value
 
+    @field_validator("model")
+    @classmethod
+    def _model(cls, value):
+        if value and (len(value) > 160 or not re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value)):
+            raise ValueError("Enter a valid default model name.")
+        return value
+
+def _form(data):
+    try:
+        return Form.model_validate(data)
+    except ValidationError as exc:
+        problem = exc.errors()[0]
+        raise InvalidSetup(str(problem.get("ctx", {}).get("error") or problem["msg"])) from None
 
 def public_ip(value):
     try:
@@ -36,12 +59,10 @@ def public_ip(value):
     except ValueError:
         return False
 
-
 def model_url(raw):
     _require(isinstance(raw, str) and raw and len(raw) <= 2048 and not any(c.isspace() for c in raw)
              and "\\" not in raw, "Enter an HTTPS base URL.")
-    _require("@" not in raw and "?" not in raw and "#" not in raw,
-             "Use a base URL without credentials, a query string or a fragment.")
+    _require("@" not in raw and "?" not in raw and "#" not in raw, "Use a base URL without credentials, a query string or a fragment.")
     try:
         parsed = urlsplit(raw)
         port = parsed.port
@@ -53,10 +74,8 @@ def model_url(raw):
     _require(port is None or 1 <= port <= 65535, "Enter a valid port in the base URL.")
     host = parsed.hostname.lower()
     netloc = f"[{host}]" if ":" in host else host
-    if port is not None and port != 443:
-        netloc += f":{port}"
+    netloc += f":{port}" if port not in (None, 443) else ""
     return f"https://{netloc}{parsed.path.rstrip('/')}", host, port or 443
-
 
 def model_addresses(host, port):
     try:
@@ -71,7 +90,6 @@ def model_addresses(host, port):
             ips.append(ip)
     _require(ips, "The base URL host could not be resolved.")
     return ips
-
 
 class Providers:
     invalid = InvalidSetup
@@ -99,8 +117,7 @@ class Providers:
         query = f"SELECT {version_col},{payload_col} FROM provider_settings"
         with (self.pool.connection() if c is None else nullcontext(c)) as conn:
             row = conn.execute(query).fetchone()
-        if not row:
-            return 0, {}
+        if not row: return 0, {}
         payload = row[payload_col]
         return row[version_col], json.loads(self.box.decrypt(payload)) if payload else {}
 
@@ -121,8 +138,7 @@ class Providers:
         enabled = bool(value.get("client_id") and value.get("secret") and public
                        and (version == 0 or value.get("enabled")))
         source = "mounted" if version == 0 else ("saved" if value.get("enabled") else "disabled")
-        if version == 0 and not enabled:
-            source = "off"
+        source = "off" if version == 0 and not enabled else source
         active = version == 0 or bool(value.get("enabled"))
         client_id, secret = (value.get("client_id", ""), value.get("secret", "")) if active else ("", "")
         state = dict(mounted="Mounted", saved="Saved", disabled="Disabled", off="Not set up")[source]
@@ -150,8 +166,7 @@ class Providers:
                 if not values.get("model"):
                     result[name]["fields"].pop("model", None)
                 if not changes.get("model") and self.env_model:
-                    result[name].update(configured=True, mounted=True, key_present=True,
-                                        env=dict(self.env_model))
+                    result[name].update(configured=True, mounted=True, key_present=True, env=dict(self.env_model))
         return result
 
     def model_config(self, c=None):
@@ -164,40 +179,31 @@ class Providers:
         return json.loads(self.box.decrypt(token)) if self.box and token else None
 
     def set_model(self, c, model):
-        if not self.box:
-            return
+        if not self.box: return
         version, changes = self.read(c)
         old = (self.defaults | changes).get("model")
-        if not isinstance(old, dict) or old.get("model") == model:
-            return
+        if not isinstance(old, dict) or old.get("model") == model: return
         changes["model"] = dict(old, model=model)
-        if not self._write(c, version, changes):
-            raise ValueError("Settings changed. Reload Admin before saving.")
+        if not self._write(c, version, changes): raise ValueError("Settings changed. Reload Admin before saving.")
 
-    def model(self, c=None):
-        return self.model_config(c)[1]
+    def model(self, c=None): return self.model_config(c)[1]
+    def model_addresses(self, host, port): return model_addresses(host, port)
 
     def model_target(self, raw):
         base, host, port = model_url(raw)
         return host, port, urlsplit(base).path.rstrip("/") + "/chat/completions"
 
-    def model_addresses(self, host, port):
-        return model_addresses(host, port)
-
     def update(self, form):
         name, action = form.get("provider"), form.get("action")
-        if name == "model":
-            return self.update_model(form)
-        if name == "signin":
-            return self.update_signin(form)
+        if name == "model": return self.update_model(form)
+        if name == "signin": return self.update_signin(form)
         version, changes = self.read()
         data = self.defaults | changes
         _require(self.box, "Set a shared provider encryption key before setup.")
         _require(str(version) == form.get("version"), "Settings changed. Reload Admin before saving.")
         if action == "select" and name in ("tickets", "code"):
             choices = ("github", "linear", "jira") if name == "tickets" else ("github", "bitbucket")
-            choice = form.get("choice")
-            label = "ticket" if name == "tickets" else "code"
+            choice, label = form.get("choice"), "ticket" if name == "tickets" else "code"
             _require(choice in choices and data.get(choice), f"Configure the selected {label} provider first.")
             self.check(choice, data[choice])
             changes[name] = choice
@@ -214,8 +220,7 @@ class Providers:
                      or form.get("token", "").strip(), "Enter a new API token when changing the Jira site URL.")
             values |= {k: form.get(k, "").strip() or old.get(k, "") for k in self.private[name]}
             self.check(name, values)
-            if action == "test":
-                return
+            if action == "test": return
             changes[name] = values
         else:
             raise InvalidSetup("Unknown provider action.")
@@ -233,10 +238,10 @@ class Providers:
             version, _ = self.read_signin(c)
             _require(str(version) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
             if enabled:
-                _require(public.startswith(("https://", "http://")),
-                         "Set TF_PUBLIC_URL before enabling GitHub sign-in.")
-                client_id = form.get("client_id", "").strip()
-                secret = (form.get("client_secret") or form.get("secret") or "").strip()
+                _require(public.startswith(("https://", "http://")), "Set TF_PUBLIC_URL before enabling GitHub sign-in.")
+                values = _form(form)
+                client_id = (values.client_id or "").strip()
+                secret = (values.client_secret or values.secret or "").strip()
                 _require(client_id and secret, "Enter the GitHub OAuth Client ID and client secret.")
                 value = dict(enabled=True, client_id=client_id, secret=secret)
             else:
@@ -259,16 +264,14 @@ class Providers:
             _require(str(version) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
             old = (self.defaults | changes).get("model") or {}
             base, host, port = model_url(form.get("base_url", "").strip())
-            model = form.get("model", "").strip() or old.get("model", "")
+            model = _form(dict(form, model=form.get("model", "").strip() or old.get("model", ""))).model
             key = form.get("key", "").strip()
-            _require(not model or valid_model(model), "Enter a valid default model name.")
             if not key:
                 _require(old.get("key"), "Enter an API key for the first setup.")
                 _require(base == old.get("base_url"), "Enter a new API key when changing the base URL.")
                 key = old["key"]
             model_addresses(host, port)
-            if action == "test":
-                return
+            if action == "test": return
             if base != old.get("base_url") or key != old.get("key"):
                 route = dict(base_url=old["base_url"], key=old["key"]) if old.get("base_url") and old.get("key") else {}
                 token = self.box.encrypt(json.dumps(route).encode())
@@ -279,15 +282,15 @@ class Providers:
 
     def check(self, name, v):
         if name == "model":
-            _require(all(v.get(k) for k in ("base_url",) + self.private[name]),
-                     "Enter an HTTPS base URL and API key.")
+            _require(all(v.get(k) for k in ("base_url",) + self.private[name]), "Enter an HTTPS base URL and API key.")
             _, host, port = model_url(v["base_url"])
-            _require(not v.get("model") or valid_model(v["model"]), "Enter a valid default model name.")
+            _form(dict(v, model=v.get("model", "")))
             model_addresses(host, port)
             return
         _require(all(v.values()), "Fill in all required fields.")
         try:
             _require(name != "github" or re.fullmatch("[0-9]+", v["app_id"]), "Enter the numeric GitHub App ID.")
+            users = None
             if name not in ("github", "bitbucket"):
                 try:
                     users = json.loads(v["users"])
