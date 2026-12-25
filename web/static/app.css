@@ -42,7 +42,7 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .btn.primary{background:var(--primary); border-color:var(--primary); color:var(--primary-ink)}
 .btn.primary:hover{background:color-mix(in srgb, var(--primary) 88%, var(--fg)); border-color:var(--primary)}
 .btn.primary:active{background:color-mix(in srgb, var(--primary) 80%, var(--fg))}
-.btn.danger{color:var(--bad); border-color:color-mix(in srgb, var(--bad) 40%, var(--line-strong))}
+.btn.danger,.icon-btn.danger:hover{color:var(--bad); border-color:color-mix(in srgb, var(--bad) 40%, var(--line-strong))}
 .btn.danger:hover{background:color-mix(in srgb, var(--bad) 10%, transparent); border-color:var(--bad)}
 .btn.sm{min-height:30px; padding:0 10px; font-size:var(--fs-small); line-height:var(--lh-tight)}
 .btn[disabled]{opacity:.55; cursor:progress}
@@ -52,7 +52,6 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
   background:transparent; border:1px solid transparent; border-radius:var(--radius-md); transition:background .14s ease, color .14s ease, border-color .14s ease;
 }
 .icon-btn:hover{background:color-mix(in srgb, var(--fg) 6%, transparent); color:var(--fg); border-color:var(--line)}
-.icon-btn.danger:hover{color:var(--bad); border-color:color-mix(in srgb, var(--bad) 40%, var(--line-strong))}
 .text-link{display:inline-flex; align-items:center; gap:4px; border-bottom:1px solid var(--line-strong); padding-bottom:1px;
   font:var(--fs-small)/var(--lh-tight) var(--font-body); color:var(--fg-2); text-decoration:none}
 .text-link:hover{color:var(--fg); border-bottom-color:var(--fg-2)}
@@ -127,19 +126,15 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .md pre code{display:block; padding:0; border:0; background:none; font:var(--fs-code)/var(--lh-code) var(--font-data); color:var(--fg-2); white-space:pre; min-width:max-content}
 .md a{color:var(--fg); text-decoration:underline; text-decoration-color:var(--line-strong); text-underline-offset:2px}
 .md a:hover{text-decoration-color:var(--fg-2)}
-.md strong{color:var(--fg); font-weight:600}
+.md strong,.check-list li span strong{color:var(--fg); font-weight:600}
 .md blockquote{margin:8px 0; padding:2px 0 2px 12px; border-left:2px solid var(--line-strong); color:var(--muted)}
 .md hr{border:0; border-top:1px solid var(--line); margin:10px 0}
-.det-summary.md{max-width:64ch; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2)}
-.det-summary.md p{font:inherit; color:inherit; margin:0 0 6px}
-.q-text.md{max-width:64ch; font:calc(var(--fs-base) + 1px)/var(--lh-base) var(--font-body); color:var(--fg)}
 .q-text.md p{font:inherit; font-size:15.5px; line-height:1.55; color:inherit; margin:0 0 8px}
 .outcome > .md p{max-width:64ch; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2)}
-.check-list li span strong{color:var(--fg); font-weight:600}
 .live-cap{display:flex; align-items:center; gap:7px; margin:0 0 8px; padding:6px 9px; border-left:2px solid var(--note);
   background:color-mix(in srgb, var(--note) 7%, transparent); font:var(--fs-small)/var(--lh-tight) var(--font-data); color:var(--fg-2)}
 .live-cap .mark{color:var(--note)}
-.step-text{min-width:0; overflow-wrap:anywhere}
+.step-text,.toast .toast-text{min-width:0; overflow-wrap:anywhere}
 .live-new{margin-top:8px}
 .ci-note{margin:8px 0 0; font:var(--fs-small)/var(--lh-tight) var(--font-body); color:var(--muted); max-width:62ch}
 .fixed-value{min-height:38px; display:flex; align-items:center; padding:8px 10px; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2); background:var(--bg); border:1px solid var(--line); border-radius:var(--radius-md)}
@@ -178,7 +173,6 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
   border-radius:var(--radius-md); font:var(--fs-small)/var(--lh-tight) var(--font-data); animation:toast-in .16s ease-out;
 }
 .toast.error{border-left-color:var(--bad)}
-.toast .toast-text{min-width:0; overflow-wrap:anywhere}
 .toast .icon-btn{width:28px; height:28px}
 @keyframes toast-in{from{opacity:0; transform:translate(-50%, 6px)} to{opacity:1; transform:translate(-50%, 0)}}
 
@@ -288,7 +282,6 @@ dialog.quick-overlay{
 .quick-item.is-active .quick-item-ico{color:var(--fg-2)}
 .quick-item-title{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:var(--fs-code)/var(--lh-code) 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace}
 .quick-item-num{flex:none; font:var(--fs-small)/var(--lh-tight) 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:var(--muted); opacity:.78}
-.quick-hl{color:var(--fg); font-weight:600}
 .quick-empty{padding:16px 12px; font:var(--fs-code)/var(--lh-code) 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:var(--muted)}
 @keyframes quick-in{from{opacity:0; transform:translateY(-6px) scale(.99)} to{opacity:1; transform:none}}
 
@@ -296,7 +289,7 @@ dialog.quick-overlay{
   .quick-overlay{padding:9vh 8px 8px}
   .quick-panel{width:calc(100vw - 16px); max-width:none}
   .quick-list{max-height:calc(8 * 44px)}
-  .quick-item{height:44px; min-height:44px}
+  .quick-item,.shelf-head{height:44px; min-height:44px}
   .side-search .quick-hint{display:none}
 }
 
@@ -312,7 +305,7 @@ dialog.quick-overlay{
 .side-search{display:flex; align-items:center; gap:8px; width:100%; height:34px; padding:0 8px; color:var(--muted); background:var(--bg); border:1px solid var(--line); border-radius:var(--radius-md); font:var(--fs-small)/var(--lh-tight) var(--font-data); text-align:left; transition:border-color .14s ease, color .14s ease}
 .side-search:hover{color:var(--fg-2); border-color:var(--line-strong)}
 .side-search-ico{display:inline-flex; align-items:center; justify-content:center; flex:none; color:var(--muted)}
-.side-search-text{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.side-search-text,.label-picker-value{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .side-search .quick-hint{border-color:var(--line); background:transparent; font-size:var(--fs-small); line-height:var(--lh-base)}
 .side-main{flex:0 1 auto; max-height:40%; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:0 0 8px; outline:none}
 .side-main .grp-needs{padding:6px 10px 6px 12px; min-height:40px}
@@ -631,7 +624,6 @@ dialog.quick-overlay{
 .provider-card {border-top:1px solid var(--line)}
 .label-picker{min-width:0; max-width:100%}
 .label-picker-toggle{display:flex; align-items:center; gap:8px; max-width:100%; min-width:0; text-align:left}
-.label-picker-value{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .label-picker-more{flex:none; color:var(--muted); font-size:12px; white-space:nowrap}
 .label-picker-panel{min-width:0; max-width:100%; margin-top:6px; padding:8px; background:var(--surface); border:1px solid var(--line-strong); border-radius:var(--radius-md)}
 .label-picker-panel > .input-wrap{margin-bottom:6px}
@@ -732,12 +724,10 @@ dialog.quick-overlay{
   .app-shell.detail-open .main-pane,.app-shell.view-admin .main-pane{transform:translateX(0)}
   .main-pane #view,.main-pane .view{height:100%}
   .main-pane .detail{padding:0 14px 24px; max-width:none}
-  .shelf-head{height:44px; min-height:44px}
   .thread-head{padding:10px 12px; gap:8px; align-items:center}
   .thread-head .back{display:inline-flex; min-height:40px; margin:0; flex:none; font-size:12px}
   .thread-head-main{gap:2px}
   .thread-head .det-meta{gap:2px 8px}
-  .thread{gap:14px}
   .thread-msg.is-person .msg-text{max-width:92%}
   .al-long{display:none}
   .al-short{display:inline}
@@ -771,7 +761,7 @@ dialog.quick-overlay{
   .main-pane .view > .tracker.tracker-pizza{padding:10px 22px 2px}
   .thread-tabbar-wrap{padding:0 22px}
   .tab-panel-body{padding:12px 22px 24px}
-  .thread{padding:16px 22px 24px}
+  .thread{gap:14px; padding:16px 22px 24px}
   .thread-actions .btn.view-pr-btn{width:36px; min-width:36px; max-width:36px; padding:0}
   .thread-head-sub{right:12px;max-width:calc(100vw - 24px)}
   .work-line .work-toggle{min-height:36px}
