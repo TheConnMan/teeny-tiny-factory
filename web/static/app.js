@@ -2241,7 +2241,7 @@ function moveSelection(delta) {
 /* ---------- actions ---------- */
 
 const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
-  updated_at: now, summary: text, ...extra
+  updated_at: now, summary: text, summary_html: null, ...extra
 });
 const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
