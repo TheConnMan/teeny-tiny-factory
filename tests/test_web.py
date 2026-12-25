@@ -129,9 +129,12 @@ def test_settings_and_stream(web):
     client, node, engine, *_ = web
     csrf = login(client)
     assert client.get("/api/settings").json == engine.settings.return_value
-    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("spend_limit_usd", "inf")):
+    for key, value in (("repo", "other"), ("max_concurrent", "0"), ("max_concurrent", "-1"), ("spend_limit_usd", "inf")):
         result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, key: value})
         assert key in result.json["fields"]
+    for value in ("4", "10", "20"):
+        result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "max_concurrent": value})
+        assert result.json["ok"]
     for route in ("settings", "pause", "resume"):
         assert client.post("/api/" + route, headers=ORIGIN, data=dict(csrf=csrf)).json["ok"]
         engine.action.assert_called_with(route, None, {}, "root", token=None)
@@ -307,6 +310,58 @@ def test_model_provider_authorization_persistence_rotation_and_validation(web, m
     with pool.connection() as conn:
         conn.execute("DELETE FROM inbox WHERE number=9")
 
+
+def test_model_provider_env_status_precedence_and_redaction(web, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+    from factory.store import Store
+
+    _, _, engine, pool, config = web
+    config["TF_WORKER_SECRET"] = "w" * 32
+    Store(pool)
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+    empty = create_app(engine, pool, config, provider_store(pool, config, lambda _: "")).test_client()
+    login(empty)
+    model = empty.get("/api/providers").json["model"]
+    assert not model["configured"] and not model["key_present"] and "env" not in model
+
+    config.update(TF_MODEL_UPSTREAM="https://openrouter.ai/api/v1", TF_MODEL_KEY="")
+    secret_key = "mounted-model-secret-52"
+    env = provider_store(pool, config, lambda name: secret_key if name == "model-key" else "")
+    assert env.model() is None and env.model_config() == (0, None)
+    admin = create_app(engine, pool, config, env).test_client()
+    csrf = login(admin)
+    response = admin.get("/api/providers")
+    model = response.json["model"]
+    assert model["configured"] and model["mounted"] and model["key_present"]
+    assert model["env"] == {"host": "openrouter.ai", "name": "OpenRouter"}
+    assert secret_key.encode() not in response.data
+    assert b"openrouter.ai/api/v1" not in response.data
+
+    original = socket.getaddrinfo
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    saved = admin.post("/api/providers", headers=ORIGIN, data=dict(
+        csrf=csrf, version="0", provider="model", action="connect",
+        base_url="https://provider.test/v1", key="override-model-key"))
+    assert saved.status_code == 200 and b"override-model-key" not in saved.data
+    assert secret_key.encode() not in saved.data
+    override = saved.json["model"]
+    assert override["configured"] and not override["mounted"] and override["key_present"]
+    assert "env" not in override and override["fields"] == {"base_url": "https://provider.test/v1"}
+    assert env.model()["key"] == "override-model-key"
+
+    with pool.connection() as conn:
+        conn.execute("TRUNCATE provider_settings")
+    config["TF_MODEL_KEY"] = "configured-env-key"
+    direct = provider_store(pool, config, lambda _: "")
+    assert direct.status()["model"]["env"] == {"host": "openrouter.ai", "name": "OpenRouter"}
+    assert "configured-env-key" not in repr(direct.status())
 
 def test_github_signin_admin_saves_rotation_across_replicas(web):
     from factory.main import provider_store

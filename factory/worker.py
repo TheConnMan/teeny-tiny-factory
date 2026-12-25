@@ -316,9 +316,9 @@ def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | Non
     return ("say", text) if typ in ("reasoning", "thinking") and isinstance(text, str) and text.strip() else None
 
 
-def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: str, role: str) -> dict:
+def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: str, role: str, deadline: float | None = None) -> dict:
     opencode_bin = os.environ.get("OPENCODE_BIN", "opencode")
-    timeout_s = float(os.environ.get("TF_AGENT_OPENCODE_TIMEOUT_MS") or 900_000.0) / 1000.0
+    timeout_s = float(os.environ.get("TF_AGENT_OPENCODE_TIMEOUT_MS") or 1_800_000.0) / 1000.0
     mid = model_id(model)
     env = clean_env({"HOME": str(home), "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_RIPGREP_PATH": "/usr/bin/rg", "TMPDIR": "/tmp"})
     cur_prompt = (
@@ -344,7 +344,8 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
             if isinstance(ev, dict) and (mapped := _map_event(ev, texts, state)):
                 client.log(*mapped)
 
-        code, _out, err = run_process(cmd, repo, env, timeout_s, client, "opencode", on_line=on_line)
+        attempt_timeout = timeout_s if deadline is None else min(timeout_s, max(0.001, float(deadline) - time.time()))
+        code, _out, err = run_process(cmd, repo, env, attempt_timeout, client, "opencode", on_line=on_line)
         if state.get("error"):
             raise RuntimeError(f"opencode error: {cut(state['error'], 300, client.grant)}")
         if code != 0:
@@ -394,6 +395,7 @@ def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str,
 
 def execute_task(client: Client, work_dir: Path) -> int:
     task = json.loads(client.req("GET", "/task").decode("utf-8"))
+    deadline = task.get("deadline")
     kind, check_cmd, steps = (task.get("kind") or "").strip(), (task.get("check") or "").strip(), task.get("steps") or DEFAULT_STEPS
     is_check = lambda s: s.get("key") == "check" or (s.get("name", "").strip().lower() == "check" and not s.get("do", "").strip())
     repo, home, tested = work_dir / "repo", Path(os.environ.get("HOME") or str(work_dir / "home")), []
@@ -464,7 +466,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 f"Prior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\n"
                 f"Output:\n{output[-4000:]}\n\nTicket:\n{ticket}"
             )
-            ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer")
+            ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
             if early := _check_early(ans, "outcome", "pr", "implementer"):
                 return early
         return None
@@ -535,7 +537,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             elif step.get("read_only"):
                 before = scan_repo(repo)
                 prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner")
+                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner", deadline=deadline)
                 if scan_repo(repo) != before or any(p.is_symlink() for p in repo.rglob("*")):
                     restore_repo(repo, before)
                     client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
@@ -551,7 +553,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 if cp and start_index > 0:
                     prior += " Partial edits from the previous failed run were restored; continue from them and finish cleanly."
                 prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer")
+                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", deadline=deadline)
                 if isinstance(ans.get("tested"), list):
                     tested.extend(str(x) for x in ans["tested"])
                 if early := _check_early(ans, "outcome", outcome, "implementer"):

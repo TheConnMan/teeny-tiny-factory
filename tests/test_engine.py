@@ -990,6 +990,17 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_settings_concurrency_requires_at_least_one(system):
+    (a, _), _, _, _ = system
+    assert a.settings()["max_concurrent"] == 3
+    for value in ("4", "10", "20"):
+        a.action("settings", None, {"max_concurrent": value}, "alex")
+        assert a.settings()["max_concurrent"] == int(value)
+    for value in ("0", "-1"):
+        with pytest.raises(ValueError, match="Enter a whole number of at least one."):
+            a.action("settings", None, {"max_concurrent": value}, "alex")
+
+
 def test_valid_model_accepts_multi_segment_ids():
     from factory.domain import valid_model
 
@@ -1336,6 +1347,60 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     b.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     assert a.state()["tickets"][0]["kind"] == "conflict"
+
+
+def test_sync_reconciles_tracked_pulls_without_label(system):
+    (a, b), repo, _, _ = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="pr_open", run=1, pr_number=9, head_sha="a" * 40,
+                      published_sha="a" * 40, approval=dict(sha="a" * 40, actor="alex", pr=9, at=1))
+        a.save(c, ticket)
+    calls = []
+
+    def current(number, state="open", ci="running"):
+        calls.append(number)
+        return dict(number=9, state=state, merged_at="2026-01-01T00:00:00Z" if state == "merged" else None,
+                    head=dict(ref="teeny-tiny/7-1", sha="a" * 40), base=dict(ref="main"),
+                    html_url="https://example.test/9", ci=ci, mergeable=True)
+
+    repo.issues = lambda label: []
+    repo.pulls = lambda: []
+    repo.pr = lambda number: current(number)
+    b.sync()
+    assert calls == [9]
+    assert a.state()["tickets"][0]["status"] == "waiting_ci"
+    assert a.state()["tickets"][0]["ci"] == "running"
+    repo.pr = lambda number: current(number, state="closed", ci="passed")
+    b.sync()
+    assert calls == [9, 9]
+    assert a.state()["tickets"][0]["status"] == "closed"
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert "approval" not in ticket
+        ticket.update(status="pr_open", approval=dict(sha="a" * 40, actor="alex", pr=9, at=1))
+        a.save(c, ticket)
+    repo.pr = lambda number: current(number, state="merged", ci="passed")
+    b.sync()
+    assert calls == [9, 9, 9]
+    assert a.state()["tickets"][0]["status"] == "merged"
+    with a.store.lock(7) as c:
+        assert "approval" not in a.store.ticket(c, 7)
+
+    # An open PR already refreshed through the active issue label is not fetched twice.
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(status="pr_open", approval=dict(sha="a" * 40, actor="alex", pr=9, at=1))
+        a.save(c, ticket)
+    repo.issues = lambda label: repo.__class__.issues(repo, label)
+    repo.pulls = lambda: [dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="a" * 40),
+                              base=dict(ref="main"), html_url="https://example.test/9")]
+    calls.clear()
+    repo.pr = lambda number: current(number, ci="passed")
+    b.sync()
+    assert calls == [9]
+    assert a.state()["tickets"][0]["status"] == "pr_open"
 
 
 def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):

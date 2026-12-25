@@ -88,7 +88,8 @@ def number(raw, default=None):
 def validate_settings(fields, repo):
     if fields.get("repo", repo).strip() != repo:
         return "repo", "The repository cannot be changed here."
-    if not number(fields.get("max_concurrent", "1")):
+    maximum = number(fields.get("max_concurrent", "1"))
+    if not maximum:
         return "max_concurrent", "Enter a whole number of at least one."
     try:
         limit = float(fields.get("spend_limit_usd", "1"))

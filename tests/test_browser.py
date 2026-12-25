@@ -1004,6 +1004,7 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
             workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
             card.get_by_text("Set up", exact=True).click()
             assert card.get_by_label("Default model", exact=True).count() == 0
             card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
@@ -1060,6 +1061,51 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             assert providers.model()["key"] == "browser-model-key-2"
             assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+def test_admin_model_env_provider_status_and_override(system, tmp_path, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    secret = "mounted-browser-model-secret"
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32,
+                                          TF_MODEL_UPSTREAM="https://openrouter.ai/api/v1"),
+                               lambda name: secret if name == "model-key" else "")
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text(
+                "Configured (env · OpenRouter/openrouter.ai)")
+            card.get_by_text("Configure", exact=True).click()
+            assert secret not in page.content()
+            card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            card.get_by_label("API key", exact=True).fill("browser-override-key")
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            assert secret not in page.content() and "browser-override-key" not in page.content()
+            page.reload()
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Configured")
+            assert "env" not in providers.status()["model"]
+            assert providers.model()["key"] == "browser-override-key"
+            assert secret not in page.content()
             assert not errors
         finally:
             browser.close()
@@ -1330,6 +1376,93 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
                     page.locator("a.back").click()
                 expect(page).to_have_url(origin + "/")
                 fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 71, "title": "Running work", "status": "running", "updated_at": now},
+        {"number": 72, "title": "Finished work", "status": "stopped", "updated_at": now - 1},
+        {"number": 73, "title": "Fresh work", "status": "running", "updated_at": now - 2},
+    ])
+    save_ticket(node, 71, run=1, started_at=now - 30)
+    save_ticket(node, 72, run=1, started_at=now - 120, ended_at=now - 60)
+    save_ticket(node, 73, run=1, started_at=now - 5)
+    with pool.connection() as conn:
+        for ticket in (71, 72, 73):
+            for offset, kind, body in (
+                (0, "run", "Ran pytest"),
+                (1, "run", "Ran npm test"),
+                (2, "read", "Read app.js"),
+                (3, "read", "Read mode.js"),
+            ):
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (ticket, 1, now - 20 + offset, kind, body),
+                )
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/71")
+            line = page.locator('.work-line[data-ticket="71"]')
+            expect(line).to_have_count(1)
+            expect(line).to_contain_text("Working")
+            toggle = line.locator(".work-toggle")
+            body = line.locator(".work-body")
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+            expect(line.locator(".live-step-group")).to_have_count(2)
+
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            group = line.locator(".live-step-group").first
+            expect(group).to_have_js_property("open", False)
+            expect(group.locator(".live-step-group-body")).to_be_hidden()
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            with pool.connection() as conn:
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (71, 1, int(time.time()), "say", "Still working"),
+                )
+            save_ticket(node, 71, summary="Live update while open")
+            expect(line).to_contain_text("Still working")
+            expect(page.locator(".detail-pane")).to_contain_text("Live update while open")
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", False)
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+
+            page.goto(origin + "/t/72")
+            finished = page.locator('.work-line[data-ticket="72"]')
+            expect(finished).to_have_count(1)
+            expect(finished).to_contain_text("Worked")
+            expect(finished.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(finished.locator(".work-body")).to_be_hidden()
+            expect(finished.locator(".live-step-group")).to_have_count(2)
+
+            page.goto(origin + "/t/73")
+            fresh = page.locator('.work-line[data-ticket="73"]')
+            expect(fresh).to_have_count(1)
+            expect(fresh).to_contain_text("Working")
+            expect(fresh.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(fresh.locator(".work-body")).to_be_hidden()
             assert not errors
         finally:
             browser.close()

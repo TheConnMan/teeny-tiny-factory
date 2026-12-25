@@ -56,69 +56,10 @@ def _ci(path):
     )
 
 
-def _combined(a, b, line):
-    assignment = r"(\w+) *= *(\d+) *\n"
-    x, y = (re.fullmatch(assignment, s, re.ASCII) for s in (a, b))
-    if x and y and x.groups() == y.groups() and line in (a, b):
-        return True
-    imports = [re.fullmatch(r"from (\w+) import (\w+(?:, \w+)*)\n", s, re.ASCII) for s in (a, b, line)]
-    if not all(imports) or len({m[1] for m in imports}) != 1:
-        return False
-    names = [m[2].split(", ") for m in imports]
-    return all(len(n) == len(set(n)) for n in names) and set(names[0] + names[1]) == set(names[2])
-
-
 def _lines(data):
     if b"\0" in data:
         raise ValueError("Cannot verify a binary conflict.")
     return re.findall(r"[^\n]*\n|[^\n]+$", data.decode())
-
-
-def _extends(before, after):
-    a, b = _lines(before), _lines(after)
-    changes = [(x, y) for x, y in zip(a, b) if x != y]
-    if len(a) != len(b) or len(changes) != 1:
-        return False
-    assertion = (
-        r"( *(?:self\.assertEqual|assert_eq)\(\w+(?:\.\w+)*(?:\(\))?, \[)"
-        r'("[^"\\\x00-\x1f]+"(?:, "[^"\\\x00-\x1f]+")*)(\]\)(?:\r?\n)?)'
-    )
-    x, y = (re.fullmatch(assertion, s, re.ASCII) for s in changes[0])
-    if not x or not y or (x[1], x[3]) != (y[1], y[3]):
-        return False
-    old, new = (re.findall(r'"([^"]+)"', m[2]) for m in (x, y))
-    existing = set(old)
-    return len(new) == len(old) + 1 and [v for v in new if v in existing] == old
-
-
-def _preserves(merged, resolved, head, default):
-    # Consume each hunk in place. Repeated lines elsewhere cannot cover a deletion.
-    lines, result = _lines(merged), _lines(resolved)
-    start, end = f"<<<<<<< {head}\n", f">>>>>>> {default}\n"
-    i = j = 0
-    seen = False
-    while i < len(lines):
-        if lines[i] != start:
-            if j >= len(result) or lines[i] != result[j]:
-                return False
-            i += 1
-            j += 1
-            continue
-        seen = True
-        mid = lines.index("=======\n", i + 1)
-        stop = lines.index(end, mid + 1)
-        a, b = lines[i + 1 : mid], lines[mid + 1 : stop]
-        if not a or not b:
-            return False
-        size = len(a) + len(b)
-        if result[j : j + size] in (a + b, b + a):
-            j += size
-        elif size == 2 and j < len(result) and _combined(a[0], b[0], result[j]):
-            j += 1
-        else:
-            return False
-        i = stop + 1
-    return seen and j == len(result)
 
 
 def _tree(git, ref):
@@ -126,14 +67,15 @@ def _tree(git, ref):
     for row in git("ls-tree", "-rz", ref).split(b"\0")[:-1]:
         info, path = row.decode().split("\t", 1)
         mode, _, sha = info.split()
-        if mode not in ("100644", "100755"):
-            raise ValueError("Symlinks and submodules are unsupported.")
+        if mode not in ("100644", "100755", "120000", "160000"):
+            raise ValueError("Unsupported file mode.")
         entries[_path(path)] = (mode, sha)
     return entries
 
 
 def _archive(git, entries):
     data = io.BytesIO()
+    entries = {p: e for p, e in entries.items() if e[0] not in ("120000", "160000")}
     ids = "".join(sha + "\n" for _, sha in entries.values()).encode()
     blobs = io.BytesIO(git("cat-file", "--batch", data=ids))
     with tarfile.open(fileobj=data, mode="w:gz") as tar:
@@ -182,7 +124,10 @@ def _apply(git, directory, meta, files):
         raise ValueError("Invalid publication data.")
     result = merged.copy()
     for path, encoded in files.items():
-        if _generated(_path(path)):
+        path = _path(path)
+        if merged.get(path, ("",))[0] in ("120000", "160000"):
+            raise ValueError("Symlinks and submodules cannot be edited.")
+        if _generated(path):
             continue
         if encoded is None:
             result.pop(path, None)
@@ -214,18 +159,14 @@ def _apply(git, directory, meta, files):
     if meta["conflict"]:
         if not conflicts and result != merged:
             raise ValueError("Clean merge must match Git.")
-        for path, entry in merged.items():
-            if path not in conflicts and result.get(path) == entry:
-                continue
-            if path not in result:
-                raise ValueError("Lost merged file " + path)
-            before, after = (git("cat-file", "blob", e[1]) for e in (entry, result[path]))
-            if path in conflicts:
-                if _preserves(before, after, meta["base"], meta["default_sha"]):
-                    continue
-            elif entry[0] == "100644" and not path.startswith(".github/") and _extends(before, after):
-                continue
-            raise ValueError("Lost merged lines in " + path)
+        for path in merged:
+            if path not in conflicts:
+                if path not in result:
+                    raise ValueError("Lost merged file " + path)
+            elif path in result and re.search(
+                    rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)",
+                    git("cat-file", "blob", result[path][1])):
+                raise ValueError("Remaining conflict markers in " + path)
     index = "".join(f"{mode} {sha}\t{p}\0" for p, (mode, sha) in sorted(result.items()))
     git("update-index", "-z", "--index-info", data=index.encode())
     tree = git("write-tree").decode().strip()

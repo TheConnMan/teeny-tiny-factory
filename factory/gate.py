@@ -285,7 +285,7 @@ def create_gate(db, config, providers=None):
 
     @app.get("/task")
     def task():
-        return scrub(dict(g.job["task"], checkpoint=g.job["checkpoint"]))
+        return scrub(dict(g.job["task"], checkpoint=g.job["checkpoint"], deadline=g.job["deadline"]))
 
     @app.get("/source")
     def source():
