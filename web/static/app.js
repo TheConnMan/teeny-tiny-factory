@@ -183,6 +183,13 @@ const extLink = (href, spec, ...args) => {
   const attrs = rest[0]?.constructor === Object ? rest.shift() : {};
   return h(tag, { href, target: '_blank', rel: 'noopener noreferrer', ...attrs }, ...rest);
 };
+const repoLink = (repo, code, cls) => {
+  const slug = String(repo || '');
+  const attrs = { class: cls, 'data-repo': '', 'data-repo-key': `${slug}\0${code || ''}` };
+  const part = slug.split('/')[1];
+  if (!/^[\w-]+\/[\w.-]+$/.test(slug) || part === '.' || part === '..') return h('span', attrs, slug);
+  return extLink(`https://${code === 'bitbucket' ? 'bitbucket.org' : 'github.com'}/${slug}`, 'a', attrs, slug);
+};
 const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
@@ -693,7 +700,10 @@ const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-
 function updateChrome() {
   const d = S.data;
   if (!d) return;
-  $$('[data-repo]').forEach((el) => setIf(el, 'textContent', d.repo || ''));
+  const repoKey = `${d.repo || ''}\0${d.code || ''}`;
+  $$('[data-repo]').forEach((el) => {
+    if (el.dataset.repoKey !== repoKey) el.replaceWith(repoLink(d.repo, d.code, el.className));
+  });
   if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
   setIf($('.side-version'), 'textContent', d.version || 'dev');
   $$('input[name="csrf"]').forEach((el) => setIf(el, 'value', d.csrf || ''));
@@ -2850,7 +2860,7 @@ function renderAdmin() {
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
         icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
         h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
-        h('div.det-meta', 'admin / ', h('span', { 'data-repo': '', text: S.data?.repo || S.settings.repo }),
+        h('div.det-meta', 'admin / ', repoLink(S.data?.repo || S.settings.repo, S.data?.code, 'det-meta-item det-meta-link'),
           h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
       h('div.thread-actions.admin-actions',
         h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },

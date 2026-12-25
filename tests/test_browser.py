@@ -1969,3 +1969,73 @@ def test_home_horizon_logo_and_manual_ticket_selection(system, tmp_path):
             assert not errors
         finally:
             browser.close()
+
+
+def test_repo_links_github_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = login(browser, origin, "alex", width, errors)
+                side = page.locator(".side-repo")
+                expect(side).to_have_text("org/project")
+                expect(side).to_have_attribute("href", "https://github.com/org/project")
+                expect(side).to_have_attribute("target", "_blank")
+                expect(side).to_have_attribute("rel", "noopener noreferrer")
+                fits(page)
+                page.goto(origin + "/admin")
+                admin = page.locator(".admin-head [data-repo]")
+                expect(admin).to_have_text("org/project")
+                expect(admin).to_have_attribute("href", "https://github.com/org/project")
+                expect(admin).to_have_attribute("target", "_blank")
+                expect(admin).to_have_attribute("rel", "noopener noreferrer")
+                fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path):
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    providers = provider_store(
+        pool,
+        dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32, TF_BITBUCKET_USER="bot@org.com"),
+        lambda name: "btok" if name == "bitbucket-token" else "",
+    )
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            with serve(node, pool, tmp_path, providers) as origin:
+                page = login(browser, origin, "alex", 1280, errors)
+                side = page.locator(".side-repo")
+                expect(side).to_have_attribute("href", "https://bitbucket.org/org/project")
+                expect(side).to_have_attribute("target", "_blank")
+                expect(side).to_have_attribute("rel", "noopener noreferrer")
+                page.goto(origin + "/admin")
+                admin = page.locator(".admin-head [data-repo]")
+                expect(admin).to_have_attribute("href", "https://bitbucket.org/org/project")
+                expect(admin).to_have_attribute("target", "_blank")
+                expect(admin).to_have_attribute("rel", "noopener noreferrer")
+            for slug in ("org/..", "not-a-slug", ""):
+                node.repo = slug
+                with serve(node, pool, tmp_path) as origin:
+                    page = login(browser, origin, "alex", 360, errors)
+                    side = page.locator(".side-repo")
+                    expect(side).to_have_text(slug)
+                    assert side.evaluate("el => el.tagName === 'SPAN' && !el.hasAttribute('href')")
+                    fits(page)
+                    page.goto(origin + "/admin")
+                    admin = page.locator(".admin-head [data-repo]")
+                    expect(admin).to_have_text(slug)
+                    assert admin.evaluate("el => el.tagName === 'SPAN' && !el.hasAttribute('href')")
+                    fits(page)
+                    assert not errors
+        finally:
+            browser.close()
