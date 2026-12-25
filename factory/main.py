@@ -94,6 +94,17 @@ def provider_store(pool, config, secret):
 
 
 class Disconnected:
+    can_reopen = False
+    commits = None
+    login = ""
+    author_email = ""
+
+    def reviews(self, number):
+        return []
+
+    def review_comments(self, number):
+        return []
+
     def __getattr__(self, name):
         raise ValueError("Connect a code host in Admin first.")
 
