@@ -20,6 +20,18 @@ def set_starter(t, value):
         t["started_by_id"] = value
 
 
+def missing_setup(status):
+    def ok(name):
+        return bool((status.get(name) or {}).get("configured"))
+    tickets = status.get("tickets", "github")
+    if tickets == "both":
+        tickets = ok("github") and (ok("linear") or ok("jira"))
+    else:
+        tickets = ok(tickets)
+    return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))),
+                           ("model", ok("model"))) if not r]
+
+
 class Engine:
     def __init__(self, store, tracker, host, publisher, cluster, config, external=None, notifications=False, slack=False):
         self.ticket_source = "both"
@@ -250,18 +262,7 @@ class Engine:
         if not p:
             return []
         try:
-            s = p.status()
-
-            def ok(name):
-                return bool((s.get(name) or {}).get("configured"))
-
-            tickets = s.get("tickets", "github")
-            if tickets == "both":
-                tickets = ok("github") and (ok("linear") or ok("jira"))
-            else:
-                tickets = ok(tickets)
-            return [k for k, r in (("tickets", tickets), ("code", ok(s.get("code", "github"))),
-                                   ("model", ok("model"))) if not r]
+            return missing_setup(p.status())
         except (AttributeError, KeyError):
             return ["tickets", "code", "model"]
 
