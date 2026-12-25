@@ -257,7 +257,7 @@ class Client:
         self.req("POST", "/result", {
             "status": status, "summary": redact(summary, self.grant), "question": redact(question, self.grant),
             "files": files or {}, "tested": [redact(item, self.grant) for item in (tested or [])],
-            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks") if key in extra},
+            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks", "repo_check_passed", "held_out_passed", "changed_files", "changed_lines") if key in extra},
         })
         return 0 if status != "failed" else 1
 
@@ -555,7 +555,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 return early
         return None
 
-    def impact_for(files: dict) -> tuple[str, list[str]]:
+    def impact_for(files: dict) -> tuple[str, list[str], int]:
         added = deleted = 0
         for rel, encoded in files.items():
             old = baseline.get(rel, b"").decode("utf-8", "replace").splitlines()
@@ -563,11 +563,22 @@ def execute_task(client: Client, work_dir: Path) -> int:
             for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new).get_opcodes():
                 deleted += i2 - i1 if tag in ("replace", "delete") else 0
                 added += j2 - j1 if tag in ("replace", "insert") else 0
-        return _classify_impact(sorted(files), added, deleted, len(executed), kind,
-                                task.get("extra_protected") or ())
+        impact, reasons = _classify_impact(sorted(files), added, deleted, len(executed), kind, task.get("extra_protected") or ())
+        return impact, reasons, added + deleted
+
+    def check_once(cmd: str, label: str = "Check") -> tuple[bool, str]:
+        if not cmd: return True, ""
+        try:
+            run_check(cmd, label=label)
+        except RuntimeError as exc:
+            client.log("say", str(exc))
+            return False, str(exc)
+        return True, ""
 
     if kind == "check":
-        run_check(check_cmd)
+        ok, failure = check_once(check_cmd)
+        if not ok:
+            raise RuntimeError(failure)
         return client.result("pr", summary="Check passed." if check_cmd else "No check command configured.", tested=tested)
 
     try:
@@ -597,7 +608,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
 
         def run_review(files: dict) -> dict:
             paths = sorted(files)
-            det_impact, reasons = impact_for(files)
+            det_impact, reasons, _ = impact_for(files)
             model = review_step.get("model") or task.get("review_model") or task["default_model"]
             preview = "".join("".join(difflib.unified_diff(
                 baseline.get(rel, b"").decode("utf-8", "replace").splitlines(True),
@@ -618,13 +629,13 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
 
         def finalize() -> int:
-            nonlocal summary
+            nonlocal summary, repo_check_passed
             final_files = current_diff()
             if not final_files:
                 if kind == "message":
                     return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
                 raise RuntimeError("Implementer reported a PR but changed no files.")
-            impact, reasons = impact_for(final_files)
+            impact, reasons, changed_lines = impact_for(final_files)
             review = run_review(final_files) if review_step else None
             if review:
                 if review["verdict"] == "revise":
@@ -643,12 +654,22 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     final_files = current_diff()
                     if not final_files:
                         raise RuntimeError("Implementer reported a PR but changed no files.")
-                    impact, reasons = impact_for(final_files)
+                    impact, reasons, changed_lines = impact_for(final_files)
                     review = run_review(final_files)
                 if IMPACT_ORDER[review["impact"]] > IMPACT_ORDER[impact]:
                     reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
                 impact = max(impact, review["impact"], key=IMPACT_ORDER.get)
             extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
+            if kind == "eval":
+                cmd = check_cmd or planner_cmd
+                repo_check_passed = bool(repo_check_passed)
+                held = task.get("held_out_files") or {}
+                for rel, encoded in held.items():
+                    path = safe_rel_path(repo, rel)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(base64.b64decode(encoded))
+                held_out_passed = check_once(cmd, "Held-out check")[0] if held else True
+                extra.update(repo_check_passed=bool(repo_check_passed), held_out_passed=bool(held_out_passed), changed_files=len(final_files), changed_lines=changed_lines)
             return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
 
         if kind == "conflict":
@@ -676,7 +697,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
             elif is_check(step):
                 saw_check = True
                 cmd = check_cmd or planner_cmd
-                if early := run_check(cmd, ticket, repair=True):
+                if kind == "eval":
+                    repo_check_passed = check_once(cmd, "Repository check")[0]
+                elif early := run_check(cmd, ticket, repair=True):
                     return finish_early(early)
                 if not summary.strip():
                     summary = "Tests passed." if cmd else "No check command configured."

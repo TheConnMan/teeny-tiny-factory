@@ -2,7 +2,7 @@
 import hashlib
 import re
 import time
-from .domain import (ACTIVE, epoch, normalize_review, normalize_review_comment, review_comment_text,
+from .domain import (ACTIVE, DEFAULT_REVIEW, epoch, normalize_review, normalize_review_comment, review_comment_text,
                      project_pr, restore, thread, valid_model, view, workflow)
 
 
@@ -12,6 +12,10 @@ def now():
 
 def safe(text):
     return text.replace("<!--", "<!\u200b--").replace("@", "@\u200b")
+
+
+def _flag(value):
+    return value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "0", "no")
 
 
 def set_starter(t, value):
@@ -40,6 +44,8 @@ class Engine:
         self.revision = store.revision
 
     def save(self, c, t):
+        if t.get("kind") == "eval":
+            return self.store.save(c, t)
         old = self.store.ticket(c, t["number"]) if (self.notifications or self.slack) else None
         if self.notifications:
             messages = {"pr_open": "has a pull request ready for review", "question": "needs an answer",
@@ -232,7 +238,7 @@ class Engine:
     def state(self):
         contacts, can_reopen = self.store.contacts(), self._can_reopen()
         ext_src = getattr(self.external, "source", "")
-        tickets = self.store.tickets()
+        tickets = [t for t in self.store.tickets() if t.get("kind") != "eval"]
         return dict(repo=self.repo, now=now(), base_branch=self.store.get("base", "main"),
                     paused=self.store.get("paused", False),
                     sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.external and self.store.get(f"external_delayed:{ext_src}")),
@@ -255,6 +261,95 @@ class Engine:
 
     def _can_reopen(self):
         return getattr(self.host, "can_reopen", True)
+
+    def promote_eval_case(self, fields, login):
+        raw = fields.get("number", fields.get("ticket", fields.get("ticket_number")))
+        n = raw if type(raw) is int else int(str(raw)) if str(raw).isdigit() else 0
+        with self.store.lock(n) as c:
+            t = self.store.ticket(c, n)
+            if not t: raise ValueError("Ticket not found.")
+            try: pull = self.host.pr(t["pr_number"]) if t.get("pr_number") and self.host else {}
+            except Exception: pull = {}
+            merged = bool(pull.get("merged") or pull.get("merged_at") or t.get("status") == "merged")
+            commit = str(fields.get("merge_commit") or fields.get("merge_commit_sha") or pull.get("merge_commit_sha") or pull.get("merge_commit") or t.get("merge_commit_sha") or t.get("merge_commit") or "")
+            base_in = str(fields.get("base_sha") or t.get("base_sha") or ((pull.get("base") or {}).get("sha") or "") or "")
+            base_sha, held = self.publisher.pin_base(n, base_in, commit, merged) if self.publisher and hasattr(self.publisher, "pin_base") else (base_in, {})
+            held = fields.get("held_out_files", held)
+            data = dict(ticket=n, prompt=str(fields.get("prompt", t.get("body") or t.get("title") or "")), expected_outcome=str(fields.get("expected_outcome") or "pr").strip(), check_override=str(fields.get("check_override") or ""),
+                        held_out_files=held if isinstance(held, dict) else {}, enabled=_flag(fields.get("enabled", True)), base_sha=base_sha, created_by=login, created_at=now())
+            return dict(data, id=self.store.save_eval_case(c, data))
+
+    def update_eval_case(self, case_id, fields, login):
+        with self.store.lock(-100000000 - case_id) as c:
+            if not (case := self.store.eval_case(c, case_id)): raise ValueError("Eval case not found.")
+            case.update({key: str(fields[key]) for key in ("prompt", "expected_outcome", "check_override") if key in fields})
+            if "held_out_files" in fields and isinstance(fields["held_out_files"], dict):
+                case["held_out_files"] = fields["held_out_files"]
+            if "enabled" in fields: case["enabled"] = _flag(fields["enabled"])
+            self.store.save_eval_case(c, dict(case, updated_at=now()), case_id)
+            return dict(case, id=case_id)
+
+    def get_eval_case(self, case_id):
+        with self.store.pool.connection() as c:
+            if not (case := self.store.eval_case(c, case_id)): raise ValueError("Eval case not found.")
+        return case
+
+    def eval_cases(self): return self.store.eval_cases()
+
+    def create_eval_suite(self, fields, login):
+        raw = fields.get("cases", fields.get("case_ids"))
+        ids = [int(x) if isinstance(x, int) or str(x).isdigit() else 0 for x in raw] if isinstance(raw, list) else []
+        if not ids or not all(ids): raise ValueError("Choose at least one enabled eval case.")
+        variants = fields.get("variants")
+        if not isinstance(variants, list) or not variants: raise ValueError("Provide at least one model and workflow variant.")
+        try: total = float(fields.get("spend_limit_usd"))
+        except (TypeError, ValueError): raise ValueError("Enter a positive spend limit.")
+        if not (total > 0 and total < float("inf")): raise ValueError("Enter a positive spend limit.")
+        with self.store.lock(-200000000) as c:
+            cases = [self.store.eval_case(c, cid) for cid in ids]
+            if any(not case or not case.get("enabled", True) for case in cases): raise ValueError("Choose enabled eval cases only.")
+            prepared = []
+            for variant in variants:
+                if not isinstance(variant, dict) or not valid_model(str(variant.get("model") or "").strip()):
+                    raise ValueError("Enter a valid model for each eval variant.")
+                model = str(variant.get("model") or "").strip()
+                wf = variant.get("workflow")
+                if wf is None: wf = self.store.get("workflow", "", c=c)
+                plan, wf = (workflow("", wf), "") if isinstance(wf, list) else (workflow(wf), wf)
+                if not any(step.get("review") for step in plan["steps"]):
+                    plan["steps"].insert(-1, dict(DEFAULT_REVIEW, key=f"s{len(plan['steps'])}", state="pending"))
+                prepared.append((model, wf, plan))
+            share = total / (len(cases) * len(prepared))
+            suite = dict(case_ids=ids, variants=[dict(model=m, workflow=w) for m, w, _ in prepared], spend_limit_usd=total, created_by=login, created_at=now(), runs=[])
+            suite_id = self.store.save_eval_suite(c, suite)
+            runs = []
+            for case in cases:
+                for vi, (model, wf, plan) in enumerate(prepared):
+                    n = self.store.eval_number(c)
+                    ticket = dict(case, number=n, title=f"Eval case {case['id']}", body=case.get("prompt", ""), created_at=now(), updated_at=now(), status="queued",
+                                  started_by=login, run=0, messages=[], summary="", steps=[], kind="eval", request="", suite_id=suite_id, variant=vi, model=model, workflow=wf, plan=plan, spend_limit_usd=share)
+                    self.store.save(c, ticket)
+                    runs.append(dict(number=n, case_id=case["id"], variant=vi, model=model, workflow=wf, spend_limit_usd=share))
+            suite["runs"] = [r["number"] for r in runs]
+            self.store.save_eval_suite(c, suite, suite_id)
+            return dict(suite, id=suite_id, runs=runs)
+
+    def get_eval_suite(self, suite_id):
+        with self.store.pool.connection() as c:
+            suite = self.store.eval_suite(c, suite_id)
+        if not suite: raise ValueError("Eval suite not found.")
+        rows = sorted((t for t in self.store.tickets() if t.get("kind") == "eval" and t.get("suite_id") == suite_id), key=lambda x: x["number"])
+        variants = []
+        for vi, v in enumerate(suite.get("variants") or []):
+            group = [r for r in rows if r["variant"] == vi]
+            n = len(group)
+            rate = lambda key: sum(1 for r in group if r.get(key)) / n if n else 0.0
+            durations = sorted(float(r.get("duration_s") or 0) for r in group)
+            median = 0.0 if not durations else durations[n // 2] if n % 2 else (durations[n // 2 - 1] + durations[n // 2]) / 2
+            total, passed = sum(float(r.get("cost_usd") or 0) for r in group), sum(1 for r in group if r.get("outcome_ok"))
+            approve = sum(1 for r in group if isinstance(r.get("review"), dict) and r["review"].get("verdict") == "approve") / n if n else 0.0
+            variants.append(dict(variant=vi, model=v.get("model"), workflow=v.get("workflow"), runs=n, outcome_pass_rate=rate("outcome_ok"), repo_check_pass_rate=rate("repo_check_passed"), held_out_pass_rate=rate("held_out_passed"), review_approve_rate=approve, total_cost_usd=total, cost_per_pass_usd=total / passed if passed else 0.0, median_duration_s=median))
+        return dict(suite, id=suite_id, cases=rows, runs=rows, variants=variants)
 
     def action(self, cmd, number, fields, login, token=None, github_id=None):
         with self.store.lock(number or 0) as c:
@@ -473,7 +568,7 @@ class Engine:
                     self.store.put(sync, f"external_synced:{src}", started)
             for ticket in self.store.tickets():
                 n = ticket["number"]
-                if ticket.get("status") not in ("queued", "running") or ticket.get("pr_number"):
+                if ticket.get("status") not in ("queued", "running") or ticket.get("pr_number") or ticket.get("kind") == "eval":
                     continue
                 if ticket.get("external_id"):
                     tracker, active = (self.external if self._external_match(ticket) else None), external_visible
@@ -801,6 +896,9 @@ class Engine:
         self.store.cancel(c, t["number"])
         self._complete_steps(t)
         t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
+        if t.get("kind") == "eval":
+            t.update(outcome_ok=False, repo_check_passed=False, held_out_passed=False, changed_files=0, changed_lines=0,
+                     duration_s=max(0, now() - (t.get("started_at") or now())))
 
     def advance(self, c, t):
         n = t["number"]
@@ -811,6 +909,19 @@ class Engine:
                 return
             self.store.model_lock(c)
             s = self.settings(c)
+            if t.get("kind") == "eval":
+                plan, model = t["plan"], t["model"]
+                job_id = self.store.claim(c, n, s["max_concurrent"], now())
+                if not job_id: return
+                models = [step.get("model") or model for step in plan["steps"]]
+                t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0) + 1, updated_at=now(), steps=plan["steps"], models=list(dict.fromkeys(models)))
+                t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
+                task = {**plan, "worker_image": self.cluster.image, "default_model": model, "spend_limit_usd": t["spend_limit_usd"],
+                        "auto_ci": False, "check": t.get("check_override") or plan.get("check", ""), "check_override": t.get("check_override", ""),
+                        "held_out_files": t.get("held_out_files") or {}, "expected_outcome": t.get("expected_outcome", "pr"),
+                        **{k: t[k] for k in ("number", "title", "body", "kind", "request")}}
+                t["task"] = task
+                return
             if "workflow_error" in s:
                 raise ValueError(s["workflow_error"])
             plan = workflow(s["workflow"])
@@ -849,8 +960,10 @@ class Engine:
             self.finish(c, t, job)
             return
         if not job["prepared"]:
-            source, meta = self.publisher.prepare(n, t["branch"], t.get("head_sha", ""),
-                                                 t["kind"] == "conflict", deadline=deadline)
+            if t.get("kind") == "eval":
+                source, meta = self.publisher.prepare(n, t["branch"], "", False, deadline=deadline, base_sha=t.get("base_sha", ""), exclude=set((t.get("held_out_files") or {}).keys()))
+            else:
+                source, meta = self.publisher.prepare(n, t["branch"], t.get("head_sha", ""), t["kind"] == "conflict", deadline=deadline)
             meta["repair_ci"] = t["kind"] == "ci"
             task = t.pop("task")
             resume = t.pop("resume", None)
@@ -905,6 +1018,15 @@ class Engine:
         n = t["number"]
         status = result["status"]
         summary = safe(result.get("summary", ""))[:30000]
+        if t.get("kind") == "eval":
+            review = result.get("review") if isinstance(result.get("review"), dict) else None
+            t.update(status=status, summary=summary, cost_usd=job["spent"], tested=result.get("tested", []), ended_at=now(), updated_at=now(),
+                     outcome_ok=status == t.get("expected_outcome", "pr"), repo_check_passed=bool(result.get("repo_check_passed")),
+                     held_out_passed=bool(result.get("held_out_passed")), impact=result.get("impact"), review=review,
+                     changed_files=result.get("changed_files", len(result.get("files", {}))), changed_lines=result.get("changed_lines", 0),
+                     duration_s=max(0, now() - (t.get("started_at") or now())))
+            self.store.cancel(c, n)
+            return
         t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []),
                  ended_at=now(), updated_at=now(),
                  **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})

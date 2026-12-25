@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS slack_runs(
 CREATE TABLE IF NOT EXISTS decision_events(id bigserial PRIMARY KEY, at bigint NOT NULL,
  event_key text UNIQUE NOT NULL, ticket bigint, interface text, actor text, kind text NOT NULL,
  data jsonb NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS eval_cases(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, data jsonb NOT NULL);
+CREATE TABLE IF NOT EXISTS eval_suites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, data jsonb NOT NULL);
+CREATE SEQUENCE IF NOT EXISTS eval_ticket_seq START 1000000000000000;
 """
 
 
@@ -151,11 +154,30 @@ class Store:
         return c.execute("""SELECT number FROM inbox
             WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
 
+    def eval_cases(self):
+        with self.pool.connection() as c:
+            return [dict(r["data"], id=r["id"]) for r in c.execute("SELECT id,data FROM eval_cases ORDER BY id")]
+    def eval_case(self, c, item_id): return self._eval_get(c, "eval_cases", item_id)
+    def save_eval_case(self, c, data, item_id=None): return self._eval_save(c, "eval_cases", data, item_id)
+    def eval_suite(self, c, item_id): return self._eval_get(c, "eval_suites", item_id)
+    def save_eval_suite(self, c, data, item_id=None): return self._eval_save(c, "eval_suites", data, item_id)
+    def eval_number(self, c): return c.execute("SELECT nextval('eval_ticket_seq') AS n").fetchone()["n"]
+
+    def _eval_get(self, c, table, item_id):
+        row = c.execute(f"SELECT id,data FROM {table} WHERE id=%s", (item_id,)).fetchone()
+        return dict(row["data"], id=row["id"]) if row else None
+
+    def _eval_save(self, c, table, data, item_id=None):
+        if item_id is None:
+            return c.execute(f"INSERT INTO {table}(data) VALUES(%s) RETURNING id", (Jsonb(data),)).fetchone()["id"]
+        saved = c.execute(f"UPDATE {table} SET data=%s WHERE id=%s RETURNING id", (Jsonb(data), item_id)).fetchone()
+        return item_id if saved else None
+
     def active(self, c=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
                "ORDER BY (data->>'status'='queued'),"
                "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
-               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 ELSE 2 END END,"
+               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 WHEN 'eval' THEN 3 ELSE 2 END END,"
                "data->>'updated_at',number LIMIT 32")
         with self._conn(c) as c:
             return [r["number"] for r in c.execute(sql)]

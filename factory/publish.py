@@ -42,6 +42,10 @@ def _ci(path):
     }
 
 
+_TEST_CI = re.compile(r"(?i)(^|[/_.-])(tests?|specs?|__tests__)([/_.-]|$)|Test\.[^.]+$|(^|/)(\.github|\.circleci|\.buildkite|\.gitlab|\.woodpecker)/|"
+                      r"(^|/)(\.gitlab-ci\.yml|\.travis\.yml|azure-pipelines\.yml|appveyor\.yml|Jenkinsfile|bitbucket-pipelines\.yml|\.drone\.yml|cloudbuild\.ya?ml)$")
+
+
 def _check_markers(data, message):
     if re.search(rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)", data):
         raise ValueError(message)
@@ -229,14 +233,27 @@ class Publisher:
                     raise ValueError("Branch moved during fetch.")
             yield git, directory, default, sha, remote, remote_url
 
-    def prepare(self, number, branch, head, conflict=False, deadline=None):
+    def pin_base(self, number, base_sha="", merge_commit="", merged=False):
+        with self._repo(number, f"teeny-tiny/{number}-1") as (git, _, _, sha, _, _):
+            merge_commit = merge_commit or (sha if merged else "")
+            if not merge_commit:
+                return git("rev-parse", (base_sha or sha) + "^{commit}").decode().strip(), {}
+            base = git("rev-parse", merge_commit + "^1").decode().strip()
+            tree = set(git("ls-tree", "-r", "--name-only", merge_commit).decode().splitlines())
+            files = {_path(path): base64.b64encode(git("show", f"{merge_commit}:{path}")).decode("ascii")
+                     for path in git("diff", "--name-only", base, merge_commit).decode().splitlines()
+                     if _TEST_CI.search(path) and path in tree}
+            return base, files
+
+    def prepare(self, number, branch, head, conflict=False, deadline=None, base_sha="", exclude=()):
         with self._repo(number, branch, deadline) as (git, _, default, sha, remote, _):
             if remote != head or (conflict and not head):
                 raise ValueError("Unexpected branch head.")
-            meta = {"branch": branch, "head": head, "base": head or sha, "default": default,
-                    "default_sha": sha, "conflict": conflict, "date": int(time.time())}
+            base = base_sha or head or sha
+            meta = {"branch": branch, "head": head, "base": base, "default": default, "default_sha": base if base_sha else sha, "conflict": conflict, "date": int(time.time())}
             _validate_meta(meta, branch, default, sha)
             _, merged, _, meta["conflict_files"] = _snapshot(git, meta)
+            if exclude: merged = {path: entry for path, entry in merged.items() if path not in exclude}
             return _archive(git, merged), meta
 
     def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):

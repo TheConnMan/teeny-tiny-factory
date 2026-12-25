@@ -713,7 +713,7 @@ def test_mcp_tools_roles_and_audit(web, tmp_path):
     assert note.status_code == 202
     tools = rpc("tf_viewer", "tools/list").json["result"]["tools"]
     assert {t["name"] for t in tools} == {"get_state", "get_ticket", "get_output", "get_settings",
-                                          "ticket_action", "factory_control", "update_settings"}
+                                          "ticket_action", "factory_control", "update_settings", "eval_action"}
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
     engine.state.return_value = {"tickets": [{"number": 8, "status": "pr_open"}, {"number": 9, "status": "failed"}], "now": 123}
     state = text(call("tf_viewer", "get_state", {"status": "failed"}))

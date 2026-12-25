@@ -135,7 +135,7 @@ def scrub_trace(value, secrets):
     for secret in secrets:
         value = value.replace(secret, "[redacted]")
     return TRACE_SECRET_RE.sub("[redacted]", value)
-MCP_TOOLS = {name: {} for name in "get_state get_ticket get_output get_settings ticket_action factory_control update_settings".split()}
+MCP_TOOLS = {name: {} for name in "get_state get_ticket get_output get_settings ticket_action factory_control update_settings eval_action".split()}
 TICKET_ACTIONS = set("retry stop merge cancel_merge close reopen answer message fix_conflict run_ci dismiss undo".split())
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
@@ -262,7 +262,7 @@ def create_app(engine, db, config, providers=None):
             return error(403, "Cross-site request refused.")
         if request.method == "POST" and not g.token_auth and not secrets.compare_digest(request.form.get("csrf", "").encode(), g.user["csrf"].encode()):
             return error(403, "Invalid form token.")
-        if request.method == "POST" and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
+        if request.method in ("POST", "PATCH") and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
             return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
         if cmd in ("provider_settings", "labels", "settings", "pause", "resume", "tokens", "token_revoke") and g.user["role"] != "admin":
@@ -616,6 +616,43 @@ def create_app(engine, db, config, providers=None):
     for cmd in ("dismiss", "run_ci"):
         app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action, defaults={"cmd": cmd}, methods=["POST"])
 
+    def eval_fields():
+        data = request.get_json(silent=True) if request.is_json else request.form.to_dict()
+        data = data if isinstance(data, dict) else {}
+        for key in ("held_out_files", "variants", "cases", "case_ids"):
+            if isinstance(data.get(key), str):
+                try: data[key] = json.loads(data[key])
+                except (ValueError, RecursionError): pass
+        return data
+
+    @app.route("/api/evals/cases", methods=["GET", "POST"])
+    def eval_cases():
+        if request.method == "GET": return jsonify(ok=True, cases=engine.eval_cases())
+        try:
+            case = engine.promote_eval_case(eval_fields(), g.user["login"])
+            return jsonify(ok=True, case=case, **case)
+        except (ValueError, RuntimeError) as exc: return error(400, str(exc))
+
+    @app.route("/api/evals/cases/<int:case_id>", methods=["GET", "PATCH"])
+    def eval_case(case_id):
+        try:
+            case = engine.get_eval_case(case_id) if request.method == "GET" else engine.update_eval_case(case_id, eval_fields(), g.user["login"])
+            return jsonify(ok=True, case=case, **case)
+        except (ValueError, RuntimeError) as exc: return error(400, str(exc))
+
+    @app.post("/api/evals/suites")
+    def eval_suite_create():
+        if g.user["role"] != "admin": return error(403, "Administrator access is required.")
+        try:
+            suite = engine.create_eval_suite(eval_fields(), g.user["login"])
+            return jsonify(ok=True, suite=suite, **suite)
+        except (ValueError, RuntimeError) as exc: return error(400, str(exc))
+
+    @app.get("/api/evals/suites/<int:suite_id>")
+    def eval_suite(suite_id):
+        try: return jsonify(ok=True, **engine.get_eval_suite(suite_id))
+        except (ValueError, RuntimeError) as exc: return error(404, str(exc))
+
     def rpc(rid, result=None, error=None):
         return jsonify(jsonrpc="2.0", id=rid, **({"error": error} if error else {"result": result}))
     def tool(name, args):
@@ -643,6 +680,18 @@ def create_app(engine, db, config, providers=None):
             cmd = str(args.get("action") or args.get("command") or "")
             if cmd not in ("pause", "resume"): raise ValueError("Invalid factory action.")
             status, result = perform(cmd, {})
+        elif name == "eval_action":
+            action = str(args.get("action") or args.get("command") or "")
+            fields = {k: v for k, v in args.items() if k not in ("action", "command")}
+            if action == "create_suite" and g.user["role"] != "admin": raise ValueError("Administrator access is required.")
+            if action in ("create_case", "promote_case"): result = engine.promote_eval_case(fields, g.user["login"])
+            elif action in ("update_case", "edit_case"): result = engine.update_eval_case(int(fields.get("id") or fields.get("case_id")), fields, g.user["login"])
+            elif action == "get_case": result = engine.get_eval_case(int(fields.get("id") or fields.get("case_id")))
+            elif action == "list_cases": result = dict(cases=engine.eval_cases())
+            elif action == "create_suite": result = engine.create_eval_suite(fields, g.user["login"])
+            elif action == "get_suite": result = engine.get_eval_suite(int(fields.get("id") or fields.get("suite_id")))
+            else: raise ValueError("Invalid eval action.")
+            return result
         else:
             status, result = perform("settings", dict(args["settings"] if isinstance(args.get("settings"), dict) else args))
         if status >= 400 or not result.get("ok"): raise ValueError(result.get("error", "Invalid request."))
@@ -664,7 +713,7 @@ def create_app(engine, db, config, providers=None):
         name, args = params["name"], params.get("arguments") or {}
         if name not in MCP_TOOLS: return rpc(rid, error={"code": -32601, "message": "Unknown tool."})
         role = g.user["role"]
-        if (role != "admin" and name in {"get_settings", "factory_control", "update_settings"}) or (role == "viewer" and name == "ticket_action"):
+        if (role != "admin" and name in {"get_settings", "factory_control", "update_settings"}) or (role == "viewer" and name in {"ticket_action", "eval_action"}):
             return rpc(rid, error={"code": -32601, "message": "Your account has read-only access." if role == "viewer" else "Administrator access is required."})
         try: return rpc(rid, {"content": [{"type": "text", "text": json.dumps(tool(name, args))}], "isError": False})
         except ValueError as exc: return rpc(rid, error={"code": -32602, "message": str(exc)})

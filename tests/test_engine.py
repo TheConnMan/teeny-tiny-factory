@@ -2215,3 +2215,158 @@ def test_north_star_quality_metrics_and_idempotent_sync(system):
     reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
     a.sync()
     assert event_counts() == before
+
+def test_eval_case_promote_edit_and_viewer_403(system, tmp_path):
+    from factory.web import create_app
+
+    (node, _), gh, _jobs, pool = system
+    base = gh.git("rev-parse", "main")
+    gh.git("checkout", "-b", "teeny-tiny/7-19")
+    (gh.path / "tests").mkdir()
+    held = "def test_held():\n    assert True\n"
+    (gh.path / "tests/test_held.py").write_text(held)
+    gh.git("add", ".")
+    gh.git("commit", "-m", "Add held-out test")
+    gh.git("checkout", "main")
+    gh.git("merge", "--no-ff", "teeny-tiny/7-19", "-m", "Merge pull request #9")
+    merge_commit = gh.git("rev-parse", "HEAD")
+    gh.branch = "teeny-tiny/7-19"
+    gh.pr = lambda number: dict(gh.pull(), state="closed", merged=True, merged_at="2026-01-01T00:02:00Z",
+                                merge_commit_sha=merge_commit, base={"ref": "main", "sha": base})
+    with node.store.lock(7) as c:
+        node.store.save(c, dict(number=7, title="Historical", body="Original prompt.", status="merged", pr_number=9,
+                                created_at=1, updated_at=1, run=1, messages=[], steps=[]))
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "api-tokens").write_text("adm:admin:tf_admin\nmem:member:tf_mem\nview:viewer:tf_view\n")
+    app = create_app(node, pool, dict(TF_SECRETS_DIR=str(secrets), TF_REPO=gh.repo, TF_ORIGINS="http://localhost"))
+    client = app.test_client()
+    auth = lambda token: {"Authorization": "Bearer " + token}
+    response = client.post("/api/evals/cases", json={"number": 7}, headers=auth("tf_mem"))
+    assert response.status_code == 200
+    case = response.json["case"]
+    assert case["base_sha"] == base
+    assert case["prompt"] == "Original prompt."
+    assert case["expected_outcome"] == "pr"
+    assert case["held_out_files"] == {"tests/test_held.py": encode(held)}
+    case_id = case["id"]
+    edited = {"prompt": "Tighter prompt", "expected_outcome": "no_pr", "check_override": "pytest -q",
+              "held_out_files": {"tests/test_held.py": encode("changed\n")}, "enabled": False, "base_sha": "deadbeef"}
+    response = client.patch(f"/api/evals/cases/{case_id}", json=edited, headers=auth("tf_mem"))
+    assert response.status_code == 200
+    updated = response.json["case"]
+    assert updated["prompt"] == "Tighter prompt" and updated["expected_outcome"] == "no_pr"
+    assert updated["check_override"] == "pytest -q"
+    assert updated["held_out_files"] == {"tests/test_held.py": encode("changed\n")}
+    assert updated["enabled"] is False and updated["base_sha"] == base
+    assert client.post("/api/evals/cases", json={"number": 7}, headers=auth("tf_view")).status_code == 403
+    assert client.patch(f"/api/evals/cases/{case_id}", json={"prompt": "x"}, headers=auth("tf_view")).status_code == 403
+    listed = client.get("/api/evals/cases", headers=auth("tf_view"))
+    assert listed.status_code == 200 and listed.json["cases"][0]["id"] == case_id
+    assert client.get(f"/api/evals/cases/{case_id}", headers=auth("tf_view")).status_code == 200
+
+
+def test_eval_suite_queues_ordered_and_caps_spend(system):
+    (node, _), _gh, _jobs, pool = system
+    for number, body in ((7, "Prompt one"), (8, "Prompt two")):
+        with node.store.lock(number) as c:
+            node.store.save(c, dict(number=number, title="Case", body=body, status="stopped", created_at=1,
+                                    updated_at=1, run=0, messages=[], steps=[]))
+    one = node.promote_eval_case({"number": 7}, "alex")
+    two = node.promote_eval_case({"number": 8}, "alex")
+    disabled = node.promote_eval_case({"number": 8, "prompt": "Disabled"}, "alex")
+    node.update_eval_case(disabled["id"], {"enabled": False}, "alex")
+    workflow = "check: test -f README.md"
+    with pytest.raises(ValueError):
+        node.create_eval_suite({"cases": [one["id"]], "variants": [{"model": "m1", "workflow": workflow}]}, "alex")
+    with pytest.raises(ValueError):
+        node.create_eval_suite({"cases": [one["id"]], "variants": [{"model": "m1", "workflow": workflow}],
+                                "spend_limit_usd": 0}, "alex")
+    with pytest.raises(ValueError):
+        node.create_eval_suite({"cases": [disabled["id"]], "variants": [{"model": "m1", "workflow": workflow}],
+                                "spend_limit_usd": 2}, "alex")
+    with pytest.raises(ValueError):
+        node.create_eval_suite({"cases": [one["id"]], "variants": [], "spend_limit_usd": 2}, "alex")
+    for number, kind in ((20, "work"), (21, "ci"), (22, "conflict")):
+        with node.store.lock(number) as c:
+            node.store.save(c, dict(number=number, title=kind, body="", status="queued", kind=kind, created_at=1,
+                                    updated_at=1, run=0, messages=[], steps=[]))
+    suite = node.create_eval_suite({"cases": [one["id"], two["id"]],
+                                    "variants": [{"model": "m1", "workflow": workflow}, {"model": "m2", "workflow": workflow}],
+                                    "spend_limit_usd": 4.0}, "alex")
+    runs = suite["runs"]
+    assert len(runs) == 4
+    assert sum(run["spend_limit_usd"] for run in runs) == pytest.approx(4.0)
+    assert all(run["spend_limit_usd"] == pytest.approx(1.0) for run in runs)
+    with pool.connection() as c:
+        stored = [node.store.ticket(c, run["number"]) for run in runs]
+    assert all(t["kind"] == "eval" and t["status"] == "queued" and t["suite_id"] == suite["id"] for t in stored)
+    assert all(t["spend_limit_usd"] == pytest.approx(1.0) for t in stored)
+    active = node.store.active()
+    eval_numbers = [run["number"] for run in runs]
+    assert active.index(22) < active.index(21) < active.index(20) < min(active.index(n) for n in eval_numbers)
+    detail = node.get_eval_suite(suite["id"])
+    assert len(detail["cases"]) == 4 and len(detail["variants"]) == 2
+
+
+def test_eval_suite_runs_headless_grades_held_out_and_reports_metrics(system, tmp_path):
+    from factory.web import create_app
+
+    (node, _), gh, jobs, pool = system
+    with node.store.lock(7) as c:
+        node.store.save(c, dict(number=7, title="Eval", body="Implement the fix.", status="stopped", created_at=1,
+                                updated_at=1, run=0, messages=[], steps=[]))
+    case = node.promote_eval_case({"number": 7}, "alex")
+    held = "def test_held():\n    assert True\n"
+    node.update_eval_case(case["id"], {"held_out_files": {"tests/test_held.py": encode(held)},
+                                       "check_override": "test -f tests/test_held.py"}, "alex")
+    workflow = ("check: test -f README.md\nworkflow:\n  - name: Implement\n    do: Implement the fix.\n"
+                "  - name: PR Review\n    read_only: true\n    review: true\n    do: Review the change.\n")
+    suite = node.create_eval_suite({"cases": [case["id"]], "variants": [{"model": "model-a", "workflow": workflow}],
+                                    "spend_limit_usd": 2.0}, "alex")
+    run_number = suite["runs"][0]["number"]
+    calls = []
+    original_publish = node.publisher.publish
+
+    def publish(*args, **kwargs):
+        calls.append("publish")
+        return original_publish(*args, **kwargs)
+
+    node.publisher.publish = publish
+    gh.create_pull = lambda *args, **kwargs: calls.append("create_pull")
+    gh.comment = lambda *args, **kwargs: calls.append("comment")
+    start_worker(node, jobs)
+    key = max(jobs.started)
+    gate = create_gate(pool, {})
+    run_gate_worker(gate, jobs, key, tmp_path)
+    node.tick()
+    with pool.connection() as c:
+        ticket = node.store.ticket(c, run_number)
+    assert ticket["status"] == "pr"
+    assert ticket["outcome_ok"] is True
+    assert ticket["repo_check_passed"] is False
+    assert ticket["held_out_passed"] is True
+    assert ticket["impact"] == "high"
+    assert ticket["review"]["verdict"] == "approve"
+    assert ticket["changed_files"] == 1 and ticket["changed_lines"] > 0
+    assert ticket["cost_usd"] == 0.0 and ticket["duration_s"] >= 0
+    assert calls == [] and gh.created is False
+    assert run_number not in [t["number"] for t in node.state()["tickets"]]
+    detail = node.get_eval_suite(suite["id"])
+    assert [row["number"] for row in detail["cases"]] == [run_number]
+    variant = detail["variants"][0]
+    assert variant["model"] == "model-a"
+    assert variant["outcome_pass_rate"] == 1.0
+    assert variant["repo_check_pass_rate"] == 0.0
+    assert variant["held_out_pass_rate"] == 1.0
+    assert variant["review_approve_rate"] == 1.0
+    assert variant["total_cost_usd"] == pytest.approx(ticket["cost_usd"])
+    assert variant["cost_per_pass_usd"] == pytest.approx(ticket["cost_usd"])
+    assert variant["median_duration_s"] == ticket["duration_s"]
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "api-tokens").write_text("adm:admin:tf_admin\n")
+    app = create_app(node, pool, dict(TF_SECRETS_DIR=str(secrets), TF_REPO=gh.repo, TF_ORIGINS="http://localhost"))
+    response = app.test_client().get(f"/api/evals/suites/{suite['id']}", headers={"Authorization": "Bearer " + "tf_admin"})
+    assert response.status_code == 200
+    assert response.json["variants"][0]["outcome_pass_rate"] == 1.0
