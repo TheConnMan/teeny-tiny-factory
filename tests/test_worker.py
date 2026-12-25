@@ -1167,6 +1167,8 @@ def test_live_conflict_single_shot_and_check(tmp_path):
         assert len(calls.read_text().splitlines()) == 1
         prompt = prompt_dump.read_text()
         assert "Resolve only the merge conflicts in: a.txt" in prompt
+        assert "Verify only with fast syntax/boundary checks or conflict-marker absence" in prompt
+        assert "do not run full test suites" in prompt
         assert "Step: Plan" not in prompt and "Step: Implement" not in prompt
         assert marker.exists()
         assert len(srv.results) == 1

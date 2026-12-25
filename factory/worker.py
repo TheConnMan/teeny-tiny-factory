@@ -652,7 +652,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
             if targets:
                 prompt = (
                     f"Implementer in {repo}.\nResolve only the merge conflicts in: {', '.join(targets)}. "
-                    "Preserve both sides' intent cleanly and leave no conflict markers. Do not make unrelated changes.\n\n"
+                    "Preserve both sides' intent cleanly and leave no conflict markers. Do not make unrelated changes. "
+                    "Verify only with fast syntax/boundary checks or conflict-marker absence; do not run full test suites because Check and CI handle test verification.\n\n"
                     f"Ticket:\n{ticket}\n\nReply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested."
                 )
                 ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
