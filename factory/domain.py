@@ -17,18 +17,27 @@ def valid_model(value):
         re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
 
 
-def workflow(text, custom=None):
+def workflow(text, custom=None, defaults=None):
     try:
         data = yaml.safe_load(text) or {}
-        if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "workflow", "image", "review_model"}:
+        if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "check_timeout", "step_timeout", "workflow", "image", "review_model"}:
             raise ValueError
-        timeout = re.fullmatch(r"(\d+)\s*([smh])", str(data.get("timeout", "30m")).strip().lower())
-        seconds = int(timeout[1]) * {"s": 1, "m": 60, "h": 3600}[timeout[2]]
+        units = {"s": 1, "m": 60, "h": 3600}
+        def duration(value):
+            match = re.fullmatch(r"(\d+)\s*([smh])", str(value).strip().lower())
+            if not match: raise ValueError
+            return int(match[1]) * units[match[2]]
+        seconds = duration(data.get("timeout", "30m"))
+        defaults = defaults or {}
+        check_seconds = duration(data["check_timeout"]) if "check_timeout" in data else int(defaults.get("check_timeout", 600))
+        step_seconds = duration(data["step_timeout"]) if "step_timeout" in data else int(defaults.get("step_timeout", 900))
         items = data.get("workflow", DEFAULT_STEPS) if custom is None else custom
         review_model = data.get("review_model", "")
         if not isinstance(review_model, str) or (review_model.strip() and not valid_model(review_model.strip())): raise ValueError
         review_model = review_model.strip()
-        if not 0 < seconds <= 86400 or not isinstance(items, list) or not 1 <= len(items) <= 8: raise ValueError
+        if (not 0 < seconds <= 86400 or not 0 < check_seconds <= 86400 or not 0 < step_seconds <= 86400
+                or not isinstance(items, list) or not 1 <= len(items) <= 8): raise ValueError
+        check_seconds, step_seconds = min(check_seconds, seconds), min(step_seconds, seconds)
         is_review = lambda item: item.get("review") is True or str(item.get("name") or item.get("do", "")[:40]).strip().lower() == "pr review"
         if review_model and not any(isinstance(item, dict) and is_review(item) for item in items):
             items = [*items, dict(DEFAULT_REVIEW)]
@@ -48,8 +57,8 @@ def workflow(text, custom=None):
                 step.update(read_only=True, review=True, **({"model": review_model} if review_model else {}))
             steps.append(step)
         steps.append(dict(key="check", name="Check", state="pending", do="", read_only=False))
-        return dict(steps=steps, timeout=seconds, setup=data.get("setup", "").strip(),
-                    check=data.get("check", "").strip(), review_model=review_model)
+        return dict(steps=steps, timeout=seconds, check_timeout=check_seconds, step_timeout=step_seconds,
+                    setup=data.get("setup", "").strip(), check=data.get("check", "").strip(), review_model=review_model)
     except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise ValueError("Check tiny-factory.yaml models, step names, commands and timeout (1s to 24h).") from None
 

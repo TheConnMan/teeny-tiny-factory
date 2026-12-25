@@ -15,11 +15,13 @@ export async function loadSettings() {
 
 const ADMIN_FIELDS = [
   { name: 'spend_limit_usd', label: 'Spending limit per ticket', prefix: '$', inputmode: 'decimal', hint: 'A run stops at this limit. It must be above zero.', num: true },
-  { name: 'max_concurrent', label: 'Tickets at once', inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.', num: true }
+  { name: 'max_concurrent', label: 'Tickets at once', inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.', num: true },
+  { name: 'check_timeout_s', label: 'Check timeout (seconds)', inputmode: 'numeric', hint: 'Setup and check commands stop after this many seconds (1-86400).', num: true },
+  { name: 'step_timeout_s', label: 'Step timeout (seconds)', inputmode: 'numeric', hint: 'Each model step stops after this many seconds (1-86400).', num: true }
 ];
 const ADMIN_SECS = [
   ['Repository', 'Where work starts and where results land.', [], true],
-  ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
+  ['Limits', 'Spending, concurrency and timeout caps.', ['spend_limit_usd', 'max_concurrent', 'check_timeout_s', 'step_timeout_s']]
 ];
 const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
 const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
@@ -507,7 +509,7 @@ const rules = [
 
 function buildAdminView() {
   const set = S.settings;
-  const sec = (title, desc, body) => h('section.form-sec', adminSecHead(title, desc), body);
+  const sec = (title, desc, body) => h('section.form-sec' + (title === 'Limits' ? '.limits-sec' : ''), adminSecHead(title, desc), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),

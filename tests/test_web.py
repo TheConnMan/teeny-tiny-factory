@@ -228,6 +228,15 @@ def test_action_response_renders_ticket_markdown(web):
     assert data["ticket"]["tested_html"] == ["ok <code>y</code>"]
 
 
+def test_settings_validates_timeout_fields(web):
+    client, node, engine, *_ = web
+    csrf = login(client)
+    for key in ("check_timeout_s", "step_timeout_s"):
+        for value in ("0", "-1", "86401", "abc", "1.5"):
+            result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, key: value})
+            assert key in result.json["fields"]
+
+
 def test_settings_and_stream(web):
     client, node, engine, *_ = web
     csrf = login(client)

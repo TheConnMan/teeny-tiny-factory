@@ -793,6 +793,7 @@ dialog.quick-overlay{
   .admin-wrap{padding:16px 14px 44px}
   .admin-wrap .form-sec{padding:18px 0 22px}
   .admin-wrap .form-grid{gap:18px; grid-template-columns:1fr}
+  .admin-wrap .limits-sec .form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .tokens-list .hint,.admin-wrap .people-foot .hint,.wf-help{font-size:13px}
   .admin-wrap .providers .btn.sm,.admin-wrap .tokens-list .btn.sm{min-height:42px}
   .wf-row-tools .icon-btn{width:44px; height:44px}
