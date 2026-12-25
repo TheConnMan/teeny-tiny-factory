@@ -123,11 +123,13 @@ class Store:
 
     def job(self, c, n):
         return c.execute("""SELECT id,attempt,deadline,touched,heartbeat,contacted,spent,reserved,meta,result,task,source IS NOT NULL AS prepared,
-                         checkpoint->'index' AS progress FROM jobs WHERE ticket=%s FOR UPDATE""", (n,)).fetchone()
+                         checkpoint->'index' AS progress, checkpoint FROM jobs WHERE ticket=%s FOR UPDATE""", (n,)).fetchone()
 
     def prepare(self, c, n, source, meta, task, deadline):
-        c.execute("UPDATE jobs SET source=%s,meta=%s,task=%s,deadline=%s WHERE ticket=%s",
-                  (source, Jsonb(meta), Jsonb(task), deadline, n))
+        checkpoint = task.get("checkpoint")
+        c.execute("UPDATE jobs SET source=%s,meta=%s,task=%s,deadline=%s,checkpoint=%s WHERE ticket=%s",
+                  (source, Jsonb(meta), Jsonb(task), deadline,
+                   Jsonb(checkpoint) if checkpoint is not None else None, n))
 
     def attempt(self, c, n, digest, ts):
         c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=NULL,contacted=NULL WHERE ticket=%s", (digest, n))

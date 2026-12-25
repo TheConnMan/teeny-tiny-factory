@@ -327,10 +327,14 @@ def create_gate(db, config, providers=None):
             index = data.get("index")
             if type(index) is not int or not 0 <= index <= 2**31 - 1:
                 abort(400)
+            partial = data.get("partial") is True
             return write(
                 ", checkpoint=%s, task=jsonb_set(task,'{step_totals}',"
                 "coalesce(task->'step_totals','{}'::jsonb) || jsonb_build_object(%s::text,spent))",
-                (Jsonb(data), index), "AND coalesce((checkpoint->>'index')::int,-1)<%s", (index,)
+                (Jsonb(data), index),
+                "AND (coalesce((checkpoint->>'index')::int,-1)<%s OR "
+                "(coalesce((checkpoint->>'index')::int,-1)=%s AND %s::boolean))",
+                (index, index, partial)
             )
         if data.get("status") not in ("pr", "failed", "question", "no_pr"):
             abort(400)

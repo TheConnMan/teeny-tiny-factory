@@ -425,6 +425,75 @@ def test_checkpoint_resume_skips_completed_steps_and_preserves_files(tmp_path):
     assert res["files"]["drop.txt"] is None
 
 
+def test_failed_run_checkpoints_partial_edits_and_resumes(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    check = "grep -q final app.txt"
+
+    def run_case(mode):
+        root = tmp_path / mode
+        root.mkdir()
+        state = root / "calls.txt"
+        prompt_dump = root / "prompt.txt"
+        lines = [
+            "set -e",
+            f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+            'if [ "$n" -eq 1 ]; then',
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app then finish", "test_command": check})}}),
+            'elif [ "$n" -eq 2 ]; then',
+            "printf 'partial\\n' > app.txt",
+        ]
+        if mode == "timeout":
+            lines.append("sleep 10")
+        else:
+            lines.append(event_line({"type": "error", "error": {"message": "Spending limit reached."}}))
+        lines += [
+            "else",
+            f'printf "%s\\n" "$8" > "{prompt_dump}"',
+            "printf 'final\\n' > app.txt",
+            event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "finished partial work"})}}),
+            "fi",
+            event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        ]
+        fake = write_fake_opencode(root / "fake-opencode", "\n".join(lines))
+        env = {"OPENCODE_BIN": str(fake)}
+        if mode == "timeout":
+            env["TF_AGENT_OPENCODE_TIMEOUT_MS"] = "1000"
+        srv = FakeServer(base_task(check=check), archive)
+        try:
+            proc = run_worker(srv, root / "first", env)
+        finally:
+            srv.close()
+        assert proc.returncode == 1
+        assert srv.results[-1]["status"] == "failed"
+        assert [c["index"] for c in srv.checkpoints] == [1, 1]
+        cp = srv.checkpoints[-1]
+        assert cp.get("partial") is True
+        assert cp["plan"] == "edit app then finish"
+        assert cp["test_command"] == check
+        assert set(cp["files"]) == {"app.txt"}
+        assert base64.b64decode(cp["files"]["app.txt"]) == b"partial\n"
+
+        srv2 = FakeServer(base_task(check="", checkpoint=cp), archive)
+        try:
+            proc2 = run_worker(srv2, root / "second", {"OPENCODE_BIN": str(fake)})
+        finally:
+            srv2.close()
+        assert proc2.returncode == 0, proc2.stderr
+        assert int(state.read_text().strip()) == 3
+        result = srv2.results[-1]
+        assert result["status"] == "pr"
+        assert base64.b64decode(result["files"]["app.txt"]) == b"final\n"
+        assert [c["index"] for c in srv2.checkpoints] == [2, 3]
+        prompt = prompt_dump.read_text().lower()
+        assert "partial edits" in prompt
+        assert "restored" in prompt
+        assert "continue from them" in prompt
+        assert "finish cleanly" in prompt
+
+    for mode in ("timeout", "spend"):
+        run_case(mode)
+
+
 def test_test_failure_triggers_repair_and_passes(tmp_path):
     archive = make_tar_gz([("app.txt", "broken\n", "file")])
     state_file = tmp_path / "calls.txt"
