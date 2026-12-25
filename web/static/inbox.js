@@ -229,10 +229,19 @@ function buildNeedsHeading(rows) {
 
 function avatarNode(id) {
   if (S.failedAvatars.has(String(id))) return null;
-  const img = h('img.row-avatar', { 'data-key': 'avatar-' + id, src: `https://avatars.githubusercontent.com/u/${id}?s=32&v=4`, alt: '', 'aria-hidden': 'true', crossorigin: 'anonymous', referrerpolicy: 'no-referrer', decoding: 'async', draggable: 'false', hidden: true });
+  const img = h('img.row-avatar', { 'data-key': 'avatar-' + id, src: `https://avatars.githubusercontent.com/u/${id}?s=32&v=4`, alt: '', 'aria-hidden': 'true', referrerpolicy: 'no-referrer', decoding: 'async', draggable: 'false', hidden: true });
   img.addEventListener('load', () => { img.hidden = false; });
   img.addEventListener('error', () => { S.failedAvatars.add(String(id)); img.remove(); });
   return img;
+}
+
+function startedById(t) {
+  if (Number.isSafeInteger(t.started_by_id) && t.started_by_id > 0) return t.started_by_id;
+  const login = String(t.started_by || '');
+  if (!login) return 0;
+  const known = (S.data?.tickets || []).find((x) => String(x.started_by || '') === login
+    && Number.isSafeInteger(x.started_by_id) && x.started_by_id > 0);
+  return known ? known.started_by_id : 0;
 }
 
 function buildRow(t) {
@@ -251,13 +260,13 @@ function buildRow(t) {
     : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
   const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0) : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
-  const login = String(t.started_by || ''), err = S.rowErrors.get(t.number);
+  const login = String(t.started_by || ''), err = S.rowErrors.get(t.number), avatarId = startedById(t);
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
   const cls = (group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
     + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
-      'aria-label': 'Started by ' + login }, login.slice(0, 2).toUpperCase(), Number.isSafeInteger(t.started_by_id) && t.started_by_id > 0 ? avatarNode(t.started_by_id) : null)
+      'aria-label': 'Started by ' + login }, login.slice(0, 2).toUpperCase(), avatarId ? avatarNode(avatarId) : null)
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
   const age = since > 0
     ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
