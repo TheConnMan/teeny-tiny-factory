@@ -44,7 +44,6 @@ CREATE TABLE IF NOT EXISTS web_tokens (
     token_hash text PRIMARY KEY, name text NOT NULL, role text NOT NULL, created timestamptz DEFAULT now());
 """
 
-
 @dataclass(frozen=True)
 class Snapshot:
     revision: tuple
@@ -52,51 +51,41 @@ class Snapshot:
     tickets: str
     checksum: str
 
-
 MD_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "a", "code", "pre", "em", "strong", "blockquote", "hr", "br"}
 STALE_CONFLICT = re.compile(r"The conflict merge state is no longer available\.?", re.I)
 markdown = mistune.create_markdown(escape=False)
-
 
 def render_md(text):
     return nh3.clean(markdown(text or ""), tags=MD_TAGS, attributes={"a": {"href"}}, url_schemes={"http", "https"},
                      clean_content_tags={"script", "style"}, link_rel="noopener noreferrer",
                      set_tag_attribute_values={"a": {"target": "_blank"}})
 
-
 def clean_text(value):
     out = re.sub(r"[^\S\n]+", " ", STALE_CONFLICT.sub("", value if isinstance(value, str) else "")).strip()
     return "" if re.fullmatch(r"(Update failed|Conflict fix failed|Conflict failed):?", out, re.I) else out
-
 
 def missing_setup(status):
     def ok(name):
         return bool((status.get(name) or {}).get("configured"))
     tickets = status.get("tickets", "github")
     tickets = ok("github") and (ok("linear") or ok("jira")) if tickets == "both" else ok(tickets)
-    return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))),
-                           ("model", ok("model"))) if not r]
-
+    return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))), ("model", ok("model"))) if not r]
 
 def render_inline(text):
     html = render_md(text).strip()
     return html[3:-4] if html.startswith("<p>") and html.endswith("</p>") and "<p>" not in html[3:-4] else html
-
 
 def render_ticket(ticket):
     t = dict(ticket)
     t["summary_html"] = render_md(clean_text(t.get("summary")))
     t["question_html"] = render_md(t.get("question") or "")
     t["failure_html"] = render_md(clean_text(t.get("failure")))
-    t["messages"] = [dict(m, text_html=render_md(clean_text(m.get("text")) if m.get("who") == "agent"
-                                                else (m.get("text") or ""))) for m in t.get("messages") or []]
+    t["messages"] = [dict(m, text_html=render_md(clean_text(m.get("text")) if m.get("who") == "agent" else (m.get("text") or ""))) for m in t.get("messages") or []]
     t["tested_html"] = [render_inline(str(item)) for item in (t.get("tested") if isinstance(t.get("tested"), list) else [])]
     return t
 
-
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
-
 
 def accounts(config, directory):
     users = {}
@@ -113,12 +102,10 @@ def accounts(config, directory):
         name, _, rest = line.partition(":")
         role, _, password = rest.partition(":")
         name = name.strip()
-        if (role not in {"admin", "member", "viewer"} or not name or not password.strip()
-                or name.lower() in {u.lower() for u in users}):
+        if (role not in {"admin", "member", "viewer"} or not name or not password.strip() or name.lower() in {u.lower() for u in users}):
             raise ValueError("Invalid or duplicate team account.")
         users[name] = (role, password)
     return users
-
 
 def mounted_tokens(directory, raw=None):
     tokens, path = {}, directory / "api-tokens"
@@ -146,11 +133,10 @@ def scrub_trace(value, secrets):
     for secret in secrets:
         value = value.replace(secret, "[redacted]")
     return TRACE_SECRET_RE.sub("[redacted]", value)
-MCP_TOOLS = {name: {} for name in "get_state get_ticket get_output get_settings ticket_action factory_control update_settings".split()}
+MCP_TOOLS = {name: {} for name in "get_state get_ticket get_output get_settings ticket_action factory_control update_settings eval_action".split()}
 TICKET_ACTIONS = set("retry stop merge cancel_merge close reopen answer message fix_conflict run_ci dismiss undo".split())
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
-
 
 def number(raw, default=None):
     if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw < 2**63:
@@ -159,7 +145,6 @@ def number(raw, default=None):
     if value.isascii() and value.isdecimal() and len(value) <= 19 and 0 < int(value) < 2**63:
         return int(value)
     return default
-
 
 def validate_settings(fields, repo):
     if fields.get("repo", repo).strip() != repo:
@@ -180,7 +165,6 @@ def validate_settings(fields, repo):
         pass
     return "spend_limit_usd", "Enter an amount above zero."
 
-
 def create_app(engine, db, config, providers=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
@@ -190,8 +174,7 @@ def create_app(engine, db, config, providers=None):
     users = accounts(config, directory)
     raw_tokens = []
     api_tokens = mounted_tokens(directory, raw_tokens)
-    origins = {s.strip().rstrip("/").lower() for s in config.get("TF_ORIGINS", "").split(",")
-               if s.strip().lower().startswith(("https://", "http://"))}
+    origins = {s.strip().rstrip("/").lower() for s in config.get("TF_ORIGINS", "").split(",") if s.strip().lower().startswith(("https://", "http://"))}
     origins.update(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8080, 18590))
     allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
     github_admin = config.get("TF_GITHUB_ADMIN", "").strip().lower()
@@ -277,11 +260,11 @@ def create_app(engine, db, config, providers=None):
             g.user = session(g.sid)
             if not g.user: return redirect("/login", 303) if request.endpoint in ("page", "logout") else error(401, "Sign in required.")
 
-        if not g.token_auth and (request.method == "POST" or (request.endpoint == "stream" and "Origin" in request.headers)) and request.headers.get("Origin", "").lower().rstrip("/") not in origins:
+        if not g.token_auth and (request.method in ("POST", "PATCH") or (request.endpoint == "stream" and "Origin" in request.headers)) and request.headers.get("Origin", "").lower().rstrip("/") not in origins:
             return error(403, "Cross-site request refused.")
-        if request.method == "POST" and not g.token_auth and not secrets.compare_digest(request.form.get("csrf", "").encode(), g.user["csrf"].encode()):
+        if request.method in ("POST", "PATCH") and not g.token_auth and not secrets.compare_digest((request.form.get("csrf") or (request.get_json(silent=True) or {}).get("csrf", "")).encode(), g.user["csrf"].encode()):
             return error(403, "Invalid form token.")
-        if request.method == "POST" and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
+        if request.method in ("POST", "PATCH") and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
             return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
         if cmd in ("provider_settings", "labels", "settings", "pause", "resume", "tokens", "token_revoke") and g.user["role"] != "admin":
@@ -306,8 +289,7 @@ def create_app(engine, db, config, providers=None):
 
     def login_page(message="", status=200):
         link = '<a class="btn" href="/auth/github">Continue with GitHub</a>' if signin()["configured"] else ""
-        return ((STATIC / "login.html").read_text().replace("{{github}}", link)
-                .replace("{{hidden}}", "").replace("{{error}}", message)), status
+        return ((STATIC / "login.html").read_text().replace("{{github}}", link).replace("{{hidden}}", "").replace("{{error}}", message)), status
 
     def signed_in(name, token=None, ttl=43200, github=False, version=None, github_id=None):
         # Only the browser holds the random key needed to decrypt this session's GitHub token.
@@ -320,8 +302,7 @@ def create_app(engine, db, config, providers=None):
                 current = signin(conn)
                 if current["version"] != version or not current["configured"]:
                     return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
-            conn.execute("DELETE FROM web_sessions WHERE expires<=now() OR sid=%s",
-                         (digest(request.cookies.get(COOKIE, "")),))
+            conn.execute("DELETE FROM web_sessions WHERE expires<=now() OR sid=%s", (digest(request.cookies.get(COOKIE, "")),))
             conn.execute("""INSERT INTO web_sessions(sid,login,csrf,github,github_id,expires)
                             VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second')""",
                          (digest(key), name, secrets.token_hex(32), encrypted, account, ttl))
@@ -333,8 +314,7 @@ def create_app(engine, db, config, providers=None):
         with db.connection() as conn, conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(74129002)")
             conn.execute("DELETE FROM web_attempts WHERE greatest(expires,locked)<=now()")
-            row = conn.execute("SELECT *,locked>now() AS blocked FROM web_attempts WHERE bucket=%s",
-                               (bucket,)).fetchone()
+            row = conn.execute("SELECT *,locked>now() AS blocked FROM web_attempts WHERE bucket=%s", (bucket,)).fetchone()
             if row and (row["blocked"] or (github and row["attempts"] >= 20)):
                 return False
             if success:
@@ -381,8 +361,7 @@ def create_app(engine, db, config, providers=None):
             conn.execute("""INSERT INTO web_oauth(state,browser,verifier,signin_version,expires)
                             VALUES (%s,%s,%s,%s,now()+interval '10 minutes')""",
                          (digest(state), digest(browser), verifier, sig["version"]))
-        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state,
-                               code_challenge=challenge, code_challenge_method="S256"))
+        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state, code_challenge=challenge, code_challenge_method="S256"))
         response = redirect("https://github.com/login/oauth/authorize?" + query, 303)
         response.set_cookie(OAUTH, browser, path="/auth/github", max_age=600, **FLAGS)
         return response
@@ -395,18 +374,14 @@ def create_app(engine, db, config, providers=None):
         if not permit("callback", github=True):
             return login_page("Too many GitHub sign-in attempts.", 429)
         with db.connection() as conn:
-            row = conn.execute("""DELETE FROM web_oauth WHERE state=%s AND browser=%s AND expires>now()
-                                RETURNING verifier,signin_version""",
-                               (digest(request.args.get("state", "")),
-                                digest(request.cookies.get(OAUTH, "")))).fetchone()
+            row = conn.execute("""DELETE FROM web_oauth WHERE state=%s AND browser=%s AND expires>now() RETURNING verifier,signin_version""", (digest(request.args.get("state", "")), digest(request.cookies.get(OAUTH, "")))).fetchone()
         code = request.args.get("code")
         if not row or not code or request.args.get("error") or row["signin_version"] != sig["version"]:
             return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
         try:
             data = dict(client_id=sig["client_id"], client_secret=sig["secret"], redirect_uri=sig["callback"],
                         code=code, code_verifier=row["verifier"])
-            result = httpx.post("https://github.com/login/oauth/access_token", data=data,
-                                headers={"Accept": "application/json"}).raise_for_status().json()
+            result = httpx.post("https://github.com/login/oauth/access_token", data=data, headers={"Accept": "application/json"}).raise_for_status().json()
             token = result["access_token"]
             ttl = min(43200, int(result.get("expires_in", 43200)))
             if not isinstance(token, str) or not token or ttl <= 0:
@@ -423,8 +398,7 @@ def create_app(engine, db, config, providers=None):
 
     def online():
         with db.connection() as conn:
-            return [r["login"] for r in conn.execute("""SELECT DISTINCT login FROM web_streams s
-                JOIN web_sessions u USING(sid) WHERE s.expires>now() AND u.expires>now() ORDER BY login""")]
+            return [r["login"] for r in conn.execute("""SELECT DISTINCT login FROM web_streams s JOIN web_sessions u USING(sid) WHERE s.expires>now() AND u.expires>now() ORDER BY login""")]
 
     # Only the shared projection is cached. Session, presence and CSRF stay per request.
     snapshot_lock = Lock()
@@ -470,7 +444,7 @@ def create_app(engine, db, config, providers=None):
         if providers is None:
             return error(503, "Provider setup unavailable.")
         try:
-            if request.method == "POST":
+            if request.method in ("POST", "PATCH"):
                 providers.update(request.form)
             return jsonify(providers.status())
         except providers.invalid as exc:
@@ -528,14 +502,11 @@ def create_app(engine, db, config, providers=None):
             """, dict(ticket=ticket, run=run)).fetchone()
             if not row:
                 return error(404, "Run trace not found.")
-            logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
-                                (ticket, row["run_id"])).fetchall()
+            logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq", (ticket, row["run_id"])).fetchall()
         pick = lambda key: row[key] if row[key] is not None else row[key.removeprefix("job_")]
         tested = pick("job_tested") or []
-        checks = row["job_checks"] if row["job_checks"] is not None else [
-            item for item in tested if isinstance(item, str) and item.startswith("ran `")]
-        ticket_data = {key: row[key] for key in row
-                       if not key.startswith("job_") and key not in ("ordinal", "run_id", "spent") and row[key] is not None}
+        checks = row["job_checks"] if row["job_checks"] is not None else [item for item in tested if isinstance(item, str) and item.startswith("ran `")]
+        ticket_data = {key: row[key] for key in row if not key.startswith("job_") and key not in ("ordinal", "run_id", "spent") and row[key] is not None}
         trace = {
             "ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs],
             "checks": checks, "tested": tested,
@@ -548,11 +519,51 @@ def create_app(engine, db, config, providers=None):
     def audit(action, ids, outcome):
         user = g.user
         with db.connection() as conn:
-            conn.execute("INSERT INTO web_audit(actor,github,action,tickets,outcome) VALUES (%s,%s,%s,%s,%s)",
-                         (user["login"], user["github"] is not None, action, ids, outcome))
+            conn.execute("INSERT INTO web_audit(actor,github,action,tickets,outcome) VALUES (%s,%s,%s,%s,%s)", (user["login"], user["github"] is not None, action, ids, outcome))
+
+    def eval_body():
+        data = request.get_json(silent=True) if request.is_json else request.form.to_dict()
+        data = dict(data) if isinstance(data, dict) else {}
+        for key in ("cases", "variants", "held_out_files"):
+            if isinstance(data.get(key), str):
+                try:
+                    data[key] = json.loads(data[key])
+                except (ValueError, RecursionError):
+                    pass
+        return data
+
+    def eval_ok(fn, status=400):
+        try:
+            result = fn()
+        except ValueError as exc:
+            return error(status, str(exc))
+        except BlockingIOError:
+            return error(409, "Someone is already acting on this. Refresh before trying again.")
+        return jsonify(ok=True, **result)
+
+    @app.post("/api/evals/cases")
+    def eval_cases():
+        return eval_ok(lambda: {"case": engine.eval_case(eval_body(), g.user["login"])})
+
+    @app.patch("/api/evals/cases/<int:case_id>")
+    def eval_case_update(case_id):
+        return eval_ok(lambda: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])})
+
+    @app.route("/api/evals/suites", methods=["POST", "GET"])
+    def eval_suites():
+        if request.method == "GET":
+            return jsonify(ok=True, suites=engine.eval_suites())
+        if g.user["role"] != "admin":
+            return error(403, "Administrator access is required.")
+        return eval_ok(lambda: {"suite": engine.eval_suite(eval_body(), g.user["login"])})
+
+    @app.get("/api/evals/suites/<int:suite_id>")
+    def eval_suite_get(suite_id):
+        return eval_ok(lambda: engine.eval_suite_results(suite_id), status=404)
+
     @app.route("/api/tokens", methods=["GET", "POST"])
     def tokens():
-        if request.method == "POST":
+        if request.method in ("POST", "PATCH"):
             data = request.get_json(silent=True) or request.form.to_dict()
             name, role = str(data.get("name", "")).strip(), str(data.get("role", "")).strip()
             if not name or len(name) > 100 or role not in {"viewer", "member", "admin"}: return error(400, "Enter a token name and choose a valid role.")
@@ -628,8 +639,7 @@ def create_app(engine, db, config, providers=None):
         status, data = perform(cmd, fields if isinstance(fields, dict) else {}, n=n, raw=n or request.args.get("t"))
         return jsonify(data), status
 
-    for route in ("settings", "stop", "merge", "merge/cancel", "close", "reopen", "answer", "message",
-                  "fix-conflict", "retry", "pause", "resume", "dismiss", "undismiss"):
+    for route in ("settings", "stop", "merge", "merge/cancel", "close", "reopen", "answer", "message", "fix-conflict", "retry", "pause", "resume", "dismiss", "undismiss"):
         cmd = {"merge/cancel": "cancel_merge", "undismiss": "undo"}.get(route, route.replace("-", "_"))
         app.add_url_rule("/api/" + route, view_func=action, defaults={"cmd": cmd}, methods=["POST"])
     for cmd in ("dismiss", "run_ci"):
@@ -654,12 +664,25 @@ def create_app(engine, db, config, providers=None):
             settings, status = dict(engine.settings()), redact(providers.status()) if providers is not None else {}
             return dict(settings, settings=settings, providers=status, provider_status=status)
         if name == "ticket_action":
-            cmd = str(args.get("action") or args.get("command") or "").replace("-", "_")
+            cmd = str(args.get("action") or args.get("command") or args.get("operation") or "").replace("-", "_")
             if cmd not in TICKET_ACTIONS: raise ValueError("Invalid ticket action.")
             fields = {k: v for k, v in args.items() if k in ("number", "sha", "text", "id", "t", "tickets")}
             status, result = perform(cmd, fields, raw=args.get("ticket", args.get("number", args.get("t"))))
+        elif name == "eval_action":
+            cmd = str(args.get("action") or args.get("command") or args.get("operation") or "").replace("-", "_")
+            if cmd in ("create_case", "promote_case", "case_create", "create", "promote"):
+                result = {"case": engine.eval_case(args, g.user["login"])}
+            elif cmd in ("update_case", "patch_case", "edit_case", "update"):
+                result = {"case": engine.update_eval_case(number(args.get("id", args.get("case_id"))), args, g.user["login"])}
+            elif cmd in ("create_suite", "suite_create", "run_suite"):
+                result = {"suite": engine.eval_suite(args, g.user["login"])}
+            elif cmd in ("get_suite", "suite_results", "read_suite", "get", "results", "get_results"):
+                result = engine.eval_suite_results(number(args.get("id", args.get("suite_id"))))
+            else:
+                raise ValueError("Invalid eval action.")
+            return dict(ok=True, **result)
         elif name == "factory_control":
-            cmd = str(args.get("action") or args.get("command") or "")
+            cmd = str(args.get("action") or args.get("command") or args.get("operation") or "")
             if cmd not in ("pause", "resume"): raise ValueError("Invalid factory action.")
             status, result = perform(cmd, {})
         else:
@@ -683,6 +706,10 @@ def create_app(engine, db, config, providers=None):
         name, args = params["name"], params.get("arguments") or {}
         if name not in MCP_TOOLS: return rpc(rid, error={"code": -32601, "message": "Unknown tool."})
         role = g.user["role"]
+        action = str(args.get("action") or args.get("command") or args.get("operation") or "").replace("-", "_")
+        if name == "eval_action" and ((role == "viewer" and action not in ("get_suite", "suite_results", "read_suite", "get", "results", "get_results"))
+                                      or (role != "admin" and action in ("create_suite", "suite_create", "run_suite"))):
+            return rpc(rid, error={"code": -32601, "message": "Your account has read-only access." if role == "viewer" else "Administrator access is required."})
         if (role != "admin" and name in {"get_settings", "factory_control", "update_settings"}) or (role == "viewer" and name == "ticket_action"):
             return rpc(rid, error={"code": -32601, "message": "Your account has read-only access." if role == "viewer" else "Administrator access is required."})
         try: return rpc(rid, {"content": [{"type": "text", "text": json.dumps(tool(name, args))}], "isError": False})
@@ -733,8 +760,7 @@ def create_app(engine, db, config, providers=None):
                     presence = names
                 if time.monotonic() - heartbeat >= 15:
                     with db.connection() as conn:
-                        if not conn.execute("""UPDATE web_streams SET expires=now()+interval '30 seconds'
-                                               WHERE id=%s""", (stream_id,)).rowcount:
+                        if not conn.execute("""UPDATE web_streams SET expires=now()+interval '30 seconds' WHERE id=%s""", (stream_id,)).rowcount:
                             return
                     heartbeat = time.monotonic()
                     yield ": keepalive\n\n"

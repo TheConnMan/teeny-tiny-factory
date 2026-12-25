@@ -333,3 +333,55 @@ def test_conflict_skip_ci_pr_ci_change_and_workflow_rejected(repo):
         })
     pull = repo.publish(meta, resolved)
     assert "[skip ci]" in repo.git("log", "-1", "--format=%B", pull["head"]["sha"])
+
+
+def test_pin_base_and_eval_prepare_excludes_held_out(tmp_path):
+    gh = Fake(tmp_path)
+    gh.git("init", "-b", "main")
+    base = gh.main(**{"README.md": "base\n", "tests/old.py": "old\n"})
+    gh.git("checkout", "-b", BRANCH)
+    head = gh.main(**{"tests/new.py": "new\n", "README.md": "changed\n"})
+    gh.git("checkout", "main")
+    gh.git("merge", "--no-ff", BRANCH, "-m", "Merge PR")
+    merge = gh.git("rev-parse", "HEAD")
+    pub = Publisher(gh)
+    pull = {"number": 9, "state": "closed", "merged": True, "merge_commit_sha": merge,
+            "head": {"ref": BRANCH, "sha": head}, "base": {"ref": "main", "sha": base}}
+    base_sha, held = pub.pin_base(7, BRANCH, pull)
+    assert base_sha == base and set(held) == {"tests/new.py"}
+    source, meta = pub.prepare(8, "teeny-tiny/8-1", "", pinned_base=base_sha, exclude=held.keys())
+    files = unpack(source)
+    assert "tests/new.py" not in files and "tests/old.py" in files and meta["base"] == base
+
+
+def test_pin_base_normalized_merged_pr_pins_original_base(tmp_path):
+    gh = Fake(tmp_path)
+    gh.git("init", "-b", "main")
+    base = gh.main(**{"README.md": "base\n"})
+    gh.git("checkout", "-b", BRANCH)
+    head = gh.main(**{"tests/new.py": "new\n"})
+    gh.git("checkout", "main")
+    gh.git("merge", "--no-ff", BRANCH, "-m", "Merge PR")
+    pub = Publisher(gh)
+    pull = {"number": 9, "state": "closed", "merged": True,
+            "head": {"ref": BRANCH, "sha": head}, "base": {"ref": "main"}}
+    base_sha, held = pub.pin_base(7, BRANCH, pull)
+    assert base_sha == base and set(held) == {"tests/new.py"}
+
+
+def test_pin_base_explicit_base_validates_reachability_and_skips_held_out(tmp_path):
+    gh = Fake(tmp_path)
+    gh.git("init", "-b", "main")
+    base = gh.main(**{"README.md": "base\n"})
+    gh.git("checkout", "-b", BRANCH)
+    head = gh.main(**{"tests/new.py": "new\n"})
+    gh.git("checkout", "main")
+    gh.git("merge", "--no-ff", BRANCH, "-m", "Merge PR")
+    merge = gh.git("rev-parse", "HEAD")
+    pub = Publisher(gh)
+    pull = {"number": 9, "state": "closed", "merged": True, "merge_commit_sha": merge,
+            "head": {"ref": BRANCH, "sha": head}, "base": {"ref": "main", "sha": base}}
+    base_sha, held = pub.pin_base(7, BRANCH, pull, base_sha=base)
+    assert base_sha == base and held == {}
+    with pytest.raises(ValueError, match="not reachable"):
+        pub.pin_base(7, BRANCH, pull, base_sha="0" * 40)

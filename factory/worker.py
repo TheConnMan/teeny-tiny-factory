@@ -36,7 +36,6 @@ IMPACT_ORDER = {"low": 0, "medium": 1, "high": 2}
 REVIEW_VERDICTS = {"approve", "revise", "escalate"}
 _STOP = 0
 
-
 def _classify_impact(diff_paths, added, deleted, executed_checks_passed, kind="", extra_protected=()):
     paths = [str(path) for path in (diff_paths or [])]
     protected = tuple(PROTECTED_PATHS) + tuple(extra_protected or ())
@@ -53,27 +52,22 @@ def _classify_impact(diff_paths, added, deleted, executed_checks_passed, kind=""
     if reasons: return "high", reasons
     return "low", [f"{files} changed files and {total} changed lines within limits; {passed} check(s) passed."]
 
-
 def _validate_review(data):
     if (not isinstance(data, dict) or data.get("verdict") not in REVIEW_VERDICTS or data.get("impact") not in IMPACT_ORDER
             or not isinstance(data.get("findings"), list) or not all(isinstance(item, str) for item in data["findings"])):
         raise ValueError("Review needs valid verdict, impact and findings.")
     return dict(verdict=data["verdict"], impact=data["impact"], findings=[" ".join(x.split())[:300] for x in data["findings"][:20]])
 
-
 def _on_signal(signum: int, _frame: object) -> None:
     global _STOP
     _STOP = signum
 
-
 def redact(text: str, grant: str) -> str:
     return text.replace(grant, "[redacted]") if grant and text else text
-
 
 def cut(text: str, limit: int, grant: str = "") -> str:
     one = " ".join(redact(text, grant).split())
     return one if len(one) <= limit else one[:limit] + "..."
-
 
 _PROSE_COMMAND = re.compile(
     r"^(?:please\s+)?(?:"
@@ -84,7 +78,6 @@ _PROSE_COMMAND = re.compile(
     re.I,
 )
 
-
 def check_command(raw: str) -> str:
     cmd = raw.strip()
     if not cmd:
@@ -93,11 +86,9 @@ def check_command(raw: str) -> str:
         raise RuntimeError(f"Planner test_command must be executable shell only, not prose: {cut(cmd, 120)!r}")
     return cmd
 
-
 def is_excluded(rel: str) -> bool:
     parts = rel.split("/")
     return any(p in EXCLUDED_DIRS or p.endswith(".egg-info") for p in parts) or parts[-1] in EXCLUDED_NAMES or parts[-1].endswith(EXCLUDED_SUFFIXES)
-
 
 def safe_rel_path(repo: Path, rel: str, *, allow_excluded: bool = False) -> Path:
     parts = rel.split("/")
@@ -111,7 +102,6 @@ def safe_rel_path(repo: Path, rel: str, *, allow_excluded: bool = False) -> Path
         if cur.is_symlink() or (idx < len(parts) - 1 and cur.exists() and not cur.is_dir()):
             raise ValueError(f"Unsafe path component: {rel!r}")
     return cur
-
 
 def unpack_source(archive_bytes: bytes, repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
@@ -139,7 +129,6 @@ def unpack_source(archive_bytes: bytes, repo: Path) -> None:
                 dest.write_bytes(src.read())
                 os.chmod(dest, m.mode & 0o777)
 
-
 def scan_repo(repo: Path, modes: dict[str, int] | None = None) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
@@ -153,7 +142,6 @@ def scan_repo(repo: Path, modes: dict[str, int] | None = None) -> dict[str, byte
                 if modes is not None:
                     modes[rel] = full.stat().st_mode & 0o777
     return files
-
 
 def restore_repo(repo: Path, snapshot: dict[str, bytes], modes: dict[str, int] | None = None) -> None:
     current, dirs = set(), set()
@@ -197,7 +185,6 @@ def restore_repo(repo: Path, snapshot: dict[str, bytes], modes: dict[str, int] |
         if path.is_dir() and not any(path.iterdir()):
             path.rmdir()
 
-
 def diff_files(baseline: dict[str, bytes], current: dict[str, bytes], setup_before: dict[str, bytes] | None = None, setup_after: dict[str, bytes] | None = None) -> dict[str, str | None]:
     eff = dict(current)
     if setup_before is not None and setup_after is not None:
@@ -207,12 +194,7 @@ def diff_files(baseline: dict[str, bytes], current: dict[str, bytes], setup_befo
                     eff[rel] = setup_before[rel]
                 else:
                     eff.pop(rel, None)
-    return {
-        rel: None if (new := eff.get(rel)) is None else base64.b64encode(new).decode("ascii")
-        for rel in sorted(set(baseline) | set(eff))
-        if baseline.get(rel) != eff.get(rel)
-    }
-
+    return {rel: None if (new := eff.get(rel)) is None else base64.b64encode(new).decode("ascii") for rel in sorted(set(baseline) | set(eff)) if baseline.get(rel) != eff.get(rel)}
 
 class Client:
     def __init__(self, base_url: str, grant: str, timeout: float = 30.0) -> None:
@@ -257,16 +239,14 @@ class Client:
         self.req("POST", "/result", {
             "status": status, "summary": redact(summary, self.grant), "question": redact(question, self.grant),
             "files": files or {}, "tested": [redact(item, self.grant) for item in (tested or [])],
-            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks") if key in extra},
+            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks", "repo_check_passed", "held_out_passed", "changed_files", "changed_lines") if key in extra},
         })
         return 0 if status != "failed" else 1
-
 
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in ("TF_GRANT", "MODEL_TOKEN")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return {**env, **(extra or {})}
-
 
 def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float, client: Client, name: str, on_line=None) -> tuple[int, str, str]:
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True, errors="replace")
@@ -312,7 +292,6 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
         raise TimeoutError(f"{name} timed out after {int(timeout_s)}s")
     return proc.returncode, "".join(out_buf), "".join(err_buf)
 
-
 def write_opencode_config(home: Path, internal_url: str, grant: str, models: list[str]) -> Path:
     cfg_dir = home / ".config" / "opencode"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -334,7 +313,6 @@ def write_opencode_config(home: Path, internal_url: str, grant: str, models: lis
         json.dump(cfg, fh, indent=2)
     return path
 
-
 def extract_json(text: str, key: str | None = None) -> dict | None:
     dec, idx, last, preferred = json.JSONDecoder(), 0, None, None
     while (pos := text.find("{", idx)) != -1:
@@ -348,7 +326,6 @@ def extract_json(text: str, key: str | None = None) -> dict | None:
         except json.JSONDecodeError:
             idx = pos + 1
     return preferred or last
-
 
 def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | None:
     typ, part = str(ev.get("type") or ""), ev.get("part") if isinstance(ev.get("part"), dict) else ev
@@ -375,7 +352,6 @@ def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | Non
         kind = TOOL_KINDS.get(tool, "raw")
         return ("run", f"Ran {cut(str(cmd or 'command'), 90)}") if kind == "run" else (kind, f"{'Read' if kind == 'read' else 'Edited' if kind == 'edit' else tool} {target or cmd or 'files'}".strip())
     return ("say", text) if typ in ("reasoning", "thinking") and isinstance(text, str) and text.strip() else None
-
 
 def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: str, role: str, deadline: float | None = None, timeout_s: float | None = None) -> dict:
     opencode_bin = os.environ.get("OPENCODE_BIN", "opencode")
@@ -433,16 +409,12 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
             issue = "malformed JSON" if not isinstance(parsed, dict) or key not in parsed else f"invalid {key} {parsed.get(key)!r}"
             if attempt == 0:
                 client.log("say", f"{role} returned {issue}, asking for repair.")
-                cur_prompt = (
-                    f"Return ONLY the JSON object for this {role} response with {key} set to one of "
-                    f"{'|'.join(allowed)}:\n" + "\n".join(texts)[-12000:]
-                )
+                cur_prompt = ( f"Return ONLY the JSON object for this {role} response with {key} set to one of " f"{'|'.join(allowed)}:\n" + "\n".join(texts)[-12000:] )
             else:
                 raise RuntimeError(f"model returned {issue} from {role}")
     finally:
         if cfg_path:
             cfg_path.unlink(missing_ok=True)
-
 
 def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str, str] | None:
     val = str(ans.get(key) or "").strip().lower().replace("-", "_")
@@ -462,7 +434,6 @@ def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str,
         raise RuntimeError(f"{role} returned unknown {key} {val!r}")
     return None
 
-
 def execute_task(client: Client, work_dir: Path) -> int:
     task = json.loads(client.req("GET", "/task").decode("utf-8"))
     deadline = task.get("deadline")
@@ -470,8 +441,13 @@ def execute_task(client: Client, work_dir: Path) -> int:
     is_check = lambda s: s.get("key") == "check" or (s.get("name", "").strip().lower() == "check" and not s.get("do", "").strip())
     is_review = lambda s: s.get("review") is True or s.get("name", "").strip().lower() == "pr review"
     repo, home, tested = work_dir / "repo", Path(os.environ.get("HOME") or str(work_dir / "home")), []
-    executed = []
+    executed, eval_repo = [], [None]
     unpack_source(client.req("GET", "/source"), repo)
+    held_out = task.get("held_out_files") if kind == "eval" and isinstance(task.get("held_out_files"), dict) else {}
+    for rel in held_out:
+        path = safe_rel_path(repo, rel)
+        if path.is_symlink() or path.is_file():
+            path.unlink()
     baseline = scan_repo(repo)
     cp = task.get("checkpoint") if isinstance(task.get("checkpoint"), dict) else None
     start_index, summary = (int(cp.get("index") or 0), str(cp.get("summary") or "")) if cp else (0, "")
@@ -550,6 +526,10 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 tested.append(f"ran `{cmd}`: passed")
                 if cmd not in executed:
                     executed.append(cmd)
+            if kind == "eval":
+                eval_repo[0] = ok
+                return None
+            if ok:
                 return None
             if not repair or attempt == 2:
                 raise RuntimeError(f"{label} failed: `{cut(cmd, 300)}`: {cut(output, 600, client.grant)}")
@@ -565,7 +545,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 return early
         return None
 
-    def impact_for(files: dict) -> tuple[str, list[str]]:
+    def diff_counts(files: dict) -> tuple[int, int]:
         added = deleted = 0
         for rel, encoded in files.items():
             old = baseline.get(rel, b"").decode("utf-8", "replace").splitlines()
@@ -573,8 +553,11 @@ def execute_task(client: Client, work_dir: Path) -> int:
             for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new).get_opcodes():
                 deleted += i2 - i1 if tag in ("replace", "delete") else 0
                 added += j2 - j1 if tag in ("replace", "insert") else 0
-        return _classify_impact(sorted(files), added, deleted, len(executed), kind,
-                                task.get("extra_protected") or ())
+        return added, deleted
+
+    def impact_for(files: dict) -> tuple[str, list[str]]:
+        added, deleted = diff_counts(files)
+        return _classify_impact(sorted(files), added, deleted, len(executed), kind, task.get("extra_protected") or ())
 
     if kind == "check":
         run_check(check_cmd)
@@ -599,8 +582,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             before = scan_repo(repo, before_modes)
             ans = call_opencode(client, repo, home, model, prompt, role, deadline=deadline, timeout_s=step_timeout_s)
             after_modes = {}
-            if (scan_repo(repo, after_modes) != before or after_modes != before_modes
-                    or any(p.is_symlink() for p in repo.rglob("*"))):
+            if (scan_repo(repo, after_modes) != before or after_modes != before_modes or any(p.is_symlink() for p in repo.rglob("*"))):
                 restore_repo(repo, before, before_modes)
                 client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
             return ans
@@ -661,6 +643,18 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
                 impact = max(impact, review["impact"], key=IMPACT_ORDER.get)
             extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
+            if kind == "eval":
+                cmd = check_cmd or planner_cmd
+                if eval_repo[0] is None:
+                    eval_repo[0] = run_sh(cmd, "check")[0] if cmd else False
+                added, deleted = diff_counts(final_files)
+                for rel, encoded in held_out.items():
+                    path = safe_rel_path(repo, rel)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(base64.b64decode(encoded, validate=True))
+                held_passed = run_sh(cmd, "held-out")[0] if cmd else not held_out
+                extra.update(repo_check_passed=bool(eval_repo[0]), held_out_passed=held_passed,
+                             changed_files=len(final_files), changed_lines=added + deleted)
             return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
 
         if kind == "conflict":
@@ -701,8 +695,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             else:
                 later = [s["name"] for s in steps[i+1:] if not is_check(s) and not is_review(s) and not s.get("read_only")]
                 outcome = "continue" if later else "pr"
-                scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, "
-                         "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
+                scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, " "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
                 prior = f"Prior work in this run: {summary}. Edits already made here count toward this PR, not the base."
                 if cp and start_index > 0:
                     prior += " Partial edits from the previous failed run were restored; continue from them and finish cleanly."
@@ -719,7 +712,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
     except Exception:
         checkpoint_partial()
         raise
-
 
 def main() -> int:
     global _STOP
@@ -760,7 +752,6 @@ def main() -> int:
         return 1
     finally:
         finished.set()
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
