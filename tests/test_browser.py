@@ -53,7 +53,23 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             desktop.keyboard.press("Escape")
             expect(desktop.locator("dialog")).to_be_hidden()
             desktop.keyboard.press("Control+k")
-            desktop.get_by_role("combobox").fill("Change")
+            desktop.get_by_role("combobox").fill("Chnge")
+            expect(desktop.locator(".quick-empty")).to_have_text("No matches")
+            expect(desktop.locator(".quick-item")).to_have_count(0)
+            desktop.get_by_role("combobox").fill("cHaNg")
+            expect(desktop.locator(".quick-item-title")).to_have_text("Change")
+            expect(desktop.locator(".quick-hl")).to_have_count(0)
+            desktop.get_by_role("combobox").fill("iNbOx")
+            expect(desktop.locator(".quick-item-title")).to_have_text("Inbox")
+            expect(desktop.locator(".quick-hl")).to_have_count(0)
+            desktop.keyboard.press("Escape")
+            desktop.keyboard.press("Control+k")
+            desktop.get_by_role("combobox").fill("#7")
+            desktop.keyboard.press("Enter")
+            expect(desktop).to_have_url(a + "/t/7")
+            desktop.goto(a + "/")
+            desktop.keyboard.press("Control+k")
+            desktop.get_by_role("combobox").fill("github.com/org/project/issues/7")
             desktop.keyboard.press("Enter")
             expect(desktop).to_have_url(a + "/t/7")
             phone = login(browser, b, "reader", 360, errors)
@@ -101,8 +117,8 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
             expect(page.locator("[data-tracker] .tracker-compact-line")).to_have_count(0)
             expect(page.locator("[data-tracker] canvas")).to_have_count(0)
             expect(page.locator("[data-tracker] .tracker-steps")).to_be_visible()
-            assert page.locator("[data-tracker] .tracker-label-line").first.evaluate(
-                "el => getComputedStyle(el).textOverflow") == "ellipsis"
+            expect(page.locator("[data-tracker] .tracker-label-line").first).to_have_css(
+                "text-overflow", "ellipsis")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-label')).to_have_text("Plan")
             expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "done")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-time')).to_have_text("$0.010")
@@ -493,6 +509,88 @@ def test_deferred_merge_can_be_cancelled(system, tmp_path):
             expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
             expect(page.locator('.shelf[data-shelf="ci"] .row[data-ticket="7"]')).to_have_count(1)
             assert repo.merged == 0
+            assert not errors
+        finally:
+            browser.close()
+
+
+
+def test_running_conflict_row_shows_live_indicator(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 81, "title": "Running conflict", "status": "running", "updated_at": now + 5},
+        {"number": 82, "title": "Queued conflict", "status": "queued", "updated_at": now + 4},
+        {"number": 83, "title": "Open conflict", "status": "pr_open", "updated_at": now + 3},
+        {"number": 84, "title": "Queued CI", "status": "queued", "updated_at": now + 2},
+        {"number": 85, "title": "Running CI", "status": "running", "updated_at": now + 1},
+    ])
+    save_ticket(node, 81, conflict=True, ci="passed", additions=3, deletions=1)
+    save_ticket(node, 82, conflict=True, ci="passed", additions=3, deletions=1)
+    save_ticket(node, 83, conflict=True, ci="passed", mergeable=False)
+    save_ticket(node, 84, conflict=False, ci="failed")
+    save_ticket(node, 85, conflict=False, ci="failed")
+
+    def assert_row_fits(row):
+        layout = row.evaluate("""el => {
+          const link = el.querySelector('.row-link');
+          const sub = el.querySelector('.row-subline');
+          const live = el.querySelector('.row-live-state.is-live');
+          const lr = link.getBoundingClientRect();
+          const rr = live.getBoundingClientRect();
+          return {
+            link: link.scrollWidth <= link.clientWidth + 1,
+            subline: sub.scrollWidth <= sub.clientWidth + 1,
+            inside: rr.left >= lr.left - 1 && rr.right <= lr.right + 1,
+          };
+        }""")
+        assert all(layout.values()), layout
+
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/81")
+            working = page.locator('.shelf[data-shelf="working"]')
+            conflict_row = working.locator('.row[data-ticket="81"]')
+            expect(conflict_row).to_have_count(1)
+            indicator = conflict_row.locator(".row-live-state.is-live")
+            expect(indicator).to_be_visible()
+            expect(indicator).to_have_text("Fixing conflict")
+            assert conflict_row.locator(".row-ico .is-spinning").count() == 0
+            icon_style = conflict_row.locator(".row-ico svg").evaluate(
+                "el => { const s = getComputedStyle(el); return [s.animationName, s.transform]; }")
+            assert icon_style == ["none", "none"], icon_style
+            dot = indicator.evaluate(
+                "el => { const s = getComputedStyle(el, '::before'); return [s.content, s.width, s.animationName]; }")
+            assert dot[0] not in ("none", "normal") and dot[1] == "6px" and dot[2] == "pulse", dot
+            assert_row_fits(conflict_row)
+
+            for number in (82, 83, 84):
+                row = page.locator(f'.sidebar .row[data-ticket="{number}"]')
+                expect(row).to_have_count(1)
+                expect(row.locator(".row-live-state.is-live")).to_have_count(0)
+
+            ci_row = working.locator('.row[data-ticket="85"]')
+            expect(ci_row).to_have_count(1)
+            expect(ci_row.locator(".row-live-state.is-live")).to_be_visible()
+            expect(ci_row.locator(".row-live-state")).to_have_text("Fixing CI")
+            assert_row_fits(ci_row)
+
+            page.emulate_media(reduced_motion="reduce")
+            expect(indicator).to_be_visible()
+            assert indicator.evaluate("el => getComputedStyle(el, '::before').animationName") == "none"
+            assert_row_fits(conflict_row)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/")
+            fits(phone)
+            phone_row = phone.locator('.sidebar .row[data-ticket="81"]')
+            expect(phone_row.locator(".row-live-state.is-live")).to_be_visible()
+            assert_row_fits(phone_row)
+            fits(phone)
             assert not errors
         finally:
             browser.close()
@@ -1598,8 +1696,11 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
             box.fill("Keep this reply")
             box.evaluate("el => el.setSelectionRange(2, 5)")
             expect(box).to_be_focused()
-            save_ticket(node, 70, title="Live refreshed title")
+            with page.expect_response(lambda response: response.url.endswith("/api/state")) as state_response:
+                save_ticket(node, 70, title="Live refreshed title")
             expect(page.locator(".thread-title")).to_have_text("Live refreshed title", timeout=10000)
+            assert state_response.value.status == 200
+            assert state_response.value.request.headers.get("if-none-match")
             expect(box).to_be_focused()
             expect(box).to_have_value("Keep this reply")
             assert box.evaluate("el => [el.selectionStart, el.selectionEnd]") == [2, 5]
@@ -1690,8 +1791,14 @@ def avatar_route(seen, failed=(), blocked=()):
 
 
 def badge_geometry(badge, img):
-    ib = img.bounding_box()
-    bb = badge.bounding_box()
+    deadline = time.time() + 3
+    ib = bb = None
+    while time.time() < deadline:
+        ib = img.bounding_box()
+        bb = badge.bounding_box()
+        if ib and bb:
+            break
+        time.sleep(0.05)
     assert ib and bb
     assert abs(ib["width"] - 16) <= 0.5 and abs(ib["height"] - 16) <= 0.5
     assert abs(ib["x"] - bb["x"]) <= 0.5 and abs(ib["y"] - bb["y"]) <= 0.5
@@ -1886,8 +1993,12 @@ def test_github_signin_admin_desktop_and_phone(system, tmp_path):
             expect(mobile.get_by_label("Client secret")).to_have_value("")
             mobile.get_by_label("Client ID").fill("browser-client-2")
             mobile.get_by_label("Client secret").fill("browser-secret-2")
-            mobile.get_by_role("button", name="Save", exact=True).click()
+            with phone.expect_response(
+                lambda r: r.url.endswith("/api/providers") and r.request.method == "POST" and r.status == 200
+            ):
+                mobile.get_by_role("button", name="Save", exact=True).click()
             expect(mobile.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(phone.locator(".providers > .hint")).to_contain_text("GitHub sign-in saved")
             assert providers.status()["signin"]["fields"]["client_id"] == "browser-client-2"
             expect(mobile.get_by_label("Client secret")).to_have_value("")
             fits(phone)
@@ -1916,6 +2027,7 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
         try:
             for width in (1280, 360):
                 page = login(browser, origin, "alex", width, errors)
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
                 version = page.locator(".side-brand .side-version")
                 brand = page.locator(".side-top .brand")
@@ -1934,12 +2046,14 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
                 page.locator('#side-main .row[data-ticket="70"]').click()
                 expect(page).to_have_url(origin + "/t/70")
                 expect(page.locator("#view")).to_contain_text("Version check")
+                expect(page).to_have_title("#70 Version check · Tiny Factory")
                 fits(page)
                 if width > 859:
                     brand.click()
                 else:
                     page.locator("a.back").click()
                 expect(page).to_have_url(origin + "/")
+                expect(page).to_have_title("Tiny Factory")
                 fits(page)
             assert not errors
         finally:

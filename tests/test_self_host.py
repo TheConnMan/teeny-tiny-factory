@@ -393,7 +393,7 @@ def assert_clean_environment(session: SelfHostSession, launch: dict):
     assert env_keys <= {
         "PATH", "HOME", "TMPDIR", "LANG", "PYTHONDONTWRITEBYTECODE", "TF_INTERNAL", "TF_GRANT",
         "TF_WORK_DIR", "TF_AGENT_TEST_TIMEOUT_MS", "TF_LOG_INTERVAL_S", "TF_SELF_HOST_RUN",
-        "TF_SELF_HOST_ACTIVE",
+        "TF_SELF_HOST_ACTIVE", "OPENCODE_BIN",
     }
     assert not (set(session.factory_env_keys) & FORBIDDEN_CHILD_ENV)
     assert session.factory_env_keys == ["HOME", "LANG", "PATH", "PYTHONDONTWRITEBYTECODE", "TF_SELF_HOST_RUN", "TMPDIR"]

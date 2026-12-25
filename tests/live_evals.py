@@ -314,7 +314,7 @@ def live_workspace(pg_server, tmp_path, config, scenario, budget):
     gh.main(**scenario.get("files", {"README.md": "original\n"}))
     publisher = Publisher(gh)
     jobs = EvalCluster()
-    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="false", TF_MODEL=config["model"])
+    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_MODEL=config["model"])
     with ConnectionPool(uri, kwargs={"row_factory": dict_row}, min_size=1, max_size=4) as pool:
         engine = Engine(Store(pool), gh, gh, publisher, jobs, cfg)
         engine.action("settings", None, {"spend_limit_usd": str(budget.remaining())}, "alex")

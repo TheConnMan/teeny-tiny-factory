@@ -45,11 +45,8 @@ CREATE TABLE IF NOT EXISTS web_audit (
 class Snapshot:
     revision: tuple
     shared: dict
-    rows: list
     tickets: str
     checksum: str
-    base: tuple | None
-    delta: str | None
 
 
 MD_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "a", "code", "pre", "em", "strong", "blockquote", "hr", "br"}
@@ -377,11 +374,7 @@ def create_app(engine, db, config, providers=None):
                 data.pop("now", None)
                 tickets = [render_ticket(t) for t in data.pop("tickets")]
                 encoded = app.json.dumps(tickets, separators=(",", ":"))
-                old = {t["number"]: t for t in cached.rows} if cached else {}
-                changed = [t for t in tickets if old.get(t["number"]) != t]
-                delta = app.json.dumps(changed, separators=(",", ":")) if changed else None
-                cached = Snapshot(revision, data, tickets, encoded, digest(encoded),
-                                  cached.revision if cached else None, delta)
+                cached = Snapshot(revision, data, encoded, digest(encoded))
             return cached
 
     @app.get("/api/state")
@@ -529,13 +522,10 @@ def create_app(engine, db, config, providers=None):
                             yield f"event: output\nid: {after}\ndata: {app.json.dumps(line)}\n\n"
                 current = snapshot()
                 if current.revision != previous:
-                    payload = current.delta if previous is not None and previous == current.base else current.tickets
-                    if payload:
-                        yield f"event: tickets\ndata: {payload}\n\n"
+                    yield "event: tickets\ndata: {}\n\n"
                     if current.shared != shared and current.shared:
                         yield f"event: factory\ndata: {app.json.dumps(current.shared)}\n\n"
                     previous, shared = current.revision, current.shared
-                    del payload
                 del current
                 names = online()
                 if names != presence:

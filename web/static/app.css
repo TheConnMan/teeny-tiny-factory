@@ -644,6 +644,8 @@ dialog.quick-overlay{
 .mine-btn{border:0;background:transparent;color:var(--muted);font-size:var(--fs-small);line-height:1;padding:3px 6px;cursor:pointer}
 .mine-btn.is-on{color:var(--fg);background:color-mix(in srgb,var(--fg) 8%,transparent)}
 .row-live-state{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.row-live-state.is-live{color:var(--accent)}
+.row-live-state.is-live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:4px;vertical-align:1px;animation:pulse 2s ease-in-out infinite}
 .row-nochanges{flex:none;color:var(--warn);font-weight:500;white-space:nowrap}
 .row-right{margin-left:auto;display:flex;align-items:center;gap:5px;flex:none;min-width:0;white-space:nowrap}
 .row-num{flex:none;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -730,7 +732,7 @@ dialog.quick-overlay{
     transition-duration:.001ms !important;
     scroll-behavior:auto !important;
   }
-  .status-ico .is-spinning, .ci-mark.is-running, .row.is-gliding{animation:none}
+  .status-ico .is-spinning, .ci-mark.is-running, .row.is-gliding, .row-live-state.is-live::before{animation:none}
   .main-pane{transition:none}
   .tracker-pizza .tracker-step[data-state="live"] .tracker-seg::before{display:none}
   .tracker-pizza .tracker-step.is-newly-live .tracker-seg,
