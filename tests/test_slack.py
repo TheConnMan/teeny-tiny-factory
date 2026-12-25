@@ -7,6 +7,7 @@ import struct
 from threading import Event, Thread
 from time import sleep
 from types import SimpleNamespace
+from urllib.parse import parse_qsl
 
 import httpx
 import pgserver
@@ -259,7 +260,13 @@ class FakeSlackAPI:
     def transport(self):
         def respond(request):
             method = request.url.path.rsplit("/", 1)[-1]
-            body = json.loads(request.content or b"{}")
+            if not request.content:
+                body = dict(request.url.params)
+            else:
+                try:
+                    body = json.loads(request.content)
+                except ValueError:
+                    body = dict(parse_qsl(request.content.decode()))
             if method == "auth.test":
                 return httpx.Response(200, json=dict(ok=True, user_id="U_BOT", bot_id="B_BOT"))
             if method == "conversations.list":
@@ -553,7 +560,9 @@ def test_coalescing_rate_limit_retries_and_github_parent_post(slack_env):
     with pool.connection() as c:
         c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7")
     # Simulate 429 rate limit on first attempt, then success on retry from replica B
-    api.fail_next.append(httpx.Response(429, headers={"Retry-After": "1"}))
+    api.fail_next.append(httpx.Response(
+        429, headers={"Retry-After": "1"}, json={"ok": False, "error": "ratelimited"}
+    ))
     assert store_a.deliver_slack(bot) is False
     with pool.connection() as c:
         row = c.execute("SELECT attempts FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
@@ -622,6 +631,30 @@ def test_socket_mode_ping_pong_and_ack_continue():
         assert pongs == [(0xA, b"keepalive")]
         assert acks == [(0x1, {"envelope_id": "env-ping"})]
         assert server.connections == 1
+    finally:
+        server.close()
+
+
+def test_socket_mode_retries_blocking_io_and_acks():
+    calls = []
+
+    def handle(event):
+        calls.append(event["text"])
+        if len(calls) < 3:
+            raise BlockingIOError
+
+    envelope = {
+        "envelope_id": "env-retry",
+        "type": "events_api",
+        "payload": {"event": {"type": "app_mention", "channel": "C0123456789",
+                              "user": "U_ALEX", "ts": "1700.010", "text": "<@U_BOT> retry me"}},
+    }
+    server = FakeSocketServer([[envelope]])
+    try:
+        bot = _bot_for_socket(server.url)
+        bot.listen(handle, timeout=2)
+        assert calls == ["retry me", "retry me", "retry me"]
+        assert server.acks == [{"envelope_id": "env-retry"}]
     finally:
         server.close()
 

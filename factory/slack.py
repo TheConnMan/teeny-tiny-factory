@@ -1,11 +1,13 @@
 """Two-way Slack Socket Mode and Block Kit adapter for one configured channel."""
-import json
 import re
+from threading import Event
 from time import sleep
 
 import httpx
-import websocket
-from websocket import ABNF, WebSocketConnectionClosedException, WebSocketTimeoutException
+from slack_sdk import WebClient
+from slack_sdk.errors import SlackApiError
+from slack_sdk.socket_mode.response import SocketModeResponse
+from slack_sdk.socket_mode.websocket_client import SocketModeClient
 
 STATUS_LABELS = {
     "queued": "Queued",
@@ -27,10 +29,6 @@ class SlackRateLimit(RuntimeError):
     def __init__(self, retry_after):
         super().__init__("Slack rate limit reached.")
         self.retry_after = max(1, int(retry_after))
-
-
-def _connect_websocket(url):
-    return websocket.create_connection(url, timeout=15)
 
 
 def _esc(text):
@@ -60,29 +58,30 @@ class SlackBot:
         self.public = public_url.rstrip("/")
         self.api = api.rstrip("/")
         self.client = client or httpx.Client(timeout=15)
-        self.socket_factory = socket_factory or _connect_websocket
+        self.web_client = WebClient(
+            token=bot_token, base_url=self.api, timeout=15, client=self.client, retry_handlers=[]
+        )
+        self.socket_factory = socket_factory
         self._bot_user_id = ""
         self._bot_id = ""
         self._channel_id = self.channel if re.fullmatch(r"[CG][A-Z0-9]{8,}", self.channel) else ""
 
     def _call(self, method, payload=None, *, token=None):
-        headers = {"Authorization": f"Bearer {token or self.bot_token}"}
         try:
-            r = self.client.post(f"{self.api}/{method}", json=payload or {}, headers=headers)
-        except httpx.HTTPError:
+            response = self.web_client.api_call(method, json=payload or {}, token=token)
+        except SlackApiError as exc:
+            status = exc.response.status_code or 0
+            if status == 429:
+                retry = exc.response.headers.get("Retry-After", "5")
+                raise SlackRateLimit(int(retry) if str(retry).isdigit() else 5) from None
+            if status >= 500:
+                raise RuntimeError(f"Slack {method} unavailable (HTTP {status}).") from None
+            raise RuntimeError(f"Slack {method} failed: {exc.response.get('error', 'unknown')}") from None
+        except (httpx.HTTPError, OSError):
             raise RuntimeError(f"Slack {method} connection failed.") from None
-        if r.status_code == 429:
-            retry = r.headers.get("Retry-After", "5")
-            raise SlackRateLimit(int(retry) if retry.isdigit() else 5)
-        if r.status_code >= 500:
-            raise RuntimeError(f"Slack {method} unavailable (HTTP {r.status_code}).")
-        try:
-            data = r.json()
-        except ValueError:
-            raise RuntimeError(f"Slack {method} returned invalid JSON.") from None
-        if not isinstance(data, dict) or not data.get("ok"):
-            raise RuntimeError(f"Slack {method} failed: {(data or {}).get('error', 'unknown')}")
-        return data
+        if not response.get("ok"):
+            raise RuntimeError(f"Slack {method} failed: {response.get('error', 'unknown')}")
+        return response.data
 
     def auth(self):
         if not self._bot_user_id:
@@ -117,30 +116,23 @@ class SlackBot:
         event = (envelope.get("payload") or {}).get("event") or {}
         if event.get("type") not in ("app_mention", "message"):
             return None
-        channel_id = self.resolve_channel()
-        bot_user_id = self.auth()
+        channel_id, bot_user_id = self.resolve_channel(), self.auth()
         if event.get("channel") != channel_id:
             return None
         if event.get("bot_id") or event.get("bot_profile") or event.get("subtype"):
             return None
         user_id = str(event.get("user") or "")
-        if not user_id or user_id == bot_user_id:
-            return None
         login = self.users.get(user_id)
-        if not login:
-            return None
         ts = str(event.get("ts") or "")
-        if not ts:
+        if not user_id or user_id == bot_user_id or not login or not ts:
             return None
         thread_ts = str(event.get("thread_ts") or "")
-        if thread_ts == ts:
-            thread_ts = ""
+        thread_ts = "" if thread_ts == ts else thread_ts
         raw = (event.get("text") or "").strip()
         pattern = re.compile(rf"<@{re.escape(bot_user_id)}(?:\|[^>]*)?>")
         mentioned = event.get("type") == "app_mention" or bool(pattern.search(raw))
-        cleaned = pattern.sub("", raw).strip()
         return dict(channel=channel_id, ts=ts, thread_ts=thread_ts, user_id=user_id,
-                    login=login, text=cleaned, mentioned=mentioned)
+                    login=login, text=pattern.sub("", raw).strip(), mentioned=mentioned)
 
     def render_run(self, payload):
         ref = payload.get("reference") or f"#{payload.get('ticket', '')}"
@@ -204,9 +196,7 @@ class SlackBot:
             raise ValueError("This run belongs to a different Slack channel.")
         text, blocks = self.render_run(row["payload"])
         if row.get("message_ts"):
-            data = self._call("chat.update", dict(
-                channel=channel_id, ts=row["message_ts"], text=text, blocks=blocks
-            ))
+            data = self._call("chat.update", dict(channel=channel_id, ts=row["message_ts"], text=text, blocks=blocks))
             return channel_id, data.get("ts") or row["message_ts"]
         body = dict(channel=channel_id, text=text, blocks=blocks, unfurl_links=False, unfurl_media=False)
         if row.get("thread_ts"):
@@ -218,8 +208,7 @@ class SlackBot:
         return channel_id, ts
 
     def open_socket(self):
-        data = self._call("apps.connections.open", token=self.app_token)
-        url = data.get("url")
+        url = self._call("apps.connections.open", token=self.app_token).get("url")
         if not url:
             raise RuntimeError("Slack apps.connections.open did not return url.")
         return url
@@ -227,31 +216,17 @@ class SlackBot:
     def listen(self, on_event, stop=None, timeout=30):
         self.auth()
         self.resolve_channel()
-        ws = self.socket_factory(self.open_socket())
-        try:
-            ws.settimeout(timeout)
-            while not (stop and stop.is_set()):
-                try:
-                    opcode, raw = ws.recv_data()
-                except WebSocketTimeoutException:
-                    continue
-                except (WebSocketConnectionClosedException, OSError):
-                    break
-                if opcode == ABNF.OPCODE_CLOSE:
-                    break
-                if opcode != ABNF.OPCODE_TEXT:
-                    continue
-                if raw is None or (stop and stop.is_set()):
-                    break
-                envelope = json.loads(raw)
-                env_id = envelope.get("envelope_id")
-                kind = envelope.get("type")
-                if kind == "disconnect":
-                    if env_id:
-                        ws.send(json.dumps({"envelope_id": env_id}))
-                    break
-                if kind == "events_api":
-                    parsed = self.parse_event(envelope)
+        client = SocketModeClient(
+            app_token=self.app_token, web_client=self.web_client,
+            auto_reconnect_enabled=False, request_timeout=timeout,
+        )
+        done, failure = Event(), []
+
+        def handle_request(sock, request):
+            disconnect = request.type == "disconnect"
+            try:
+                if request.type == "events_api":
+                    parsed = self.parse_event(request.to_dict())
                     if parsed:
                         for attempt in range(5):
                             try:
@@ -261,10 +236,26 @@ class SlackBot:
                                 if attempt == 4:
                                     raise
                                 sleep(0.2 * (attempt + 1))
-                if env_id:
-                    ws.send(json.dumps({"envelope_id": env_id}))
+                if request.envelope_id:
+                    sock.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
+                if disconnect:
+                    done.set()
+            except BaseException as exc:
+                failure.append(exc)
+                done.set()
+
+        client.socket_mode_request_listeners.append(handle_request)
+        try:
+            client.connect()
+            while not done.is_set() and not (stop and stop.is_set()) and client.is_connected():
+                thread = getattr(client, "_receive_thread", None)
+                if getattr(client, "_running", True) is False or (thread and not thread.is_alive()):
+                    break
+                done.wait(0.05)
+            if failure:
+                raise failure[0]
         finally:
             try:
-                ws.close()
-            except (OSError, websocket.WebSocketException):
+                client.close()
+            except Exception:
                 pass
