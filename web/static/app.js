@@ -1842,8 +1842,9 @@ function renderInbox(opts = {}) {
     view.appendChild(detPane);
   } else {
     const empty = !S.data.tickets.length || !visible.length;
-    detPane.appendChild(h('div.detail-empty',
-      !empty && h('span.empty-k', { text: 'Detail' }), h('h2', { text: empty ? 'All clear.' : 'No ticket selected.' }),
+    detPane.appendChild(h('div.detail-empty.home',
+      h('img.horizon', { src: '/static/horizon.svg', alt: '', 'aria-hidden': 'true' }),
+      h('h2', { text: 'Tiny Factory' }),
       h('p', { text: empty
         ? 'Nothing needs you right now. New work will show up here when it needs a decision.'
         : 'Pick a ticket from the list to see what happened.' })));
@@ -1921,17 +1922,21 @@ function parsePath() {
 }
 
 function selectRouteTicket(ticket) {
-  if (ticket !== null && findTicket(ticket)) {
+  if (ticket === null) {
+    S.missingTicket = null;
+    S.selected = null;
+  } else if (findTicket(ticket)) {
     S.missingTicket = null;
     S.selected = ticket;
-  } else { S.missingTicket = ticket;
-    if (S.selected === null || (ticket === null && !findTicket(S.selected))) S.selected = pickDefault();
+  } else {
+    S.missingTicket = ticket;
+    if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
   }
 }
 
 function resetInboxRoute(push) {
   if (push && (S.route !== 'inbox' || location.pathname !== '/')) history.pushState({}, '', '/');
-  Object.assign(S, { route: 'inbox', detailOpen: false, canGoBack: false, missingTicket: null });
+  Object.assign(S, { route: 'inbox', detailOpen: false, canGoBack: false, selected: null, missingTicket: null });
 }
 
 function openTicket(n, push) {
@@ -1970,7 +1975,6 @@ function setFilter(f) {
 
 function navigateInbox() {
   resetInboxRoute(true);
-  if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
   if (S.data) renderInbox({ preserve: true, resetWindow: isMobile() });
   updateNav();
   updateDocTitle();
@@ -2029,7 +2033,8 @@ function onPopState() {
 function moveSelection(delta) {
   const vis = S.route === 'inbox' && S.data ? visibleTickets() : [];
   if (!vis.length) return;
-  const cur = Math.max(0, vis.findIndex((x) => x.number === S.selected));
+  const idx = vis.findIndex((x) => x.number === S.selected);
+  const cur = idx < 0 ? (delta > 0 ? -1 : vis.length) : idx;
   const t = vis[Math.max(0, Math.min(vis.length - 1, cur + delta))];
   if (!t) return;
   S.selected = t.number;

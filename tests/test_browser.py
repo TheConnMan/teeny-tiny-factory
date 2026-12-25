@@ -24,7 +24,8 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             login_page = browser.new_page(viewport={"width": 1280, "height": 800}, color_scheme="light")
             login_page.on("pageerror", lambda error: errors.append(str(error)))
             login_page.goto(a + "/login")
-            expect(login_page.locator("svg.horizon")).to_have_count(0)
+            expect(login_page.locator("img.horizon")).to_have_count(1)
+            expect(login_page.locator("img.horizon")).to_have_attribute("src", "/static/horizon.svg")
             expect(login_page.locator('script[src="/static/mode.js"]')).to_have_count(0)
             expect(login_page.locator("html")).to_have_attribute("data-look", "dusk")
             assert login_page.evaluate("() => getComputedStyle(document.documentElement).colorScheme") == "dark"
@@ -730,8 +731,8 @@ def test_pinned_current_respects_filter_and_mobile(system, tmp_path):
             expect(phone.locator('.sidebar .row[data-ticket="30"]')).to_have_count(0)
             phone.locator(".back").click()
             expect(phone).to_have_url(origin + "/")
-            expect(p_done.locator(".row")).to_have_count(1)
-            expect(p_done.locator(".row")).to_have_attribute("data-ticket", "31")
+            expect(p_done.locator(".row")).to_have_count(0)
+            expect(phone.locator("img.horizon")).to_have_count(1)
             fits(phone)
             assert not errors
         finally:
@@ -1880,7 +1881,7 @@ def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
             count = page.locator("#side-main .grp-needs .grp-count")
             expect(count).to_have_text("30")
             expect(count.locator("svg")).to_have_count(0)
-            for _ in range(29):
+            for _ in range(30):
                 page.keyboard.press("j")
             last = page.locator('#side-main .row[data-ticket="1"]')
             expect(last.locator(".row-link")).to_be_focused()
@@ -1889,6 +1890,82 @@ def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
             assert row["y"] >= clip["y"] - 1
             assert row["y"] + row["height"] <= clip["y"] + clip["height"] + 1
             assert page.locator("#side-main").evaluate("el => el.scrollTop") > 0
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_home_horizon_logo_and_manual_ticket_selection(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Home logo ticket", "status": "failed", "updated_at": now + 2},
+        {"number": 71, "title": "Direct link ticket", "status": "stopped", "updated_at": now + 1},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            anonymous = browser.new_page(viewport={"width": 1280, "height": 800}, color_scheme="dark")
+            anonymous.goto(origin + "/login")
+            logo = anonymous.locator("img.horizon")
+            expect(logo).to_have_count(1)
+            expect(logo).to_have_attribute("src", "/static/horizon.svg")
+            assert logo.evaluate("el => el.complete && el.naturalWidth > 0")
+            anonymous.close()
+
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/")
+            expect(page).to_have_url(origin + "/")
+            expect(page.locator(".sidebar")).to_be_visible()
+            expect(page.locator(".shelf")).to_have_count(5)
+            expect(page.locator("#side-main .row")).to_have_count(1)
+            expect(page.locator(".row.is-selected")).to_have_count(0)
+            home_logo = page.locator(".detail-pane img.horizon")
+            expect(home_logo).to_be_visible()
+            expect(home_logo).to_have_attribute("src", "/static/horizon.svg")
+            assert home_logo.evaluate("el => el.complete && el.naturalWidth > 0")
+            expect(page.locator(".detail-pane")).to_contain_text("Tiny Factory")
+            expect(page.locator(".detail-pane")).not_to_contain_text("Home logo ticket")
+
+            page.locator('#side-main .row[data-ticket="70"]').click()
+            expect(page).to_have_url(origin + "/t/70")
+            expect(page.locator(".detail-pane")).to_contain_text("Home logo ticket")
+            page.go_back()
+            expect(page).to_have_url(origin + "/")
+            expect(page.locator(".detail-pane img.horizon")).to_be_visible()
+            expect(page.locator(".detail-pane")).not_to_contain_text("Home logo ticket")
+            expect(page.locator(".row.is-selected")).to_have_count(0)
+
+            page.goto(origin + "/t/71")
+            expect(page).to_have_url(origin + "/t/71")
+            expect(page.locator(".detail-pane")).to_contain_text("Direct link ticket")
+
+            page.goto(origin + "/t/999")
+            expect(page.locator(".detail-pane")).to_contain_text("Ticket #999 is not in this inbox.")
+
+            page.goto(origin + "/")
+            page.keyboard.press("Control+k")
+            page.get_by_role("combobox").fill("Home logo ticket")
+            page.keyboard.press("Enter")
+            expect(page).to_have_url(origin + "/t/70")
+            expect(page.locator(".detail-pane")).to_contain_text("Home logo ticket")
+
+            phone = login(browser, origin, "alex", 360, errors)
+            expect(phone).to_have_url(origin + "/")
+            expect(phone.locator(".sidebar")).to_be_visible()
+            expect(phone.locator(".shelf")).to_have_count(5)
+            expect(phone.locator(".app-shell.detail-open")).to_have_count(0)
+            expect(phone.locator(".row.is-selected")).to_have_count(0)
+            expect(phone.locator("img.horizon")).to_have_count(1)
+            phone.goto(origin + "/")
+            expect(phone).to_have_url(origin + "/")
+            phone.locator('#side-main .row[data-ticket="70"]').click()
+            expect(phone).to_have_url(origin + "/t/70")
+            expect(phone.locator(".detail-pane")).to_be_visible()
+            expect(phone.locator(".detail-pane")).to_contain_text("Home logo ticket")
+            fits(phone)
             assert not errors
         finally:
             browser.close()
