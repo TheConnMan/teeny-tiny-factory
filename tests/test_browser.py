@@ -100,8 +100,8 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
             expect(page.locator("[data-tracker] .tracker-compact-line")).to_have_count(0)
             expect(page.locator("[data-tracker] canvas")).to_have_count(0)
             expect(page.locator("[data-tracker] .tracker-steps")).to_be_visible()
-            assert page.locator("[data-tracker] .tracker-label-line").first.evaluate(
-                "el => getComputedStyle(el).textOverflow") == "ellipsis"
+            expect(page.locator("[data-tracker] .tracker-label-line").first).to_have_css(
+                "text-overflow", "ellipsis")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-label')).to_have_text("Plan")
             expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "done")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-time')).to_have_text("$0.010")
@@ -1771,8 +1771,14 @@ def avatar_route(seen, failed=(), blocked=()):
 
 
 def badge_geometry(badge, img):
-    ib = img.bounding_box()
-    bb = badge.bounding_box()
+    deadline = time.time() + 3
+    ib = bb = None
+    while time.time() < deadline:
+        ib = img.bounding_box()
+        bb = badge.bounding_box()
+        if ib and bb:
+            break
+        time.sleep(0.05)
     assert ib and bb
     assert abs(ib["width"] - 16) <= 0.5 and abs(ib["height"] - 16) <= 0.5
     assert abs(ib["x"] - bb["x"]) <= 0.5 and abs(ib["y"] - bb["y"]) <= 0.5
@@ -1967,8 +1973,12 @@ def test_github_signin_admin_desktop_and_phone(system, tmp_path):
             expect(mobile.get_by_label("Client secret")).to_have_value("")
             mobile.get_by_label("Client ID").fill("browser-client-2")
             mobile.get_by_label("Client secret").fill("browser-secret-2")
-            mobile.get_by_role("button", name="Save", exact=True).click()
+            with phone.expect_response(
+                lambda r: r.url.endswith("/api/providers") and r.request.method == "POST" and r.status == 200
+            ):
+                mobile.get_by_role("button", name="Save", exact=True).click()
             expect(mobile.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(phone.locator(".providers > .hint")).to_contain_text("GitHub sign-in saved")
             assert providers.status()["signin"]["fields"]["client_id"] == "browser-client-2"
             expect(mobile.get_by_label("Client secret")).to_have_value("")
             fits(phone)
