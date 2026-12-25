@@ -1280,6 +1280,8 @@ const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
 const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
 const removeAnswerErrorNode = () => $('.answer-error')?.remove();
 
+const impactBadge = (t, cls = '') => t.impact && h('span.impact-badge' + cls, { 'data-key': 'impact', 'data-impact': t.impact, title: 'Impact: ' + t.impact, text: t.impact });
+
 function countsNode(t, cls, key) {
   const c = changeCounts(t);
   if (!c) return key ? h('span', { class: cls, 'data-key': key, hidden: true }) : null;
@@ -1346,6 +1348,7 @@ function buildMetaLine(t) {
     link(tUrl, 'ticket', ticketRef(t), tUrl ? `Open ticket ${ticketRef(t)} on ${trackerName(t)}` : `Ticket ${ticketRef(t)}`),
     prUrl && link(prUrl, 'prOpen', t.pr_number ? '#' + t.pr_number : 'PR', `Open PR${t.pr_number ? ' #' + t.pr_number : ''} on GitHub`),
     prUrl && countsNode(t, 'det-meta-item det-meta-counts'),
+    impactBadge(t, ' det-meta-item'),
     t.cost_usd != null && h('span.det-meta-item.det-meta-cost', { title: costTitle },
       icon('cost', 12), h('span', { text: fmtCost(t.cost_usd) })));
 }
@@ -1756,7 +1759,7 @@ function buildRow(t) {
       h('span.row-ico', { 'data-key': 'ico' }, statusIcon(t, true)),
       h('span.row-main', { 'data-key': 'main' },
         h('span.row-t', { 'data-key': 'title', text: title, title }),
-        h('span.row-subline', { 'data-key': 'subline' }, left,
+        h('span.row-subline', { 'data-key': 'subline' }, left, impactBadge(t, ' row-impact'),
           h('span.row-right', { 'data-key': 'right' },
             h('span.row-num', { 'data-key': 'num', text: ticketRef(t) }), badge, age)))),
     err && h('div.row-error', { role: 'alert', text: 'Not cleared: ' + err }));
@@ -2756,73 +2759,19 @@ function providerSetup() {
 }
 
 const preciseCost = (v) => v === 0 ? '$0' : '$' + v.toFixed(v < 0.01 ? 4 : 3);
-const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued'].includes(t.status);
-function analyticsCharts() {
-  const tickets = S.data?.tickets || [];
-  const runs = tickets.filter((t) => t.run > 0);
-  const steps = new Map();
-  for (const t of runs.filter(settledCost)) for (const step of t.steps || []) {
-    if (!Number.isFinite(step.cost_usd)) continue;
-    const row = steps.get(step.name) || { sum: 0, count: 0 };
-    row.sum += step.cost_usd;
-    row.count++;
-    steps.set(step.name, row);
-  }
-  function chart(title, pairs, format = String) {
-    const max = Math.max(0.000001, ...pairs.map(([, v]) => v));
-    return h('section.chart', h('h3', title), !pairs.length && h('p.hint', 'No samples yet'),
-      ...pairs.map(([label, value]) => h('div.bar', h('span', { text: label, title: label }),
-        h('progress', { max, value, 'aria-label': label }), h('span', format(value)))));
-  }
-  function counts(rows, key, labels = []) {
-    const bins = new Map(labels.map((k) => [k, 0]));
-    for (const row of rows) {
-      const k = key(row);
-      if (!labels.length || bins.has(k)) bins.set(k, (bins.get(k) || 0) + 1);
-    }
-    return [...bins];
-  }
-  const day = (seconds) => new Date(seconds * 1000).toISOString().slice(5, 10);
-  const days = Array.from({length: 7}, (_, i) => day(nowSec() - (6 - i) * 86400));
-  const duration = (t) => t.ended_at - t.started_at;
-  const bucket = (n, limits, labels) => labels[limits.filter((v) => n >= v).length];
-  const times = ['< 1m', '1–5m', '5–15m', '15m+'], prices = ['< $0.05', '$0.05–0.25', '$0.25–1', '$1+'];
-  return [
-    chart('Avg spend per step · samples', [...steps].map(([name, r]) => [name + ' · ' + r.count, r.sum / r.count]), preciseCost),
-    chart('Latest starts · UTC', counts(runs.filter((t) => t.started_at >= (Math.floor(nowSec()/86400)-6)*86400), (t) => day(t.started_at), days)),
-    chart('Ticket status', counts(tickets, (t) => t.status.replaceAll('_', ' '))),
-    chart('PR checks', counts(tickets.filter((t) => t.pr_number), (t) => t.ci || 'none')),
-    chart('Runs per ticket', counts(runs, (t) => t.run >= 3 ? '3+' : String(t.run), ['1','2','3+'])),
-    chart('Run duration', counts(runs.filter((t) => t.started_at && duration(t) >= 0), (t) => bucket(duration(t), [60,300,900], times), times)),
-    chart('Estimated task spend', counts(tickets.filter(settledCost), (t) => bucket(t.cost_usd, [0.05,0.25,1], prices), prices))
-  ];
-}
 function analyticsMetrics() {
-  const tickets = S.data?.tickets || [];
-  const costs = tickets.filter(settledCost).map((t) => t.cost_usd);
-  const sum = costs.reduce((a, b) => a + b, 0);
-  return {
-    ran: tickets.filter((t) => Number(t.run) > 0).length,
-    prs: tickets.filter((t) => t.pr_number || t.pr_url).length,
-    merged: tickets.filter((t) => t.status === 'merged').length,
-    failed: tickets.filter((t) => t.status === 'failed').length,
-    average: costs.length ? preciseCost(sum / costs.length) : 'No data',
-    spend: costs.length ? fmtCost(sum) : 'None recorded'
-  };
+  const ns = S.data?.north_star || {};
+  return { decisions_per_merged_pr: (Number(ns.decisions_per_merged_pr) || 0).toFixed(1), stopped_declined: String(ns.stopped_declined ?? 0),
+    shadow_agreement_streak: String(ns.shadow_agreement_streak ?? 0), circuit_breaker: ns.circuit_breaker || 'clear' };
 }
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
   const cell = (key, label, title) => fixedField(label, m[key], { 'data-metric': key, title });
   return h('section.form-sec.analytics', { 'data-analytics-panel': '' },
-    adminSecHead('Analytics', 'Current tickets · spend covers the latest recorded run per ticket, excluding active runs.'),
-    h('div.form-grid.analytics-grid',
-      cell('ran', 'Tickets run', 'Tickets with at least one run'),
-      cell('prs', 'PRs', 'Tickets with a pull request'),
-      cell('merged', 'Merged', 'Tickets with merged status'),
-      cell('failed', 'Failures', 'Tickets currently failed'),
-      cell('spend', 'Est. spend', 'Estimated cost of the latest finished run on each ticket'),
-      cell('average', 'Avg / task', 'Mean of finished tickets with a recorded cost')),
-    h('div.charts', ...analyticsCharts()));
+    adminSecHead('Analytics', 'North-star decisions from recorded events.'),
+    h('div.form-grid.analytics-grid', { 'data-north-star': '' },
+      cell('decisions_per_merged_pr', 'Decisions / merged PR', 'Human decisions per merged pull request'), cell('stopped_declined', 'Stopped / declined', 'Tickets stopped or finished without a PR'),
+      cell('shadow_agreement_streak', 'Shadow agreement streak', 'Consecutive shadow merges matching a human merge'), cell('circuit_breaker', 'Circuit breaker', 'Tripped after a revert of a factory auto-merge')));
 }
 
 function selectAdminTab(name, focus) {
@@ -2835,7 +2784,6 @@ function selectAdminTab(name, focus) {
 function updateAnalytics() {
   const panel = $('[data-analytics-panel]');
   if (!panel || S.adminTab !== 'analytics') return;
-  $('.charts', panel).replaceChildren(...analyticsCharts());
   const m = analyticsMetrics();
   for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
 }
@@ -2859,7 +2807,12 @@ function buildAdminView() {
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
     sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
-      h('div.form-grid', ...rules.filter(([key]) => key in set).map(([key, text, hint]) =>
+      h('div.form-grid',
+        h('div.field.wide', h('label', { for: 'f-auto_merge_level', text: 'Auto-merge impact level' }),
+          h('select.in', { id: 'f-auto_merge_level', name: 'auto_merge_level' },
+            ...[['off', 'Off'], ['shadow', 'Shadow only'], ['low', 'Low impact'], ['low_medium', 'Low and medium']].map(([value, label]) => h('option', { value, selected: set.auto_merge_level === value, text: label }))),
+          h('p.hint', { text: 'Shadow records decisions without merging. High impact always stays manual.' })),
+        ...rules.filter(([key]) => key in set).map(([key, text, hint]) =>
         h('div.field.wide.switch-field',
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
@@ -2973,6 +2926,7 @@ async function onSaveSettings(e) {
     params.set('label_source', box.dataset.source);
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
+  if (form.elements.auto_merge_level) params.set('auto_merge_level', val('auto_merge_level'));
   params.set('workflow_revision', set.workflow_revision);
   params.set('default_model', val('default_model'));
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';

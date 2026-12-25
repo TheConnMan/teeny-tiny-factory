@@ -963,9 +963,15 @@ def test_admin_analytics_readout(system, tmp_path):
         {"number": 42, "title": "Imported", "status": "stopped", "run": 0, "updated_at": now + 3},
         {"number": 43, "title": "Open PR", "status": "pr_open", "run": 1, "updated_at": now + 4},
     ])
-    save_ticket(node, 40, run=2, pr_number=90, pr_url="https://example.test/pr/90", cost_usd=1.25)
+    save_ticket(node, 40, run=2, pr_number=90, pr_url="https://example.test/pr/90", cost_usd=1.25, impact="low")
     save_ticket(node, 41, run=1, cost_usd=0.5, steps=[dict(name="Plan", state="done", cost_usd=0.005)])
-    save_ticket(node, 43, run=1, pr_number=91, pr_url="https://example.test/pr/91", cost_usd=2)
+    save_ticket(node, 43, run=1, pr_number=91, pr_url="https://example.test/pr/91", cost_usd=2, impact="medium")
+    with node.store.lock(0) as conn:
+        node.store.record_decision(conn, "shadow", "shadow:90:abc", 40, "engine", "factory",
+                                   {"would_auto_merge": True, "pr_number": 90}, at=now)
+        node.store.record_decision(conn, "merge", "decision:merge:web:40:90:abc", 40, "web", "alex",
+                                   {"pr_number": 90}, at=now)
+        node.store.record_decision(conn, "answer", "decision:answer:web:40:x", 40, "web", "alex", {}, at=now)
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -980,17 +986,23 @@ def test_admin_analytics_readout(system, tmp_path):
             expect(panel).to_be_visible()
             expect(panel.locator(".analytics-grid")).to_be_visible()
             expect(panel.locator("details")).to_have_count(0)
-            expect(panel.locator('[data-metric="ran"]')).to_have_text("3")
-            expect(panel.locator('[data-metric="prs"]')).to_have_text("2")
-            expect(panel.locator('[data-metric="merged"]')).to_have_text("1")
-            expect(panel.locator('[data-metric="failed"]')).to_have_text("1")
-            expect(panel.locator(".chart")).to_have_count(7)
-            expect(panel.locator(".chart").first).to_contain_text("$0.0050")
-            expect(panel.locator('[data-metric="average"]')).to_have_text("$1.250")
-            expect(panel.locator('[data-metric="spend"]')).to_have_text("$3.75")
-            expect(panel).to_contain_text("latest recorded run per ticket")
+            expect(panel.locator(".chart")).to_have_count(0)
+            expect(panel.locator('[data-north-star]')).to_be_visible()
+            expect(panel.locator('[data-metric="decisions_per_merged_pr"]')).to_have_text("2.0")
+            expect(panel.locator('[data-metric="stopped_declined"]')).to_have_text("1")
+            expect(panel.locator('[data-metric="shadow_agreement_streak"]')).to_have_text("1")
+            expect(panel.locator('[data-metric="circuit_breaker"]')).to_have_text("clear")
+            expect(panel).to_contain_text("North-star")
             page.set_viewport_size({"width": 360, "height": 700})
             fits(page)
+            page.goto(origin + "/t/40")
+            expect(page.locator(".det-meta .impact-badge")).to_have_text("low")
+            fits(page)
+            page.goto(origin + "/admin")
+            page.locator("#f-auto_merge_level").select_option("low")
+            page.locator(".admin-save").click()
+            expect(page.locator(".toast")).to_contain_text("Settings saved")
+            assert node.settings()["auto_merge_level"] == "low"
             assert not errors
         finally:
             browser.close()
