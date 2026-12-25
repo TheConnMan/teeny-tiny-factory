@@ -74,6 +74,27 @@ def restore(comments, bot):
     return {}
 
 
+def member_user(users, member_id, fallback, bot=False, bot_login="", extra=None):
+    if member_id in users:
+        return dict(login=users[member_id], type="User", **(extra or {}))
+    login, kind = (bot_login, "Bot") if bot else (fallback, "Unmapped")
+    return dict(login=login, type=kind, **(extra or {}))
+
+
+def dedupe_comment(comments, body, marker, author, bot_only=False):
+    if not marker or not marker.strip():
+        raise ValueError("Missing comment marker.")
+    author = author() if callable(author) else author
+    comments = comments() if callable(comments) else comments
+    for comment in comments:
+        user = comment.get("user") or {}
+        if (user.get("login", "").casefold() == author.casefold()
+                and (not bot_only or user.get("type") == "Bot")
+                and marker in (comment.get("body") or "")):
+            return comment, body
+    return None, body if marker in body else body + "\n\n" + marker
+
+
 def project_pr(t, pr):
     state = "merged" if pr.get("merged_at") or pr.get("merged") else pr["state"]
     ci = pr.get("ci", "none")

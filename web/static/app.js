@@ -49,15 +49,13 @@ const ICONS = {
 };
 
 const GROUPS = ['needs', 'review', 'merging', 'ci', 'queued', 'working', 'done'];
-const STATUS_WORD = {
-  queued: 'queued', running: 'running', question: 'question', no_pr: 'no pr',
-  pr_open: 'pr open', waiting_ci: 'waiting for CI', merged: 'merged',
-  closed: 'closed', failed: 'failed', stopped: 'stopped'
+const STATUS = {
+  queued: ['queued', 'Queued'], running: ['running', 'Working'], question: ['question', 'Question'],
+  no_pr: ['no pr', 'Declined'], pr_open: ['pr open', 'PR open'], waiting_ci: ['waiting for CI', ''],
+  merged: ['merged', 'Merged'], closed: ['closed', 'Closed'], failed: ['failed', 'Failed'], stopped: ['stopped', 'Stopped']
 };
-const ROW_FALLBACK = {
-  question: 'Question', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined',
-  merged: 'Merged', closed: 'Closed', running: 'Working', queued: 'Queued', pr_open: 'PR open'
-};
+const statusWord = (status) => STATUS[status]?.[0] || status;
+const statusRow = (status) => STATUS[status]?.[1];
 const CI_LABELS = {
   none: 'No CI in this repo', running: 'CI running', passed: 'CI passed', failed: 'CI failed'
 };
@@ -623,7 +621,7 @@ function statusIcon(t, withHidden) {
     : st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
     : t.status === 'pr_open' ? 'PR open'
         + (showCi && st.ci.label ? ', ' + st.ci.label : '') + (t.behind === true ? ', Behind ' + st.branch : '')
-    : STATUS_WORD[t.status] || t.status || 'unknown';
+    : statusWord(t.status) || 'unknown';
   const svg = icon(st.conflict ? 'prOpen' : statusIconName(t.status), 16);
   svg.classList.add('status-svg');
   if (t.status === 'running' && !st.conflict) svg.classList.add('is-spinning');
@@ -1007,7 +1005,7 @@ function announceChange(prev, next) {
   for (const t of next.tickets) {
     const p = prevMap.get(t.number);
     if (p && (p.status !== t.status || p.summary !== t.summary || p.run !== t.run || p.title !== t.title)) {
-      return setSr(`Ticket ${ticketRef(t)} updated: ${STATUS_WORD[t.status] || t.status}. ${t.summary || ''}`);
+      return setSr(`Ticket ${ticketRef(t)} updated: ${statusWord(t.status)}. ${t.summary || ''}`);
     }
   }
   if (prev.tickets.length !== next.tickets.length) {
@@ -1164,7 +1162,7 @@ function handleTicketsEvent(data) {
   refreshInbox();
   if (selChanged && selChanged.before !== selChanged.after) {
     if (selChanged.after === 'question' && selChanged.can_answer === true) { S.focusAnswerPending = selChanged.number; }
-    setSr(`Ticket #${selChanged.number} is now ${STATUS_WORD[selChanged.after] || selChanged.after}. ${selChanged.summary || ''}`);
+    setSr(`Ticket #${selChanged.number} is now ${statusWord(selChanged.after)}. ${selChanged.summary || ''}`);
   }
 }
 
@@ -1777,7 +1775,7 @@ function buildThread(t) {
   if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
     const reason = t.status === 'no_pr' ? (t.summary || 'No pull request was needed for this ticket.') : '';
     const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure
-      : (t.status === 'queued' ? '' : ((STATUS_WORD[t.status] || t.status) + '.'))));
+      : (t.status === 'queued' ? '' : (statusWord(t.status) + '.'))));
     const parts = [];
     const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));
@@ -1916,7 +1914,7 @@ function composerStatusText(t) {
         : ['running', 'passed', 'failed'].includes(st.ci.state) ? st.ci.label : 'Pull request open')
     : st.merging ? 'Merging'
     : ({ question: 'Waiting for you', running: 'Working', queued: 'Queued', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined' }[t.status]
-      || STATUS_WORD[t.status] || t.status || '');
+      || statusWord(t.status) || '');
   return (t.behind === true && out && !/behind/i.test(out)) ? `${out} · Behind ${st.branch}` : out;
 }
 
@@ -2085,7 +2083,7 @@ function buildRow(t) {
   const left = liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
     : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
     : c ? countsNode(t, 'row-counts', 'counts')
-    : ROW_FALLBACK[t.status] ? h('span.row-live-state', { 'data-key': 'state', title: ROW_FALLBACK[t.status], text: ROW_FALLBACK[t.status] })
+    : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
   const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0)
     : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
@@ -2427,7 +2425,7 @@ function moveSelection(delta) {
     row?.focus({ preventScroll: true });
     row?.scrollIntoView({ block: 'nearest' });
   }
-  setSr(`Ticket ${ticketRef(t)}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
+  setSr(`Ticket ${ticketRef(t)}. ${statusWord(t.status)}. ${t.title || ''}`);
 }
 
 /* ---------- actions ---------- */
@@ -2438,93 +2436,59 @@ const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
 const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
 };
-async function doMerge(t) {
-  if (!t || !mergeCanArm(t) || S.mergePending.has(t.number)) return;
+const applyTicket = (t, res) => Object.assign(t, res.ticket || {});
+const doMerge = (t) => {
   const conflict = hasMergeConflict(t);
-  const sha = t.head_sha;
-  S.mergePending.add(t.number);
-  S.mergeErrors.delete(t.number);
-  renderInbox({ preserve: true });
-  const res = await postAction(
-    (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha })
-  );
-  S.mergePending.delete(t.number);
-  if (!res?.ok) {
-    S.mergeErrors.set(t.number, res?.error || 'The server did not answer.');
-    return renderInbox({ preserve: true });
-  }
-  if (res.ticket) Object.assign(t, res.ticket);
-  const queued = res.status === 'merging' || res.ticket?.status === 'merging';
-  if (queued) {
-    renderInbox({ preserve: true });
-    setSr(`Merge queued for ${ticketRef(t)}.`);
-  } else if (conflict) { renderInbox({ preserve: true });
-    setSr(`Fixing conflict for ${ticketRef(t)}.`);
-    loadState({ force: true });
-  } else { renderInbox({ preserve: true });
-    setSr(`Merged #${t.number}.`);
-  }
-}
+  return t && ticketAction(t.number, {
+    can: mergeCanArm, pending: S.mergePending,
+    url: (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
+    data: (x) => ({ sha: x.head_sha }),
+    mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
+    okSr: (n, res, x) => res.status === 'merging' || res.ticket?.status === 'merging'
+      ? `Merge queued for ${ticketRef(x)}.` : conflict ? `Fixing conflict for ${ticketRef(x)}.` : `Merged #${x.number}.`,
+    reload: (res) => conflict && res.status !== 'merging' && res.ticket?.status !== 'merging',
+    onErr: (x, msg) => S.mergeErrors.set(x.number, msg)
+  });
+};
 
-async function cancelMergeQueue(n) {
-  const t = findTicket(n);
-  if (!t || S.mergeCancelPending.has(n)) return;
-  S.mergeCancelPending.add(n);
-  S.mergeErrors.delete(n);
-  renderInbox({ preserve: true });
-  const res = await postAction('/api/merge/cancel?t=' + n,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: mergeShaReady(t) ? t.head_sha : '' }));
-  S.mergeCancelPending.delete(n);
-  if (res?.ok) {
-    if (res.ticket) Object.assign(t, res.ticket);
-    setSr(`Merge cancelled for #${n}.`);
-    renderInbox({ preserve: true });
-    loadState({ force: true });
-  } else {
-    const msg = res?.error || 'The server did not answer.';
-    S.mergeErrors.set(n, msg);
-    renderInbox({ preserve: true });
-    showToast(`Could not cancel merge for #${n}. ${msg}`, 'error');
-  }
-}
+const cancelMergeQueue = (n) => ticketAction(n, {
+  can: () => true, pending: S.mergeCancelPending, url: '/api/merge/cancel?t=' + n,
+  data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }),
+  mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
+  okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
+  onErr: (x, msg) => { S.mergeErrors.set(x.number, msg);
+    showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); }
+});
 
-async function doClose(t) {
-  if (!t || !hasOpenPr(t) || t.can_close !== true || S.closePending.has(t.number)) return;
-  S.closePending.add(t.number);
-  renderInbox({ preserve: true });
-  const res = await postAction('/api/close?t=' + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: t.head_sha || '' }));
-  S.closePending.delete(t.number);
-  if (res?.ok) {
-    Object.assign(t, res.ticket);
-    renderInbox({ preserve: true });
-    setSr(`Closed ${ticketRef(t)}.`);
-    loadState({ force: true });
-  } else { renderInbox({ preserve: true });
-    showToast(`Could not close ${ticketRef(t)}. ${res?.error || 'The server did not answer.'}`, 'error');
-  }
-}
+const doClose = (t) => t && ticketAction(t.number, {
+  can: (x) => hasOpenPr(x) && x.can_close === true, pending: S.closePending,
+  url: '/api/close?t=' + t.number, data: (x) => ({ sha: x.head_sha || '' }),
+  applyRes: applyTicket, okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
+  onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error')
+});
 
-async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyRes }) {
-  if (S.pending.has(n)) return;
+async function ticketAction(n, { can, url, data, pending = S.pending, mutate, okSr, errVerb, reload, applyRes, onErr }) {
+  if (pending.has(n)) return;
   const t = findTicket(n);
   if (!t || !can(t)) return;
   const snapshot = { ...t };
   const now = Math.floor(Date.now() / 1000);
-  S.pending.add(n);
+  pending.add(n);
   mutate?.(t, now);
   renderInbox({ preserve: true });
-  const res = await postAction(url, new URLSearchParams({ csrf: S.data?.csrf || '' }));
-  S.pending.delete(n);
+  const params = { csrf: S.data?.csrf || '', ...data?.(t) };
+  const res = await postAction(typeof url === 'function' ? url(t) : url, new URLSearchParams(params));
+  pending.delete(n);
   if (res?.ok) {
     applyRes?.(t, res);
-    setSr(okSr(n));
+    setSr(okSr(n, res, t));
     renderInbox({ preserve: true });
-    if (reload) loadState({ force: true });
-  } else { Object.assign(t, snapshot);
+    if (typeof reload === 'function' ? reload(res, t) : reload) loadState({ force: true });
+  } else {
+    const msg = res?.error || 'The server did not answer.';
+    Object.assign(t, snapshot);
+    if (onErr) onErr(t, msg); else showToast(`Could not ${errVerb} #${n}. ${msg}`, 'error');
     renderInbox({ preserve: true });
-    showToast(`Could not ${errVerb} #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
   }
 }
 
@@ -2551,12 +2515,12 @@ const doRunCi = (n) => ticketAction(n, {
   can: (t) => t.can_run_ci === true, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
   okSr: (id) => `CI requested for #${id}.`,
   mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }),
-  applyRes: (t, res) => Object.assign(t, res.ticket)
+  applyRes: applyTicket
 });
 const doReopen = (n) => ticketAction(n, {
   can: (t) => t.can_reopen === true, url: '/api/reopen?t=' + n, errVerb: 'reopen',
   okSr: (id) => `Reopened #${id}.`, reload: true,
-  applyRes: (t, res) => Object.assign(t, res.ticket)
+  applyRes: applyTicket
 });
 
 async function doPauseToggle() {
@@ -3200,7 +3164,6 @@ function updateAnalytics() {
 }
 
 const rules = [
-  ['watch_alerts', 'Triage Dependabot alerts', 'Show open alerts and suggested upgrades here after sync. Requires Dependabot alerts read access.'],
   ['auto_ci', 'Request CI on publication', 'Leave off if CI can access secrets. Workflow changes skip CI.'],
   ['repair_ci', 'Repair failed checks', 'Try to reproduce and fix a failure locally.'],
   ['repair_conflicts', 'Resolve merge conflicts', 'Update the PR and run checks. Merging still needs approval.']
@@ -3226,12 +3189,6 @@ function buildAdminView() {
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
           h('p.hint', hint))))),
-    set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
-      !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
-        : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
-        : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
-          extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
-            severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
     sec('People', 'Only these people can start or answer work.', [
       h('div.people',
         h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
