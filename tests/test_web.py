@@ -808,7 +808,7 @@ def test_mcp_tools_roles_and_audit(web, tmp_path):
     assert note.status_code == 202
     tools = rpc("tf_viewer", "tools/list").json["result"]["tools"]
     assert {t["name"] for t in tools} == {"get_state", "get_ticket", "get_output", "get_settings",
-                                          "ticket_action", "factory_control", "update_settings"}
+                                          "ticket_action", "factory_control", "update_settings", "eval_action"}
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
     engine.state.return_value = {"tickets": [{"number": 8, "status": "pr_open"}, {"number": 9, "status": "failed"}], "now": 123}
     state = text(call("tf_viewer", "get_state", {"status": "failed"}))
@@ -928,3 +928,40 @@ def test_run_trace_redacts_and_requires_member(web, tmp_path):
             conn.execute("DELETE FROM inbox WHERE number=88")
             conn.execute("DELETE FROM logs WHERE ticket=88")
             conn.execute("DELETE FROM jobs WHERE ticket=88")
+
+
+def test_eval_case_and_suite_roles_and_mcp(web, tmp_path):
+    _, node, engine, pool, config = web
+    (tmp_path / "api-tokens").write_text("adm:admin:tf_admin\nmem:member:tf_member\nview:viewer:tf_viewer\n")
+    engine.eval_case.return_value = {"id": 1, "ticket": 8}
+    engine.update_eval_case.return_value = {"id": 1, "prompt": "edited"}
+    engine.eval_suite.return_value = {"id": 1, "runs": [9]}
+    engine.eval_suite_results.return_value = {"suite": {"id": 1}, "cases": [], "runs": [], "variants": []}
+    admin, member, viewer = node(), node(), node()
+    ac, mc, vc = login(admin), login(member, "write"), login(viewer, "read")
+    fields = {"ticket": 8, "prompt": "P"}
+    assert viewer.post("/api/evals/cases", headers=ORIGIN, data=dict(fields, csrf=vc)).status_code == 403
+    response = member.post("/api/evals/cases", headers=ORIGIN, data=dict(fields, csrf=mc))
+    assert response.status_code == 200 and response.json["case"]["id"] == 1
+    assert viewer.patch("/api/evals/cases/1", headers=ORIGIN, data={"csrf": vc, "prompt": "V"}).status_code == 403
+    response = member.patch("/api/evals/cases/1", headers=ORIGIN, data={"csrf": mc, "prompt": "M"})
+    assert response.status_code == 200 and response.json["case"]["prompt"] == "edited"
+    suite_fields = {"cases": "[1]", "spend_limit_usd": "2", "variants": '[{"model": "cpa/m", "workflow": "check: test -f README.md"}]'}
+    assert member.post("/api/evals/suites", headers=ORIGIN, data=dict(suite_fields, csrf=mc)).status_code == 403
+    response = admin.post("/api/evals/suites", headers=ORIGIN, data=dict(suite_fields, csrf=ac))
+    assert response.status_code == 200 and response.json["suite"]["id"] == 1
+    assert viewer.get("/api/evals/suites/1").json["suite"]["id"] == 1
+
+    client = node()
+    def call(token, arguments):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "eval_action", "arguments": arguments}}
+        return client.post("/mcp", json=payload, headers={"Authorization": "Bearer " + token})
+    assert call("tf_viewer", {"action": "create_case", "ticket": 8}).json["error"]["code"] == -32601
+    assert call("tf_member", {"action": "create_suite", "cases": [1], "spend_limit_usd": 2}).json["error"]["code"] == -32601
+    ok = call("tf_member", {"action": "create_case", "ticket": 8})
+    assert json.loads(ok.json["result"]["content"][0]["text"])["case"]["id"] == 1
+    ok = call("tf_admin", {"action": "create_suite", "cases": [1], "spend_limit_usd": 2})
+    assert json.loads(ok.json["result"]["content"][0]["text"])["suite"]["id"] == 1
+    ok = call("tf_viewer", {"action": "get_suite", "id": 1})
+    assert json.loads(ok.json["result"]["content"][0]["text"])["suite"]["id"] == 1

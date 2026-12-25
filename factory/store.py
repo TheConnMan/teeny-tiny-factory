@@ -34,7 +34,6 @@ CREATE TABLE IF NOT EXISTS decision_events(id bigserial PRIMARY KEY, at bigint N
  data jsonb NOT NULL DEFAULT '{}'::jsonb);
 """
 
-
 class Store:
     def __init__(self, pool):
         self.pool = pool
@@ -66,8 +65,7 @@ class Store:
         return row["value"] if row else default
 
     def put(self, c, key, value):
-        c.execute("INSERT INTO meta VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                  (key, Jsonb(value)))
+        c.execute("INSERT INTO meta VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, Jsonb(value)))
 
     def ticket(self, c, n):
         row = c.execute("SELECT data FROM inbox WHERE number=%s", (n,)).fetchone()
@@ -75,21 +73,18 @@ class Store:
 
     def revision(self):
         with self.pool.connection() as c:
-            return tuple((r["key"], r["value"]) for r in c.execute(
-                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
+            return tuple((r["key"], r["value"]) for r in c.execute( "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
 
     def _bump_revision(self, c):
         self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
 
     def save(self, c, t):
-        changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)
-                             DO UPDATE SET data=excluded.data WHERE inbox.data IS DISTINCT FROM excluded.data""",
-                            (t["number"], Jsonb(t)))
+        changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number) DO UPDATE SET data=excluded.data WHERE inbox.data IS DISTINCT FROM excluded.data""", (t["number"], Jsonb(t)))
         if changed.rowcount:
             self._bump_revision(c)
 
-    def tickets(self):
-        with self.pool.connection() as c:
+    def tickets(self, c=None):
+        with self._conn(c) as c:
             return [r["data"] for r in c.execute("SELECT data FROM inbox ORDER BY number DESC")]
 
     def output(self, n, after):
@@ -148,14 +143,13 @@ class Store:
             return {r["ticket"]: r["contacted"] for r in c.execute("SELECT ticket,contacted FROM jobs")}
 
     def pending_reviews(self, c):
-        return c.execute("""SELECT number FROM inbox
-            WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
+        return c.execute("""SELECT number FROM inbox WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
 
     def active(self, c=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
                "ORDER BY (data->>'status'='queued'),"
                "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
-               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 ELSE 2 END END,"
+               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 WHEN 'eval' THEN 3 ELSE 2 END END,"
                "data->>'updated_at',number LIMIT 32")
         with self._conn(c) as c:
             return [r["number"] for r in c.execute(sql)]
@@ -176,8 +170,7 @@ class Store:
         if not channel or not thread_ts:
             return None
         with self.pool.connection() as c:
-            row = c.execute("SELECT ticket FROM slack_threads WHERE channel=%s AND thread_ts=%s",
-                            (channel, thread_ts)).fetchone()
+            row = c.execute("SELECT ticket FROM slack_threads WHERE channel=%s AND thread_ts=%s", (channel, thread_ts)).fetchone()
             return row["ticket"] if row else None
 
     def slack_thread(self, c, ticket):
@@ -185,15 +178,13 @@ class Store:
         return (row["channel"], row["thread_ts"]) if row else ("", None)
 
     def bind_slack_thread(self, c, channel, thread_ts, ticket):
-        c.execute("""INSERT INTO slack_threads(channel, thread_ts, ticket) VALUES(%s,%s,%s)
-                     ON CONFLICT DO NOTHING""", (channel, thread_ts, ticket))
+        c.execute("""INSERT INTO slack_threads(channel, thread_ts, ticket) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""", (channel, thread_ts, ticket))
 
     def activity(self, c, ticket):
         row = c.execute("""SELECT body FROM logs WHERE ticket=%s ORDER BY seq DESC LIMIT 1""", (ticket,)).fetchone()
         if row and (row["body"] or "").strip():
             return row["body"].strip().splitlines()[-1][:260]
-        job = c.execute("SELECT checkpoint->>'summary' AS summary, source IS NOT NULL AS prepared FROM jobs WHERE ticket=%s",
-                        (ticket,)).fetchone()
+        job = c.execute("SELECT checkpoint->>'summary' AS summary, source IS NOT NULL AS prepared FROM jobs WHERE ticket=%s", (ticket,)).fetchone()
         if not job:
             return ""
         if job["summary"]:
@@ -219,18 +210,14 @@ class Store:
 
     def deliver_slack(self, slack):
         with self.pool.connection() as c:
-            row = c.execute("""SELECT * FROM slack_runs
-                               WHERE sent_digest <> digest AND attempts < 6 AND due <= now()
-                               ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            row = c.execute("""SELECT * FROM slack_runs WHERE sent_digest <> digest AND attempts < 6 AND due <= now() ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
             if not row:
                 return False
             try:
                 channel_id, message_ts = slack.send_run(row)
             except Exception as exc:
                 delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
-                c.execute("""UPDATE slack_runs SET attempts=attempts+1,
-                             due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""",
-                          (delay, row["ticket"], row["run"]))
+                c.execute("""UPDATE slack_runs SET attempts=attempts+1, due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""", (delay, row["ticket"], row["run"]))
                 if row["attempts"] == 5:
                     print(f"Slack run update failed for ticket {row['ticket']}", flush=True)
                 return False
@@ -258,14 +245,12 @@ class Store:
 
     def deliver(self, slack):
         with self.pool.connection() as c:
-            event = c.execute("""SELECT * FROM notices WHERE attempts<6 AND due<=now()
-                                 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            event = c.execute("""SELECT * FROM notices WHERE attempts<6 AND due<=now() ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
             if not event:
                 return
             if slack.send(event):
                 c.execute("DELETE FROM notices WHERE id=%s", (event["id"],))
             else:
-                c.execute("""UPDATE notices SET attempts=attempts+1,
-                             due=now()+interval '10 seconds'*power(2,attempts) WHERE id=%s""", (event["id"],))
+                c.execute("""UPDATE notices SET attempts=attempts+1, due=now()+interval '10 seconds'*power(2,attempts) WHERE id=%s""", (event["id"],))
                 if event["attempts"] == 5:
                     print(f"Slack delivery failed for ticket {event['ticket']}", flush=True)
