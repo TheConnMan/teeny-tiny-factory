@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -457,6 +458,45 @@ printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
     assert int(state_file.read_text().strip()) == 3
     assert srv.results[-1]["status"] == "pr"
     assert base64.b64decode(srv.results[-1]["files"]["app.txt"]) == b"fixed\n"
+
+
+def test_opencode_timeout_default_override_and_deadline_cap(tmp_path, monkeypatch):
+    from factory import worker
+
+    seen = []
+
+    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None):
+        seen.append(timeout_s)
+        if on_line:
+            on_line(json.dumps({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build"})}}))
+            on_line(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
+        return 0, "", ""
+
+    monkeypatch.setattr(worker, "run_process", fake_run)
+    monkeypatch.delenv("TF_AGENT_OPENCODE_TIMEOUT_MS", raising=False)
+    client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner")
+    assert seen[-1] == 1800.0
+    monkeypatch.setenv("TF_AGENT_OPENCODE_TIMEOUT_MS", "45000")
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner")
+    assert seen[-1] == 45.0
+    monkeypatch.delenv("TF_AGENT_OPENCODE_TIMEOUT_MS", raising=False)
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", deadline=time.time() + 3600)
+    assert seen[-1] == 1800.0
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", deadline=time.time() + 5)
+    assert 0 < seen[-1] <= 5
+
+
+def test_opencode_timeout_is_capped_to_task_deadline(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    fake_oc = write_fake_opencode(tmp_path / "slow-opencode", "sleep 2\n")
+    srv = FakeServer(base_task(deadline=time.time() + 0.2), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv.close()
+    assert proc.returncode == 1
+    assert "timed out" in srv.results[-1]["summary"].lower()
 
 
 def test_timeout_and_periodic_heartbeat_and_error_redaction(tmp_path):

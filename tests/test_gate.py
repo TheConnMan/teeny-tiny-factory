@@ -53,7 +53,8 @@ def test_boundary(gate, pool):
     assert gate.application.test_client().get("/task").status_code == 401
     assert gate.get("/source", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert gate.get("/source").data == b"archive"
-    assert gate.get("/task").json["checkpoint"] is None
+    task = gate.get("/task").json
+    assert task["checkpoint"] is None and task["deadline"] > int(time.time())
     step = {"index": 2, "summary": "done", "files": {"a": None}}
     assert gate.post("/checkpoint", json=step).status_code == 200
     for index, code in [(1, 409), (2, 409), (True, 400), (-1, 400)]:

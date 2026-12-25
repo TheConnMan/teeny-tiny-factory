@@ -13,6 +13,14 @@ def safe(text):
     return text.replace("<!--", "<!\u200b--").replace("@", "@\u200b")
 
 
+def max_concurrent_limit(config):
+    try:
+        value = int(config.get("TF_MAX_CONCURRENT_LIMIT", "10"))
+    except (TypeError, ValueError):
+        return 10
+    return value if value > 0 else 10
+
+
 class Engine:
     def __init__(self, store, tracker, host, publisher, cluster, config, external=None, notifications=False, slack=False):
         self.ticket_source = "both"
@@ -21,6 +29,7 @@ class Engine:
         self.store, self.tracker, self.host = store, tracker, host
         self.publisher, self.cluster = publisher, cluster
         self.repo = config["TF_REPO"]
+        self.max_concurrent_limit = max_concurrent_limit(config)
         self.allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
         model = config.get("TF_MODEL", "openai/gpt-4.1-mini")
         self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
@@ -205,8 +214,8 @@ class Engine:
                 self.store.model_lock(c)
                 s = self.settings(c)
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
-                if not 1 <= maximum <= 3:
-                    raise ValueError("Choose one to three concurrent agents.")
+                if not 1 <= maximum <= self.max_concurrent_limit:
+                    raise ValueError(f"Choose between 1 and {self.max_concurrent_limit} concurrent agents.")
                 custom = self.store.get("settings", {}, c=c).get("custom_steps")
                 if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")

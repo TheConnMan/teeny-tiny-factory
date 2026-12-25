@@ -108,6 +108,12 @@ The single offline command is `python3 -m pytest -q tests/test_self_host.py`; th
 
 When a selected repository has no `tiny-factory.yaml` check command, a planner can request the offline command for that ticket by returning `test_command: python3 -m pytest -q tests/test_self_host.py` in its planner JSON; the worker uses that as the check unless `tiny-factory.yaml` supplies `check`, which takes precedence. For a repository with a check command, set it to run your offline browser or self-host test against a local server. Before rolling out a new self-test image, manually accept it from a clean snapshot without `.git` as UID 1000 under 1 CPU, 1 GiB memory, 2 GiB ephemeral storage and the existing network limits, and confirm the default worker image behavior is unchanged.
 
+## Scaling on Kubernetes
+
+Each ticket runs in a separate `batch/v1` Job with requests of `500m` CPU and `768Mi` RAM. Cluster Autoscaler or Karpenter can scale nodes when pending worker Pods cannot be scheduled; keep the node pool minimum large enough for the two engine replicas and set a maximum that bounds cost. Jobs carry `activeDeadlineSeconds` from the ticket deadline and are cleaned up after completion.
+
+Workers reach PostgreSQL only through the gate, so raising concurrency does not open direct database connections per worker. Size PostgreSQL for engine replicas, the gate's request pool and the small shared job state rather than one connection per agent. In Admin → Limits, raise **Tickets at once** above the default 3 up to the configured ceiling (default 10). Set `TF_MAX_CONCURRENT_LIMIT` on both engine replicas to change the ceiling; restart them after changing it. Increase it gradually while watching node capacity, model latency and spend.
+
 ## Upgrade and roll back
 
 For a compatible release, keep the worker secret, database and network endpoints stable. Each run records its worker image when claimed. Keep that immutable image pullable until the run finishes, including replacement attempts. Roll the engine normally and check that the same job continues from its last checkpoint. New claims use the image configured on the replica that claims them. Both versions must understand the same task, grant and checkpoint formats during overlap.
