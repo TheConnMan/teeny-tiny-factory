@@ -94,7 +94,29 @@ def epoch(text):
     return int(datetime.fromisoformat(text).timestamp()) if text else 0
 
 
-def thread(issue, comments, bot):
+def _clip(text, limit):
+    return text if isinstance(text, str) and len(text) <= limit else str(text or "")[:limit - 3] + "..."
+
+
+def normalize_review(row):
+    return dict(id=row.get("id") or 0, user=row.get("user") or {}, state=str(row.get("state") or "").upper(),
+                body=_clip(row.get("body"), 4000), created_at=row.get("submitted_at") or row.get("created_at") or "")
+
+
+def normalize_review_comment(row):
+    line = row.get("line") or row.get("original_line") or 0
+    return dict(id=row.get("id") or 0, user=row.get("user") or {}, created_at=row.get("created_at") or "",
+                review_id=row.get("pull_request_review_id") or 0, path=_clip(row.get("path"), 500), line=line,
+                original_line=row.get("original_line") or line, diff_hunk=_clip(row.get("diff_hunk"), 1200), body=_clip(row.get("body"), 4000))
+
+
+def review_comment_text(row):
+    row = normalize_review_comment(row)
+    line = row["line"] or row["original_line"]
+    return "\n".join([f"{row['path']}:{line}" if line else row["path"]] + [part for part in (row["diff_hunk"], row["body"]) if part])
+
+
+def thread(issue, comments, bot, reviews=(), review_comments=()):
     def message(row):
         text = row.get("body") or ""
         author = row["user"]["login"]
@@ -105,7 +127,18 @@ def thread(issue, comments, bot):
             author, _, text = text.partition("\n")
         return dict(at=epoch(row["created_at"]), name=author, who=who,
                     text=re.sub(r"<!-- tf:[^>]*-->", "", text).strip())
-    return [dict(message(issue), who="ticket")] + [message(c) for c in comments]
+    entries = [dict(message(issue), who="ticket")] + [message(c) for c in comments]
+    extra = []
+    for kind, rows in (("review", reviews), ("comment", review_comments)):
+        for row in rows:
+            row = normalize_review(row) if kind == "review" else normalize_review_comment(row)
+            user = row["user"]
+            if user.get("login", "").casefold() == str(bot or "").casefold():
+                continue
+            text = (f"Review ({row['state']}):\n" if row["state"] else "Review:\n") + row["body"] if kind == "review" else review_comment_text(row)
+            extra.append(dict(at=epoch(row["created_at"]), name=user.get("login", ""),
+                              who="agent" if user.get("type") == "Bot" else "person", text=text.strip()))
+    return [entries[0]] + sorted(entries[1:] + extra, key=lambda item: item["at"]) if extra else entries
 
 
 def restore(comments, bot):

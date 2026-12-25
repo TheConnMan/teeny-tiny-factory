@@ -1694,3 +1694,87 @@ def test_finish_persists_impact_review_and_proof_of_work(system):
     assert "pytest" in body
     assert "Reviewer: **revise** (cpa/reviewer)" in body
     assert "Needs a test" in body
+
+
+def test_review_and_inline_comments_queue_once(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    review = {
+        "id": 501, "state": "CHANGES_REQUESTED", "body": "Please fix both files.",
+        "submitted_at": "2026-01-01T00:03:00Z", "user": {"login": "alex", "type": "User"},
+    }
+    comments = [
+        {"id": 502, "pull_request_review_id": 501, "path": "README.md", "line": 1,
+         "diff_hunk": "@@ -1 +1 @@\n-old\n+new", "body": "Rename this heading.",
+         "created_at": "2026-01-01T00:03:01Z", "user": {"login": "alex", "type": "User"}},
+        {"id": 503, "pull_request_review_id": 501, "path": "factory/x.py", "original_line": 2,
+         "diff_hunk": "@@ -1,2 +1,2 @@", "body": "Handle this case.",
+         "created_at": "2026-01-01T00:03:02Z", "user": {"login": "alex", "type": "User"}},
+    ]
+    repo.reviews = lambda number: [review]
+    repo.review_comments = lambda number: comments
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "message"
+    assert ticket["started_by"] == "alex"
+    for expected in ("Please fix both files.", "README.md:1", "Rename this heading.",
+                     "factory/x.py:2", "Handle this case.", "@@ -1 +1 @@"):
+        assert expected in ticket["request"]
+    assert len(jobs.started) == 1
+    a.action("stop", 7, {}, "alex")
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "stopped"
+
+
+def test_unauthorized_and_bot_reviews_do_not_queue(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    repo.reviews = lambda number: [
+        {"id": 601, "state": "CHANGES_REQUESTED", "body": "No", "submitted_at": "2026-01-01T00:03:00Z",
+         "user": {"login": "mallory", "type": "User"}},
+        {"id": 602, "state": "CHANGES_REQUESTED", "body": "Bot", "submitted_at": "2026-01-01T00:03:00Z",
+         "user": {"login": "demo[bot]", "type": "Bot"}},
+    ]
+    repo.review_comments = lambda number: [
+        {"id": 603, "pull_request_review_id": 601, "path": "README.md", "line": 1, "body": "@demo hi",
+         "created_at": "2026-01-01T00:03:01Z", "user": {"login": "mallory", "type": "User"}},
+        {"id": 604, "pull_request_review_id": 602, "path": "README.md", "line": 1, "body": "@demo bot",
+         "created_at": "2026-01-01T00:03:02Z", "user": {"login": "demo[bot]", "type": "Bot"}},
+    ]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    assert len(jobs.started) == 1
+
+
+def test_inline_mention_queues_followup_and_publish_comments_sha(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    repo.reviews = lambda number: [
+        {"id": 701, "state": "COMMENTED", "body": "Review note.", "submitted_at": "2026-01-01T00:03:00Z",
+         "user": {"login": "alex", "type": "User"}},
+    ]
+    repo.review_comments = lambda number: [
+        {"id": 702, "pull_request_review_id": 701, "path": "README.md", "line": 1,
+         "diff_hunk": "@@ -1 +1 @@", "body": "@demo please adjust this.",
+         "created_at": "2026-01-01T00:03:01Z", "user": {"login": "alex", "type": "User"}},
+    ]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "message"
+    assert "@demo please adjust this." in ticket["request"]
+    calls = []
+    repo.comment = lambda number, body, marker=None: calls.append((number, body, marker)) or {"id": 900}
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
+    sha = repo.pull()["head"]["sha"]
+    assert len(calls) == 1
+    number, body, marker = calls[0]
+    assert number == 9 and sha in body and "Done" in body and sha in marker
+    a.sync()
+    assert len(calls) == 1
