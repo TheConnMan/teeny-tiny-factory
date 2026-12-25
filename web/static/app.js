@@ -73,7 +73,7 @@ const S = {
   shelves: { review: true, merging: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
-  stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
+  stream: { ticket: null, es: null, disconnected: false },
   liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {}, workRawOpen: {},
   mode: 'dark', themeToastTimer: null,
   quick: { query: '', active: 0, items: [] },
@@ -102,7 +102,6 @@ const isViewer = () => S.data?.role === 'viewer';
 const nowSec = () => Date.now() / 1000 + S.clockOffset;
 const normText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 const sameText = (a, b) => { const x = normText(a), y = normText(b); return !!x && x === y; };
-const cloneTicket = (t) => (t ? JSON.parse(JSON.stringify(t)) : null);
 const stripAnsi = (s) => String(s ?? '').replace( /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g, '' );
 const workKey = (n, run) => `${n}:${run}`;
 const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true }); };
@@ -1078,13 +1077,9 @@ function blankOutput(ticket, finished) {
     capped: false, finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false
   };
 }
-const stopFallback = () => {
-  if (S.stream.fallbackTimer) { clearInterval(S.stream.fallbackTimer); S.stream.fallbackTimer = null; }
-};
 const stopLive = () => {
   try { S.stream.es?.close(); } catch {}
-  stopFallback();
-  S.stream = { ticket: null, es: null, fallbackTimer: null, disconnected: false };
+  S.stream = { ticket: null, es: null, disconnected: false };
 };
 function ensureOutputState(t) {
   const n = (t && S.route === 'inbox' && (!isMobile() || S.detailOpen)) ? t.number : null;
@@ -1104,7 +1099,7 @@ function syncLive() {
   if (t && !ticket && !S.output.finishedFetched) {
     S.output.finishedFetched = true;
     S.output.streamState = 'finished';
-    fetchOutput(t.number, false);
+    fetchOutput(t.number);
   }
 }
 
@@ -1138,49 +1133,18 @@ function handleOutputEvent(data) {
   let ln;
   try { ln = JSON.parse(data); } catch { return; }
   if (!ln) return;
-  if ((Number(ln.seq) || 0) > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true, true);
+  if ((Number(ln.seq) || 0) > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true);
   if (mergeOutputLines([ln])) scheduleLiveFlush();
 }
-function handleTicketsEvent(data) {
-  let parsed;
-  try { parsed = JSON.parse(data); } catch { return; }
-  const changed = Array.isArray(parsed) ? parsed : [];
-  if (!changed.length || !S.data) return;
-  let selChanged = null;
-  const pos = new Map(S.data.tickets.map((t, i) => [t.number, i]));
-  for (const nt of changed) {
-    if (!nt || nt.number === undefined) continue;
-    const idx = pos.get(nt.number);
-    if (idx !== undefined) {
-      if (nt.number === S.selected) {
-        selChanged = {
-          before: S.data.tickets[idx].status, after: nt.status,
-          number: nt.number, summary: nt.summary, can_answer: nt.can_answer
-        };
-      }
-      S.data.tickets[idx] = nt;
-    } else { pos.set(nt.number, S.data.tickets.length);
-      S.data.tickets.push(nt);
-    }
-  }
-  S.data.now = Math.floor(nowSec());
-  updateChrome();
-  refreshInbox();
-  if (selChanged && selChanged.before !== selChanged.after) {
-    if (selChanged.after === 'question' && selChanged.can_answer === true) { S.focusAnswerPending = selChanged.number; }
-    setSr(`Ticket #${selChanged.number} is now ${STATUS_WORD[selChanged.after] || selChanged.after}. ${selChanged.summary || ''}`);
-  }
-}
 
-function openStream(n, reconnect = false) {
+function openStream(n) {
   stopLive();
   const notice = $('.connection');
   if (n) S.output.streamState = 'connecting';
   const es = new EventSource('/api/stream' + (n ? '?ticket=' + n : ''));
-  S.stream = { ticket: n, es, fallbackTimer: null, disconnected: reconnect };
+  S.stream = { ticket: n, es, disconnected: false };
   es.onopen = () => {
     if (S.stream.es !== es) return;
-    stopFallback();
     if (notice) notice.hidden = true;
     if (n) S.output.streamState = 'live';
     if (S.stream.disconnected || !S.data) loadState();
@@ -1194,22 +1158,17 @@ function openStream(n, reconnect = false) {
   es.addEventListener('online', (ev) => {
     if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); }
   });
-  es.addEventListener('tickets', (ev) => { if (S.stream.es === es) handleTicketsEvent(ev.data); });
+  es.addEventListener('tickets', (ev) => { if (S.stream.es === es && S.data) loadState(); });
   es.onerror = () => {
-    if (S.stream.es !== es || S.stream.fallbackTimer) return;
+    if (S.stream.es !== es) return;
     S.stream.disconnected = true;
-    if (notice) { notice.hidden = false; notice.textContent = 'Disconnected. Checking every 5 seconds.'; }
+    if (notice) { notice.hidden = false; notice.textContent = 'Disconnected. Reconnecting…'; }
     if (n) S.output.streamState = 'fallback';
     updateLivePanelDom();
-    S.stream.fallbackTimer = setInterval(() => {
-      loadState();
-      if (n) fetchOutput(n, true);
-      if (es.readyState === EventSource.CLOSED) openStream(n, true);
-    }, 5000);
   };
 }
 
-async function fetchOutput(n, isFallback, full) {
+async function fetchOutput(n, full) {
   try {
     const output = S.output;
     const { status, data } = await fetchJson(`/api/output?ticket=${n}&after=${full ? 0 : output.lastSeq}`);
@@ -1218,7 +1177,7 @@ async function fetchOutput(n, isFallback, full) {
     if (S.output !== output || S.output.ticket !== n) return;
     const firstLoad = !output.lastSeq;
     if (!mergeOutputLines(raw)) return;
-    if ((output.finished && !isFallback) || firstLoad) renderInbox({ preserve: true });
+    if (output.finished || firstLoad) renderInbox({ preserve: true });
     else scheduleLiveFlush();
   } catch {}
 }
@@ -2003,11 +1962,6 @@ async function sendAnswer(n) {
   if (!text) return ta?.focus();
   let id = S.answerIds.get(n);
   if (!id) { id = crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; S.answerIds.set(n, id); }
-  const snapshot = cloneTicket(t), now = Math.floor(nowSec());
-  t.messages = (Array.isArray(t.messages) ? t.messages : [])
-    .concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
-  if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false });
-  t.updated_at = now;
   S.answerSending.add(n);
   S.answerErrors.delete(n);
   Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
@@ -2020,11 +1974,8 @@ async function sendAnswer(n) {
   if (!isAnswer) params.set('number', String(n));
   const res = await postAction(isAnswer ? '/api/answer?t=' + n : '/api/message', params);
   S.answerSending.delete(n);
-  const cur = findTicket(n);
   if (res?.ok) {
     S.answerIds.delete(n);
-    const sent = cur?.messages?.find((m) => m?.localId === id);
-    if (sent) delete sent.pending;
     if (getDraft(n) === text) {
       setDraft(n, '');
       const box = $(`.answer-input[data-focus="answer-${n}"]`);
@@ -2034,7 +1985,6 @@ async function sendAnswer(n) {
     refreshInbox();
     return;
   }
-  if (cur) Object.assign(cur, snapshot);
   const restore = !getDraft(n);
   if (restore) setDraft(n, text);
   S.answerErrors.set(n, res?.error || 'The server did not answer.');

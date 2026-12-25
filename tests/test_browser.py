@@ -1518,3 +1518,182 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             assert not errors
         finally:
             browser.close()
+
+
+def test_login_form_reuses_input_and_primary_button_styles(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
+                page.set_default_timeout(5000)
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.goto(origin + "/login")
+                fits(page)
+                expect(page.locator('[name=username]')).to_have_class("in")
+                expect(page.locator('[name=password]')).to_have_class("in")
+                expect(page.locator("form button")).to_have_class("btn primary")
+                assert page.locator('[name=username]').evaluate("el => parseFloat(getComputedStyle(el).minHeight)") >= 44
+                assert page.locator("form button").evaluate("el => parseFloat(getComputedStyle(el).minHeight)") >= 44
+                page.close()
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_layout_switch_rows_and_touch_targets(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.workflow = lambda: "check: true-command"
+    node.sync()
+    save_ticket(node, 7, status="stopped")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            fits(page)
+            row = page.locator(".switch-row").first
+            assert row.evaluate("el => getComputedStyle(el).display") == "flex"
+            assert row.evaluate("el => parseFloat(getComputedStyle(el).minHeight)") >= 34
+            assert page.locator(".admin-wrap .in:visible").first.evaluate(
+                "el => parseFloat(getComputedStyle(el).minHeight)") >= 42
+            page.set_viewport_size({"width": 360, "height": 700})
+            fits(page)
+            assert row.evaluate("el => getComputedStyle(el).display") == "flex"
+            assert row.evaluate("el => parseFloat(getComputedStyle(el).minHeight)") >= 44
+            assert page.locator(".switch-track").first.evaluate(
+                "el => parseFloat(getComputedStyle(el).width)") >= 44
+            assert page.locator(".admin-wrap .in:visible").first.evaluate(
+                "el => parseFloat(getComputedStyle(el).minHeight)") >= 44
+            assert page.locator(".wf-row-tools .icon-btn").first.evaluate(
+                "el => parseFloat(getComputedStyle(el).width)") >= 44
+            assert page.locator(".form-foot .btn").first.evaluate(
+                "el => parseFloat(getComputedStyle(el).minHeight)") >= 44
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_inbox_sse_reloads_state_preserving_scroll_focus_and_draft(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Scroll ticket", "status": "stopped", "updated_at": now},
+    ])
+    messages = [{"at": now - 100, "who": "ticket", "name": "Ticket",
+                 "text": "Please review the long conversation below."}]
+    for i in range(24):
+        messages.append({"at": now - 90 + i, "who": "person" if i % 2 else "agent",
+                         "name": "alex" if i % 2 else "Agent",
+                         "text": f"Message {i}: " + "This line keeps the chat tall enough to scroll. " * 3})
+    save_ticket(node, 70, messages=messages)
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/70")
+            pane = page.locator(".detail-pane")
+            pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
+            box = page.locator("textarea.composer-input")
+            box.fill("Keep this reply")
+            expect(box).to_be_focused()
+            with page.expect_response(
+                    lambda response: response.url.endswith("/api/state")
+                    and response.request.method == "GET", timeout=10000):
+                save_ticket(node, 70, title="Reloaded title")
+            expect(page.locator(".thread-title")).to_have_text("Reloaded title")
+            expect(box).to_be_focused()
+            expect(box).to_have_value("Keep this reply")
+            assert abs(pane.evaluate("el => el.scrollTop") - 120) <= 2
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_live_output_reconnect_uses_eventsource_without_polling(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 71, "title": "Running work", "status": "running", "updated_at": now},
+    ])
+    save_ticket(node, 71, run=1, started_at=now - 10)
+    with pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+            (71, 1, now - 5, "say", "Working line"),
+        )
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.add_init_script(
+                "window.__intervals = 0; const si = window.setInterval;"
+                "window.setInterval = function (...args) { window.__intervals++; return si.apply(this, args); };")
+            page.route("**/api/stream?ticket=71", lambda route: route.abort())
+            page.goto(origin + "/t/71")
+            notice = page.locator(".connection")
+            expect(notice).to_be_visible(timeout=5000)
+            expect(notice).to_contain_text("Reconnecting")
+            assert page.evaluate("window.__intervals") == 0
+            page.unroute("**/api/stream?ticket=71")
+            expect(notice).to_be_hidden(timeout=10000)
+            expect(page.locator('.work-line[data-ticket="71"]')).to_contain_text("Working line", timeout=10000)
+            assert page.evaluate("window.__intervals") == 0
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_answer_and_message_draft_restoration_and_success(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.comment = lambda *args: {"id": 44}
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 90, "title": "Message ticket", "status": "stopped", "updated_at": now},
+        {"number": 91, "title": "Question ticket", "status": "question", "updated_at": now - 1},
+    ])
+    save_ticket(node, 91, question="Which option?")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/90")
+            box = page.locator("textarea.composer-input")
+            page.route("**/api/message", lambda route: route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"ok": False, "error": "Nope"})))
+            box.fill("Keep this message")
+            page.get_by_role("button", name="Send", exact=True).click()
+            expect(box).to_have_value("Keep this message")
+            expect(page.locator(".answer-error")).to_contain_text("Nope")
+            expect(page.locator("#toast")).to_contain_text("Could not send message for #90.")
+            page.unroute("**/api/message")
+            box.fill("Send this message")
+            page.get_by_role("button", name="Send", exact=True).click()
+            expect(box).to_have_value("")
+            expect(page.locator("#view")).to_contain_text("Send this message", timeout=10000)
+
+            page.goto(origin + "/t/91")
+            page.route("**/api/answer*", lambda route: route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"ok": False, "error": "No answer"})))
+            answer = page.locator("textarea.composer-input")
+            answer.fill("Keep this answer")
+            page.get_by_role("button", name="Send", exact=True).click()
+            expect(answer).to_have_value("Keep this answer")
+            expect(page.locator(".answer-error")).to_contain_text("No answer")
+            expect(page.locator("#toast")).to_contain_text("Could not send answer for #91.")
+            assert not errors
+        finally:
+            browser.close()

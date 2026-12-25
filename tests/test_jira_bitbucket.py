@@ -531,19 +531,19 @@ def test_migration_provenance_mixed_host_slack_and_provider_switching(system, mo
     (first, second), repo, _, pool = system
     store = first.store
 
-    # 1. Legacy Linear DB rows and meta keys migrate cleanly on Store init.
+    # 1. Store startup leaves current external ticket fields and meta keys intact.
     with pool.connection() as c:
         c.execute("INSERT INTO inbox VALUES(9001, %s)", (json.dumps({
-            "number": 9001, "linear_id": "lin-old", "identifier": "ENG-9", "title": "Old Linear",
+            "number": 9001, "external_id": "lin-old", "external_source": "linear",
+            "identifier": "ENG-9", "title": "Old Linear",
             "status": "question", "question": "Hi?", "started_by": "alex", "created_at": 1, "updated_at": 1,
         }),))
-        c.execute("INSERT INTO meta VALUES('linear_synced', '123'), ('linear_delayed', 'true') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        c.execute("INSERT INTO meta VALUES('external_synced:linear', '123'), ('external_delayed:linear', 'true') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     Store(pool)
     with store.lock(9001) as c:
-        migrated = store.ticket(c, 9001)
-    assert migrated["external_id"] == "lin-old" and migrated["external_source"] == "linear" and "linear_id" not in migrated
+        current = store.ticket(c, 9001)
+    assert current["external_id"] == "lin-old" and current["external_source"] == "linear"
     assert store.get("external_synced:linear") == 123 and store.get("external_delayed:linear") is True
-    assert store.get("linear_synced") is None
 
     # 2. Switching to Jira refuses replying or Slack-retrying an existing Linear ticket and keeps Jira import protection.
     jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "jtok", "RD", {"u": "alex"}, client=FakeJiraClient())
