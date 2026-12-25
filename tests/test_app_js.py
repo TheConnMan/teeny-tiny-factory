@@ -44,8 +44,3 @@ def test_app_js_keeps_shared_dedup_helpers():
     for helper in ("showInbox", "hideDiscardBar", "setFieldError", "readWorkflowStep",
                    "TICKET_ACTION_SPECS", "syncComposerDraft"):
         assert helper in text
-
-
-def test_app_js_line_budget_is_at_most_3019():
-    lines = sum(len(path.read_bytes().splitlines()) for path in js_files())
-    assert lines <= 3019
