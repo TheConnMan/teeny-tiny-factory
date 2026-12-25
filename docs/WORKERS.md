@@ -32,13 +32,18 @@ Every custom image must:
 ```dockerfile
 FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>
 USER root
+ARG GO_VERSION=1.24.6
+ARG GOARCH=amd64
 ENV GOPATH=/home/agent/go \
     GOMODCACHE=/home/agent/go/pkg/mod \
-    GOCACHE=/home/agent/.cache/go-build
+    GOCACHE=/home/agent/.cache/go-build \
+    PATH=/usr/local/go/bin:$PATH
 COPY go.mod go.sum /tmp/go-deps/
 RUN apt-get update \
- && apt-get install -y --no-install-recommends golang-go \
+ && apt-get install -y --no-install-recommends build-essential \
  && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${GOARCH}.tar.gz" \
+      | tar -C /usr/local -xzf - \
  && mkdir -p "$GOMODCACHE" "$GOCACHE" \
  && cd /tmp/go-deps && go mod download \
  && chown -R agent:agent /home/agent/go /home/agent/.cache \
@@ -47,7 +52,19 @@ USER agent
 ENTRYPOINT ["python3", "/app/factory/worker.py"]
 ```
 
-Offline check example: `GOFLAGS=-mod=readonly go test ./...`.
+`GO_VERSION` pins an official toolchain matching the repository `go` directive;
+override it with `--build-arg GO_VERSION=...` (and `GOARCH=arm64` on ARM hosts)
+as needed. Debian Bookworm's `golang-go` package is too old for current
+modules. `build-essential` provides `gcc` and `libc6-dev` for `go test -race`.
+
+Offline check example (mount the repository read-only so source is not baked
+into the image):
+
+```sh
+docker run --rm --network=none --entrypoint "" \
+  -v "$PWD:/work:ro" -w /work my-worker:test \
+  env GOFLAGS=-mod=readonly go test ./...
+```
 
 ## Rust
 
@@ -163,7 +180,9 @@ docker build -t my-worker:test . \
 ```
 
 Confirm your language toolchain and dependency check also pass with
-`--network=none --entrypoint ""`, for example `go test ./...`,
+`--network=none --entrypoint ""`, mounting the repository read-only as in the
+Go example (`-v "$PWD:/work:ro" -w /work`) so no source is baked into the image.
+Use the equivalent check for your language, for example `go test ./...`,
 `cargo check --offline --locked`, `npm ci --offline --ignore-scripts && npm test`,
 or `python3 -m pytest -q`.
 
