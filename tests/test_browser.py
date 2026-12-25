@@ -1855,8 +1855,7 @@ def avatar_route(seen, failed=(), blocked=()):
             if any(f"/u/{ident}?" in url for ident in blocked):
                 route.abort("blockedbyclient")
                 return
-            route.fulfill(status=200, headers={"Content-Type": "image/png",
-                                               "Access-Control-Allow-Origin": "*"}, body=PNG)
+            route.fulfill(status=200, headers={"Content-Type": "image/png"}, body=PNG)
         page.route("https://avatars.githubusercontent.com/**", handle)
     return install
 
@@ -1903,7 +1902,7 @@ def test_github_avatar_badge_desktop_phone_collapsed_and_starter_change(system, 
             expect(badge).to_contain_text("AL")
             expect(img).to_be_visible()
             expect(img).to_have_attribute("src", "https://avatars.githubusercontent.com/u/101?s=32&v=4")
-            expect(img).to_have_attribute("crossorigin", "anonymous")
+            assert img.get_attribute("crossorigin") is None
             expect(img).to_have_attribute("referrerpolicy", "no-referrer")
             assert img.evaluate("el => el.complete && el.naturalWidth > 0")
             badge_geometry(badge, img)
@@ -1946,7 +1945,7 @@ def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(syst
     seed_tickets(node, [
         {"number": 50, "title": "Verified", "status": "question", "started_by": "alex",
          "updated_at": now + 60},
-        {"number": 51, "title": "Local same name", "status": "question", "started_by": "alex",
+        {"number": 51, "title": "Inherited same name", "status": "question", "started_by": "alex",
          "updated_at": now + 59},
         {"number": 52, "title": "Missing starter", "status": "question", "started_by": "",
          "updated_at": now + 58},
@@ -1958,6 +1957,10 @@ def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(syst
          "updated_at": now + 55},
         {"number": 56, "title": "Invalid zero", "status": "question", "started_by": "bob",
          "updated_at": now + 54},
+        {"number": 57, "title": "Invalid no inherit", "status": "question", "started_by": "invalid",
+         "updated_at": now + 53},
+        {"number": 58, "title": "Zero no inherit", "status": "question", "started_by": "bob",
+         "updated_at": now + 52},
     ])
     save_ticket(node, 50, started_by_id=501)
     save_ticket(node, 53, started_by_id=503)
@@ -1976,7 +1979,7 @@ def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(syst
                 page.wait_for_timeout(50)
             assert {"501", "503", "504"} <= {url.split("/u/")[1].split("?")[0] for url in seen if "/u/" in url}
             rows = page.locator("#side-main .row")
-            expect(page.locator("#side-main .row img.row-avatar:visible")).to_have_count(1)
+            expect(page.locator("#side-main .row img.row-avatar:visible")).to_have_count(2)
             vrow = page.locator('#side-main .row[data-ticket="50"]')
             expect(vrow.locator("img.row-avatar")).to_be_visible()
             expect(vrow.locator(".row-badge")).to_have_attribute("aria-label", "Started by alex")
@@ -1984,7 +1987,9 @@ def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(syst
 
             local = page.locator('#side-main .row[data-ticket="51"]')
             expect(local.locator(".row-badge")).to_contain_text("AL")
-            expect(local.locator("img.row-avatar")).to_have_count(0)
+            expect(local.locator('img[data-key="avatar-501"]')).to_be_visible()
+            expect(local.locator("img.row-avatar")).to_have_attribute(
+                "src", "https://avatars.githubusercontent.com/u/501?s=32&v=4")
 
             missing = page.locator('#side-main .row[data-ticket="52"]')
             expect(missing.locator(".row-badge")).to_be_hidden()
@@ -1998,7 +2003,7 @@ def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(syst
             expect(blocked.locator(".row-badge")).to_contain_text("BL")
             expect(blocked.locator("img.row-avatar")).to_have_count(0)
 
-            for number, initials in ((55, "IN"), (56, "BO")):
+            for number, initials in ((55, "IN"), (56, "BO"), (57, "IN"), (58, "BO")):
                 row = page.locator(f'#side-main .row[data-ticket="{number}"]')
                 expect(row.locator(".row-badge")).to_contain_text(initials)
                 expect(row.locator("img.row-avatar")).to_have_count(0)
@@ -2103,10 +2108,12 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
                 version = page.locator(".side-brand .side-version")
                 brand = page.locator(".side-top .brand")
                 expect(version).to_have_text("v0.3.1")
-                assert version.evaluate(
-                    "el => el.tagName === 'SPAN' && !el.closest('a,button')"
-                    " && !el.hasAttribute('href') && !el.hasAttribute('tabindex')"
-                )
+                expect(version).to_have_attribute("href", "https://github.com/org/project")
+                expect(version).to_have_attribute("title", "org/project")
+                expect(version).to_have_attribute("target", "_blank")
+                expect(version).to_have_attribute("rel", "noopener noreferrer")
+                expect(brand).to_have_text("Tiny Factory")
+                assert brand.evaluate("el => el.scrollWidth <= el.clientWidth")
                 brand_box = brand.bounding_box()
                 version_box = version.bounding_box()
                 assert version_box["x"] >= brand_box["x"] + brand_box["width"]
@@ -2377,11 +2384,15 @@ def test_repo_links_github_desktop_and_phone(system, tmp_path):
         try:
             for width in (1280, 360):
                 page = login(browser, origin, "alex", width, errors)
-                side = page.locator(".side-repo")
-                expect(side).to_have_text("org/project")
+                side = page.locator(".side-version")
+                expect(side).to_have_text("dev")
                 expect(side).to_have_attribute("href", "https://github.com/org/project")
+                expect(side).to_have_attribute("title", "org/project")
                 expect(side).to_have_attribute("target", "_blank")
                 expect(side).to_have_attribute("rel", "noopener noreferrer")
+                brand = page.locator(".side-top .brand")
+                expect(brand).to_have_text("Tiny Factory")
+                assert brand.evaluate("el => el.scrollWidth <= el.clientWidth")
                 fits(page)
                 page.goto(origin + "/admin")
                 admin = page.locator(".admin-head [data-repo]")
@@ -2411,8 +2422,10 @@ def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path):
         try:
             with serve(node, pool, tmp_path, providers) as origin:
                 page = login(browser, origin, "alex", 1280, errors)
-                side = page.locator(".side-repo")
+                side = page.locator(".side-version")
+                expect(side).to_have_text("dev")
                 expect(side).to_have_attribute("href", "https://bitbucket.org/org/project")
+                expect(side).to_have_attribute("title", "org/project")
                 expect(side).to_have_attribute("target", "_blank")
                 expect(side).to_have_attribute("rel", "noopener noreferrer")
                 page.goto(origin + "/admin")
@@ -2424,9 +2437,12 @@ def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path):
                 node.repo = slug
                 with serve(node, pool, tmp_path) as origin:
                     page = login(browser, origin, "alex", 360, errors)
-                    side = page.locator(".side-repo")
-                    expect(side).to_have_text(slug)
+                    side = page.locator(".side-version")
+                    expect(side).to_have_text("dev")
                     assert side.evaluate("el => el.tagName === 'SPAN' && !el.hasAttribute('href')")
+                    brand = page.locator(".side-top .brand")
+                    expect(brand).to_have_text("Tiny Factory")
+                    assert brand.evaluate("el => el.scrollWidth <= el.clientWidth")
                     fits(page)
                     page.goto(origin + "/admin")
                     admin = page.locator(".admin-head [data-repo]")

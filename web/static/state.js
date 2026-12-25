@@ -445,7 +445,20 @@ export function updateChrome() {
     if (el.dataset.repoKey !== repoKey) el.replaceWith(repoLink(d.repo, d.code, el.className));
   });
   if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
-  setIf($('.side-version'), 'textContent', d.version || 'dev');
+  const sideVersion = $('.side-version');
+  if (sideVersion) {
+    const version = d.version || 'dev';
+    const versionKey = `${version}\0${repoKey}`;
+    if (sideVersion.dataset.versionKey !== versionKey) {
+      const el = repoLink(d.repo, d.code, 'side-version');
+      delete el.dataset.repo;
+      delete el.dataset.repoKey;
+      el.dataset.versionKey = versionKey;
+      el.textContent = version;
+      if (el.tagName === 'A') el.title = String(d.repo || '');
+      sideVersion.replaceWith(el);
+    }
+  }
   $$('input[name="csrf"]').forEach((el) => setIf(el, 'value', d.csrf || ''));
   updateNav();
   const pill = $('.pill');
