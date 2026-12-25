@@ -1250,3 +1250,58 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     ticket = node.state()["tickets"][0]
     assert ticket["cost_usd"] == pytest.approx(0.1841)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
+
+
+def test_membership_revocation_blocks_new_work_and_preserves_active_and_admin(system):
+    (a, b), repo, jobs, pool = system
+    with pool.connection() as c, c.transaction():
+        data = a.store._members(c)
+        data["bob"] = dict(github_id=22, aliases=[], state="pending", source="signin", version=1)
+        data["rootadmin"] = dict(github_id=None, aliases=[], state="member", source="admin", version=1)
+        a.store._save_members(c, data)
+    rev = a.store.get("membership_revision", 0)
+    with pytest.raises(ValueError, match="administrator"):
+        a.action("revoke_member", None, dict(login="rootadmin", confirm="true", membership_revision=rev), "root")
+    with pytest.raises(ValueError, match="Confirm"):
+        a.action("grant_member", None, dict(login="bob", membership_revision=rev), "root")
+    with pytest.raises(ValueError, match="Reload"):
+        a.action("grant_member", None, dict(login="bob", confirm="true", membership_revision=rev - 1), "root")
+    result = a.action("grant_member", None, dict(login="bob", confirm="true", membership_revision=rev), "root")
+    with b.store.pool.connection() as c:
+        assert b.store.member_state(c, "bob") == "member"
+    a.sync()
+    start_worker(a, jobs)
+    with a.store.lock(7) as c:
+        assert a.store.ticket(c, 7)["status"] == "running"
+    now = int(time.time())
+    with a.store.lock(9) as c:
+        a.store.save(c, dict(number=9, title="Merge", body="", created_at=now, updated_at=now,
+                             status="merging", started_by="bob", run=1, head_sha="a" * 40,
+                             approval=dict(sha="a" * 40, actor="alex", pr=9, at=now), messages=[]))
+    rev = b.store.get("membership_revision", 0)
+    b.action("revoke_member", None, dict(login="alex", confirm="true", membership_revision=rev), "root")
+    with a.store.pool.connection() as c:
+        assert a.store.member_state(c, "alex") != "member"
+        assert a.store.member_state(c, "bob") == "member" and a.store.member_state(c, "rootadmin") == "member"
+    with a.store.lock(9) as c:
+        assert "approval" not in a.store.ticket(c, 9)
+        assert a.store.ticket(c, 9)["status"] == "waiting_ci"
+    with a.store.lock(7) as c:
+        assert a.store.ticket(c, 7)["status"] == "running"
+    assert jobs.started
+    with pytest.raises(ValueError, match="revoked"):
+        a.action("message", 7, dict(id="x", text="hi"), "alex")
+    assert a.handle_slack(dict(login="alex", channel="C1", ts="1", text="hello", mentioned=True)) is None
+    repo.issues = lambda label: [dict(number=8, title="New", body="", html_url="https://test/8",
+        label_id=2, label_actor="alex", comments=0, user=dict(login="alex"),
+        created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")]
+    b.sync()
+    with b.store.lock(8) as c:
+        assert b.store.ticket(c, 8)["status"] == "no_pr"
+    with b.store.lock(7) as c:
+        assert b.store.ticket(c, 7)["status"] == "running"
+    restarted = Engine(Store(pool), repo, repo, a.publisher, jobs,
+                       dict(TF_REPO=repo.repo, TF_ALLOWED_LOGINS="alex"))
+    with pool.connection() as c:
+        assert restarted.store.member_state(c, "alex") != "member"
+        assert restarted.store.member_state(c, "bob") == "member"

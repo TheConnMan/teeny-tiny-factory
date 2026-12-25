@@ -1,4 +1,3 @@
-"""Signed delivery only. Events request a fresh read from the source."""
 import hashlib
 import hmac
 import time

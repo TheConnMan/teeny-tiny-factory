@@ -1,4 +1,3 @@
-"""Two-way Slack Socket Mode and Block Kit adapter for one configured channel."""
 import json
 import re
 from time import sleep
@@ -6,6 +5,9 @@ from time import sleep
 import httpx
 import websocket
 from websocket import ABNF, WebSocketConnectionClosedException, WebSocketTimeoutException
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 STATUS_LABELS = {
     "queued": "Queued",
@@ -45,14 +47,12 @@ def _trim(text, limit):
 class SlackBot:
     def __init__(self, bot_token, app_token, channel, users, public_url="",
                  api="https://slack.com/api", client=None, socket_factory=None):
-        if not bot_token or not app_token or not channel:
-            raise ValueError("Configure Slack bot token, app token and channel.")
+        _fail(not bot_token or not app_token or not channel, "Configure Slack bot token, app token and channel.")
         if not isinstance(users, dict) or not all(
             isinstance(k, str) and k and isinstance(v, str) and v for k, v in users.items()
         ):
             raise ValueError("Configure a Slack user ID to GitHub login mapping.")
-        if public_url and not public_url.startswith(("https://", "http://")):
-            raise ValueError("Invalid TF_PUBLIC_URL for Slack links.")
+        _fail(public_url and not public_url.startswith(("https://", "http://")), "Invalid TF_PUBLIC_URL for Slack links.")
         self.bot_token = bot_token
         self.app_token = app_token
         self.channel = channel.strip()
@@ -74,14 +74,12 @@ class SlackBot:
         if r.status_code == 429:
             retry = r.headers.get("Retry-After", "5")
             raise SlackRateLimit(int(retry) if retry.isdigit() else 5)
-        if r.status_code >= 500:
-            raise RuntimeError(f"Slack {method} unavailable (HTTP {r.status_code}).")
+        _fail(r.status_code >= 500, f"Slack {method} unavailable (HTTP {r.status_code}).", RuntimeError)
         try:
             data = r.json()
         except ValueError:
             raise RuntimeError(f"Slack {method} returned invalid JSON.") from None
-        if not isinstance(data, dict) or not data.get("ok"):
-            raise RuntimeError(f"Slack {method} failed: {(data or {}).get('error', 'unknown')}")
+        _fail(not isinstance(data, dict) or not data.get("ok"), f"Slack {method} failed: {(data or {}).get('error', 'unknown')}", RuntimeError)
         return data
 
     def auth(self):
@@ -89,8 +87,7 @@ class SlackBot:
             data = self._call("auth.test")
             self._bot_user_id = data.get("user_id") or ""
             self._bot_id = data.get("bot_id") or ""
-            if not self._bot_user_id:
-                raise RuntimeError("Slack auth.test did not return user_id.")
+            _fail(not self._bot_user_id, "Slack auth.test did not return user_id.", RuntimeError)
         return self._bot_user_id
 
     def resolve_channel(self):
@@ -108,8 +105,7 @@ class SlackBot:
                     self._channel_id = item["id"]
                     return self._channel_id
             cursor = ((data.get("response_metadata") or {}).get("next_cursor") or "").strip()
-            if not cursor:
-                raise RuntimeError(f"Slack channel {self.channel} not found.")
+            _fail(not cursor, f"Slack channel {self.channel} not found.", RuntimeError)
 
     def parse_event(self, envelope):
         if not isinstance(envelope, dict) or envelope.get("type") != "events_api":
@@ -200,8 +196,7 @@ class SlackBot:
 
     def send_run(self, row):
         channel_id = self.resolve_channel()
-        if row.get("channel") and row["channel"] != channel_id:
-            raise ValueError("This run belongs to a different Slack channel.")
+        _fail(row.get("channel") and row["channel"] != channel_id, "This run belongs to a different Slack channel.")
         text, blocks = self.render_run(row["payload"])
         if row.get("message_ts"):
             data = self._call("chat.update", dict(
@@ -213,15 +208,13 @@ class SlackBot:
             body["thread_ts"] = row["thread_ts"]
         data = self._call("chat.postMessage", body)
         ts = data.get("ts")
-        if not ts:
-            raise RuntimeError("Slack chat.postMessage did not return ts.")
+        _fail(not ts, "Slack chat.postMessage did not return ts.", RuntimeError)
         return channel_id, ts
 
     def open_socket(self):
         data = self._call("apps.connections.open", token=self.app_token)
         url = data.get("url")
-        if not url:
-            raise RuntimeError("Slack apps.connections.open did not return url.")
+        _fail(not url, "Slack apps.connections.open did not return url.", RuntimeError)
         return url
 
     def listen(self, on_event, stop=None, timeout=30):

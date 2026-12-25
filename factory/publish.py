@@ -1,4 +1,3 @@
-"""Build snapshots and commits from Git objects without checking out or running repo code."""
 
 import base64
 import io
@@ -9,6 +8,9 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 
 class PublicationUnconfirmed(ValueError):
@@ -69,8 +71,7 @@ def _combined(a, b, line):
 
 
 def _lines(data):
-    if b"\0" in data:
-        raise ValueError("Cannot verify a binary conflict.")
+    _fail(b"\0" in data, "Cannot verify a binary conflict.")
     return re.findall(r"[^\n]*\n|[^\n]+$", data.decode())
 
 
@@ -126,8 +127,7 @@ def _tree(git, ref):
     for row in git("ls-tree", "-rz", ref).split(b"\0")[:-1]:
         info, path = row.decode().split("\t", 1)
         mode, _, sha = info.split()
-        if mode not in ("100644", "100755"):
-            raise ValueError("Symlinks and submodules are unsupported.")
+        _fail(mode not in ("100644", "100755"), "Symlinks and submodules are unsupported.")
         entries[_path(path)] = (mode, sha)
     return entries
 
@@ -139,8 +139,7 @@ def _archive(git, entries):
     with tarfile.open(fileobj=data, mode="w:gz") as tar:
         for path, (mode, sha) in entries.items():
             digest, kind, size = blobs.readline().decode().split()
-            if digest != sha or kind != "blob":
-                raise ValueError("Missing repository file.")
+            _fail(digest != sha or kind != "blob", "Missing repository file.")
             item = tarfile.TarInfo(path)
             item.mode, item.size = int(mode[-3:], 8), int(size)
             tar.addfile(item, blobs)
@@ -164,22 +163,18 @@ def _snapshot(git, meta):
             if path in trusted:
                 merged[path] = trusted[path]
             continue
-        if path not in merged or any(path not in side or side[path][0] != merged[path][0] for side in (original, trusted)):
-            raise ValueError("Unsupported conflict in " + path)
+        _fail(path not in merged or any(path not in side or side[path][0] != merged[path][0] for side in (original, trusted)), "Unsupported conflict in " + path)
         for side in (original, trusted):
             lines = _lines(git("cat-file", "blob", side[path][1]))
-            if any(s.startswith(("<<<<<<<", "=======", ">>>>>>>", "|||||||")) or not s.endswith("\n") for s in lines):
-                raise ValueError("Ambiguous conflict boundaries in " + path)
+            _fail(any(s.startswith(("<<<<<<<", "=======", ">>>>>>>", "|||||||")) or not s.endswith("\n") for s in lines), "Ambiguous conflict boundaries in " + path)
         conflicts.append(path)
-    if not names and merged == trusted and original != _tree(git, git("merge-base", head, default).decode().strip()):
-        raise ValueError("Merge would discard the pull request.")
+    _fail(not names and merged == trusted and original != _tree(git, git("merge-base", head, default).decode().strip()), "Merge would discard the pull request.")
     return original, merged, trusted, conflicts
 
 
 def _apply(git, directory, meta, files):
     original, merged, trusted, conflicts = _snapshot(git, meta)
-    if conflicts != meta["conflict_files"] or not isinstance(files, dict):
-        raise ValueError("Invalid publication data.")
+    _fail(conflicts != meta["conflict_files"] or not isinstance(files, dict), "Invalid publication data.")
     result = merged.copy()
     for path, encoded in files.items():
         if _generated(_path(path)):
@@ -187,11 +182,9 @@ def _apply(git, directory, meta, files):
         if encoded is None:
             result.pop(path, None)
             continue
-        if type(encoded) is not str or not encoded.isascii():
-            raise ValueError("Expected base64 file content.")
+        _fail(type(encoded) is not str or not encoded.isascii(), "Expected base64 file content.")
         data = base64.b64decode(encoded, validate=True)
-        if meta["conflict"] and re.search(rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)", data):
-            raise ValueError("Lost resolution or remaining conflict markers.")
+        _fail(meta["conflict"] and re.search(rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)", data), "Lost resolution or remaining conflict markers.")
         mode = merged.get(path, ("100644",))[0]
         result[path] = mode, git("hash-object", "-w", "--stdin", data=data).decode().strip()
 
@@ -209,16 +202,13 @@ def _apply(git, directory, meta, files):
             result.pop(path)
     baseline = trusted if meta["conflict"] else original
     for path in baseline.keys() | result.keys():
-        if path.startswith(".github/workflows/") and baseline.get(path) != result.get(path):
-            raise ValueError("Workflow changes are forbidden.")
+        _fail(path.startswith(".github/workflows/") and baseline.get(path) != result.get(path), "Workflow changes are forbidden.")
     if meta["conflict"]:
-        if not conflicts and result != merged:
-            raise ValueError("Clean merge must match Git.")
+        _fail(not conflicts and result != merged, "Clean merge must match Git.")
         for path, entry in merged.items():
             if path not in conflicts and result.get(path) == entry:
                 continue
-            if path not in result:
-                raise ValueError("Lost merged file " + path)
+            _fail(path not in result, "Lost merged file " + path)
             before, after = (git("cat-file", "blob", e[1]) for e in (entry, result[path]))
             if path in conflicts:
                 if _preserves(before, after, meta["base"], meta["default_sha"]):
@@ -229,8 +219,7 @@ def _apply(git, directory, meta, files):
     index = "".join(f"{mode} {sha}\t{p}\0" for p, (mode, sha) in sorted(result.items()))
     git("update-index", "-z", "--index-info", data=index.encode())
     tree = git("write-tree").decode().strip()
-    if _tree(git, tree) != result:
-        raise ValueError("Conflicting file paths.")
+    _fail(_tree(git, tree) != result, "Conflicting file paths.")
     return tree, {p for p in original.keys() | result.keys() if original.get(p) != result.get(p)}
 
 
@@ -248,8 +237,7 @@ class Publisher:
             raise ValueError("Invalid factory branch.")
         host = self.host
         remote_url, auth_header, default = host.git_remote()
-        if default == branch:
-            raise ValueError("Cannot publish to the default branch.")
+        _fail(default == branch, "Cannot publish to the default branch.")
         with TemporaryDirectory() as directory:
 
             def git(*args, data=b"", allow=0, date=None):
@@ -283,8 +271,7 @@ class Publisher:
                     )
                 except subprocess.TimeoutExpired:
                     raise RuntimeError(f"Git {args[0]} timed out.") from None
-                if proc.returncode not in (0, allow):
-                    raise RuntimeError(f"Git {args[0]} failed.")
+                _fail(proc.returncode not in (0, allow), f"Git {args[0]} failed.", RuntimeError)
                 return proc.stdout
 
             git("init", "--template=")
@@ -296,14 +283,12 @@ class Publisher:
             remote = git("ls-remote", "--refs", remote_url, ref).decode().partition("\t")[0]
             if remote:
                 git("fetch", "--no-tags", remote_url, ref)
-                if git("rev-parse", "FETCH_HEAD").decode().strip() != remote:
-                    raise ValueError("Branch moved during fetch.")
+                _fail(git("rev-parse", "FETCH_HEAD").decode().strip() != remote, "Branch moved during fetch.")
             yield git, directory, default, sha, remote, remote_url
 
     def prepare(self, number, branch, head, conflict=False, deadline=None):
         with self._repo(number, branch, deadline) as (git, _, default, sha, remote, _):
-            if remote != head or (conflict and not head):
-                raise ValueError("Unexpected branch head.")
+            _fail(remote != head or (conflict and not head), "Unexpected branch head.")
             meta = {
                 "branch": branch,
                 "head": head,
@@ -333,8 +318,7 @@ class Publisher:
             if meta["conflict"] and git("merge-base", base, sha).decode().strip() != sha:
                 parents.extend(["-p", sha])
             if not changed and len(parents) == 2:
-                if not head:
-                    raise ValueError("No changes to publish.")
+                _fail(not head, "No changes to publish.")
                 commit = head
             else:
                 message = title.strip() or "Update"
@@ -352,8 +336,7 @@ class Publisher:
                     .decode()
                     .strip()
                 )
-            if remote not in (head, commit):
-                raise ValueError("Branch moved before publication.")
+            _fail(remote not in (head, commit), "Branch moved before publication.")
             pull = host.find_pull(branch)
             if pull and (
                 not host.owned_pull(pull)
@@ -362,8 +345,7 @@ class Publisher:
                 or pull["head"]["sha"] != remote
             ):
                 raise ValueError("Unexpected pull request.")
-            if head and not pull:
-                raise ValueError("Missing bot pull request.")
+            _fail(head and not pull, "Missing bot pull request.")
             if remote != commit:
                 ref = "refs/heads/" + branch
                 git("push", f"--force-with-lease={ref}:{head}", remote_url, f"{commit}:{ref}")
@@ -381,14 +363,12 @@ class Publisher:
                     if current["head"]["sha"] == commit:
                         pr = current
                         break
-                    if current["head"]["sha"] != remote:
-                        raise ValueError("Unexpected published pull request.")
+                    _fail(current["head"]["sha"] != remote, "Unexpected published pull request.")
                     if attempt < 4:
                         time.sleep(min(0.2, max(0, deadline - time.time())))
                 if pr is None:
                     raise PublicationUnconfirmed(commit, pull["number"])
             else:
                 pr = host.create_pull(branch, default, title, body)
-            if not host.owned_pull(pr) or pr["head"]["ref"] != branch or pr["head"]["sha"] != commit:
-                raise ValueError("Unexpected published pull request.")
+            _fail(not host.owned_pull(pr) or pr["head"]["ref"] != branch or pr["head"]["sha"] != commit, "Unexpected published pull request.")
             return pr

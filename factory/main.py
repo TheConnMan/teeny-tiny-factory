@@ -1,4 +1,3 @@
-"""Wire the web process, internal model gate and independent reconcilers."""
 import json
 import os
 from pathlib import Path

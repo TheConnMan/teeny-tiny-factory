@@ -1,4 +1,3 @@
-"""HTTP boundary for the factory. All nodes use the same PostgreSQL database."""
 import base64
 import hashlib
 import json
@@ -118,6 +117,9 @@ def create_app(engine, db, config, providers=None):
     secret_path = directory / "github-client-secret"
     mounted_secret = secret_path.read_text().strip() if secret_path.exists() else ""
 
+    store = getattr(engine, "store", None)
+    real_store = store if getattr(store, "pool", None) is db else None
+
     def signin(c=None):
         if providers is not None and hasattr(providers, "signin"):
             return providers.signin(c)
@@ -126,6 +128,10 @@ def create_app(engine, db, config, providers=None):
                     state="Mounted" if configured else "Not set up", client_id=mounted_id,
                     secret=mounted_secret, public=public,
                     callback=public + "/auth/github/callback" if public else "")
+
+    def signin_state():
+        sig = signin()
+        return dict(configured=sig["configured"], state=sig["state"], disabled=sig["disabled"])
 
     if providers is not None and hasattr(providers, "local_admin"):
         providers.local_admin = lambda: any(role == "admin" for role, _ in users.values())
@@ -157,14 +163,24 @@ def create_app(engine, db, config, providers=None):
     def session(sid):
         with db.connection() as conn:
             row = conn.execute("SELECT * FROM web_sessions WHERE sid=%s AND expires>now()", (sid,)).fetchone()
-        if row:
+            if not row:
+                return None
             name = row["login"]
             if row["github"] is not None:
-                if not signin()["configured"] or name.lower() not in allowed:
+                if real_store:
+                    if real_store.member_state(conn, name, admin=github_admin) != "member":
+                        return None
+                elif not ((github_admin and name.lower() == github_admin) or name.lower() in allowed):
                     return None
-                return dict(row, role="admin" if name.lower() == github_admin else "member", author=name)
-            if name in users:
-                return dict(row, role=users[name][0], author="local:" + name)
+                github = True
+            else:
+                github = False
+        if github:
+            if not signin()["configured"]:
+                return None
+            return dict(row, role="admin" if name.lower() == github_admin else "member", author=name)
+        if name in users:
+            return dict(row, role=users[name][0], author="local:" + name)
 
     @app.before_request
     def authorize():
@@ -185,7 +201,8 @@ def create_app(engine, db, config, providers=None):
             if request.endpoint != "logout" and g.user["role"] == "viewer":
                 return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
-        if cmd in ("provider_settings", "labels", "settings", "pause", "resume") and g.user["role"] != "admin":
+        if cmd in ("provider_settings", "labels", "settings", "pause", "resume",
+                   "grant_member", "revoke_member") and g.user["role"] != "admin":
             return error(403, "Administrator access is required.")
 
     @app.get("/healthz")
@@ -311,10 +328,18 @@ def create_app(engine, db, config, providers=None):
             if not isinstance(token, str) or not token or ttl <= 0:
                 raise ValueError
             url = config.get("TF_GITHUB_API", "https://api.github.com").rstrip("/") + "/user"
-            name = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()["login"]
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            user = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()
+            name = user["login"]
+            raw_id = user.get("id")
+            github_id = raw_id if type(raw_id) is int and raw_id > 0 else None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
             return login_page("GitHub sign-in was refused.", 400)
-        if not isinstance(name, str) or name.lower() not in allowed:
+        if not isinstance(name, str) or not name.strip():
+            return login_page("This GitHub account is not allowed here.", 403)
+        with db.connection() as conn, conn.transaction():
+            permitted = (real_store.resolve_member(conn, name, github_id, github_admin) if real_store
+                         else bool(github_admin and name.lower() == github_admin or name.lower() in allowed))
+        if not permitted:
             return login_page("This GitHub account is not allowed here.", 403)
         return signed_in(name, token, ttl, github=True, version=row["signin_version"])
 
@@ -348,7 +373,7 @@ def create_app(engine, db, config, providers=None):
         user = g.user
         current = snapshot()
         data = dict(current.shared, me=user["login"], role=user["role"], csrf=user["csrf"],
-                    comment_author=user["author"], online=online(), version=version)
+                    comment_author=user["author"], online=online(), version=version, signin=signin_state())
         tag = digest(current.checksum + app.json.dumps(data, sort_keys=True))
         if request.if_none_match.contains_weak(tag):
             response = Response(status=304)
@@ -381,6 +406,11 @@ def create_app(engine, db, config, providers=None):
         values = engine.settings()
         if values.get("watch_alerts"):
             values["alerts"] = engine.store.get("dependency_alerts", "pending")
+        if real_store:
+            with db.connection() as conn:
+                rows = real_store.members(conn)
+                revision = int(real_store.get("membership_revision", 0, c=conn) or 0)
+            values = dict(values, members=rows, membership_revision=revision, signin=signin_state())
         return jsonify(values)
 
     @app.get("/api/output")
@@ -396,7 +426,10 @@ def create_app(engine, db, config, providers=None):
         fields = request.form.to_dict()
         fields.pop("csrf", None)
         ticket = None
-        if cmd != "settings":
+        if cmd in ("grant_member", "revoke_member"):
+            fields = {k: v for k, v in fields.items()
+                      if k in {"login", "confirm", "confirmed", "membership_revision", "revision"}}
+        elif cmd != "settings":
             fields = {k: v for k, v in fields.items() if k in {"number", "sha", "text", "id", "t"}}
         if cmd == "settings":
             if "labels" in fields:
@@ -421,7 +454,7 @@ def create_app(engine, db, config, providers=None):
             if not tickets or None in tickets or len(tickets) > 500 or (n is not None and not number(n)):
                 return error(400, "Provide between 1 and 500 positive ticket numbers.")
             fields = {"tickets": tickets}
-        elif cmd not in ("pause", "resume"):
+        elif cmd not in ("pause", "resume", "grant_member", "revoke_member"):
             raw = n or request.args.get("t")
             ticket = number(fields.get("number", raw) if cmd == "message" else raw)
             if not ticket:
@@ -452,8 +485,11 @@ def create_app(engine, db, config, providers=None):
                              (user["login"], github, cmd, ids, outcome))
 
     for route in ("settings", "stop", "merge", "merge/cancel", "close", "reopen", "answer", "message",
-                  "fix-conflict", "retry", "pause", "resume", "dismiss", "undismiss"):
-        cmd = {"merge/cancel": "cancel_merge", "undismiss": "undo"}.get(route, route.replace("-", "_"))
+                  "fix-conflict", "retry", "pause", "resume", "dismiss", "undismiss",
+                  "members/grant", "members/revoke", "people/grant", "people/revoke"):
+        cmd = {"merge/cancel": "cancel_merge", "undismiss": "undo", "members/grant": "grant_member",
+               "members/revoke": "revoke_member", "people/grant": "grant_member",
+               "people/revoke": "revoke_member"}.get(route, route.replace("-", "_"))
         app.add_url_rule("/api/" + route, view_func=action, defaults={"cmd": cmd}, methods=["POST"])
     for cmd in ("dismiss", "run_ci"):
         app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action,

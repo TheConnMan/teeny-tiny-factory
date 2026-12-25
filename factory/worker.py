@@ -1,4 +1,3 @@
-"""Isolated Kubernetes Job worker for tiny-factory (Python 3.11 stdlib only)."""
 
 from __future__ import annotations
 
@@ -18,6 +17,9 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".venv"}
 EXCLUDED_NAMES = {".coverage", ".DS_Store"}
@@ -63,8 +65,7 @@ def check_command(raw: str) -> str:
     cmd = raw.strip()
     if not cmd:
         return ""
-    if cmd.startswith(("```", "~~~", "`")) or _PROSE_COMMAND.match(cmd):
-        raise RuntimeError(f"Planner test_command must be executable shell only, not prose: {cut(cmd, 120)!r}")
+    _fail(cmd.startswith(("```", "~~~", "`")) or _PROSE_COMMAND.match(cmd), f"Planner test_command must be executable shell only, not prose: {cut(cmd, 120)!r}", RuntimeError)
     return cmd
 
 
@@ -75,15 +76,12 @@ def is_excluded(rel: str) -> bool:
 
 def safe_rel_path(repo: Path, rel: str, *, allow_excluded: bool = False) -> Path:
     parts = rel.split("/")
-    if not rel or "\\" in rel or rel.startswith("/") or any(p in ("", ".", "..", ".git") for p in parts):
-        raise ValueError(f"Unsafe path: {rel!r}")
-    if not allow_excluded and is_excluded(rel):
-        raise ValueError(f"Excluded path: {rel!r}")
+    _fail(not rel or "\\" in rel or rel.startswith("/") or any(p in ("", ".", "..", ".git") for p in parts), f"Unsafe path: {rel!r}")
+    _fail(not allow_excluded and is_excluded(rel), f"Excluded path: {rel!r}")
     cur = repo
     for idx, part in enumerate(parts):
         cur = cur / part
-        if cur.is_symlink() or (idx < len(parts) - 1 and cur.exists() and not cur.is_dir()):
-            raise ValueError(f"Unsafe path component: {rel!r}")
+        _fail(cur.is_symlink() or (idx < len(parts) - 1 and cur.exists() and not cur.is_dir()), f"Unsafe path component: {rel!r}")
     return cur
 
 
@@ -225,8 +223,7 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
     start, timed_out = time.monotonic(), False
     try:
         while proc.poll() is None:
-            if _STOP:
-                raise InterruptedError(f"terminated by signal {_STOP}")
+            _fail(_STOP, f"terminated by signal {_STOP}", InterruptedError)
             now = time.monotonic()
             if now - start >= timeout_s:
                 timed_out = True
@@ -244,8 +241,7 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
             proc.wait()
         for t in threads:
             t.join(timeout=5)
-    if timed_out:
-        raise TimeoutError(f"{name} timed out after {int(timeout_s)}s")
+    _fail(timed_out, f"{name} timed out after {int(timeout_s)}s", TimeoutError)
     return proc.returncode, "".join(out_buf), "".join(err_buf)
 
 
@@ -345,12 +341,9 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
 
         attempt_timeout = timeout_s if deadline is None else min(timeout_s, max(0.001, float(deadline) - time.time()))
         code, _out, err = run_process(cmd, repo, env, attempt_timeout, client, "opencode", on_line=on_line)
-        if state.get("error"):
-            raise RuntimeError(f"opencode error: {cut(state['error'], 300, client.grant)}")
-        if code != 0:
-            raise RuntimeError(f"opencode exited with {code}: {cut(err, 300, client.grant)}")
-        if not state["saw_stop"]:
-            raise RuntimeError("opencode ended without a final stop step")
+        _fail(state.get("error"), f"opencode error: {cut(state.get('error') or '', 300, client.grant)}", RuntimeError)
+        _fail(code != 0, f"opencode exited with {code}: {cut(err, 300, client.grant)}", RuntimeError)
+        _fail(not state["saw_stop"], "opencode ended without a final stop step", RuntimeError)
         if parsed := extract_json("\n".join(texts)):
             return parsed
         if attempt == 0:
@@ -379,16 +372,13 @@ def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str,
     val = str(ans.get(key) or ok_val).strip().lower().replace("-", "_")
     if val == "question":
         q = str(ans.get("question") or "").strip()
-        if not q:
-            raise RuntimeError(f"{role} asked a question without a question.")
+        _fail(not q, f"{role} asked a question without a question.", RuntimeError)
         return ("question", str(ans.get("summary") or ""), q)
     if val == "no_pr":
         reason = str(ans.get("reason") or ans.get("summary") or "").strip()
-        if not reason:
-            raise RuntimeError(f"{role} declined without a reason.")
+        _fail(not reason, f"{role} declined without a reason.", RuntimeError)
         return ("no_pr", reason, "")
-    if val != ok_val:
-        raise RuntimeError(f"{role} returned unknown {key} {val!r}")
+    _fail(val != ok_val, f"{role} returned unknown {key} {val!r}", RuntimeError)
     return None
 
 
@@ -406,8 +396,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
     cp_has_check = check_key is not None
     plan = str(cp.get("plan") or summary or "") if cp else ""
     planner_cmd = str(cp.get(check_key) or "") if check_key else ""
-    if cp and start_index > 0 and not check_cmd and not cp_has_check:
-        raise RuntimeError("Checkpoint is missing the selected check command; cannot safely resume.")
+    _fail(cp and start_index > 0 and not check_cmd and not cp_has_check, "Checkpoint is missing the selected check command; cannot safely resume.", RuntimeError)
     if cp and isinstance(cp.get("files"), dict):
         for rel, encoded in cp["files"].items():
             path = safe_rel_path(repo, rel)
@@ -426,8 +415,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
     if setup_cmd:
         client.log("run", "Running setup.")
         ok, out = run_sh(setup_cmd, "setup")
-        if not ok:
-            raise RuntimeError(f"Setup failed: {cut(out[-500:], 300, client.grant)}")
+        _fail(not ok, f"Setup failed: {cut(out[-500:], 300, client.grant)}", RuntimeError)
         setup_after = scan_repo(repo)
 
     current_diff = lambda: diff_files(baseline, scan_repo(repo), setup_before, setup_after)
@@ -448,8 +436,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             if ok:
                 tested.append(f"ran `{cmd}`: passed")
                 return None
-            if not repair or attempt == 2:
-                raise RuntimeError(f"{label} failed: `{cut(cmd, 300)}`: {cut(output, 600, client.grant)}")
+            _fail(not repair or attempt == 2, f"{label} failed: `{cut(cmd, 300)}`: {cut(output, 600, client.grant)}", RuntimeError)
             client.log("say", f"Tests failed, asking implementer to repair ({attempt + 1}/2).")
             prompt = (
                 f"The test command `{cmd}` failed. Fix the cause and reply with JSON (outcome, summary, question, reason, tested). "

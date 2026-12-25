@@ -1,4 +1,3 @@
-"""Shared, versioned provider configuration. Secrets never enter the public projection."""
 import base64
 import hashlib
 import ipaddress
@@ -9,6 +8,9 @@ from urllib.parse import urlsplit
 
 import httpx
 from cryptography.fernet import Fernet
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 
 class InvalidSetup(Exception):
@@ -33,23 +35,17 @@ def public_ip(value):
 
 
 def model_url(raw):
-    if not isinstance(raw, str) or not raw or len(raw) > 2048 or any(c.isspace() for c in raw) or "\\" in raw:
-        raise InvalidSetup("Enter an HTTPS base URL.")
-    if "@" in raw or "?" in raw or "#" in raw:
-        raise InvalidSetup("Use a base URL without credentials, a query string or a fragment.")
+    _fail(not isinstance(raw, str) or not raw or len(raw) > 2048 or any(c.isspace() for c in raw) or "\\" in raw, "Enter an HTTPS base URL.", InvalidSetup)
+    _fail("@" in raw or "?" in raw or "#" in raw, "Use a base URL without credentials, a query string or a fragment.", InvalidSetup)
     try:
         parsed = urlsplit(raw)
         port = parsed.port
     except ValueError:
         raise InvalidSetup("Enter a valid HTTPS base URL.") from None
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise InvalidSetup("Use an HTTPS base URL.")
-    if parsed.username is not None or parsed.password is not None:
-        raise InvalidSetup("Remove credentials from the base URL.")
-    if parsed.query or parsed.fragment:
-        raise InvalidSetup("Remove the query string or fragment from the base URL.")
-    if port is not None and not 1 <= port <= 65535:
-        raise InvalidSetup("Enter a valid port in the base URL.")
+    _fail(parsed.scheme != "https" or not parsed.hostname, "Use an HTTPS base URL.", InvalidSetup)
+    _fail(parsed.username is not None or parsed.password is not None, "Remove credentials from the base URL.", InvalidSetup)
+    _fail(parsed.query or parsed.fragment, "Remove the query string or fragment from the base URL.", InvalidSetup)
+    _fail(port is not None and not 1 <= port <= 65535, "Enter a valid port in the base URL.", InvalidSetup)
     host = parsed.hostname.lower()
     netloc = f"[{host}]" if ":" in host else host
     if port is not None and port != 443:
@@ -65,12 +61,10 @@ def model_addresses(host, port):
     ips = []
     for info in infos:
         ip = info[4][0]
-        if not public_ip(ip):
-            raise InvalidSetup("The base URL must resolve only to public addresses.")
+        _fail(not public_ip(ip), "The base URL must resolve only to public addresses.", InvalidSetup)
         if ip not in ips:
             ips.append(ip)
-    if not ips:
-        raise InvalidSetup("The base URL host could not be resolved.")
+    _fail(not ips, "The base URL host could not be resolved.", InvalidSetup)
     return ips
 
 
@@ -96,27 +90,22 @@ class Providers:
             c.execute("ALTER TABLE provider_settings ADD COLUMN IF NOT EXISTS signin_version bigint NOT NULL DEFAULT 0")
             c.execute("ALTER TABLE provider_settings ADD COLUMN IF NOT EXISTS signin_payload bytea")
 
-    def read(self, c=None):
+    def _read(self, c, columns):
         if c is None:
             with self.pool.connection() as c:
-                row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
+                row = c.execute(f"SELECT {columns} FROM provider_settings").fetchone()
         else:
-            row = c.execute("SELECT version,payload FROM provider_settings").fetchone()
+            row = c.execute(f"SELECT {columns} FROM provider_settings").fetchone()
         if not row:
             return 0, {}
-        changes = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
-        return row["version"], changes
+        version, payload = columns.split(",")
+        return row[version], json.loads(self.box.decrypt(row[payload])) if row[payload] else {}
+
+    def read(self, c=None):
+        return self._read(c, "version,payload")
 
     def read_signin(self, c=None):
-        if c is None:
-            with self.pool.connection() as c:
-                row = c.execute("SELECT signin_version,signin_payload FROM provider_settings").fetchone()
-        else:
-            row = c.execute("SELECT signin_version,signin_payload FROM provider_settings").fetchone()
-        if not row:
-            return 0, {}
-        saved = json.loads(self.box.decrypt(row["signin_payload"])) if row["signin_payload"] else {}
-        return row["signin_version"], saved
+        return self._read(c, "signin_version,signin_payload")
 
     def signin(self, c=None):
         version, saved = self.read_signin(c)
@@ -173,6 +162,12 @@ class Providers:
     def route(self, token):
         return json.loads(self.box.decrypt(token)) if self.box and token else None
 
+    def _save(self, c, changes, version, error=InvalidSetup):
+        result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
+                              WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
+        if not result.rowcount:
+            raise error("Settings changed. Reload Admin before saving.")
+
     def set_model(self, c, model):
         if not self.box:
             return
@@ -181,10 +176,7 @@ class Providers:
         if not isinstance(old, dict) or old.get("model") == model:
             return
         changes["model"] = dict(old, model=model)
-        result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
-                              WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
-        if not result.rowcount:
-            raise ValueError("Settings changed. Reload Admin before saving.")
+        self._save(c, changes, version, ValueError)
 
     def model(self, c=None):
         return self.model_config(c)[1]
@@ -204,20 +196,16 @@ class Providers:
             return self.update_signin(form)
         version, changes = self.read()
         data = self.defaults | changes
-        if not self.box:
-            raise InvalidSetup("Set a shared provider encryption key before setup.")
-        if str(version) != form.get("version"):
-            raise InvalidSetup("Settings changed. Reload Admin before saving.")
+        _fail(not self.box, "Set a shared provider encryption key before setup.", InvalidSetup)
+        _fail(str(version) != form.get("version"), "Settings changed. Reload Admin before saving.", InvalidSetup)
         if name == "tickets" and action == "select":
             choice = form.get("choice")
-            if choice not in ("github", "linear", "jira") or not data.get(choice):
-                raise InvalidSetup("Configure the selected ticket provider first.")
+            _fail(choice not in ("github", "linear", "jira") or not data.get(choice), "Configure the selected ticket provider first.", InvalidSetup)
             self.check(choice, data[choice])
             changes["tickets"] = choice
         elif name == "code" and action == "select":
             choice = form.get("choice")
-            if choice not in ("github", "bitbucket") or not data.get(choice):
-                raise InvalidSetup("Configure the selected code provider first.")
+            _fail(choice not in ("github", "bitbucket") or not data.get(choice), "Configure the selected code provider first.", InvalidSetup)
             self.check(choice, data[choice])
             changes["code"] = choice
         elif name in self.public and action == "disconnect":
@@ -229,8 +217,7 @@ class Providers:
         elif name in self.public and action in ("test", "connect"):
             old = data.get(name) or {}
             values = {k: form.get(k, old.get(k, "")).strip() for k in self.public[name]}
-            if name == "jira" and values["base_url"].rstrip("/") != (old.get("base_url") or "").rstrip("/") and not form.get("token", "").strip():
-                raise InvalidSetup("Enter a new API token when changing the Jira site URL.")
+            _fail(name == "jira" and values["base_url"].rstrip("/") != (old.get("base_url") or "").rstrip("/") and not form.get("token", "").strip(), "Enter a new API token when changing the Jira site URL.", InvalidSetup)
             for k in self.private[name]:
                 values[k] = form.get(k, "").strip() or old.get(k, "")
             self.check(name, values)
@@ -240,15 +227,11 @@ class Providers:
         else:
             raise InvalidSetup("Unknown provider action.")
         with self.pool.connection() as c:
-            result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
-                                  WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
-            if not result.rowcount:
-                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            self._save(c, changes, version)
 
     def update_signin(self, form):
         action = form.get("action")
-        if not self.box:
-            raise InvalidSetup("Set a shared provider encryption key before setup.")
+        _fail(not self.box, "Set a shared provider encryption key before setup.", InvalidSetup)
         if action in ("connect", "save", "enable", "rotate"):
             enabled = True
         elif action in ("disable", "disconnect"):
@@ -259,25 +242,20 @@ class Providers:
         with self.pool.connection() as c, c.transaction():
             c.execute("SELECT pg_advisory_xact_lock(74129005)")
             version, _ = self.read_signin(c)
-            if str(version) != str(form.get("version")):
-                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            _fail(str(version) != str(form.get("version")), "Settings changed. Reload Admin before saving.", InvalidSetup)
             if enabled:
-                if not public.startswith(("https://", "http://")):
-                    raise InvalidSetup("Set TF_PUBLIC_URL before enabling GitHub sign-in.")
+                _fail(not public.startswith(("https://", "http://")), "Set TF_PUBLIC_URL before enabling GitHub sign-in.", InvalidSetup)
                 client_id = form.get("client_id", "").strip()
                 secret = (form.get("client_secret") or form.get("secret") or "").strip()
-                if not client_id or not secret:
-                    raise InvalidSetup("Enter the GitHub OAuth Client ID and client secret.")
+                _fail(not client_id or not secret, "Enter the GitHub OAuth Client ID and client secret.", InvalidSetup)
                 value = dict(enabled=True, client_id=client_id, secret=secret)
             else:
-                if not (self.local_admin and self.local_admin()):
-                    raise InvalidSetup("Keep a local administrator account before disabling GitHub sign-in.")
+                _fail(not (self.local_admin and self.local_admin()), "Keep a local administrator account before disabling GitHub sign-in.", InvalidSetup)
                 value = dict(enabled=False)
             result = c.execute("""UPDATE provider_settings SET signin_version=signin_version+1, signin_payload=%s
                                   WHERE signin_version=%s""",
                                (self.box.encrypt(json.dumps(value).encode()), version))
-            if not result.rowcount:
-                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            _fail(not result.rowcount, "Settings changed. Reload Admin before saving.", InvalidSetup)
             if c.execute("SELECT to_regclass('web_oauth') AS t").fetchone()["t"]:
                 c.execute("DELETE FROM web_oauth")
             if not enabled and c.execute("SELECT to_regclass('web_sessions') AS t").fetchone()["t"]:
@@ -285,27 +263,21 @@ class Providers:
 
     def update_model(self, form):
         action = form.get("action")
-        if action not in ("connect", "save", "test"):
-            raise InvalidSetup("Unknown provider action.")
-        if not self.box:
-            raise InvalidSetup("Set a shared provider encryption key before setup.")
+        _fail(action not in ("connect", "save", "test"), "Unknown provider action.", InvalidSetup)
+        _fail(not self.box, "Set a shared provider encryption key before setup.", InvalidSetup)
         with self.pool.connection() as c, c.transaction():
             c.execute("SELECT pg_advisory_xact_lock(-5)")
             version, changes = self.read(c)
-            if str(version) != str(form.get("version")):
-                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            _fail(str(version) != str(form.get("version")), "Settings changed. Reload Admin before saving.", InvalidSetup)
             old = (self.defaults | changes).get("model") or {}
             submitted = form.get("base_url", "").strip()
             base, host, port = model_url(submitted)
             model = form.get("model", "").strip() or old.get("model", "")
             key = form.get("key", "").strip()
-            if model and not valid_model(model):
-                raise InvalidSetup("Enter a valid default model name.")
+            _fail(model and not valid_model(model), "Enter a valid default model name.", InvalidSetup)
             if not key:
-                if not old.get("key"):
-                    raise InvalidSetup("Enter an API key for the first setup.")
-                if base != old.get("base_url"):
-                    raise InvalidSetup("Enter a new API key when changing the base URL.")
+                _fail(not old.get("key"), "Enter an API key for the first setup.", InvalidSetup)
+                _fail(base != old.get("base_url"), "Enter a new API key when changing the base URL.", InvalidSetup)
                 key = old["key"]
             model_addresses(host, port)
             if action == "test":
@@ -316,25 +288,18 @@ class Providers:
                 if c.execute("SELECT to_regclass('jobs') AS t").fetchone()["t"]:
                     c.execute("UPDATE jobs SET model_route=%s WHERE model_route IS NULL", (token,))
             changes["model"] = dict(base_url=base, key=key, **({"model": model} if model else {}))
-            result = c.execute("""UPDATE provider_settings SET version=version+1,payload=%s
-                                  WHERE version=%s""", (self.box.encrypt(json.dumps(changes).encode()), version))
-            if not result.rowcount:
-                raise InvalidSetup("Settings changed. Reload Admin before saving.")
+            self._save(c, changes, version)
 
     def check(self, name, v):
         if name == "model":
-            if not all(v.get(k) for k in ("base_url",) + self.private[name]):
-                raise InvalidSetup("Enter an HTTPS base URL and API key.")
+            _fail(not all(v.get(k) for k in ("base_url",) + self.private[name]), "Enter an HTTPS base URL and API key.", InvalidSetup)
             _, host, port = model_url(v["base_url"])
-            if v.get("model") and not valid_model(v["model"]):
-                raise InvalidSetup("Enter a valid default model name.")
+            _fail(v.get("model") and not valid_model(v["model"]), "Enter a valid default model name.", InvalidSetup)
             model_addresses(host, port)
             return
-        if not all(v.values()):
-            raise InvalidSetup("Fill in all required fields.")
+        _fail(not all(v.values()), "Fill in all required fields.", InvalidSetup)
         try:
-            if name == "github" and not re.fullmatch("[0-9]+", v["app_id"]):
-                raise InvalidSetup("Enter the numeric GitHub App ID.")
+            _fail(name == "github" and not re.fullmatch("[0-9]+", v["app_id"]), "Enter the numeric GitHub App ID.", InvalidSetup)
             if name not in ("github", "bitbucket"):
                 try:
                     users = json.loads(v["users"])
@@ -346,22 +311,18 @@ class Providers:
                     raise InvalidSetup("Pair each member ID with a GitHub login.")
             if name == "jira":
                 base, host, port = model_url(v["base_url"])
-                if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net", base.lower()):
-                    raise InvalidSetup("Use a Jira Cloud site URL (https://your-site.atlassian.net).")
+                _fail(not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net", base.lower()), "Use a Jira Cloud site URL (https://your-site.atlassian.net).", InvalidSetup)
                 model_addresses(host, port)
-                if not re.fullmatch(r"[A-Z][A-Z0-9_]*", v["project"]):
-                    raise InvalidSetup("Enter an uppercase Jira project key (for example ENG).")
+                _fail(not re.fullmatch(r"[A-Z][A-Z0-9_]*", v["project"]), "Enter an uppercase Jira project key (for example ENG).", InvalidSetup)
             if name in ("github", "bitbucket", "linear", "jira"):
                 factory = getattr(self, name)
-                if not factory:
-                    raise InvalidSetup(f"{name.title()} setup unavailable.")
+                _fail(not factory, f"{name.title()} setup unavailable.", InvalidSetup)
                 try:
                     factory(v).verify()
                 except ValueError as exc:
                     raise InvalidSetup(str(exc)) from None
             elif name == "slack":
-                if not all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users):
-                    raise InvalidSetup("Copy each Slack member ID from their profile.")
+                _fail(not all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users), "Copy each Slack member ID from their profile.", InvalidSetup)
                 if not (v["bot_token"].startswith("xoxb-") and v["app_token"].startswith("xapp-")
                         and re.fullmatch("[CG][A-Z0-9]+", v["channel"])):
                     raise InvalidSetup("Use xoxb and xapp tokens and a channel ID starting with C or G.")
@@ -369,8 +330,7 @@ class Providers:
                     def call(method, token, **params):
                         response = client.post(method, headers={"Authorization": "Bearer " + v[token]}, data=params)
                         result = response.raise_for_status().json()
-                        if not result.get("ok"):
-                            raise InvalidSetup("Check Slack tokens, app scopes and channel access.")
+                        _fail(not result.get("ok"), "Check Slack tokens, app scopes and channel access.", InvalidSetup)
                         return result
                     bot = call("auth.test", "bot_token")
                     try:
@@ -378,10 +338,8 @@ class Providers:
                     except InvalidSetup:
                         call("conversations.history", "bot_token", channel=v["channel"], limit=1)
                         channel = {"is_member": True}
-                    if not bot.get("bot_id") or not channel.get("is_member") or channel.get("is_archived"):
-                        raise InvalidSetup("Invite the bot to an active channel.")
-                    if not call("apps.connections.open", "app_token").get("url", "").startswith("wss://"):
-                        raise InvalidSetup("Enable Socket Mode and grant connections:write.")
+                    _fail(not bot.get("bot_id") or not channel.get("is_member") or channel.get("is_archived"), "Invite the bot to an active channel.", InvalidSetup)
+                    _fail(not call("apps.connections.open", "app_token").get("url", "").startswith("wss://"), "Enable Socket Mode and grant connections:write.", InvalidSetup)
         except InvalidSetup:
             raise
         except Exception:

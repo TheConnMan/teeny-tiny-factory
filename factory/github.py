@@ -1,4 +1,3 @@
-"""Synchronous GitHub App adapter for one repository."""
 
 import base64
 import re
@@ -211,7 +210,10 @@ class GitHub:
                 )
             if key[2] and event.get("id"):
                 current[key] = event
-            row["label_actor"] = (event.get("actor") or {}).get("login", "")
+            actor = event.get("actor") or {}
+            row["label_actor"] = actor.get("login", "")
+            if actor.get("id"):
+                row["label_actor_id"] = actor["id"]
             row["label_id"] = event.get("id", 0)
             issues.append(row)
         self._labels = current

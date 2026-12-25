@@ -1,4 +1,3 @@
-/* Tiny Factory app · plain module, no library, no outside requests */
 
 const KEYS = {
   mode: 'ttf.mode.v1',
@@ -83,7 +82,6 @@ const S = {
   closePending: new Set(), trackerPrev: {}
 };
 
-/* ---------- core helpers ---------- */
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -303,7 +301,6 @@ const errorView = (eyebrow, heading, text, action) =>
       h('p', { text }),
       btn('button.btn.primary', { 'data-action': action }, icon('retry'), h('span', { text: 'Try again' }))));
 
-/* ---------- theme (Dusk light / dark only) ---------- */
 
 function syncThemeUI() {
   const modeBtn = $('[data-theme-mode-toggle]');
@@ -339,7 +336,6 @@ function initThemeUI() {
   });
 }
 
-/* ---------- formatting and markdown ---------- */
 
 function safeUrl(u) {
   if (typeof u !== 'string') return null;
@@ -521,7 +517,6 @@ function mdBlocks(text, depth = 0) {
 }
 const mdEl = (tag, cls, text, block) => h(tag, { class: cls || null }, block ? mdBlocks(text) : mdInline(text));
 
-/* ---------- domain helpers ---------- */
 
 const baseBranch = () => (S.settings?.base_branch?.trim?.() || S.data?.base_branch || 'main');
 const findTicket = (n) => (S.data && n != null ? S.data.tickets.find((t) => t.number === Number(n)) || null : null);
@@ -637,7 +632,6 @@ function statusIcon(t, withHidden) {
     withHidden && h('span.sr-only', { text: word }));
 }
 
-/* ---------- quick switcher ---------- */
 
 const quickHintText = () => (/Mac|iPhone|iPad|iPod/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || ''))
   ? '⌘K' : 'Ctrl K');
@@ -879,7 +873,6 @@ function initQuickUI() {
   quickInputEl()?.addEventListener('input', (e) => { S.quick.query = e.target.value; S.quick.active = 0; renderQuick(); });
 }
 
-/* ---------- shell and persistence ---------- */
 
 const loadShelfState = () => SHELF_KEYS.forEach(([p, k]) => { S.shelves[p] = storeGet(k) !== '0'; });
 const saveShelfState = () => SHELF_KEYS.forEach(([p, k]) => storeSet(k, S.shelves[p] ? '1' : '0'));
@@ -947,7 +940,6 @@ const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-
   for (const sel of ['.work-body', '.work-raw-toggle']) setIf($(sel, line), 'hidden', !open);
 });
 
-/* ---------- chrome, API and SSE ---------- */
 
 function updateChrome() {
   const d = S.data;
@@ -1185,7 +1177,10 @@ function openStream(n, reconnect = false) {
   };
   es.addEventListener('output', (ev) => { if (n && S.stream.es === es) handleOutputEvent(ev.data); });
   es.addEventListener('factory', (ev) => {
-    if (S.stream.es === es && S.data) { Object.assign(S.data, JSON.parse(ev.data)); updateChrome(); }
+    if (S.stream.es !== es || !S.data) return;
+    const next = JSON.parse(ev.data), changed = next.membership_revision !== S.data.membership_revision;
+    Object.assign(S.data, next); updateChrome();
+    if (changed && S.route === 'admin' && !S.adminDirty) loadSettings().then(renderAdmin);
   });
   es.addEventListener('online', (ev) => {
     if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); }
@@ -1219,7 +1214,6 @@ async function fetchOutput(n, isFallback, full) {
   } catch {}
 }
 
-/* ---------- live steps and output panels ---------- */
 
 const stripRepoPrefix = (s) => String(s || '').replace(/\/work\/repo\//g, '').replace(/\/work\/repo$/g, '');
 
@@ -1414,7 +1408,6 @@ function updateLivePanelDom() {
   });
 }
 
-/* ---------- runs and progress tracker ---------- */
 
 function runStats(t) {
   const stats = new Map();
@@ -1606,7 +1599,6 @@ const tickLive = () => {
   });
 };
 
-/* ---------- detail, thread, tabs and composer ---------- */
 
 const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
 const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
@@ -2034,7 +2026,6 @@ async function sendAnswer(n) {
   showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
 }
 
-/* ---------- inbox rendering ---------- */
 
 const duskDigits = {
     '0': [12, 'M6 1.5a4.4 7.5 0 1 0 0 15 4.4 7.5 0 1 0 0-15z'],
@@ -2116,7 +2107,6 @@ function needsWindow(side, rows, top) {
   const start = Math.min(Math.floor(top / ROW_PITCH), Math.max(0, rows.length - 1));
   const first = Math.max(0, start - 12);
   const end = Math.min(rows.length, start + Math.ceil(innerHeight / ROW_PITCH) + 12);
-  // Replace resized spacers rather than patching style attributes blocked by CSP.
   const spacer = (edge, count) => {
     const el = h('div', { 'aria-hidden': 'true', 'data-key': edge + count });
     el.style.height = count * ROW_PITCH + 'px';
@@ -2292,7 +2282,6 @@ function renderLoadError() {
   updateDocTitle();
 }
 
-/* ---------- routing and selection ---------- */
 
 function parsePath() {
   const p = location.pathname;
@@ -2430,7 +2419,6 @@ function moveSelection(delta) {
   setSr(`Ticket ${ticketRef(t)}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
 }
 
-/* ---------- actions ---------- */
 
 const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
   updated_at: now, summary: text, ...extra
@@ -2647,7 +2635,6 @@ const handleAction = (el) => {
   return ACTIONS[el.dataset.action]?.(n, findTicket(n), el);
 };
 
-/* ---------- admin ---------- */
 
 async function loadSettings() {
   try {
@@ -2701,14 +2688,28 @@ function adminField(f, value) {
     h('p.field-error', { id: 'err-' + f.name, 'data-err': f.name, hidden: true }));
 }
 
-const personRow = (p, i) => h('div.person',
-  h('input.in', {
-    type: 'text', value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
-    'aria-label': `GitHub login for person ${i + 1}`, autocomplete: 'off',
-    spellcheck: 'false', 'aria-describedby': 'err-people'
-  }),
-  h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
-  btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
+const MEMBER_LABELS = { mapped: 'Mapped only', pending: 'Pending verification', member: 'Member', revoked: 'Revoked', admin: 'Member · Administrator' };
+const memberState = (login) => {
+  const key = String(login || '').trim().toLowerCase();
+  const members = S.settings?.members || S.data?.members || [];
+  const row = members.find((m) => m.login === key || (m.aliases || []).includes(key));
+  return row ? (row.source === 'admin' ? 'admin' : row.state || 'member') : 'mapped';
+};
+const personRow = (p, i) => {
+  const state = memberState(p.github), login = (p.github || '').trim();
+  const action = login && state !== 'admin' && btn('button.btn.sm',
+    { 'data-member-action': state === 'member' ? 'revoke' : 'grant', 'data-login': login },
+    state === 'member' ? 'Revoke' : 'Grant');
+  return h('div.person', { 'data-person-row': login.toLowerCase() },
+    h('input.in', { type: 'text', value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
+      'aria-label': `GitHub login for person ${i + 1}`, autocomplete: 'off',
+      spellcheck: 'false', 'aria-describedby': 'err-people' }),
+    h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
+    h('div.person-access',
+      h('span.person-status', { 'data-person-state': state, text: MEMBER_LABELS[state] || 'Mapped only' }),
+      h('div.person-actions', action, btn('button.icon-btn.danger',
+        { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')))));
+};
 
 const WF_MAX = 8;
 const wfReadStep = (st = {}) => ({
@@ -3086,7 +3087,7 @@ function providerSetup() {
         h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
         h('label', 'Client ID', clientId),
         h('label', 'Client secret', secret),
-        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
+        h('p', '3. Grant or revoke GitHub access in People. Members can sign in and approve merges; TF_GITHUB_ADMIN stays the recovery administrator. Keep a local admin account.'),
         h('div.provider-actions', save, disable),
         status);
       form.hidden = true;
@@ -3210,6 +3211,12 @@ function buildAdminView() {
   const set = S.settings;
   const sec = (title, desc, body) => h('section.form-sec', adminSecHead(title, desc), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
+  const signin = set.signin || S.data?.signin || {};
+  const people = Array.isArray(set.people) ? set.people : [];
+  const mapped = new Set(people.map((p) => (p.github || '').trim().toLowerCase()).filter(Boolean));
+  const extraPeople = (Array.isArray(set.members) ? set.members : [])
+    .filter((m) => !mapped.has(m.login) && !(m.aliases || []).some((a) => mapped.has(a)))
+    .map((m) => ({ github: m.login, chat: '' }));
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
@@ -3232,13 +3239,18 @@ function buildAdminView() {
         : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
           extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
             severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
-    sec('People', 'Only these people can start or answer work.', [
+    sec('People', 'Map GitHub logins to people and control who can use the factory.', [
+      h('p.hint', { 'data-signin-state': signin.configured ? 'enabled' : 'disabled' },
+        (signin.configured
+          ? 'GitHub sign-in is enabled. Members can sign in, start work and approve merges.'
+          : 'GitHub sign-in is disabled. Set it up in Connections first.')
+        + ' Mapping a GitHub login alone does not grant access.'),
       h('div.people',
         h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
-        ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
+        ...[...people, ...extraPeople].map(personRow)),
       h('div.people-foot',
         btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
-        h('span.hint', { text: 'One GitHub login per person.' })),
+        h('span.hint', { text: 'People entries are mappings only. Use Grant or Revoke to change access.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
     buildWorkflowSection(set),
     h('div.form-foot',
@@ -3378,7 +3390,21 @@ async function onSaveSettings(e) {
   if (!entries.length) showToast(`Could not save settings. ${res?.error || 'The server did not answer.'}`, 'error');
 }
 
-/* ---------- events and boot ---------- */
+async function memberAction(action, login) {
+  const verb = action === 'grant' ? 'Grant' : 'Revoke';
+  const detail = action === 'grant'
+    ? 'Members can sign in, start work and approve merges.'
+    : 'Sessions and pending merge approvals are removed; running work can finish.';
+  if (!confirm(`${verb} GitHub access ${action === 'grant' ? 'to' : 'from'} ${login}? ${detail}`)) return;
+  const res = await postAction(`/api/members/${action}`, new URLSearchParams({
+    login, confirm: 'true', membership_revision: String(S.settings?.membership_revision ?? 0)
+  }));
+  if (res?.ok) await loadSettings();
+  renderAdmin();
+  showToast(res?.ok ? `${verb}ed access for ${login}.` : (res?.error || 'Could not update membership.'),
+    res?.ok ? 'info' : 'error');
+}
+
 const isModifiedClick = (e) => e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0);
 const CLICK_ROUTES = [
   ['.pill', (e) => { if (!S.data?.paused) return false; e.preventDefault(); doPauseToggle(); }],
@@ -3413,6 +3439,7 @@ const CLICK_ROUTES = [
   }],
   ['.back', (e) => { if (isModifiedClick(e)) return false; e.preventDefault(); goBackToList(); }],
   ['[data-toast-close]', () => hideToast()],
+  ['[data-member-action]', (_, el) => { memberAction(el.dataset.memberAction, el.dataset.login); }],
   ['[data-add-person]', () => {
     const p = $('.people');
     if (!p) return;

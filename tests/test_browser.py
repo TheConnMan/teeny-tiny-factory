@@ -1466,3 +1466,47 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             assert not errors
         finally:
             browser.close()
+
+
+def test_people_membership_states_grant_revoke_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample\n")
+    (tmp_path / "github-client-secret").write_text("synthetic\n")
+    node.action("settings", None, {"people": "bob, \ndave, "}, "alex")
+    with pool.connection() as conn, conn.transaction():
+        data = node.store._members(conn)
+        data["bob"] = dict(github_id=22, aliases=[], state="pending", source="signin", version=1)
+        data["dave"] = dict(github_id=44, aliases=[], state="revoked", source="grant", version=1)
+        node.store._save_members(conn, data)
+    errors = []
+    with serve(node, pool, tmp_path, TF_GITHUB_CLIENT_ID="client") as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            people = page.locator("#settings-form .form-sec").filter(has_text="People")
+            expect(people).to_contain_text("GitHub sign-in is enabled")
+            expect(people).to_contain_text("approve merges")
+            bob = people.locator('[data-person-row="bob"]')
+            expect(bob).to_contain_text("Pending verification")
+            expect(people.locator('[data-person-row="dave"]')).to_contain_text("Revoked")
+            people.locator("[data-add-person]").click()
+            people.locator('.person input[data-person="github"]').last.fill("carol")
+            page.locator(".admin-save").click()
+            carol = people.locator('[data-person-row="carol"]')
+            expect(carol).to_contain_text("Mapped only")
+            page.once("dialog", lambda dialog: dialog.accept())
+            bob.get_by_role("button", name="Grant", exact=True).click()
+            expect(people.locator('[data-person-row="bob"]')).to_contain_text("Member")
+            page.once("dialog", lambda dialog: dialog.accept())
+            people.locator('[data-person-row="bob"]').get_by_role("button", name="Revoke", exact=True).click()
+            expect(people.locator('[data-person-row="bob"]')).to_contain_text("Revoked")
+            fits(page)
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/admin")
+            expect(phone.locator('[data-person-row="bob"]')).to_contain_text("Revoked")
+            expect(phone.locator('[data-person-row="carol"]')).to_contain_text("Mapped only")
+            fits(phone)
+            assert not errors
+        finally:
+            browser.close()

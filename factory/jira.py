@@ -1,10 +1,12 @@
-"""One Jira Cloud project via atlassian-python-api. Trust immutable account IDs."""
 import hashlib
 import re
 from datetime import datetime, timezone
 
 from atlassian import Jira
 from requests import HTTPError, RequestException, Session
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 JIRA_URL = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
 
@@ -27,8 +29,7 @@ class _Session(Session):
     def request(self, *args, **kwargs):
         kwargs["allow_redirects"], kwargs["timeout"] = False, 20
         resp = super().request(*args, **kwargs)
-        if 300 <= resp.status_code < 400:
-            raise RequestException("Redirects are not allowed.")
+        _fail(300 <= resp.status_code < 400, "Redirects are not allowed.", RequestException)
         if resp.status_code == 429:
             resp.raise_for_status()
         return resp
@@ -62,16 +63,14 @@ class JiraTracker:
     def _myself(self):
         if not self._me:
             self._me = (self._call(self.client.myself) or {}).get("accountId")
-            if not self._me:
-                raise RuntimeError("Jira did not return an account ID.")
+            _fail(not self._me, "Jira did not return an account ID.", RuntimeError)
         return self._me
 
     def verify(self):
         try:
             self._myself()
             project = self._call(self.client.get_project, self.project)
-            if not isinstance(project, dict) or project.get("key") != self.project:
-                raise ValueError("Check the Jira project key and access.")
+            _fail(not isinstance(project, dict) or project.get("key") != self.project, "Check the Jira project key and access.")
         finally:
             self.client.close()
 
@@ -178,8 +177,7 @@ class JiraTracker:
                 return items
 
     def comment(self, uid, body, marker):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
+        _fail(not marker or not marker.strip(), "Missing comment marker.")
         self._myself()
         for existing in self.comments(uid):
             if existing["user"]["type"] == "Bot" and marker in existing["body"]:
@@ -190,8 +188,7 @@ class JiraTracker:
         return self._normalize_comment(dict(created, properties=props))
 
     def create_issue(self, title, body, labels, marker):
-        if not title.strip() or not marker.strip():
-            raise ValueError("Missing issue title or marker.")
+        _fail(not title.strip() or not marker.strip(), "Missing issue title or marker.")
         self._myself()
         jql = f'project = "{self.project}" AND description ~ "{_jql_quote(marker)}"'
         token, fields = None, ["summary", "description", "creator", "created", "updated"]

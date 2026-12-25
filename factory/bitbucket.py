@@ -1,4 +1,3 @@
-"""Bitbucket Cloud code host adapter via atlassian-python-api."""
 import base64
 import re
 from datetime import datetime
@@ -7,13 +6,15 @@ from urllib.parse import urlsplit
 
 from atlassian.bitbucket import Cloud
 from requests import HTTPError, RequestException, Session
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 
 
 def _id(value):
-    if type(value) is not int or value < 1:
-        raise ValueError("Expected a positive Bitbucket pull request number.")
+    _fail(type(value) is not int or value < 1, "Expected a positive Bitbucket pull request number.")
     return value
 
 
@@ -21,8 +22,7 @@ class _Session(Session):
     def request(self, *args, **kwargs):
         kwargs["allow_redirects"], kwargs["timeout"] = False, 20
         resp = super().request(*args, **kwargs)
-        if 300 <= resp.status_code < 400:
-            raise RequestException("Redirects are not allowed.")
+        _fail(300 <= resp.status_code < 400, "Redirects are not allowed.", RequestException)
         if resp.status_code == 429:
             resp.raise_for_status()
         return resp
@@ -64,8 +64,7 @@ class Bitbucket:
         with self._auth_lock:
             if self._actor is None:
                 me = self._call(self._cloud.get, "user")
-                if not isinstance(me, dict) or not me.get("uuid"):
-                    raise ValueError("Bitbucket did not return a verified account identity.")
+                _fail(not isinstance(me, dict) or not me.get("uuid"), "Bitbucket did not return a verified account identity.")
                 self._actor = (me["uuid"], me.get("nickname") or me.get("username") or me.get("display_name") or "factory")
             return self._actor
 
@@ -76,18 +75,15 @@ class Bitbucket:
 
     def git_remote(self):
         default = ((self._repository().data or {}).get("mainbranch") or {}).get("name")
-        if not default:
-            raise RuntimeError("Bitbucket did not report a main branch.")
+        _fail(not default, "Bitbucket did not report a main branch.", RuntimeError)
         return f"https://bitbucket.org/{self.repo}.git", "Basic " + base64.b64encode(f"x-token-auth:{self._token}".encode()).decode(), default
 
     def verify(self):
         try:
             self._identity()
             repo = self._repository()
-            if (repo.data or {}).get("full_name", "").lower() != self.repo.lower():
-                raise ValueError("Grant access to the configured Bitbucket repository.")
-            if not ((repo.data or {}).get("mainbranch") or {}).get("name"):
-                raise ValueError("Bitbucket repository has no main branch.")
+            _fail((repo.data or {}).get("full_name", "").lower() != self.repo.lower(), "Grant access to the configured Bitbucket repository.")
+            _fail(not ((repo.data or {}).get("mainbranch") or {}).get("name"), "Bitbucket repository has no main branch.")
             self._call(self._cloud.get, f"repositories/{self._ws}/{self._slug}/pullrequests",
                        params=dict(state="OPEN", pagelen=1))
         finally:
@@ -154,8 +150,7 @@ class Bitbucket:
             if not nxt:
                 return items
             parsed = urlsplit(nxt)
-            if parsed.scheme != origin.scheme or parsed.netloc != origin.netloc:
-                raise RuntimeError("Bitbucket returned an unexpected pagination URL.")
+            _fail(parsed.scheme != origin.scheme or parsed.netloc != origin.netloc, "Bitbucket returned an unexpected pagination URL.", RuntimeError)
             target, query, absolute = nxt, None, True
 
     def _list_prs(self, query):
@@ -182,10 +177,8 @@ class Bitbucket:
         repo = self._repository()
         pr = self._call(repo.pullrequests.get, _id(number))
         row = self._norm_pr(pr, repo, resolve_sha=True)
-        if not self.owned_pull(row):
-            raise ValueError("This pull request does not belong to the factory.")
-        if not row["head"]["sha"]:
-            raise RuntimeError("Bitbucket returned incomplete pull request data.")
+        _fail(not self.owned_pull(row), "This pull request does not belong to the factory.")
+        _fail(not row["head"]["sha"], "Bitbucket returned incomplete pull request data.", RuntimeError)
         return repo, pr, row
 
     def pull(self, number, timeout=None): return self._raw_pull(number)[2]
@@ -193,14 +186,12 @@ class Bitbucket:
 
     def _current(self, number, sha):
         repo, pr, row = self._raw_pull(number)
-        if not sha or row["head"]["sha"] != sha or row["state"] != "open":
-            raise ValueError("The pull request changed. Refresh before continuing.")
+        _fail(not sha or row["head"]["sha"] != sha or row["state"] != "open", "The pull request changed. Refresh before continuing.")
         return repo, pr, row
 
     def merge(self, number, sha):
         res = self._call(self._current(number, sha)[1].merge)
-        if not isinstance(res, dict) or (res.get("state") or "").upper() != "MERGED":
-            raise RuntimeError("Bitbucket merge did not complete.")
+        _fail(not isinstance(res, dict) or (res.get("state") or "").upper() != "MERGED", "Bitbucket merge did not complete.", RuntimeError)
         return res
 
     def close(self, number, sha): return self._call(self._current(number, sha)[1].decline)
@@ -218,8 +209,7 @@ class Bitbucket:
         return [self._norm_comment(c) for c in rows if not ((c.data if hasattr(c, "data") else c) or {}).get("deleted")]
 
     def comment(self, number, body, marker, token=None):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
+        _fail(not marker or not marker.strip(), "Missing comment marker.")
         with self._comment_lock:
             for existing in self.comments(number):
                 if existing["user"]["type"] == "Bot" and marker in existing["body"]:

@@ -1,11 +1,11 @@
 @font-face{font-family:'Geist Mono';src:url('/static/geist-mono.woff2') format('woff2');font-weight:100 900;font-display:swap}
+*,*::before,*::after{box-sizing:border-box}
 :root{
   --font-sans:'Geist',system-ui,-apple-system,'Segoe UI',sans-serif;
   --font-mono:'Geist Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --radius-sm:4px; --radius-md:7px; --radius-lg:12px;
   font-variant-numeric:tabular-nums;
 }
-*{box-sizing:border-box}
 html,body{height:100%}
 body{
   margin:0;
@@ -36,7 +36,6 @@ ul,ol{padding:0; list-style:none}
 .view.admin-view{display:block; min-height:100%}
 h1{font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
 
-/* ---------- buttons ---------- */
 .btn{
   display:inline-flex; align-items:center; justify-content:center; gap:7px;
   min-height:34px; padding:0 12px; white-space:nowrap;
@@ -113,7 +112,6 @@ h1{font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
 .btn.quiet{border-color:transparent; color:var(--muted); padding:0 8px}
 .btn.quiet:hover{color:var(--fg); border-color:var(--line); background:color-mix(in srgb, var(--fg) 5%, transparent)}
 
-/* ---------- markdown agent text ---------- */
 .md{font:13px/1.55 var(--font-data); color:var(--fg-2); max-width:64ch; overflow-wrap:anywhere}
 .md > :first-child{margin-top:0}
 .md > :last-child{margin-bottom:0}
@@ -148,7 +146,6 @@ h1{font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
 .ci-note{margin:8px 0 0; font:11.5px/1.45 var(--font-data); color:var(--muted); max-width:62ch}
 .fixed-value{min-height:38px; display:flex; align-items:center; padding:8px 10px; font:13px/1.4 var(--font-data); color:var(--fg-2); background:var(--bg); border:1px solid var(--line); border-radius:var(--radius-md)}
 
-/* ---------- admin ---------- */
 .form-summary{margin:10px 0 0; padding:9px 11px; border:1px solid color-mix(in srgb, var(--bad) 45%, transparent); border-left:2px solid var(--bad); border-radius:var(--radius-sm); background:color-mix(in srgb, var(--bad) 8%, transparent); font:12.5px/1.45 var(--font-data); color:var(--fg)}
 .form-sec-head .sec-label .ico{color:var(--muted); align-self:center}
 .field{display:flex; flex-direction:column; min-width:0}
@@ -197,7 +194,6 @@ h1{font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
 .toast .icon-btn{width:28px; height:28px}
 @keyframes toast-in{from{opacity:0; transform:translate(-50%, 6px)} to{opacity:1; transform:translate(-50%, 0)}}
 
-/* ---------- login ---------- */
 .login-body{height:auto;min-height:100svh;display:grid;place-items:center;padding:28px 20px}
 .login-card{width:min(100%,344px);padding-bottom:5vh}
 .horizon{display:block;width:100%;color:var(--fg-2)}
@@ -246,7 +242,6 @@ h1{font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
   .detail>h2{margin-bottom:14px}
 }
 
-/* ---------- theme tokens mapped onto app typography ---------- */
 :root body, :root .row-t, :root .det-summary,
 :root .det-summary.md, :root .md, :root .md p, :root .md li,
 :root .q-text, :root .q-text.md,
@@ -298,7 +293,6 @@ h1{font:500 28px/1.12 var(--font-data); letter-spacing:-.03em; color:var(--fg)}
 .merge-message.merge-error{color:var(--bad)}
 .merge-message.merge-note{color:var(--muted)}
 
-/* ---------- quick switcher ---------- */
 .quick-hint{
   display:inline-flex; align-items:center; justify-content:center; flex:none;
   height:22px; min-height:22px; padding:0 5px;
@@ -364,7 +358,6 @@ dialog.quick-overlay{
   .quick-item{height:44px; min-height:44px}
 }
 
-/* ---------- T3-style frame ---------- */
 .app-shell{--sidebar-w:280px; display:flex; height:100dvh; max-width:none; margin:0; background:var(--bg); overflow:hidden}
 .sidebar{width:var(--sidebar-w); flex:none; height:100dvh; min-width:0; display:flex; flex-direction:column; background:var(--surface); border-right:1px solid var(--line); overflow:hidden}
 .app-shell.sidebar-hidden .sidebar,.app-shell.sidebar-hidden .side-resizer{display:none}
@@ -408,7 +401,6 @@ dialog.quick-overlay{
 .sidebar .row-link .row-t{display:block !important; -webkit-box-orient:horizontal; -webkit-line-clamp:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; width:100%; font-weight:500; color:var(--fg); margin:0; min-width:0}
 .sidebar .row-error{padding:0 12px 8px 36px}
 
-/* ---------- thread view ---------- */
 .thread-head{flex:none; display:flex; align-items:flex-start; gap:10px; padding:12px 20px; border-bottom:1px solid var(--line); background:var(--bg); min-width:0; z-index:6}
 .thread-head .back{display:none}
 .thread-head-main{flex:1; min-width:0; display:flex; flex-direction:column; gap:4px}
@@ -468,7 +460,6 @@ dialog.quick-overlay{
 .merge-btn.checking-btn .ico{opacity:.8}
 .discard-bar .discard-text{margin-right:auto;font-weight:500;color:var(--fg)}
 
-/* ---------- shared type scale ---------- */
 :root{
   --fs-base:14.5px;
   --fs-list:14px;
@@ -529,7 +520,6 @@ dialog.quick-overlay{
 .field .in,.in,.login-methods input:not([type="hidden"]){font-size:var(--fs-base);line-height:1.4}
 .answer-input{font-size:var(--fs-base);line-height:1.45}
 
-/* ---------- admin header, discard prompt, active gear ---------- */
 .side-icon-btn.is-on{color:var(--fg);border-color:var(--line-strong);background:color-mix(in srgb,var(--fg) 8%,transparent)}
 .admin-view .admin-back{display:inline-flex;align-items:center;gap:6px;flex:none;margin:0;min-height:34px;padding:0 4px;font-size:var(--fs-small);color:var(--fg);text-decoration:none}
 .admin-view .admin-back:hover{color:var(--accent)}
@@ -545,7 +535,6 @@ dialog.quick-overlay{
 .pill.hold:hover{border-color:var(--warn)}
 .person-head,.person{grid-template-columns:minmax(0,1fr) 34px}
 
-/* ---------- admin switch ---------- */
 .switch-row{position:relative;display:inline-flex;align-items:center;gap:10px;margin:0;cursor:pointer;min-height:28px;font-size:var(--fs-small);line-height:var(--lh-tight);color:var(--fg)}
 .switch-input{position:absolute;left:0;top:50%;width:1px;height:1px;margin:0;opacity:0}
 .switch-track{position:relative;display:inline-block;flex:none;width:38px;height:22px;border:1px solid var(--line-strong);border-radius:999px;background:var(--bg);transition:background .14s ease,border-color .14s ease}
@@ -580,7 +569,6 @@ dialog.quick-overlay{
   .switch-input:checked + .switch-track .switch-thumb{transform:translateX(18px)}
 }
 
-/* ---------- t3-style composer ---------- */
 .thread-composer{flex:none;padding:10px 24px 16px;background:linear-gradient(to top,var(--bg) 72%,transparent)}
 .composer-bar.composer-surface{max-width:760px;width:100%;margin:0 auto;border:1px solid var(--line-strong);border-radius:var(--radius-lg);background:var(--surface);padding:8px 10px;display:flex;flex-direction:column;gap:6px;min-width:0;transition:border-color .14s ease,box-shadow .14s ease}
 .composer-surface:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 30%,transparent)}
@@ -608,7 +596,6 @@ dialog.quick-overlay{
 .thread-head-line{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:2px 12px;margin:0;font-size:var(--fs-small);line-height:var(--lh-tight);color:var(--muted);text-align:left}
 .thread-head-line .merge-message,.thread-head-line .ci-note,.thread-head-line .outcome-hint{text-align:left;margin:0;max-width:none;font-size:var(--fs-small)}
 
-/* ---------- T3-style work log ---------- */
 .work-head{display:flex; align-items:center; gap:6px}
 .work-toggle{display:flex; align-items:center; flex:1; min-width:0; border:0; text-align:left; font-size:var(--fs-small); line-height:var(--lh-tight)}
 .work-line.is-running .work-toggle{color:var(--fg)}
@@ -618,7 +605,6 @@ dialog.quick-overlay{
 .work-raw-toggle{flex:none}
 .composer-action.answer-gh-link{width:auto;min-width:0;height:auto;min-height:28px;padding:0 7px;border-color:transparent;justify-content:center}
 
-/* ---------- pizza tracker bar ---------- */
 .tracker.tracker-pizza{z-index:7}
 .tracker-pizza .tracker-steps{display:grid;grid-auto-flow:column; grid-auto-columns:minmax(0,1fr);column-gap:3px;width:100%;margin:0;padding:0;list-style:none}
 .tracker-pizza .tracker-step{position:relative;min-width:0;margin:0;padding:0;display:block}
@@ -660,7 +646,6 @@ dialog.quick-overlay{
 .tracker-pizza .tracker-compact-line[data-end="conflict"] .tracker-focus,.tracker-pizza .tracker-compact-line[data-end="warn"] .tracker-focus{color:var(--warn)}
 .tracker-pizza .tracker-compact-line[data-end="bad"] .tracker-focus{color:var(--bad)}
 
-/* ---------- CI status marks, waiting_ci ---------- */
 :root .status-ico[data-state="waiting_ci"]{color:var(--ok)}
 :root .status-ico.is-ci-failed{color:var(--bad)}
 .ci-mark{display:inline-block;flex:none;position:relative;width:9px;height:9px;box-sizing:border-box;vertical-align:middle}
@@ -677,7 +662,6 @@ dialog.quick-overlay{
 .row.is-gliding{animation:row-glide .36s cubic-bezier(.2,.7,.3,1)}
 @keyframes row-glide{0%{opacity:.35;transform:translateY(7px)}100%{opacity:1;transform:none}}
 
-/* ---------- merge controls ---------- */
 .merge-btn .merge-cancel-x{position:absolute;right:8px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;color:currentColor;opacity:.75;pointer-events:none}
 :root .status-ico[data-state="merging"]{color:var(--accent)}
 .merge-btn.merging-btn .ico{width:13px;height:13px}
@@ -685,7 +669,6 @@ dialog.quick-overlay{
 .tests-run-ci{min-height:26px;padding:0 7px;font-size:var(--fs-small);gap:4px;margin-left:2px}
 .tests-run-ci .ico{width:13px;height:13px}
 
-/* ---------- two-row sidebar cards, change counts ---------- */
 .sidebar .row-link{
   display:grid; position:relative; overflow:hidden; border-radius:var(--radius-md); color:inherit; text-decoration:none; min-width:0;
   grid-template-columns:16px minmax(0,1fr);gap:0 8px;align-items:start;min-height:50px;padding:6px 13px 6px 10px;
@@ -725,7 +708,6 @@ dialog.quick-overlay{
   .shelf{min-height:44px}
 }
 
-/* ---------- thread tabs ---------- */
 .tab-bar{display:flex;align-items:center;gap:18px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain;white-space:nowrap}
 .tab-bar::-webkit-scrollbar{display:none}
 .tab-btn{position:relative;display:inline-flex;align-items:center;gap:6px;flex:none;border:0;background:transparent;color:var(--muted);padding:8px 0 9px;font:500 13px/1.2 var(--font-data);cursor:pointer;white-space:nowrap}
@@ -733,7 +715,6 @@ dialog.quick-overlay{
 .tab-btn[aria-selected="true"]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--accent)}
 .tab-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 
-/* ---------- thread actions, badges and filters ---------- */
 .close-btn{justify-content:center;flex:none;width:84px;min-width:84px;max-width:84px;height:30px;min-height:30px;padding:0 6px}
 .view-pr-btn{width:92px;min-width:92px;max-width:92px;padding:0 6px}
 .merge-btn,.thread-actions .merge-btn{width:130px;min-width:130px;max-width:130px;height:30px;min-height:30px;padding:0 8px;font-size:var(--fs-small)}
@@ -817,7 +798,6 @@ dialog.quick-overlay{
   .thread-head-sub{right:12px;max-width:calc(100vw - 24px)}
 }
 
-/* ---------- inline work lines (T3 style) ---------- */
 .work-line,.work-line.is-open{border:0;background:transparent;border-radius:0;overflow:visible}
 .work-line .work-head,.work-line.is-open .work-head{padding:0;min-height:30px}
 .work-line .work-toggle{min-height:30px;padding:4px 0;background:transparent;border-radius:0;color:var(--muted);gap:5px}
@@ -863,7 +843,7 @@ dialog.quick-overlay{
 }
 
 @media (prefers-reduced-motion:reduce){
-  *, *::before, *::after{
+  *{
     animation-duration:.001ms !important;
     animation-iteration-count:1 !important;
     transition-duration:.001ms !important;
@@ -908,7 +888,6 @@ dialog.quick-overlay{
 .provider-members {width:100%; display:grid; gap:8px}
 .provider-members .in {flex:1 1 155px; min-width:0}
 
-/* ---------- admin scrolling, spacing and readability ---------- */
 .admin-wrap{flex:1; min-height:0; width:100%; max-width:900px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:22px 24px 60px}
 .admin-wrap .form-sec{padding:22px 0 26px; border-top:1px solid var(--line)}
 .admin-wrap .form-sec:first-child{padding-top:6px; border-top:0}
@@ -926,7 +905,11 @@ dialog.quick-overlay{
 .admin-wrap .people{gap:10px}
 .admin-wrap .person-head{display:grid}
 .admin-wrap .person-head span{font-family:var(--font-data); color:var(--muted); font-size:12px; line-height:1.3}
-.admin-wrap .person-head,.admin-wrap .person{grid-template-columns:minmax(0,1fr) 36px; gap:10px}
+.admin-wrap .person-head{grid-template-columns:minmax(0,1fr) 36px; gap:10px}
+.admin-wrap .person{grid-template-columns:minmax(0,1fr)}
+.admin-wrap .person-access{display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap}
+.admin-wrap .person-status{font:12.5px/1.4 var(--font-data); color:var(--muted)}
+.admin-wrap .person-actions{display:flex; align-items:center; gap:8px}
 .admin-wrap .people-foot{display:flex; align-items:center; flex-wrap:wrap; margin-top:14px; gap:12px}
 .admin-wrap .switch-field{gap:2px}
 .admin-wrap .switch-row{display:flex; align-items:center; gap:12px; min-height:34px; font-size:var(--fs-base); line-height:1.4}
@@ -942,7 +925,6 @@ dialog.quick-overlay{
 .admin-wrap .form-foot{display:flex; align-items:center; flex-wrap:wrap; margin-top:8px; padding:18px 0 4px; gap:14px; border-top:1px solid var(--line)}
 .admin-wrap .form-foot .save-state{font-size:12.5px; line-height:1.45}
 .admin-wrap .form-foot .btn{min-height:38px}
-/* ---------- workflow editor ---------- */
 .form-sec-head .wf-edit-btn{margin-left:auto}
 .wf-help{margin:0 0 12px; font-size:12.5px; line-height:1.5; color:var(--muted)}
 .wf-error{margin:0 0 10px; padding:8px 10px; border:1px solid color-mix(in srgb,var(--warn) 45%,var(--line-strong)); border-left:3px solid var(--warn); border-radius:var(--radius-md); background:color-mix(in srgb,var(--warn) 8%,var(--surface)); color:var(--fg); font-size:13px; line-height:1.5}
@@ -982,7 +964,7 @@ dialog.quick-overlay{
   .admin-wrap .form-grid{gap:18px; grid-template-columns:1fr}
   .admin-wrap .in{min-height:44px}
   .admin-wrap .field .hint,.admin-wrap .providers .hint,.admin-wrap .people-foot .hint,.wf-help{font-size:13px}
-  .admin-wrap .person-head,.admin-wrap .person{grid-template-columns:minmax(0,1fr) 44px}
+  .admin-wrap .person-head{grid-template-columns:minmax(0,1fr) 44px}
   .admin-wrap .switch-row{min-height:44px}
   .admin-wrap .providers .btn.sm{min-height:42px}
   .admin-wrap .form-foot .btn{min-height:44px}

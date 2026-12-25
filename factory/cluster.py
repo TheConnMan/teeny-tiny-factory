@@ -1,4 +1,3 @@
-"""Each attempt has a distinct name and a revocable, run-scoped grant."""
 import hashlib
 import hmac
 import time

@@ -1,4 +1,3 @@
-"""Send only a ticket reference, outcome and link to one configured Slack channel."""
 import re
 import httpx
 

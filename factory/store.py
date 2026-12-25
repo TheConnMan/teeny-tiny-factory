@@ -1,6 +1,8 @@
-"""PostgreSQL owns cross-node exclusion and the disposable GitHub cache."""
 from contextlib import contextmanager
 from psycopg.types.json import Jsonb
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notices(id bigserial PRIMARY KEY, ticket bigint, reference text,
@@ -67,10 +69,126 @@ class Store:
         row = c.execute("SELECT data FROM inbox WHERE number=%s", (n,)).fetchone()
         return row["data"] if row else {}
 
+    def _members(self, c=None):
+        return self.get("github_members", {}, c=c) or {}
+
+    def _save_members(self, c, data):
+        self.put(c, "github_members", data)
+        self.put(c, "membership_revision", int(self.get("membership_revision", 0, c=c) or 0) + 1)
+
+    def members(self, c=None):
+        return [dict(login=k, **v) for k, v in sorted(self._members(c).items())]
+
+    def _member(self, data, login, github_id=None):
+        login = (login or "").strip().lower()
+        for key, row in data.items():
+            if github_id and row.get("github_id") == github_id:
+                return key, row
+        if login in data:
+            return login, data[login]
+        return next(((k, r) for k, r in data.items() if login in (r.get("aliases") or [])), (None, None))
+
+    def seed_members(self, allowed, admin=""):
+        admin = (admin or "").strip().lower()
+        names = {n.strip().lower() for n in allowed if n and n.strip()} | ({admin} if admin else set())
+        if not names:
+            return
+        with self.pool.connection() as c, c.transaction():
+            c.execute("SELECT pg_advisory_xact_lock(74129006)")
+            if self.get("membership_seeded", False, c=c):
+                return
+            data = self._members(c)
+            for name in sorted(names):
+                data.setdefault(name, dict(github_id=None, aliases=[], state="member",
+                                           source="admin" if name == admin else "deployment", version=1))
+            self._save_members(c, data)
+            self.put(c, "membership_seeded", True)
+
+    def member_state(self, c, login, github_id=None, admin=""):
+        login = (login or "").strip().lower()
+        if not login:
+            return None
+        if admin and login == admin.strip().lower():
+            return "member"
+        key, row = self._member(self._members(c), login, github_id)
+        if not row:
+            return None
+        if (github_id and row.get("github_id") not in (None, github_id)) or row.get("state") != "member":
+            return "denied"
+        return "member" if row.get("github_id") is not None or key == login else "denied"
+
+    def resolve_member(self, c, name, github_id, admin=""):
+        login = (name or "").strip().lower()
+        if not login:
+            return False
+        if admin and login == admin.strip().lower():
+            return True
+        c.execute("SELECT pg_advisory_xact_lock(74129006)")
+        data = self._members(c)
+        key, row = self._member(data, login, github_id)
+        if not row:
+            if not github_id or login in data:
+                return False
+            data[login] = dict(github_id=github_id, aliases=[], state="pending", source="signin", version=1)
+            self._save_members(c, data)
+            return False
+        if (github_id and row.get("github_id") not in (None, github_id)) or row.get("state") == "revoked":
+            return False
+        if row.get("state") == "pending":
+            if github_id and row.get("github_id") == github_id and login != key:
+                data[login] = dict(data.pop(key), version=row.get("version", 1) + 1)
+                self._save_members(c, data)
+            return False
+        if row.get("github_id") is None:
+            if not github_id:
+                return True
+            if key != login:
+                return False
+            row.update(github_id=github_id, version=row.get("version", 1) + 1)
+            self._save_members(c, data)
+            return True
+        if github_id and login != key:
+            aliases = [a for a in row.get("aliases") or [] if a != login]
+            if key not in aliases:
+                aliases.append(key)
+            data[login] = dict(data.pop(key), aliases=aliases, version=row.get("version", 1) + 1)
+            self._save_members(c, data)
+        return True
+
+    def change_member(self, c, cmd, fields, admin=""):
+        c.execute("SELECT pg_advisory_xact_lock(74129006)")
+        login = (fields.get("login") or "").strip()
+        _fail(not login, "Choose a GitHub login.")
+        current = int(self.get("membership_revision", 0, c=c) or 0)
+        _fail(str(fields.get("membership_revision", fields.get("revision", ""))).strip() != str(current), "Membership changed. Reload Admin before saving.")
+        confirm = str(fields.get("confirm", fields.get("confirmed", ""))).strip().lower()
+        _fail(confirm not in ("true", "yes", "1", "on", login.lower()), "Confirm this membership change.")
+        data = self._members(c)
+        key, row = self._member(data, login)
+        target_admin = (admin and login.lower() == admin) or (row and (
+            row.get("source") == "admin" or key == admin or admin in (row.get("aliases") or [])))
+        _fail(target_admin, "The deployment administrator cannot be changed here.")
+        if cmd == "grant_member":
+            _fail(not row or not row.get("github_id"), "That GitHub account must sign in once to verify its identity before access can be granted.")
+            _fail(row.get("state") == "member", "That person is already a member.")
+            row.update(state="member", source="grant", version=row.get("version", 1) + 1)
+        else:
+            _fail(not row or row.get("state") != "member", "That person is not an active member.")
+            logins = sorted({key, *(row.get("aliases") or [])})
+            row.update(state="revoked", version=row.get("version", 1) + 1)
+            if c.execute("SELECT to_regclass('web_sessions') AS t").fetchone()["t"]:
+                c.execute("DELETE FROM web_sessions WHERE github IS NOT NULL AND lower(login) = ANY(%s)", (logins,))
+            c.execute("""UPDATE inbox SET data = (data - 'approval') || CASE WHEN data->>'status'='merging'
+                         THEN '{"status":"waiting_ci"}'::jsonb ELSE '{}'::jsonb END
+                         WHERE lower(data->'approval'->>'actor') = ANY(%s)""", (logins,))
+        self._save_members(c, data)
+        return dict(members=self.members(c),
+                    membership_revision=int(self.get("membership_revision", 0, c=c) or 0))
+
     def revision(self):
         with self.pool.connection() as c:
             return tuple((r["key"], r["value"]) for r in c.execute(
-                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
+                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision','membership_revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
 
     def save(self, c, t):
         changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)

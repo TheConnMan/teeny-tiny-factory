@@ -1,8 +1,10 @@
-"""Application service. Outside calls go through injected adapters."""
 import hashlib
 import re
 import time
 from .domain import ACTIVE, epoch, project_pr, restore, thread, valid_model, view, workflow
+def _fail(cond, message, error=ValueError):
+    if cond:
+        raise error(message)
 
 
 def now():
@@ -22,6 +24,7 @@ class Engine:
         self.publisher, self.cluster = publisher, cluster
         self.repo = config["TF_REPO"]
         self.allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
+        self.github_admin = config.get("TF_GITHUB_ADMIN", "").strip().lower()
         model = config.get("TF_MODEL", "openai/gpt-4.1-mini")
         self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
                              repair_ci=False, repair_conflicts=False, watch_alerts=False,
@@ -32,6 +35,7 @@ class Engine:
         self.scripted = config.get("TF_SCRIPTED") == "true"
         self.output = store.output
         self.revision = store.revision
+        self.store.seed_members(self.allowed, self.github_admin)
 
     def save(self, c, t):
         old = self.store.ticket(c, t["number"]) if (self.notifications or self.slack) else None
@@ -77,18 +81,19 @@ class Engine:
                   or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
         self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, self.slack_coalesce)
 
+    def active(self, c, login, github_id=None):
+        return self.store.member_state(c, login, github_id, self.github_admin) == "member"
+
     def _external_match(self, t):
         return bool(self.external and getattr(self.external, "source", None) == t.get("external_source"))
 
     def _comment_reply(self, t, number, login, text, identity, token=None):
         if t.get("external_id"):
-            if not self._external_match(t):
-                raise ValueError("External ticket tracker is disconnected.")
+            _fail(not self._external_match(t), "External ticket tracker is disconnected.")
             marker = f"<!-- tf:local:{identity} -->"
             reply = self.external.comment(t["external_id"], f"{safe(login)}\n{safe(text)}", marker)
         else:
-            if not self.tracker:
-                raise ValueError("Ticket tracker is disconnected.")
+            _fail(not self.tracker, "Ticket tracker is disconnected.")
             marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
             body = text if token else f"local:{safe(login)}\n{safe(text)}"
             target = (t.get("pr_number") or number) if self.tracker is self.host else number
@@ -99,10 +104,12 @@ class Engine:
 
     def handle_slack(self, msg):
         settings = self.settings()
-        allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
         login = (msg.get("login") or "").strip()
-        if not login or login.lower() not in allowed:
+        if not login:
             return None
+        with self.store.pool.connection() as c:
+            if not self.active(c, login):
+                return None
         channel, ts = msg.get("channel", ""), msg.get("ts", "")
         thread_ts, text = msg.get("thread_ts") or "", (msg.get("text") or "").strip()
         if not channel or not ts or not text:
@@ -139,8 +146,7 @@ class Engine:
             marker = f"<!-- tf:local:slack:{channel}:{ts} -->"
             body = f"{safe(login)}\n{safe(text)}"
             creator = self.external if self.ticket_source in ("linear", "jira") else self.tracker
-            if not creator or not hasattr(creator, "create_issue"):
-                raise ValueError("The configured ticket source cannot create tickets from Slack.")
+            _fail(not creator or not hasattr(creator, "create_issue"), "The configured ticket source cannot create tickets from Slack.")
             issue = creator.create_issue(title, body, settings["labels"][:1], marker)
         n = issue["number"]
         with self.store.lock(n) as c:
@@ -163,8 +169,7 @@ class Engine:
     def label_options(self, c=None):
         source = self.ticket_source if self.ticket_source in ("linear", "jira") else "github"
         tracker = self.external if source in ("linear", "jira") else self.tracker
-        if not tracker:
-            raise ValueError("Connect the ticket source first.")
+        _fail(not tracker, "Connect the ticket source first.")
         return dict(source=source, labels=tracker.labels(), selected=self.settings(c)["labels"])
 
     def settings(self, c=None):
@@ -193,23 +198,24 @@ class Engine:
         ext_src = getattr(self.external, "source", "")
         return dict(repo=self.repo, now=now(), base_branch=self.store.get("base", "main"),
                     paused=self.store.get("paused", False),
+                    membership_revision=int(self.store.get("membership_revision", 0) or 0),
+                    members=self.store.members(),
                     sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.external and self.store.get(f"external_delayed:{ext_src}")),
                     tickets=[view(t, t.get("status") == "running" and not contacts.get(t["number"], True), can_reopen)
                              for t in self.store.tickets()])
 
     def action(self, cmd, number, fields, login, token=None):
         with self.store.lock(number or 0) as c:
+            _fail(login and self.store.member_state(c, login, admin=self.github_admin) == "denied", "Your access has been revoked.")
             if cmd in ("pause", "resume"):
                 self.store.put(c, "paused", cmd == "pause")
             elif cmd == "settings":
                 self.store.model_lock(c)
                 s = self.settings(c)
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
-                if maximum < 1:
-                    raise ValueError("Enter a whole number of at least one.")
+                _fail(maximum < 1, "Enter a whole number of at least one.")
                 custom = self.store.get("settings", {}, c=c).get("custom_steps")
-                if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
-                    raise ValueError("Workflow changed. Reload Admin before saving.")
+                _fail(("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"], "Workflow changed. Reload Admin before saving.")
                 if "workflow_edit" in fields:
                     custom = fields["workflow_edit"]
                     if custom == "reset":
@@ -222,8 +228,7 @@ class Engine:
                 for key in ("default_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
-                if not valid_model(s["default_model"]):
-                    raise ValueError("Enter a default model name.")
+                _fail(not valid_model(s["default_model"]), "Enter a default model name.")
                 if s["model_provider"] and s["default_model"] != old_default:
                     provider = getattr(self, "providers", None)
                     if provider:
@@ -250,10 +255,11 @@ class Engine:
                 self.store.put(c, "settings", {k: v for k, v in s.items() if not k.startswith("workflow")})
             elif cmd in ("dismiss", "undo"):
                 self.store.dismiss(c, fields["tickets"], cmd == "dismiss")
+            elif cmd in ("grant_member", "revoke_member"):
+                return self.store.change_member(c, cmd, fields, self.github_admin)
             else:
                 t = self.store.ticket(c, number)
-                if not t:
-                    raise ValueError("Ticket not found.")
+                _fail(not t, "Ticket not found.")
                 self.change(c, t, cmd, fields, login, token)
                 t["updated_at"] = now()
                 self.save(c, t)
@@ -267,13 +273,11 @@ class Engine:
         if cmd in ("message", "answer"):
             body = fields.get("text", "").strip()
             key = str(fields.get("id", ""))
-            if not body or len(body) > 50000 or not key:
-                raise ValueError("Enter a message and try again.")
+            _fail(not body or len(body) > 50000 or not key, "Enter a message and try again.")
             identity = hashlib.sha256(f"{login}:{n}:{key}".encode()).hexdigest()
             if identity in t.get("sent", []):
                 return
-            if not view(t)["can_" + cmd]:
-                raise ValueError("Refresh the ticket before replying.")
+            _fail(not view(t)["can_" + cmd], "Refresh the ticket before replying.")
             self._comment_reply(t, n, login, body, identity, token)
             self.queue(c, t, login, body, "message" if cmd == "message" else "work")
         elif cmd == "stop" and t["status"] in ACTIVE:
@@ -296,8 +300,7 @@ class Engine:
                 t.update(ci="running", status="waiting_ci")
                 return
             current = self.host.pr(pr)
-            if current["head"]["sha"] != sha or current["state"] != "open" or not sha:
-                raise ValueError("The branch changed. Review it again.")
+            _fail(current["head"]["sha"] != sha or current["state"] != "open" or not sha, "The branch changed. Review it again.")
             project_pr(t, current)
             if cmd == "close":
                 self.host.close(pr, sha)
@@ -398,12 +401,10 @@ class Engine:
             t = self.store.ticket(c, n)
             first = not t
             external_id, external_source = issue.get("external_id"), issue.get("external_source")
-            if t and (t.get("external_id") != external_id or t.get("external_source") != external_source):
-                raise ValueError("Ticket identity mismatch.")
+            _fail(t and (t.get("external_id") != external_id or t.get("external_source") != external_source), "Ticket identity mismatch.")
             if external_id:
                 t.update(external_id=external_id, external_source=external_source, identifier=issue["identifier"])
             actor = issue.get("label_actor", "")
-            allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
             t.update(number=n, title=issue["title"], body=issue.get("body") or "",
                      created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"])
             if first:
@@ -412,16 +413,15 @@ class Engine:
             if t["status"] in ACTIVE:
                 return
             ext = external or self.external
-            if external_id and (not ext or getattr(ext, "source", None) != external_source):
-                raise ValueError("External ticket tracker is disconnected.")
+            _fail(external_id and (not ext or getattr(ext, "source", None) != external_source), "External ticket tracker is disconnected.")
             comments = ext.comments(external_id) if external_id else (
                 self.tracker.comments(n) if issue.get("comments") else [])
             if pull:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
                 # pulls() only returns this app's branches in the configured repository.
-                imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
+                imported = not t.get("run") and issue.get("label_id") and self.active(c, actor, issue.get("label_actor_id"))
                 own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
-                owned = not t.get("dismissed") and (imported or (own_head and t["started_by"].lower() in allowed))
+                owned = not t.get("dismissed") and (imported or (own_head and self.active(c, t["started_by"])))
                 recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and own_head
                              and pr["state"] == "open")
                 if recovered:
@@ -462,7 +462,7 @@ class Engine:
                     t.update(previous)
                 elif importing:
                     t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
-                elif actor.lower() in allowed and issue.get("label_id"):
+                elif self.active(c, actor, issue.get("label_actor_id")) and issue.get("label_id"):
                     self.queue(c, t, actor)
             for comment in reversed(comments):
                 user = comment["user"]["login"]
@@ -471,7 +471,7 @@ class Engine:
                     break
                 if user == bot:
                     continue
-                if (user.lower() in allowed and comment["user"].get("type") == "User"
+                if (self.active(c, user, comment["user"].get("id")) and comment["user"].get("type") == "User"
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
                         and view(t)["can_message"] and not first):
                     self.queue(c, t, user, text)
@@ -519,15 +519,13 @@ class Engine:
 
     def advance(self, c, t):
         n = t["number"]
-        if t.get("external_id") and not self._external_match(t):
-            raise ValueError("External ticket tracker is disconnected.")
+        _fail(t.get("external_id") and not self._external_match(t), "External ticket tracker is disconnected.")
         if t["status"] == "queued":
             if self.store.get("paused", c=c):
                 return
             self.store.model_lock(c)
             s = self.settings(c)
-            if "workflow_error" in s:
-                raise ValueError(s["workflow_error"])
+            _fail("workflow_error" in s, s.get("workflow_error"))
             plan = workflow(s["workflow"])
             plan["steps"][:-1] = s["workflow_steps"]
             models = [step.get("model") or s["default_model"] for step in s["workflow_steps"]]
@@ -616,12 +614,10 @@ class Engine:
                 text = "Spending limit reached. The next model request exceeds the remaining budget."
             marker = f"<!-- tf:run:{job['id']}:{status} -->"
             if t.get("external_id"):
-                if not self._external_match(t):
-                    raise ValueError("External ticket tracker is disconnected.")
+                _fail(not self._external_match(t), "External ticket tracker is disconnected.")
                 self.external.comment(t["external_id"], marker + "\n" + text, marker)
             else:
-                if not self.tracker:
-                    raise ValueError("Ticket tracker is disconnected.")
+                _fail(not self.tracker, "Ticket tracker is disconnected.")
                 self.tracker.comment(n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")

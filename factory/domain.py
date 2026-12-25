@@ -1,4 +1,3 @@
-"""Pure ticket projection and workflow policy."""
 import re
 from datetime import datetime
 

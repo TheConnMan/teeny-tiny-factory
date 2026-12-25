@@ -531,3 +531,205 @@ def test_state_version_from_config(web, configured, expected):
     login(client)
     state = client.get("/api/state")
     assert state.json["version"] == expected
+
+
+def test_github_membership_grant_revoke_rename_replicas_and_restart(server, tmp_path, monkeypatch):
+    from factory.engine import Engine
+    from factory.store import Store
+
+    (tmp_path / "admin-login").write_text("root:pass\n")
+    (tmp_path / "team-logins").write_text("read:viewer:pass\nwrite:member:pass\n")
+    (tmp_path / "github-client-secret").write_text("synthetic")
+    config = dict(TF_SECRETS_DIR=str(tmp_path), TF_ORIGINS=ORIGIN["Origin"], TF_REPO="org/project",
+                  TF_ALLOWED_LOGINS="alex,bob", TF_GITHUB_ADMIN="alex",
+                  TF_GITHUB_CLIENT_ID="client", TF_PUBLIC_URL=ORIGIN["Origin"])
+    with ConnectionPool(server, kwargs={"row_factory": dict_row}) as pool:
+        with pool.connection() as conn:
+            conn.execute("DROP TABLE IF EXISTS web_streams, web_sessions, web_oauth, web_attempts, web_audit")
+            conn.execute("DROP TABLE IF EXISTS github_members, meta, inbox, jobs")
+        engine = Engine(Store(pool), None, None, None, None, config)
+        app_a, app_b = create_app(engine, pool, config), create_app(engine, pool, config)
+        admin, admin_b = app_a.test_client(), app_b.test_client()
+        csrf = login(admin, "root")
+        login(admin_b, "root")
+        initial = admin.get("/api/settings").json
+        assert initial["signin"]["configured"] and initial["membership_revision"] >= 1
+        assert {m["login"]: m["source"] for m in initial["members"]} == {"alex": "admin", "bob": "deployment"}
+        assert admin.post("/api/settings", headers=ORIGIN, data=dict(csrf=csrf, people="carol, ")).json["ok"]
+        for name in ("read", "write"):
+            denied = app_a.test_client()
+            denied_csrf = login(denied, name)
+            for route in ("/api/members/grant", "/api/members/revoke"):
+                assert denied.post(route, headers=ORIGIN, data=dict(
+                    csrf=denied_csrf, login="bob", confirm="true", membership_revision="1")).status_code == 403
+
+        current = {"login": "carol", "id": 303}
+
+        def exchange(url, data, headers):
+            return httpx.Response(200, json={"access_token": "fixture-token"}, request=httpx.Request("POST", url))
+
+        def get_user(url, headers):
+            return httpx.Response(200, json=current, request=httpx.Request("GET", url))
+
+        monkeypatch.setattr(httpx, "post", exchange)
+        monkeypatch.setattr(httpx, "get", get_user)
+
+        def oauth(client, login, github_id):
+            current.update(login=login, id=github_id)
+            start = client.get("/auth/github")
+            query = parse_qs(urlsplit(start.location).query)
+            return client.get("/auth/github/callback?code=c&state=" + query["state"][0])
+
+        rev = admin.get("/api/settings").json["membership_revision"]
+        refused = admin.post("/api/members/grant", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev)).json
+        assert not refused["ok"] and "sign in once" in refused["error"]
+        browser_a, browser_b = app_a.test_client(), app_b.test_client()
+        assert oauth(browser_a, "carol", 303).status_code == 403
+        state = admin.get("/api/settings").json
+        carol = next(m for m in state["members"] if m["login"] == "carol")
+        assert carol["state"] == "pending" and carol["github_id"] == 303
+        rev = state["membership_revision"]
+        stale = admin.post("/api/members/grant", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev - 1)).json
+        assert not stale["ok"] and "Reload" in stale["error"]
+        granted = admin.post("/api/members/grant", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev))
+        assert granted.json["ok"] and granted.json["membership_revision"] == rev + 1
+        assert oauth(browser_b, "carol", 303).status_code == 303
+        assert browser_b.get("/api/state").json["comment_author"] == "carol"
+        assert oauth(browser_a, "carol-new", 303).status_code == 303
+        renamed = next(m for m in admin.get("/api/settings").json["members"] if m["github_id"] == 303)
+        assert renamed["login"] == "carol-new" and "carol" in renamed["aliases"]
+        assert browser_b.get("/api/state").status_code == 200
+        attacker = app_b.test_client()
+        assert oauth(attacker, "carol", 999).status_code == 403
+        assert oauth(attacker, "carol-new", 999).status_code == 403
+
+        import time
+        now = int(time.time())
+        with engine.store.lock(8) as conn:
+            engine.store.save(conn, dict(number=8, title="Merge", body="", created_at=now, updated_at=now,
+                                         status="merging", started_by="bob", run=1, head_sha="a" * 40,
+                                         approval=dict(sha="a" * 40, actor="carol", pr=8, at=now), messages=[]))
+        rev = admin.get("/api/settings").json["membership_revision"]
+        revoked = admin_b.post("/api/members/revoke", headers=ORIGIN, data=dict(
+            csrf=login(admin_b, "root"), login="carol-new", confirm="true", membership_revision=rev))
+        assert revoked.json["ok"]
+        assert browser_a.get("/api/state").status_code == 401
+        assert browser_b.get("/api/state").status_code == 401
+        assert oauth(browser_b, "carol-new", 303).status_code == 403
+        with engine.store.lock(8) as conn:
+            ticket = engine.store.ticket(conn, 8)
+            assert "approval" not in ticket and ticket["status"] == "waiting_ci"
+        with pool.connection() as conn:
+            assert next(m for m in engine.store.members(conn) if m["github_id"] == 303)["state"] == "revoked"
+        state = admin.get("/api/settings").json
+        assert next(m for m in state["members"] if m["login"] == "alex")["state"] == "member"
+        assert next(m for m in state["members"] if m["login"] == "bob")["state"] == "member"
+        admin_revoke = admin.post("/api/members/revoke", headers=ORIGIN, data=dict(
+            csrf=csrf, login="alex", confirm="true", membership_revision=state["membership_revision"])).json
+        assert not admin_revoke["ok"] and "administrator" in admin_revoke["error"]
+        stale = admin.post("/api/members/revoke", headers=ORIGIN, data=dict(
+            csrf=csrf, login="bob", confirm="true", membership_revision=state["membership_revision"] - 1)).json
+        assert not stale["ok"] and "Reload" in stale["error"]
+        assert admin.post("/api/members/revoke", headers=ORIGIN, data=dict(
+            csrf=csrf, login="bob", confirm="true", membership_revision=state["membership_revision"])).json["ok"]
+        restarted = Engine(Store(pool), None, None, None, None, config)
+        with pool.connection() as conn:
+            rows = {r["login"]: r["state"] for r in restarted.store.members(conn)}
+        assert rows["bob"] == "revoked" and rows["alex"] == "member"
+
+
+def test_member_grant_revoke_stale(server, tmp_path):
+    from factory.engine import Engine
+    from factory.store import Store
+
+    (tmp_path / "admin-login").write_text("root:pass\n")
+    (tmp_path / "github-client-secret").write_text("synthetic")
+    config = dict(TF_SECRETS_DIR=str(tmp_path), TF_ORIGINS=ORIGIN["Origin"], TF_REPO="org/project",
+                  TF_ALLOWED_LOGINS="alex,bob", TF_GITHUB_ADMIN="alex",
+                  TF_GITHUB_CLIENT_ID="client", TF_PUBLIC_URL=ORIGIN["Origin"])
+    with ConnectionPool(server, kwargs={"row_factory": dict_row}) as pool:
+        with pool.connection() as conn:
+            conn.execute("DROP TABLE IF EXISTS web_streams, web_sessions, web_oauth, web_attempts, web_audit")
+            conn.execute("DROP TABLE IF EXISTS meta, inbox, jobs")
+        engine = Engine(Store(pool), None, None, None, None, config)
+        app = create_app(engine, pool, config)
+        admin = app.test_client()
+        csrf = login(admin, "root")
+        with pool.connection() as conn, conn.transaction():
+            engine.store.resolve_member(conn, "carol", 303, "alex")
+        state = admin.get("/api/settings").json
+        rev = state["membership_revision"]
+        assert next(m for m in state["members"] if m["login"] == "carol")["state"] == "pending"
+        unconfirmed = admin.post("/api/members/grant", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", membership_revision=rev)).json
+        assert not unconfirmed["ok"] and "Confirm" in unconfirmed["error"]
+        stale = admin.post("/api/members/grant", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev - 1)).json
+        assert not stale["ok"] and "Reload" in stale["error"]
+        granted = admin.post("/api/members/grant", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev)).json
+        assert granted["ok"] and granted["membership_revision"] == rev + 1
+        stale = admin.post("/api/members/revoke", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev)).json
+        assert not stale["ok"] and "Reload" in stale["error"]
+        revoked = admin.post("/api/members/revoke", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev + 1)).json
+        assert revoked["ok"] and revoked["membership_revision"] == rev + 2
+        assert next(m for m in revoked["members"] if m["login"] == "carol")["state"] == "revoked"
+        admin_revoke = admin.post("/api/members/revoke", headers=ORIGIN, data=dict(
+            csrf=csrf, login="alex", confirm="true", membership_revision=rev + 2)).json
+        assert not admin_revoke["ok"] and "administrator" in admin_revoke["error"]
+
+
+def test_member_identity_rename(server, tmp_path, monkeypatch):
+    from factory.engine import Engine
+    from factory.store import Store
+
+    (tmp_path / "admin-login").write_text("root:pass\n")
+    (tmp_path / "github-client-secret").write_text("synthetic")
+    config = dict(TF_SECRETS_DIR=str(tmp_path), TF_ORIGINS=ORIGIN["Origin"], TF_REPO="org/project",
+                  TF_ALLOWED_LOGINS="alex", TF_GITHUB_ADMIN="alex",
+                  TF_GITHUB_CLIENT_ID="client", TF_PUBLIC_URL=ORIGIN["Origin"])
+    with ConnectionPool(server, kwargs={"row_factory": dict_row}) as pool:
+        with pool.connection() as conn:
+            conn.execute("DROP TABLE IF EXISTS web_streams, web_sessions, web_oauth, web_attempts, web_audit")
+            conn.execute("DROP TABLE IF EXISTS meta, inbox, jobs")
+        engine = Engine(Store(pool), None, None, None, None, config)
+        app_a, app_b = create_app(engine, pool, config), create_app(engine, pool, config)
+        admin = app_a.test_client()
+        csrf = login(admin, "root")
+        current = {"login": "carol", "id": 303}
+
+        def exchange(url, data, headers):
+            return httpx.Response(200, json={"access_token": "fixture-token"}, request=httpx.Request("POST", url))
+
+        def get_user(url, headers):
+            return httpx.Response(200, json=current, request=httpx.Request("GET", url))
+
+        monkeypatch.setattr(httpx, "post", exchange)
+        monkeypatch.setattr(httpx, "get", get_user)
+
+        def oauth(client, login, github_id):
+            current.update(login=login, id=github_id)
+            start = client.get("/auth/github")
+            query = parse_qs(urlsplit(start.location).query)
+            return client.get("/auth/github/callback?code=c&state=" + query["state"][0])
+
+        browser = app_b.test_client()
+        assert oauth(browser, "carol", 303).status_code == 403
+        state = admin.get("/api/settings").json
+        rev = state["membership_revision"]
+        assert next(m for m in state["members"] if m["login"] == "carol")["github_id"] == 303
+        assert admin.post("/api/members/grant", headers=ORIGIN, data=dict(
+            csrf=csrf, login="carol", confirm="true", membership_revision=rev)).json["ok"]
+        assert oauth(browser, "carol", 303).status_code == 303
+        assert oauth(app_a.test_client(), "carol-new", 303).status_code == 303
+        renamed = next(m for m in admin.get("/api/settings").json["members"] if m["github_id"] == 303)
+        assert renamed["login"] == "carol-new" and "carol" in renamed["aliases"]
+        assert browser.get("/api/state").status_code == 200
+        attacker = app_b.test_client()
+        assert oauth(attacker, "carol", 999).status_code == 403
+        assert oauth(attacker, "carol-new", 999).status_code == 403

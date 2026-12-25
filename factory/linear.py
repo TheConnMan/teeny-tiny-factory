@@ -1,4 +1,3 @@
-"""One Linear team. Trust immutable member IDs, never display names."""
 import hashlib
 import re
 from datetime import datetime

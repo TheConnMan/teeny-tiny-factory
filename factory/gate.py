@@ -1,4 +1,3 @@
-"""Internal worker boundary. Only a live grant can read or change its job."""
 
 import base64
 import hashlib
@@ -27,6 +26,11 @@ OPTIONAL_PRICE_KEYS = {"web_search", "image", "image_output", "image_token", "au
 
 class SpendLimit(HTTPException):
     code = 402
+
+
+def need(bad, code=400):
+    if bad:
+        abort(code)
 
 
 def _rate(value, default=None):
@@ -108,8 +112,7 @@ def usage_cost(price, usage):
 
 def scrub(value):
     if isinstance(value, str):
-        if "\x00" in value:
-            abort(400)
+        need("\x00" in value)
         value.encode()
         for secret in g.secrets:
             value = value.replace(secret, "[redacted]")
@@ -124,8 +127,7 @@ def scrub(value):
 def body():
     try:
         data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            abort(400)
+        need(not isinstance(data, dict))
         json.dumps(data, allow_nan=False)
         return scrub(data)
     except (ValueError, RecursionError):
@@ -156,8 +158,7 @@ def _upstream_setup(key, auth, deadline):
         headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     end = min(time.time() + 120, deadline)
     remaining = end - time.time()
-    if remaining <= 0:
-        abort(401)
+    need(remaining <= 0, 401)
     return headers, end, remaining
 
 
@@ -171,8 +172,7 @@ def _read_upstream(status, end, read, before=None):
         chunk = read()
         if not chunk:
             return bytes(raw)
-        if time.time() >= end or len(raw) + len(chunk) > MAX_BODY:
-            abort(502)
+        need(time.time() >= end or len(raw) + len(chunk) > MAX_BODY, 502)
         raw.extend(chunk)
 
 
@@ -245,14 +245,12 @@ def create_gate(db, config, providers=None):
     @app.before_request
     def authorize():
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not token or len(token) > 512:
-            abort(401)
+        need(scheme.lower() != "bearer" or not token or len(token) > 512, 401)
         g.digest = hashlib.sha256(token.encode()).hexdigest()
         fields = "source, model_route" if request.endpoint == "source" else "task, checkpoint, deadline, model_route"
         with db.connection() as conn:
             g.job = conn.execute(f"UPDATE jobs SET contacted=coalesce(contacted,{NOW}) WHERE {LIVE} RETURNING {fields}", (g.digest,)).fetchone()
-        if not g.job:
-            abort(401)
+        need(not g.job, 401)
         current = model_provider()
         if g.job.get("model_route"):
             pinned = providers.route(g.job["model_route"]) if providers else {}
@@ -271,8 +269,7 @@ def create_gate(db, config, providers=None):
                 (*params, g.digest, *extra),
             ).fetchone()
             if not row:
-                if not conn.execute(f"SELECT id FROM jobs WHERE {LIVE}", (g.digest,)).fetchone():
-                    abort(401)
+                need(not conn.execute(f"SELECT id FROM jobs WHERE {LIVE}", (g.digest,)).fetchone(), 401)
                 if conflict == 402:
                     raise SpendLimit
                 abort(conflict)
@@ -294,26 +291,22 @@ def create_gate(db, config, providers=None):
     @app.post("/heartbeat")
     def heartbeat():
         with db.connection() as conn:
-            if not conn.execute(f"UPDATE jobs SET heartbeat={NOW} WHERE {LIVE}", (g.digest,)).rowcount:
-                abort(401)
+            need(not conn.execute(f"UPDATE jobs SET heartbeat={NOW} WHERE {LIVE}", (g.digest,)).rowcount, 401)
         return {"ok": True}
 
     @app.post("/log")
     def log():
         data = body()
         kind, text = data.get("kind", "agent"), data.get("text")
-        if not isinstance(kind, str) or not re.fullmatch(r"[\w.-]{1,40}", kind):
-            abort(400)
-        if not isinstance(text, str) or not 0 < len(text) <= 65536:
-            abort(400)
+        need(not isinstance(kind, str) or not re.fullmatch(r"[\w.-]{1,40}", kind))
+        need(not isinstance(text, str) or not 0 < len(text) <= 65536)
         return write("", log=(kind, text))
 
     @app.post("/checkpoint")
     @app.post("/result")
     def report():
         data = body()
-        if not isinstance(data.get("summary"), str) or not isinstance(data.get("files", {}), dict):
-            abort(400)
+        need(not isinstance(data.get("summary"), str) or not isinstance(data.get("files", {}), dict))
         for content in data.get("files", {}).values():
             if content is None:
                 continue
@@ -321,23 +314,18 @@ def create_gate(db, config, providers=None):
                 decoded = base64.b64decode(content, validate=True)
             except (TypeError, ValueError):
                 abort(400)
-            if any(secret.encode() in decoded for secret in g.secrets):
-                abort(400)
+            need(any(secret.encode() in decoded for secret in g.secrets))
         if request.path == "/checkpoint":
             index = data.get("index")
-            if type(index) is not int or not 0 <= index <= 2**31 - 1:
-                abort(400)
+            need(type(index) is not int or not 0 <= index <= 2**31 - 1)
             return write(
                 ", checkpoint=%s, task=jsonb_set(task,'{step_totals}',"
                 "coalesce(task->'step_totals','{}'::jsonb) || jsonb_build_object(%s::text,spent))",
                 (Jsonb(data), index), "AND coalesce((checkpoint->>'index')::int,-1)<%s", (index,)
             )
-        if data.get("status") not in ("pr", "failed", "question", "no_pr"):
-            abort(400)
-        if not isinstance(data.get("question", ""), str) or not strings(data.get("tested", [])):
-            abort(400)
-        if data["status"] == "question" and not data.get("question", "").strip():
-            abort(400)
+        need(data.get("status") not in ("pr", "failed", "question", "no_pr"))
+        need(not isinstance(data.get("question", ""), str) or not strings(data.get("tested", [])))
+        need(data["status"] == "question" and not data.get("question", "").strip())
         return write(", result=%s", (Jsonb(data),))
 
     @app.post("/v1/chat/completions")
@@ -346,27 +334,22 @@ def create_gate(db, config, providers=None):
         model = data.get("model")
         allowed = {model_id(step.get("model") or task["default_model"])
                    for step in [*task["steps"], {}]}
-        if not isinstance(model, str) or model not in allowed:
-            abort(403)
+        need(not isinstance(model, str) or model not in allowed, 403)
         provider = getattr(g, "provider", None)
         up_key = provider["key"] if provider else key
         up_base = provider["base_url"].rstrip("/") if provider else base
-        if not up_key or not up_base:
-            abort(503)
+        need(not up_key or not up_base, 503)
         openrouter = up_base == "https://openrouter.ai/api/v1"
         messages = data.get("messages")
-        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
-            abort(400)
+        need(not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages))
         # The worker uses text and function calls. Remote media cannot be priced by request size.
         for message in messages:
             content = message.get("content")
             if isinstance(content, list):
-                if not all(isinstance(part, dict) and part.get("type") == "text" for part in content):
-                    abort(400)
+                need(not all(isinstance(part, dict) and part.get("type") == "text" for part in content))
             elif content is not None and not isinstance(content, str):
                 abort(400)
-            if "audio" in message or "attachments" in message:
-                abort(400)
+            need("audio" in message or "attachments" in message)
         if openrouter and (
                 any(k in data and data[k] not in (None, False, []) for k in ("plugins", "web_search_options", "transforms", "models", "route"))
                 or "modalities" in data and data["modalities"] != ["text"]
@@ -374,8 +357,7 @@ def create_gate(db, config, providers=None):
                     or any(not isinstance(t, dict) or t.get("type") != "function" for t in data["tools"]))):
             abort(400)
         tokens = data.get("max_completion_tokens", data.get("max_tokens", ceiling))
-        if type(tokens) is not int or tokens <= 0 or data.get("n", 1) != 1:
-            abort(400)
+        need(type(tokens) is not int or tokens <= 0 or data.get("n", 1) != 1)
         tokens = min(tokens, ceiling)
         payload = {
             k: data[k]
@@ -398,8 +380,7 @@ def create_gate(db, config, providers=None):
         if stream:
             payload.update(stream=True, stream_options={"include_usage": True})
         encoded = json.dumps(payload, ensure_ascii=False).encode()
-        if len(encoded) > MAX_BODY:
-            abort(413)
+        need(len(encoded) > MAX_BODY, 413)
         cap = float(task.get("spend_limit_usd", 0))
         if not math.isfinite(cap) or cap <= 0:
             raise SpendLimit
@@ -430,8 +411,7 @@ def create_gate(db, config, providers=None):
             else:
                 chunks = [json.loads(raw)]
                 reply = scrub(chunks[0])
-            if not chunks or not all(isinstance(c, dict) and "error" not in c for c in chunks):
-                abort(502)
+            need(not chunks or not all(isinstance(c, dict) and "error" not in c for c in chunks), 502)
             usage = next((c.get("usage") for c in reversed(chunks) if c.get("usage")), {})
             if price is not None:
                 actual = usage_cost(price, usage)
@@ -481,13 +461,11 @@ def upstream_public(provider, base, key, encoded, deadline, method="POST", path=
                 break
             except (OSError, ssl.SSLError):
                 candidate.close()
-        if conn is None:
-            abort(502)
+        need(conn is None, 502)
         conn.request(method, path or target, body=encoded, headers=headers)
         response = conn.getresponse()
         def before():
-            if time.time() >= end:
-                abort(502)
+            need(time.time() >= end, 502)
             if conn.sock:
                 conn.sock.settimeout(max(0.001, end - time.time()))
         return _read_upstream(response.status, end, lambda: response.read1(65536), before)
