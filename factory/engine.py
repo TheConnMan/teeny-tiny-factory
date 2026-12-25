@@ -306,9 +306,9 @@ class Engine:
                 t["status"] = "closed"
             elif cmd == "merge" and view(t)["can_merge"]:
                 if current["ci"] == "running":
-                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, at=now()))
+                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, base=current["base"]["ref"], at=now()))
                     return
-                self.host.merge(pr, sha)
+                self.host.merge(pr, sha, base=current["base"]["ref"])
                 t.update(status="merged", merged_by=login)
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
                 self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
@@ -320,7 +320,18 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
-        t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
+        ctx = {}
+        if question := str(t.get("question") or "").strip():
+            ctx["prior_question"] = question
+        if summary := str(t.get("summary") or t.get("plan") or "").strip():
+            ctx["prior_summary"] = summary
+        if messages := [dict(m, text=str(m.get("text") or "")[:1000]) for m in (t.get("messages") or [])[-10:]]:
+            ctx["recent_messages"] = messages
+        if not (ctx.get("prior_question") or ctx.get("prior_summary") or t.get("run", 0) > 0 or kind == "message"):
+            ctx = {}
+        for key in ("prior_question", "prior_summary", "recent_messages"):
+            t.pop(key, None)
+        t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
     def sync(self):
@@ -449,10 +460,11 @@ class Engine:
                 if not pull:
                     t.update(status="failed", failure="The approved pull request is missing.")
                 elif (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
+                      and approval.get("base") and t.get("base_branch") == approval.get("base")
                       and now() - approval["at"] < 86400 and not t["conflict"]):
                     if t["ci"] == "passed" and view(t)["can_merge"]:
                         try:
-                            self.host.merge(t["pr_number"], t["head_sha"])
+                            self.host.merge(t["pr_number"], t["head_sha"], base=approval["base"])
                         except (ValueError, RuntimeError) as exc:
                             self.fail(c, t, f"Merge refused: {exc}")
                         else:
@@ -485,12 +497,18 @@ class Engine:
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
                 enabled = settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]
-                if kind and enabled and t.get("auto_repair") != t["pr_number"]:
-                    t["auto_repair"] = t["pr_number"]
-                    request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
-                               "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
-                               + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(c, t, actor if imported else t["started_by"], request, kind)
+                if kind and enabled:
+                    base_sha = (pr.get("base") or {}).get("sha", "")
+                    state = ([t["pr_number"], t["head_sha"], base_sha] if kind == "conflict"
+                             else [t["pr_number"], t["head_sha"]])
+                    repairs = t.get("auto_repairs") or []
+                    if (state not in repairs and len(repairs) < 5
+                            and float(t.get("cost_usd") or 0) < settings["spend_limit_usd"]):
+                        t["auto_repairs"] = repairs + [state]
+                        request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
+                                   "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
+                                   + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
+                        self.queue(c, t, actor if imported else t["started_by"], request, kind)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 
@@ -550,8 +568,12 @@ class Engine:
             t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
-            t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                         **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            task = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
+                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            for key in ("prior_question", "prior_summary", "recent_messages"):
+                if t.get(key):
+                    task[key] = t[key]
+            t["task"] = task
             return
         job = self.store.job(c, n)
         if not job:

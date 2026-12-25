@@ -26,6 +26,7 @@ from test_publish import Fake, encode
 class Repo(Fake):
     merged = 0
     branch = None
+    base = "main"
     entries = []
     pr_num = 9
 
@@ -46,7 +47,7 @@ class Repo(Fake):
     def _make_pull(self):
         return dict(number=self.pr_num, state="closed" if self.merged else "open", merged=bool(self.merged),
                     head=dict(ref=self.branch, sha=self.git("rev-parse", self.branch)),
-                    html_url=f"https://example.test/{self.pr_num}", base=dict(ref="main"))
+                    html_url=f"https://example.test/{self.pr_num}", base=dict(ref=self.base))
 
     def pull(self, number=None, timeout=None):
         return self._make_pull()
@@ -66,8 +67,11 @@ class Repo(Fake):
     def comments(self, number):
         return self.entries.copy() if number == 7 else []
 
-    def merge(self, number, sha):
-        assert self.pr(number)["head"]["sha"] == sha
+    def merge(self, number, sha, base=None):
+        pull = self.pr(number)
+        assert pull["head"]["sha"] == sha
+        if base is not None:
+            assert base == pull["base"]["ref"]
         self.merged += 1
 
 
@@ -502,6 +506,32 @@ def test_merge_waits_for_matching_checks_and_can_cancel(system):
     assert gh.merged == 1
 
 
+def test_deferred_merge_rejects_base_change(system):
+    (a, b), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    a.sync()
+    sha = gh.pull()["head"]["sha"]
+    assert a.action("merge", 7, {"sha": sha}, "alex")["ticket"]["status"] == "merging"
+    gh.base = "release"
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True)
+    b.sync()
+    assert not gh.merged
+    assert b.state()["tickets"][0]["status"] == "pr_open"
+    with b.store.lock(7) as c:
+        stored = b.store.ticket(c, 7)
+    assert "approval" not in stored and stored["base_branch"] == "release"
+    gh.base = "main"
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    a.sync()
+    assert a.action("merge", 7, {"sha": sha}, "alex")["ticket"]["status"] == "merging"
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True)
+    b.sync()
+    assert gh.merged == 1
+
+
 def test_refused_deferred_merge_is_isolated_and_next_ticket_imports(system):
     (a, _), gh, _, _ = system
     gh.branch = "teeny-tiny/7-1"
@@ -512,7 +542,7 @@ def test_refused_deferred_merge_is_isolated_and_next_ticket_imports(system):
     fields = {"sha": gh.pull()["head"]["sha"]}
     a.action("merge", 7, fields, "alex")
 
-    def refuse(number, sha):
+    def refuse(number, sha, base=None):
         raise ValueError("Branch protection blocked the merge.")
 
     gh.merge = refuse
@@ -548,7 +578,7 @@ def test_blocked_pull_request_is_not_merged(system):
     checks = "passed"
     gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True, mergeable_state="blocked")
     calls = []
-    gh.merge = lambda number, sha: calls.append((number, sha))
+    gh.merge = lambda number, sha, base=None: calls.append((number, sha))
     b.sync()
     assert not calls
     ticket = a.state()["tickets"][0]
@@ -685,6 +715,62 @@ def test_web_reply_uses_token_and_tracks_sent_and_last_comment(system):
     assert ticket["sent"] == [identity]
     assert ticket["last_comment"] == 123
     assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Use the token path."
+
+
+def test_resume_context_for_answer_paths_carries_prior_question_summary_and_bounded_thread(system):
+    (a, _), gh, _, pool = system
+    a.sync()
+    gh.comment = lambda *args: {"id": 500}
+
+    def seed(messages=None):
+        with a.store.lock(7) as c:
+            ticket = a.store.ticket(c, 7)
+            ticket.update(status="question", question="Use A or B?",
+                          summary="Prior plan: choose A or B",
+                          messages=messages if messages is not None else [
+                              {"at": i, "who": "person", "name": "alex", "text": f"msg-{i}"} for i in range(20)
+                          ])
+            a.save(c, ticket)
+
+    def task_after():
+        a.tick()
+        a.tick()
+        with pool.connection() as c:
+            return a.store.job(c, 7)["task"]
+
+    def check(task, expected_request):
+        assert task["prior_question"] == "Use A or B?"
+        assert task["prior_summary"] == "Prior plan: choose A or B"
+        assert expected_request in task["request"]
+        assert "Use A or B?" in json.dumps(task)
+        assert 0 < len(task["recent_messages"]) <= 10
+        assert any("B" in m["text"] for m in task["recent_messages"])
+
+    seed()
+    a.action("answer", 7, {"id": "ctx-web", "text": "B"}, "alex", "token")
+    web_task = task_after()
+    check(web_task, "B")
+    assert len(web_task["recent_messages"]) == 10
+    assert "msg-19" in json.dumps(web_task["recent_messages"])
+    assert "msg-0" not in json.dumps(web_task["recent_messages"])
+    a.action("stop", 7, {}, "alex")
+
+    seed()
+    with a.store.lock(7) as c:
+        a.store.bind_slack_thread(c, "C1", "100.1", 7)
+    assert a.handle_slack(dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="B")) == 7
+    check(task_after(), "B")
+    a.action("stop", 7, {}, "alex")
+
+    gh.entries = [dict(id=600, body="@demo B", user=dict(login="alex", type="User"),
+                       created_at="2026-01-01T00:02:00Z")]
+    seed(messages=[])
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["last_comment"] = 0
+        a.save(c, ticket)
+    a.sync()
+    check(task_after(), "B")
 
 
 def test_linear_reply_tracks_history_and_rejects_disconnected(system):
@@ -1347,6 +1433,89 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     b.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     assert a.state()["tickets"][0]["kind"] == "conflict"
+
+
+def reset_pr_open(node, **fields):
+    with node.store.lock(7) as c:
+        t = node.store.ticket(c, 7)
+        t.update(status="pr_open", **fields)
+        node.save(c, t)
+
+
+def test_auto_conflict_repair_dedups_state_and_caps(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true"}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="passed", mergeable_state="dirty")
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert a.state()["tickets"][0]["kind"] == "conflict"
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    p = dict(p, base=dict(ref="main", sha="base-2"))
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
+
+
+def test_auto_ci_repair_dedups_head_and_caps(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="head-1"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert a.state()["tickets"][0]["kind"] == "ci"
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    p = dict(p, head=dict(ref="teeny-tiny/7-1", sha="head-2"))
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
+
+
+def test_auto_repair_stops_at_five_attempts(system):
+    (a, _), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true"}, "alex")
+    a.sync()
+    for i in range(6):
+        p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+                 base=dict(ref="main", sha=f"base-{i}"), html_url="https://example.test/9",
+                 ci="passed", mergeable_state="dirty")
+        repo.pulls = lambda: [p]
+        repo.pr = lambda n: p
+        reset_pr_open(a)
+        a.sync()
+        expected = "queued" if i < 5 else "pr_open"
+        assert a.state()["tickets"][0]["status"] == expected
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 5
+
+
+def test_auto_repair_stops_at_spend_limit(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true", "spend_limit_usd": 2}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="passed", mergeable_state="dirty")
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a, cost_usd=2)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    assert not a.state()["tickets"][0].get("auto_repairs")
 
 
 def test_sync_reconciles_tracked_pulls_without_label(system):
