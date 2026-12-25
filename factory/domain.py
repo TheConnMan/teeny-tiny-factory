@@ -79,9 +79,9 @@ def project_pr(t, pr):
     dirty = pr.get("mergeable_state") in ("dirty", "conflict")
     status = ("waiting_ci" if ci == "running" else "pr_open") if state == "open" else state
     t.update(pr_number=pr["number"], pr_url=pr["html_url"], branch=pr["head"]["ref"],
-             head_sha=pr["head"]["sha"], conflict=dirty, ci=ci, ci_url=pr.get("ci_url", ""),
-             merged_by=(pr.get("merged_by") or {}).get("login", ""), additions=pr.get("additions"),
-             deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
+             base_branch=pr["base"]["ref"], head_sha=pr["head"]["sha"], conflict=dirty, ci=ci,
+             ci_url=pr.get("ci_url", ""), merged_by=(pr.get("merged_by") or {}).get("login", ""),
+             additions=pr.get("additions"), deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
              mergeable=pr.get("mergeable") is True and pr.get("mergeable_state") != "blocked", status=status)
 
 
@@ -92,7 +92,7 @@ def view(t, waiting=False, can_reopen=True):
     done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
     group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
-    public = {k: v for k, v in t.items() if k not in ("task", "approval", "sent", "last_comment", "external_id", "external_source")}
+    public = {k: v for k, v in t.items() if k not in ("task", "resume", "approval", "sent", "last_comment", "external_id", "external_source")}
     if waiting:
         public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
     return dict(public, group=group, status="running" if status == "publishing" else status,

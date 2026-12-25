@@ -81,9 +81,6 @@ class Engine:
                   or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
         self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, self.slack_coalesce)
 
-    def active(self, c, login, github_id=None):
-        return self.store.member_state(c, login, github_id, self.github_admin) == "member"
-
     def _external_match(self, t):
         return bool(self.external and getattr(self.external, "source", None) == t.get("external_source"))
 
@@ -108,7 +105,7 @@ class Engine:
         if not login:
             return None
         with self.store.pool.connection() as c:
-            if not self.active(c, login):
+            if self.store.member_state(c, login, admin=self.github_admin) != "member":
                 return None
         channel, ts = msg.get("channel", ""), msg.get("ts", "")
         thread_ts, text = msg.get("thread_ts") or "", (msg.get("text") or "").strip()
@@ -285,6 +282,7 @@ class Engine:
             if job:
                 self.cluster.delete(job["id"], job["attempt"])
             self.store.cancel(c, n)
+            t.pop("resume", None)
             t.update(status="stopped", ended_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
             self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
@@ -304,12 +302,13 @@ class Engine:
             project_pr(t, current)
             if cmd == "close":
                 self.host.close(pr, sha)
+                t.pop("resume", None)
                 t["status"] = "closed"
             elif cmd == "merge" and view(t)["can_merge"]:
                 if current["ci"] == "running":
-                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, at=now()))
+                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, base=current["base"]["ref"], at=now()))
                     return
-                self.host.merge(pr, sha)
+                self.host.merge(pr, sha, base=current["base"]["ref"])
                 t.update(status="merged", merged_by=login)
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
                 self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
@@ -321,7 +320,18 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
-        t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
+        ctx = {}
+        if question := str(t.get("question") or "").strip():
+            ctx["prior_question"] = question
+        if summary := str(t.get("summary") or t.get("plan") or "").strip():
+            ctx["prior_summary"] = summary
+        if messages := [dict(m, text=str(m.get("text") or "")[:1000]) for m in (t.get("messages") or [])[-10:]]:
+            ctx["recent_messages"] = messages
+        if not (ctx.get("prior_question") or ctx.get("prior_summary") or t.get("run", 0) > 0 or kind == "message"):
+            ctx = {}
+        for key in ("prior_question", "prior_summary", "recent_messages"):
+            t.pop(key, None)
+        t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
     def sync(self):
@@ -354,27 +364,31 @@ class Engine:
             self.store.put(sync, "workflow", self.host.workflow())
             if pulls:
                 self.store.put(sync, "base", next(iter(pulls.values()))["base"]["ref"])
+            refreshed = set()
             for issue in issues:
                 n = issue["number"]
+                pull = pulls.get(n)
                 try:
-                    self.refresh(issue, pulls.get(n), settings, importing)
+                    self.refresh(issue, pull, settings, importing)
                 except Exception:
                     continue
-            # GitHub can close the linked issue as part of an external merge.
-            visible = {issue["number"] for issue in issues}
+                if pull:
+                    refreshed.add(n)
+            # Reconcile tracked pull requests that no longer match an active issue label.
             for row in self.store.pending_reviews(sync):
                 n = row["number"]
-                pull = pulls.get(n)
-                if n in visible or not pull or pull["state"] != "closed":
+                if n in refreshed:
                     continue
                 try:
                     with self.store.lock(n) as c:
                         ticket = self.store.ticket(c, n)
-                        if (ticket.get("pr_number") == pull["number"]
-                                and ticket["status"] in ("pr_open", "waiting_ci", "merging")):
-                            project_pr(ticket, pull)
+                        number = ticket.get("pr_number") if ticket else None
+                        if not number or ticket["status"] not in ("pr_open", "waiting_ci", "merging"):
+                            continue
+                        project_pr(ticket, self.host.pr(number))
+                        if ticket["status"] in ("merged", "closed"):
                             ticket.pop("approval", None)
-                            self.save(c, ticket)
+                        self.save(c, ticket)
                 except Exception:
                     continue
             external = self.external
@@ -419,9 +433,9 @@ class Engine:
             if pull:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
                 # pulls() only returns this app's branches in the configured repository.
-                imported = not t.get("run") and issue.get("label_id") and self.active(c, actor, issue.get("label_actor_id"))
+                imported = not t.get("run") and issue.get("label_id") and self.store.member_state(c, actor, issue.get("label_actor_id"), self.github_admin) == "member"
                 own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
-                owned = not t.get("dismissed") and (imported or (own_head and self.active(c, t["started_by"])))
+                owned = not t.get("dismissed") and (imported or (own_head and self.store.member_state(c, t["started_by"], admin=self.github_admin) == "member"))
                 recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and own_head
                              and pr["state"] == "open")
                 if recovered:
@@ -443,10 +457,11 @@ class Engine:
                 if not pull:
                     t.update(status="failed", failure="The approved pull request is missing.")
                 elif (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
+                      and approval.get("base") and t.get("base_branch") == approval.get("base")
                       and now() - approval["at"] < 86400 and not t["conflict"]):
                     if t["ci"] == "passed" and view(t)["can_merge"]:
                         try:
-                            self.host.merge(t["pr_number"], t["head_sha"])
+                            self.host.merge(t["pr_number"], t["head_sha"], base=approval["base"])
                         except (ValueError, RuntimeError) as exc:
                             self.fail(c, t, f"Merge refused: {exc}")
                         else:
@@ -462,7 +477,7 @@ class Engine:
                     t.update(previous)
                 elif importing:
                     t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
-                elif self.active(c, actor, issue.get("label_actor_id")) and issue.get("label_id"):
+                elif self.store.member_state(c, actor, issue.get("label_actor_id"), self.github_admin) == "member" and issue.get("label_id"):
                     self.queue(c, t, actor)
             for comment in reversed(comments):
                 user = comment["user"]["login"]
@@ -471,7 +486,7 @@ class Engine:
                     break
                 if user == bot:
                     continue
-                if (self.active(c, user, comment["user"].get("id")) and comment["user"].get("type") == "User"
+                if (self.store.member_state(c, user, comment["user"].get("id"), self.github_admin) == "member" and comment["user"].get("type") == "User"
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
                         and view(t)["can_message"] and not first):
                     self.queue(c, t, user, text)
@@ -479,12 +494,18 @@ class Engine:
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
                 enabled = settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]
-                if kind and enabled and t.get("auto_repair") != t["pr_number"]:
-                    t["auto_repair"] = t["pr_number"]
-                    request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
-                               "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
-                               + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(c, t, actor if imported else t["started_by"], request, kind)
+                if kind and enabled:
+                    base_sha = (pr.get("base") or {}).get("sha", "")
+                    state = ([t["pr_number"], t["head_sha"], base_sha] if kind == "conflict"
+                             else [t["pr_number"], t["head_sha"]])
+                    repairs = t.get("auto_repairs") or []
+                    if (state not in repairs and len(repairs) < 5
+                            and float(t.get("cost_usd") or 0) < settings["spend_limit_usd"]):
+                        t["auto_repairs"] = repairs + [state]
+                        request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
+                                   "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
+                                   + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
+                        self.queue(c, t, actor if imported else t["started_by"], request, kind)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 
@@ -510,7 +531,14 @@ class Engine:
             except Exception:
                 continue
 
+    def keep_resume(self, t, job):
+        checkpoint, meta = (job or {}).get("checkpoint"), (job or {}).get("meta")
+        if isinstance(checkpoint, dict) and isinstance(meta, dict) and (checkpoint.get("index") or 0) > 0:
+            t["resume"] = dict(branch=meta.get("branch"), head=meta.get("head"),
+                               default_sha=meta.get("default_sha"), checkpoint=checkpoint)
+
     def fail(self, c, t, reason):
+        self.keep_resume(t, self.store.job(c, t["number"]))
         self.store.cancel(c, t["number"])
         for step in t.get("steps", []):
             if step["state"] == "live":
@@ -535,8 +563,12 @@ class Engine:
             t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
-            t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                         **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            task = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
+                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            for key in ("prior_question", "prior_summary", "recent_messages"):
+                if t.get(key):
+                    task[key] = t[key]
+            t["task"] = task
             return
         job = self.store.job(c, n)
         if not job:
@@ -562,6 +594,11 @@ class Engine:
                                                  t["kind"] == "conflict", deadline=deadline)
             meta["repair_ci"] = t["kind"] == "ci"
             task = t.pop("task")
+            resume = t.pop("resume", None)
+            if (isinstance(resume, dict) and isinstance(resume.get("checkpoint"), dict)
+                    and (resume.get("branch"), resume.get("head"), resume.get("default_sha"))
+                    == (meta.get("branch"), meta.get("head"), meta.get("default_sha"))):
+                task["checkpoint"] = resume["checkpoint"]
             task["conflict_files"] = meta["conflict_files"]
             self.store.prepare(c, n, source, meta, task, deadline)
             return
@@ -621,4 +658,8 @@ class Engine:
                 self.tracker.comment(n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
+        if status == "failed":
+            self.keep_resume(t, job)
+        else:
+            t.pop("resume", None)
         self.store.cancel(c, n)

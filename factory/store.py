@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from psycopg.types.json import Jsonb
 def _fail(cond, message, error=ValueError):
     if cond:
@@ -55,10 +55,8 @@ class Store:
             yield c
 
     def get(self, key, default=None, c=None):
-        if c is None:
-            with self.pool.connection() as c:
-                return self.get(key, default, c)
-        row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
+        with (self.pool.connection() if c is None else nullcontext(c)) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
         return row["value"] if row else default
 
     def put(self, c, key, value):
@@ -84,9 +82,8 @@ class Store:
         for key, row in data.items():
             if github_id and row.get("github_id") == github_id:
                 return key, row
-        if login in data:
-            return login, data[login]
-        return next(((k, r) for k, r in data.items() if login in (r.get("aliases") or [])), (None, None))
+        key = login if login in data else next((k for k, r in data.items() if login in (r.get("aliases") or [])), None)
+        return (key, data[key]) if key else (None, None)
 
     def seed_members(self, allowed, admin=""):
         admin = (admin or "").strip().lower()
@@ -106,54 +103,47 @@ class Store:
 
     def member_state(self, c, login, github_id=None, admin=""):
         login = (login or "").strip().lower()
-        if not login:
-            return None
         if admin and login == admin.strip().lower():
             return "member"
         key, row = self._member(self._members(c), login, github_id)
         if not row:
             return None
-        if (github_id and row.get("github_id") not in (None, github_id)) or row.get("state") != "member":
+        if row.get("state") != "member" or (github_id and row.get("github_id") not in (None, github_id)):
             return "denied"
         return "member" if row.get("github_id") is not None or key == login else "denied"
 
     def resolve_member(self, c, name, github_id, admin=""):
         login = (name or "").strip().lower()
-        if not login:
-            return False
-        if admin and login == admin.strip().lower():
-            return True
+        if not login or (admin and login == admin.strip().lower()):
+            return bool(login)
         c.execute("SELECT pg_advisory_xact_lock(74129006)")
         data = self._members(c)
         key, row = self._member(data, login, github_id)
         if not row:
-            if not github_id or login in data:
-                return False
-            data[login] = dict(github_id=github_id, aliases=[], state="pending", source="signin", version=1)
-            self._save_members(c, data)
-            return False
-        if (github_id and row.get("github_id") not in (None, github_id)) or row.get("state") == "revoked":
-            return False
-        if row.get("state") == "pending":
-            if github_id and row.get("github_id") == github_id and login != key:
-                data[login] = dict(data.pop(key), version=row.get("version", 1) + 1)
+            if github_id and login not in data:
+                data[login] = dict(github_id=github_id, aliases=[], state="pending", source="signin", version=1)
                 self._save_members(c, data)
             return False
-        if row.get("github_id") is None:
+        state = row.get("state")
+        if (github_id and row.get("github_id") not in (None, github_id)) or state == "revoked":
+            return False
+        if state == "pending":
+            if not (github_id and row.get("github_id") == github_id and login != key):
+                return False
+        elif row.get("github_id") is None:
             if not github_id:
                 return True
             if key != login:
                 return False
+        if github_id and login != key:
+            if state != "pending":
+                row["aliases"] = list(dict.fromkeys([a for a in row.get("aliases") or [] if a != login] + [key]))
+            data[login] = dict(data.pop(key), version=row.get("version", 1) + 1)
+            self._save_members(c, data)
+        elif row.get("github_id") is None:
             row.update(github_id=github_id, version=row.get("version", 1) + 1)
             self._save_members(c, data)
-            return True
-        if github_id and login != key:
-            aliases = [a for a in row.get("aliases") or [] if a != login]
-            if key not in aliases:
-                aliases.append(key)
-            data[login] = dict(data.pop(key), aliases=aliases, version=row.get("version", 1) + 1)
-            self._save_members(c, data)
-        return True
+        return state != "pending"
 
     def change_member(self, c, cmd, fields, admin=""):
         c.execute("SELECT pg_advisory_xact_lock(74129006)")
@@ -165,35 +155,33 @@ class Store:
         _fail(confirm not in ("true", "yes", "1", "on", login.lower()), "Confirm this membership change.")
         data = self._members(c)
         key, row = self._member(data, login)
-        target_admin = (admin and login.lower() == admin) or (row and (
-            row.get("source") == "admin" or key == admin or admin in (row.get("aliases") or [])))
-        _fail(target_admin, "The deployment administrator cannot be changed here.")
-        if cmd == "grant_member":
+        _fail((admin and login.lower() == admin) or (row and (
+            row.get("source") == "admin" or key == admin or admin in (row.get("aliases") or []))),
+            "The deployment administrator cannot be changed here.")
+        grant = cmd == "grant_member"
+        if grant:
             _fail(not row or not row.get("github_id"), "That GitHub account must sign in once to verify its identity before access can be granted.")
             _fail(row.get("state") == "member", "That person is already a member.")
-            row.update(state="member", source="grant", version=row.get("version", 1) + 1)
         else:
             _fail(not row or row.get("state") != "member", "That person is not an active member.")
             logins = sorted({key, *(row.get("aliases") or [])})
-            row.update(state="revoked", version=row.get("version", 1) + 1)
             if c.execute("SELECT to_regclass('web_sessions') AS t").fetchone()["t"]:
                 c.execute("DELETE FROM web_sessions WHERE github IS NOT NULL AND lower(login) = ANY(%s)", (logins,))
             c.execute("""UPDATE inbox SET data = (data - 'approval') || CASE WHEN data->>'status'='merging'
                          THEN '{"status":"waiting_ci"}'::jsonb ELSE '{}'::jsonb END
                          WHERE lower(data->'approval'->>'actor') = ANY(%s)""", (logins,))
+        row.update(state="member" if grant else "revoked", version=row.get("version", 1) + 1,
+                   **({"source": "grant"} if grant else {}))
         self._save_members(c, data)
-        return dict(members=self.members(c),
-                    membership_revision=int(self.get("membership_revision", 0, c=c) or 0))
+        return dict(members=self.members(c), membership_revision=int(self.get("membership_revision", 0, c=c) or 0))
 
     def revision(self):
         with self.pool.connection() as c:
-            return tuple((r["key"], r["value"]) for r in c.execute(
-                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision','membership_revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
+            return tuple((r["key"], r["value"]) for r in c.execute("SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision','membership_revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
 
     def save(self, c, t):
         changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)
-                             DO UPDATE SET data=excluded.data WHERE inbox.data IS DISTINCT FROM excluded.data""",
-                            (t["number"], Jsonb(t)))
+                             DO UPDATE SET data=excluded.data WHERE inbox.data IS DISTINCT FROM excluded.data""", (t["number"], Jsonb(t)))
         if changed.rowcount:
             self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
 
@@ -204,13 +192,10 @@ class Store:
     def output(self, n, after):
         with self.pool.connection() as c:
             return c.execute("""
-                WITH runs AS (
-                  SELECT run FROM logs WHERE ticket=%(n)s GROUP BY run
-                  UNION SELECT id FROM jobs WHERE ticket=%(n)s
-                ), ordinals AS (
-                  SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
-                  FROM runs JOIN inbox ON number=%(n)s
-                )
+                WITH runs AS (SELECT run FROM logs WHERE ticket=%(n)s GROUP BY run
+                              UNION SELECT id FROM jobs WHERE ticket=%(n)s),
+                ordinals AS (SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
+                             FROM runs JOIN inbox ON number=%(n)s)
                 SELECT seq,ordinal AS run,at,kind,body AS text FROM logs JOIN ordinals USING(run)
                 WHERE ticket=%(n)s AND seq>%(after)s ORDER BY seq LIMIT 1000
             """, dict(n=n, after=after)).fetchall()
@@ -241,20 +226,20 @@ class Store:
 
     def job(self, c, n):
         return c.execute("""SELECT id,attempt,deadline,touched,heartbeat,contacted,spent,reserved,meta,result,task,source IS NOT NULL AS prepared,
-                         checkpoint->'index' AS progress FROM jobs WHERE ticket=%s FOR UPDATE""", (n,)).fetchone()
+                         checkpoint->'index' AS progress, checkpoint FROM jobs WHERE ticket=%s FOR UPDATE""", (n,)).fetchone()
 
     def prepare(self, c, n, source, meta, task, deadline):
-        c.execute("UPDATE jobs SET source=%s,meta=%s,task=%s,deadline=%s WHERE ticket=%s",
-                  (source, Jsonb(meta), Jsonb(task), deadline, n))
+        checkpoint = task.get("checkpoint")
+        c.execute("UPDATE jobs SET source=%s,meta=%s,task=%s,deadline=%s,checkpoint=%s WHERE ticket=%s",
+                  (source, Jsonb(meta), Jsonb(task), deadline,
+                   Jsonb(checkpoint) if checkpoint is not None else None, n))
 
     def attempt(self, c, n, digest, ts):
         c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=NULL,contacted=NULL WHERE ticket=%s", (digest, n))
 
     def contacts(self, c=None):
-        if c is None:
-            with self.pool.connection() as c:
-                return self.contacts(c)
-        return {r["ticket"]: r["contacted"] for r in c.execute("SELECT ticket,contacted FROM jobs")}
+        with (self.pool.connection() if c is None else nullcontext(c)) as conn:
+            return {r["ticket"]: r["contacted"] for r in conn.execute("SELECT ticket,contacted FROM jobs")}
 
     def pending_reviews(self, c):
         return c.execute("""SELECT number FROM inbox
@@ -266,10 +251,8 @@ class Store:
                "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
                "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 ELSE 2 END END,"
                "data->>'updated_at',number LIMIT 32")
-        if c is None:
-            with self.pool.connection() as c:
-                return [r["number"] for r in c.execute(sql)]
-        return [r["number"] for r in c.execute(sql)]
+        with (self.pool.connection() if c is None else nullcontext(c)) as conn:
+            return [r["number"] for r in conn.execute(sql)]
 
     def prune(self, c, before):
         c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")

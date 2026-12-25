@@ -184,14 +184,17 @@ class Bitbucket:
     def pull(self, number, timeout=None): return self._raw_pull(number)[2]
     def pr(self, number): repo, pr, _ = self._raw_pull(number); return self._norm_pr(pr, repo, full=True, resolve_sha=True)
 
-    def _current(self, number, sha):
+    def _current(self, number, sha, base=None):
         repo, pr, row = self._raw_pull(number)
-        _fail(not sha or row["head"]["sha"] != sha or row["state"] != "open", "The pull request changed. Refresh before continuing.")
+        _fail(not sha or row["head"]["sha"] != sha or row["state"] != "open"
+              or (base is not None and (row.get("base") or {}).get("ref") != base),
+              "The pull request changed. Refresh before continuing.")
         return repo, pr, row
 
-    def merge(self, number, sha):
-        res = self._call(self._current(number, sha)[1].merge)
-        _fail(not isinstance(res, dict) or (res.get("state") or "").upper() != "MERGED", "Bitbucket merge did not complete.", RuntimeError)
+    def merge(self, number, sha, base=None):
+        res = self._call(self._current(number, sha, base=base)[1].merge)
+        _fail(not isinstance(res, dict) or (res.get("state") or "").upper() != "MERGED",
+              "Bitbucket merge did not complete.", RuntimeError)
         return res
 
     def close(self, number, sha): return self._call(self._current(number, sha)[1].decline)

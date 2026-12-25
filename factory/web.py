@@ -126,12 +126,11 @@ def create_app(engine, db, config, providers=None):
         configured = bool(mounted_id and mounted_secret and public)
         return dict(version=0, configured=configured, mounted=configured, disabled=False,
                     state="Mounted" if configured else "Not set up", client_id=mounted_id,
-                    secret=mounted_secret, public=public,
-                    callback=public + "/auth/github/callback" if public else "")
+                    secret=mounted_secret, public=public, callback=f"{public}/auth/github/callback" if public else "")
 
     def signin_state():
         sig = signin()
-        return dict(configured=sig["configured"], state=sig["state"], disabled=sig["disabled"])
+        return {k: sig[k] for k in ("configured", "state", "disabled")}
 
     if providers is not None and hasattr(providers, "local_admin"):
         providers.local_admin = lambda: any(role == "admin" for role, _ in users.values())
@@ -167,10 +166,9 @@ def create_app(engine, db, config, providers=None):
                 return None
             name = row["login"]
             if row["github"] is not None:
-                if real_store:
-                    if real_store.member_state(conn, name, admin=github_admin) != "member":
-                        return None
-                elif not ((github_admin and name.lower() == github_admin) or name.lower() in allowed):
+                ok = (real_store.member_state(conn, name, admin=github_admin) == "member" if real_store
+                      else (github_admin and name.lower() == github_admin) or name.lower() in allowed)
+                if not ok:
                     return None
                 github = True
             else:
@@ -297,8 +295,7 @@ def create_app(engine, db, config, providers=None):
             conn.execute("""INSERT INTO web_oauth(state,browser,verifier,signin_version,expires)
                             VALUES (%s,%s,%s,%s,now()+interval '10 minutes')""",
                          (digest(state), digest(browser), verifier, sig["version"]))
-        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state,
-                               code_challenge=challenge, code_challenge_method="S256"))
+        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state, code_challenge=challenge, code_challenge_method="S256"))
         response = redirect("https://github.com/login/oauth/authorize?" + query, 303)
         response.set_cookie(OAUTH, browser, path="/auth/github", max_age=600, **FLAGS)
         return response
@@ -319,26 +316,24 @@ def create_app(engine, db, config, providers=None):
         if not row or not code or request.args.get("error") or row["signin_version"] != sig["version"]:
             return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
         try:
-            data = dict(client_id=sig["client_id"], client_secret=sig["secret"], redirect_uri=sig["callback"],
-                        code=code, code_verifier=row["verifier"])
+            data = dict(client_id=sig["client_id"], client_secret=sig["secret"], redirect_uri=sig["callback"], code=code, code_verifier=row["verifier"])
             result = httpx.post("https://github.com/login/oauth/access_token", data=data,
                                 headers={"Accept": "application/json"}).raise_for_status().json()
             token = result["access_token"]
             ttl = min(43200, int(result.get("expires_in", 43200)))
             if not isinstance(token, str) or not token or ttl <= 0:
                 raise ValueError
-            url = config.get("TF_GITHUB_API", "https://api.github.com").rstrip("/") + "/user"
-            user = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()
+            user = httpx.get(config.get("TF_GITHUB_API", "https://api.github.com").rstrip("/") + "/user",
+                             headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()
             name = user["login"]
-            raw_id = user.get("id")
-            github_id = raw_id if type(raw_id) is int and raw_id > 0 else None
+            github_id = raw_id if type(raw_id := user.get("id")) is int and raw_id > 0 else None
         except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
             return login_page("GitHub sign-in was refused.", 400)
         if not isinstance(name, str) or not name.strip():
             return login_page("This GitHub account is not allowed here.", 403)
         with db.connection() as conn, conn.transaction():
-            permitted = (real_store.resolve_member(conn, name, github_id, github_admin) if real_store
-                         else bool(github_admin and name.lower() == github_admin or name.lower() in allowed))
+            permitted = real_store.resolve_member(conn, name, github_id, github_admin) if real_store else bool(
+                (github_admin and name.lower() == github_admin) or name.lower() in allowed)
         if not permitted:
             return login_page("This GitHub account is not allowed here.", 403)
         return signed_in(name, token, ttl, github=True, version=row["signin_version"])
@@ -408,9 +403,9 @@ def create_app(engine, db, config, providers=None):
             values["alerts"] = engine.store.get("dependency_alerts", "pending")
         if real_store:
             with db.connection() as conn:
-                rows = real_store.members(conn)
-                revision = int(real_store.get("membership_revision", 0, c=conn) or 0)
-            values = dict(values, members=rows, membership_revision=revision, signin=signin_state())
+                values = dict(values, members=real_store.members(conn),
+                              membership_revision=int(real_store.get("membership_revision", 0, c=conn) or 0),
+                              signin=signin_state())
         return jsonify(values)
 
     @app.get("/api/output")
@@ -427,8 +422,7 @@ def create_app(engine, db, config, providers=None):
         fields.pop("csrf", None)
         ticket = None
         if cmd in ("grant_member", "revoke_member"):
-            fields = {k: v for k, v in fields.items()
-                      if k in {"login", "confirm", "confirmed", "membership_revision", "revision"}}
+            fields = {k: fields[k] for k in ("login", "confirm", "confirmed", "membership_revision", "revision") if k in fields}
         elif cmd != "settings":
             fields = {k: v for k, v in fields.items() if k in {"number", "sha", "text", "id", "t"}}
         if cmd == "settings":

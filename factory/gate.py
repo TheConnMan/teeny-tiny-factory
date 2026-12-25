@@ -1,4 +1,3 @@
-
 import base64
 import hashlib
 import http.client
@@ -317,11 +316,16 @@ def create_gate(db, config, providers=None):
             need(any(secret.encode() in decoded for secret in g.secrets))
         if request.path == "/checkpoint":
             index = data.get("index")
-            need(type(index) is not int or not 0 <= index <= 2**31 - 1)
+            if type(index) is not int or not 0 <= index <= 2**31 - 1:
+                abort(400)
+            partial = data.get("partial") is True
             return write(
                 ", checkpoint=%s, task=jsonb_set(task,'{step_totals}',"
                 "coalesce(task->'step_totals','{}'::jsonb) || jsonb_build_object(%s::text,spent))",
-                (Jsonb(data), index), "AND coalesce((checkpoint->>'index')::int,-1)<%s", (index,)
+                (Jsonb(data), index),
+                "AND (coalesce((checkpoint->>'index')::int,-1)<%s OR "
+                "(coalesce((checkpoint->>'index')::int,-1)=%s AND %s::boolean))",
+                (index, index, partial)
             )
         need(data.get("status") not in ("pr", "failed", "question", "no_pr"))
         need(not isinstance(data.get("question", ""), str) or not strings(data.get("tested", [])))
