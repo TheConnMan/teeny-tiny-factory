@@ -162,8 +162,8 @@ def view(t, waiting=False, can_reopen=True):
     return dict(public, group=group, status="running" if status == "publishing" else status,
                 can_answer=status == "question", can_stop=active, can_close=opened,
                 can_reopen=can_reopen and status == "closed", can_dismiss=group == "needs",
-                can_message=not active and status not in ("merged", "closed", "merging"),
-                can_retry=status in ("failed", "stopped", "no_pr"),
+                can_message=not active and status not in ("merged", "merging"),
+                can_retry=status in ("failed", "stopped", "no_pr", "closed"),
                 can_run_ci=opened and t.get("ci") in ("failed", "none"),
                 can_merge=opened and not dirty and bool(t.get("mergeable")) and t.get("ci") in ("passed", "none", "running"),
                 can_fix_conflict=opened and dirty, ci_expected=t.get("ci", "none") != "none")

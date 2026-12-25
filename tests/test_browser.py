@@ -337,6 +337,68 @@ def test_pr_close_acts_on_first_click(system, tmp_path):
             browser.close()
 
 
+def test_closed_ticket_shows_reopen_and_new_pr_controls(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    node.sync()
+    ticket = node.state()["tickets"][0]
+    sha = ticket["head_sha"]
+    repo.close = lambda pr, sha: None
+    repo.comment = lambda *args, **kwargs: {"id": 600}
+    node.action("close", 7, {"sha": sha}, "alex")
+    assert node.state()["tickets"][0]["status"] == "closed"
+    reopened = []
+    repo.reopen = lambda pr: reopened.append(pr)
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            expect(page.locator('[data-focus="reopen-7"]')).to_be_visible()
+            retry = page.locator('[data-focus="retry-7"]')
+            expect(retry).to_be_visible()
+            expect(retry).to_contain_text("New PR")
+            composer = page.locator("textarea.composer-input")
+            expect(composer).to_be_visible()
+            expect(composer).to_be_enabled()
+            expect(composer).to_have_attribute("placeholder", "Ask for a new PR on #7")
+            composer.fill("Please start fresh.")
+            with page.expect_response("**/api/message") as response:
+                page.locator(".composer-send").click()
+            assert response.value.json()["ok"]
+            state = page.request.get(origin + "/api/state").json()
+            queued = next(t for t in state["tickets"] if t["number"] == 7)
+            assert queued["status"] == "queued" and queued["kind"] == "work"
+            assert "pr_number" not in queued and "pr_url" not in queued
+
+            save_ticket(node, 7, status="closed", pr_number=9, pr_url=ticket["pr_url"],
+                        branch="teeny-tiny/7-1", head_sha=sha, published_sha=ticket.get("published_sha", sha),
+                        conflict=False, ci="passed", ci_url="", behind=False, mergeable=True)
+            page.reload()
+            with page.expect_response("**/api/retry?t=7") as response:
+                page.locator('[data-focus="retry-7"]').click()
+            assert response.value.json()["ok"]
+            state = page.request.get(origin + "/api/state").json()
+            queued = next(t for t in state["tickets"] if t["number"] == 7)
+            assert queued["status"] == "queued" and queued["kind"] == "work"
+            assert "pr_number" not in queued and "pr_url" not in queued
+
+            save_ticket(node, 7, status="closed", pr_number=9, pr_url=ticket["pr_url"],
+                        branch="teeny-tiny/7-1", head_sha=sha, published_sha=ticket.get("published_sha", sha),
+                        conflict=False, ci="passed", ci_url="", behind=False, mergeable=True)
+            page.reload()
+            with page.expect_response("**/api/reopen?t=7") as response:
+                page.locator('[data-focus="reopen-7"]').click()
+            assert response.value.json()["ok"] and reopened == [9]
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_mobile_merge_rejects_new_head(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")

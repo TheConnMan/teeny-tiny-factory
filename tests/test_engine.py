@@ -1007,6 +1007,112 @@ def test_close_clears_saved_resume(system):
     assert stored["status"] == "closed" and "resume" not in stored
 
 
+def test_closed_ticket_retry_resets_state_and_opens_fresh_pr(system):
+    (a, b), repo, jobs, pool = system
+    old_branch = "teeny-tiny/7-1"
+    repo.branch = old_branch
+    repo.git("checkout", "-b", old_branch)
+    repo.created = True
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["pr_number"] == 9
+    old_sha = ticket["head_sha"]
+    repo.merged = 1
+    closed_pull = dict(number=9, state="closed", head=dict(ref=old_branch, sha=old_sha),
+                       base=dict(ref="main"), html_url="https://example.test/9", ci="passed", mergeable=True)
+    repo.pulls = lambda: [closed_pull]
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "closed" and ticket["pr_number"] == 9
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(cost_usd=1.25, conflict=True, ci="failed", ci_url="https://ci/9", behind=True, mergeable=False,
+                 resume=dict(branch=old_branch, head=old_sha, default_sha="x", checkpoint=dict(index=1)),
+                 auto_repairs=[["9", old_sha]], approval=dict(sha=old_sha, actor="alex", pr=9, at=1))
+        t["messages"].append(dict(at=1, who="person", name="alex", text="prior"))
+        a.save(c, t)
+    a.action("retry", 7, {}, "alex")
+    with pool.connection() as c:
+        t = a.store.ticket(c, 7)
+    assert t["status"] == "queued" and t["kind"] == "work"
+    for key in ("pr_number", "pr_url", "branch", "head_sha", "conflict", "ci", "ci_url",
+                "behind", "mergeable", "resume", "auto_repairs", "approval"):
+        assert key not in t
+    assert t["cost_usd"] == 1.25 and any(m.get("text") == "prior" for m in t["messages"])
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and "pr_number" not in ticket
+    a.action("stop", 7, {}, "alex")
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and "pr_number" not in ticket
+    a.action("retry", 7, {}, "alex")
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        t = a.store.ticket(c, 7)
+    new_branch = t["branch"]
+    assert new_branch != old_branch and t["kind"] == "work"
+    prs = {9: closed_pull}
+
+    def find_pull(branch):
+        return next((p for p in prs.values() if p["head"]["ref"] == branch), None)
+
+    def create_pull(branch, base, title, body):
+        assert base == "main"
+        p = dict(number=10, state="open", head=dict(ref=branch, sha=repo.git("rev-parse", branch)),
+                 base=dict(ref=base), html_url="https://example.test/10", ci="passed", mergeable=True)
+        prs[10] = p
+        return p
+
+    repo.find_pull = find_pull
+    repo.create_pull = create_pull
+    repo.pulls = lambda: list(prs.values())
+    repo.pr = lambda number: prs[number]
+    finish_pr(a, jobs, pool, {"README.md": encode("fresh\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["pr_number"] == 10
+    assert ticket["branch"] == new_branch and ticket["pr_url"].endswith("/10")
+    assert ticket["head_sha"] != old_sha
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["pr_number"] == 10
+
+
+def test_closed_ticket_message_replies_on_issue_and_queues_work(system):
+    (a, _), repo, _, pool = system
+    old_branch = "teeny-tiny/7-1"
+    repo.branch = old_branch
+    repo.git("checkout", "-b", old_branch)
+    repo.created = True
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    old_sha = ticket["head_sha"]
+    repo.merged = 1
+    repo.pulls = lambda: [dict(number=9, state="closed", head=dict(ref=old_branch, sha=old_sha),
+                               base=dict(ref="main"), html_url="https://example.test/9", ci="passed", mergeable=True)]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "closed"
+    calls = []
+    repo.comment = lambda number, body, marker, token=None: calls.append((number, body, marker)) or {"id": 55}
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(cost_usd=0.5, pr_url="https://example.test/9", branch=old_branch, head_sha=old_sha,
+                 conflict=True, ci="failed", ci_url="x", behind=True, mergeable=False,
+                 resume=dict(x=1), auto_repairs=[[9]], approval=dict(sha=old_sha))
+        t["messages"].append(dict(at=1, who="person", name="alex", text="old"))
+        a.save(c, t)
+    a.action("message", 7, {"id": "m1", "text": "Start over."}, "alex")
+    assert calls and calls[0][0] == 7 and "Start over." in calls[0][1]
+    with pool.connection() as c:
+        t = a.store.ticket(c, 7)
+    assert t["status"] == "queued" and t["kind"] == "work" and t["request"] == "Start over."
+    for key in ("pr_number", "pr_url", "branch", "head_sha", "conflict", "ci", "ci_url",
+                "behind", "mergeable", "resume", "auto_repairs", "approval"):
+        assert key not in t
+    assert t["cost_usd"] == 0.5 and any(m["text"] == "old" for m in t["messages"])
+    assert t["messages"][-1]["text"] == "Start over."
+
+
 def test_declined_work_is_done_and_retryable():
     from factory.domain import view
     declined = view({"number": 96, "status": "no_pr"})
