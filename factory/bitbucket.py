@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 from atlassian.bitbucket import Cloud
 from requests import HTTPError, RequestException, Session
 
+from .domain import dedupe_comment, member_user
+
 STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 
 
@@ -101,11 +103,10 @@ class Bitbucket:
 
     def _user_dict(self, user):
         auuid = (user or {}).get("uuid") or ""
+        fallback = (user or {}).get("nickname") or (user or {}).get("display_name") or "Bitbucket"
         if self._owned_author(user):
             return dict(type="Bot", login=self.login, uuid=auuid)
-        if auuid in self.users:
-            return dict(type="User", login=self.users[auuid], uuid=auuid)
-        return dict(type="Unmapped", login=(user or {}).get("nickname") or (user or {}).get("display_name") or "Bitbucket", uuid=auuid)
+        return member_user(self.users, auuid, fallback, extra=dict(uuid=auuid))
 
     def _norm_pr(self, pr, repo=None, *, full=False, resolve_sha=False):
         data = pr.data if hasattr(pr, "data") else pr
@@ -219,14 +220,12 @@ class Bitbucket:
         return [self._norm_comment(c) for c in rows if not ((c.data if hasattr(c, "data") else c) or {}).get("deleted")]
 
     def comment(self, number, body, marker, token=None):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
         with self._comment_lock:
-            for existing in self.comments(number):
-                if existing["user"]["type"] == "Bot" and marker in existing["body"]:
-                    return existing
-            return self._norm_comment(self._call(self._raw_pull(number)[1].comment,
-                                                 body if marker in body else body + "\n\n" + marker))
+            existing, full = dedupe_comment(
+                lambda: self.comments(number), body, marker, lambda: self.login, True)
+            if existing:
+                return existing
+            return self._norm_comment(self._call(self._raw_pull(number)[1].comment, full))
 
     def workflow(self):
         repo = self._repository()
@@ -239,5 +238,3 @@ class Bitbucket:
             raise RuntimeError("Bitbucket request failed.") from None
         except RequestException:
             raise RuntimeError("Bitbucket request failed.") from None
-
-    alerts = staticmethod(lambda: [])

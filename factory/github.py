@@ -9,6 +9,8 @@ from threading import Lock
 import httpx
 import jwt
 
+from .domain import dedupe_comment
+
 
 def _id(value):
     if type(value) is not int or value < 1:
@@ -171,14 +173,6 @@ class GitHub:
                 return items
             page += 1
 
-    def alerts(self):
-        rows = []
-        for alert in self._pages("/dependabot/alerts", state="open"):
-            patched = (alert.get("security_vulnerability") or {}).get("first_patched_version") or {}
-            rows.append((alert["number"], alert["security_advisory"]["severity"],
-                         alert["dependency"]["package"]["name"], patched.get("identifier")))
-        return sorted(rows, key=lambda row: ("critical", "high", "medium", "low").index(row[1]))[:20]
-
     def labels(self):
         return [row["name"] for row in self._pages("/labels")]
 
@@ -238,27 +232,19 @@ class GitHub:
 
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")
+    def reviews(self, number): return self._pages(f"/pulls/{_id(number)}/reviews")
+    def review_comments(self, number): return self._pages(f"/pulls/{_id(number)}/comments")
 
     def comment(self, number, body, marker, token=None):
-        if not marker.strip():
-            raise ValueError("Missing comment marker.")
-        if token is None:
-            author = self.login
-        else:
-            author = _field(_json(self._request("GET", "/user", token=token)), "login")
         with self._comment_lock:
-            for comment in self.comments(number):
-                user = comment.get("user") or {}
-                if user.get("login", "").casefold() != author.casefold():
-                    continue
-                if token is None and user.get("type") != "Bot":
-                    continue
-                if marker in (comment.get("body") or ""):
-                    return comment
-            if marker not in body:
-                body += "\n\n" + marker
+            existing, full = dedupe_comment(
+                lambda: self.comments(number), body, marker,
+                lambda: self.login if token is None else _field(_json(self._request("GET", "/user", token=token)), "login"),
+                token is None)
+            if existing:
+                return existing
             path = f"{self._root}/issues/{number}/comments"
-            return _json(self._request("POST", path, token=token, json={"body": body}))
+            return _json(self._request("POST", path, token=token, json={"body": full}))
 
     def create_issue(self, title, body, labels, marker):
         if not title.strip() or not marker.strip():

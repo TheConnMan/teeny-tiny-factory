@@ -2,7 +2,8 @@
 import hashlib
 import re
 import time
-from .domain import ACTIVE, epoch, project_pr, restore, thread, valid_model, view, workflow
+from .domain import (ACTIVE, epoch, normalize_review, normalize_review_comment, review_comment_text,
+                     project_pr, restore, thread, valid_model, view, workflow)
 
 
 def now():
@@ -24,7 +25,7 @@ class Engine:
         self.allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
         model = config.get("TF_MODEL", "openai/gpt-4.1-mini")
         self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
-                             repair_ci=False, repair_conflicts=False, watch_alerts=False,
+                             repair_ci=False, repair_conflicts=False,
                              max_concurrent=3, spend_limit_usd=5, auto_ci=True,
                              default_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
@@ -236,7 +237,7 @@ class Engine:
                         raise ValueError("Choose labels from the current ticket source.")
                     s["start_labels"][self.ticket_source] = list(dict.fromkeys(labels))
                 s.pop("labels")
-                for flag in ("repair_ci", "repair_conflicts", "watch_alerts"):
+                for flag in ("repair_ci", "repair_conflicts"):
                     if flag in fields:
                         s[flag] = fields[flag] == "true"
                 if "people" in fields:
@@ -244,8 +245,6 @@ class Engine:
                                    for row in fields["people"].splitlines() if row.strip()]
                 s.update(max_concurrent=maximum, spend_limit_usd=float(fields.get("spend_limit_usd", s["spend_limit_usd"])),
                          auto_ci=fields.get("auto_ci", str(s["auto_ci"])).lower() == "true")
-                if not s["watch_alerts"]:
-                    self.store.put(c, "dependency_alerts", "pending")
                 self.store.put(c, "dirty", time.time())
                 self.store.put(c, "settings", {k: v for k, v in s.items() if not k.startswith("workflow")})
             elif cmd in ("dismiss", "undo"):
@@ -320,19 +319,24 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
-        t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
+        ctx = {}
+        if question := str(t.get("question") or "").strip():
+            ctx["prior_question"] = question
+        if summary := str(t.get("summary") or t.get("plan") or "").strip():
+            ctx["prior_summary"] = summary
+        if messages := [dict(m, text=str(m.get("text") or "")[:1000]) for m in (t.get("messages") or [])[-10:]]:
+            ctx["recent_messages"] = messages
+        if not (ctx.get("prior_question") or ctx.get("prior_summary") or t.get("run", 0) > 0 or kind == "message"):
+            ctx = {}
+        for key in ("prior_question", "prior_summary", "recent_messages"):
+            t.pop(key, None)
+        t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
     def sync(self):
         started = time.time()
         with self.store.lock(-1) as sync:
             settings = self.settings()
-            if settings["watch_alerts"]:
-                try:
-                    alerts = self.host.alerts()
-                except (ValueError, RuntimeError, KeyError, TypeError):
-                    alerts = None
-                self.store.put(sync, "dependency_alerts", alerts)
             importing = self.import_existing and not self.store.get("synced")
             def matching(tracker):
                 rows = {}
@@ -422,6 +426,7 @@ class Engine:
                 raise ValueError("External ticket tracker is disconnected.")
             comments = ext.comments(external_id) if external_id else (
                 self.tracker.comments(n) if issue.get("comments") else [])
+            reviews, inline = [], []
             if pull:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
                 # pulls() only returns this app's branches in the configured repository.
@@ -445,6 +450,9 @@ class Engine:
                     if external_id:
                         replies = [dict(r, id=epoch(r["created_at"]) * 1000000) for r in replies]
                     comments += replies
+                if owned and pr.get("state") == "open":
+                    reviews = [normalize_review(r) for r in getattr(self.host, "reviews", lambda n: [])(pull["number"])]
+                    inline = [normalize_review_comment(r) for r in getattr(self.host, "review_comments", lambda n: [])(pull["number"])]
             if approval := t.pop("approval", None):
                 if not pull:
                     t.update(status="failed", failure="The approved pull request is missing.")
@@ -462,7 +470,7 @@ class Engine:
                         t.update(status="merging", approval=approval)
             comments.sort(key=lambda x: x["id"])
             bot = ext.login if external_id else self.tracker.login
-            t["messages"] = thread(issue, comments, bot)
+            t["messages"] = thread(issue, comments, bot, reviews, inline)
             previous = restore(comments, bot)
             if first and not pull:
                 if previous:
@@ -483,17 +491,45 @@ class Engine:
                         and view(t)["can_message"] and not first):
                     self.queue(c, t, user, text)
                     break
+            if pull and owned and pr.get("state") == "open" and not first and view(t)["can_message"]:
+                self._queue_review(c, t, reviews, inline, allowed, bot)
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
                 enabled = settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]
-                if kind and enabled and t.get("auto_repair") != t["pr_number"]:
-                    t["auto_repair"] = t["pr_number"]
-                    request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
-                               "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
-                               + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(c, t, actor if imported else t["started_by"], request, kind)
-            t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
+                if kind and enabled:
+                    base_sha = (pr.get("base") or {}).get("sha", "")
+                    state = ([t["pr_number"], t["head_sha"], base_sha] if kind == "conflict"
+                             else [t["pr_number"], t["head_sha"]])
+                    repairs = t.get("auto_repairs") or []
+                    if (state not in repairs and len(repairs) < 5
+                            and float(t.get("cost_usd") or 0) < settings["spend_limit_usd"]):
+                        t["auto_repairs"] = repairs + [state]
+                        request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
+                                   "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
+                                   + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
+                        self.queue(c, t, actor if imported else t["started_by"], request, kind)
+            t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments + reviews + inline])
             self.save(c, t)
+
+    def _queue_review(self, c, t, reviews, inline, allowed, bot):
+        checkpoint = t.get("last_comment", 0)
+        def fresh(row):
+            login = (row.get("user") or {}).get("login", "").casefold()
+            return (row["id"] > checkpoint and login in allowed and login != bot.casefold()
+                    and (row.get("user") or {}).get("type") == "User")
+        mention = re.compile(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", re.I)
+        review = next((r for r in reviews if fresh(r) and r["state"] == "CHANGES_REQUESTED"), None)
+        hit = next((r for r in inline if fresh(r) and mention.match((r.get("body") or "").strip())), None)
+        if not review and not hit:
+            return
+        actor = ((review or hit).get("user") or {}).get("login") or ""
+        review = review or next((r for r in reviews if r["id"] == hit.get("review_id")), None)
+        group = [r for r in inline if review and r.get("review_id") == review.get("id") and (r.get("user") or {}).get("type") != "Bot"]
+        if hit and hit not in group:
+            group.append(hit)
+        lines = [f"Review ({review.get('state')}):\n{review.get('body') or ''}".strip()] if review else []
+        lines += [review_comment_text(r) for r in group]
+        self.queue(c, t, actor, "\n\n".join(filter(None, lines)) or "Review requested changes.", "message")
 
     def tick(self):
         for n in self.store.active():
@@ -551,8 +587,12 @@ class Engine:
             t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
-            t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                         **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            task = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
+                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+            for key in ("prior_question", "prior_summary", "recent_messages"):
+                if t.get(key):
+                    task[key] = t[key]
+            t["task"] = task
             return
         job = self.store.job(c, n)
         if not job:
@@ -616,6 +656,7 @@ class Engine:
         t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []),
                  ended_at=now(), updated_at=now())
         if status == "pr":
+            followup = bool(t.get("pr_number"))
             closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("external_id") else f"Closes #{n}"
             try:
                 pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
@@ -627,6 +668,9 @@ class Engine:
                 raise
             project_pr(t, pr)
             t["published_sha"] = t["head_sha"]
+            if followup and callable(getattr(self.host, "comment", None)):
+                self.host.comment(pr["number"], f"Updated in {t['head_sha']}.\n\n{summary}".strip(),
+                                  f"<!-- tf:update:{t['head_sha']} -->")
             for step in t["steps"]:
                 step["state"] = "done"
         else:
