@@ -99,7 +99,12 @@ class Engine:
         external = bool(t.get("external_id"))
         marker = (f"<!-- tf:local:{identity} -->" if external
                   else f"<!-- tf:{'answer' if token else 'local'}:{identity} -->")
-        body = f"{safe(login)}\n{safe(text)}" if external or not token else text
+        if external:
+            body = f"{safe(login)}\n{safe(text)}"
+        elif token:
+            body = text
+        else:
+            body = f"local:{safe(login)}\n{safe(text)}"
         reply = self._post_comment(t, number, marker, body, token)
         t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
         t["sent"] = (t.get("sent", []) + [identity])[-100:]
