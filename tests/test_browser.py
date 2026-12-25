@@ -1361,13 +1361,16 @@ def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path):
 
 
 def test_admin_scroll_and_workflow_controls(system, tmp_path):
+    from factory.main import provider_store
+
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
     repo.workflow = lambda: "check: true-command"
     node.sync()
     save_ticket(node, 7, status="stopped")
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32), lambda _: "")
     errors = []
-    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
             page = login(browser, origin, "alex", 960, errors)
@@ -1378,9 +1381,10 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             page.mouse.wheel(0, 3000)
             expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
             workflow = pane.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            expect(workflow.locator("#f-default_model")).to_have_count(0)
             page.locator(".label-picker-toggle").click()
             page.get_by_label("bug", exact=True).check()
-            workflow.locator("#f-default_model").fill("cpa/base")
+            page.locator("[data-provider-row=model]").locator("#f-default_model").fill("cpa/base")
             workflow.locator("[data-wf-add]").click()
             row = workflow.locator("[data-wf-row]").last
             row.locator("[data-wf=name]").fill("Review")
@@ -1404,7 +1408,7 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
                 pane.hover()
                 page.mouse.wheel(0, -3000)
                 expect(page.locator(".providers")).to_be_in_viewport()
-                page.mouse.wheel(0, 3000)
+                page.mouse.wheel(0, 5000)
                 expect(page.locator(".form-foot")).to_be_in_viewport()
                 fits(page)
             assert not errors
@@ -1630,6 +1634,84 @@ def test_admin_label_source_refresh_and_messages(system, tmp_path):
             browser.close()
 
 
+def test_admin_connections_order_required_layout_and_github_label_refresh(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    state = {"github": False}
+    payload = {
+        "version": 0, "tickets": "github", "writable": True,
+        "github": {"configured": False, "mounted": False, "fields": {"app_id": "", "pem": ""}},
+        "bitbucket": {"configured": False, "mounted": False, "fields": {"username": "", "token": ""}},
+        "linear": {"configured": False, "mounted": False, "fields": {"team": "", "users": "", "key": ""}},
+        "jira": {"configured": False, "mounted": False,
+                 "fields": {"base_url": "", "project": "", "email": "", "users": "", "token": ""}},
+        "slack": {"configured": False, "mounted": False,
+                  "fields": {"channel": "", "users": "", "bot_token": "", "app_token": ""}},
+        "model": {"configured": False, "mounted": False, "key_present": False,
+                  "fields": {"base_url": "", "model": ""}},
+        "signin": {"version": 0, "configured": False, "mounted": False, "disabled": False,
+                   "state": "Not set up", "callback": "", "fields": {"client_id": ""}},
+    }
+
+    def providers_route(route):
+        if route.request.method == "POST":
+            form = parse_qs(route.request.post_data or "")
+            if form.get("provider") == ["github"] and form.get("action") == ["connect"]:
+                state["github"] = True
+                payload["github"]["configured"] = True
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    def labels_route(route):
+        data = ({"source": "github", "labels": ["fresh-label"], "selected": ["fresh-label"]}
+                if state["github"] else {"source": "github", "labels": ["old-label"], "selected": ["old-label"]})
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.route("**/api/providers", providers_route)
+            page.route("**/api/labels", labels_route)
+            page.goto(origin + "/admin")
+            expect(page.locator(".providers [data-provider-row]")).to_have_count(5)
+            order = page.locator(".providers [data-provider-row]").evaluate_all(
+                "els => els.map(el => el.dataset.providerRow)")
+            assert order == ["tickets", "code", "model", "chat", "signin"]
+            for kind in ("tickets", "code", "model"):
+                expect(page.locator(f"[data-provider-row={kind}]")).to_contain_text("Required")
+            for kind in ("chat", "signin"):
+                expect(page.locator(f"[data-provider-row={kind}]")).to_contain_text("Optional")
+            model = page.locator("[data-provider-row=model]")
+            expect(model.get_by_label("Default model", exact=True)).to_have_count(1)
+            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            expect(workflow.get_by_label("Default model", exact=True)).to_have_count(0)
+            repo = page.locator(".field:has([data-admin-repo])").bounding_box()
+            labels = page.locator(".field:has(.label-picker)").bounding_box()
+            assert abs(repo["y"] - labels["y"]) < 2 and repo["x"] < labels["x"]
+            admin = page.locator(".admin-wrap").bounding_box()
+            assert 900 < admin["width"] <= 920
+            expect(page.locator(".label-picker-value")).to_have_text("old-label")
+            code = page.locator("[data-provider-row=code]")
+            code.get_by_text("Set up", exact=True).click()
+            code.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
+            expect(page.locator(".label-picker-value")).to_have_text("fresh-label")
+            fits(page)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.route("**/api/providers", providers_route)
+            phone.route("**/api/labels", labels_route)
+            phone.goto(origin + "/admin")
+            fits(phone)
+            repo_p = phone.locator(".field:has([data-admin-repo])").bounding_box()
+            labels_p = phone.locator(".field:has(.label-picker)").bounding_box()
+            assert labels_p["y"] > repo_p["y"] + repo_p["height"]
+            assert phone.locator(".label-picker-toggle").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            assert not errors
+        finally:
+            browser.close()
+
 def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
     import socket
 
@@ -1659,38 +1741,38 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             page.goto(origin + "/admin")
             expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
             workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            expect(workflow.locator("#f-default_model")).to_have_count(0)
             card = page.locator("[data-provider-row=model]")
             expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
             card.get_by_text("Set up", exact=True).click()
-            assert card.get_by_label("Default model", exact=True).count() == 0
+            expect(card.get_by_label("Default model", exact=True)).to_have_count(1)
             card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
             card.get_by_label("API key", exact=True).fill("browser-model-key")
+            fireworks = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+            card.get_by_label("Default model", exact=True).fill(fireworks)
             fits(page)
             card.get_by_role("button", name="Save", exact=True).click()
             expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(card.get_by_label("Default model", exact=True)).to_have_value(fireworks)
             status = providers.status()["model"]
             assert status["configured"] and status["key_present"]
             assert status["fields"]["base_url"] == "https://provider.test/v1"
             assert "browser-model-key" not in page.content()
             assert providers.model()["key"] == "browser-model-key"
-            fireworks = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
-            assert not workflow.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
-            workflow.locator("#f-default_model").fill(fireworks)
-            page.locator(".admin-save").click()
-            expect(page.locator(".save-state")).to_contain_text("Saved")
             assert node.settings()["default_model"] == fireworks
             assert providers.model()["model"] == fireworks
-            assert providers.model()["key"] == "browser-model-key"
+            expect(page.locator(".save-state")).to_contain_text("Saved")
             assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             page.reload()
             expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
             workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
-            expect(workflow.locator("#f-default_model")).to_have_value(fireworks)
-            assert not workflow.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
+            expect(workflow.locator("#f-default_model")).to_have_count(0)
             card = page.locator("[data-provider-row=model]")
+            expect(card.get_by_label("Default model", exact=True)).to_have_value(fireworks)
+            assert not card.get_by_label("Default model", exact=True).evaluate("el => el.readOnly || el.disabled")
             expect(card).to_contain_text("Configured")
             card.get_by_text("Configure", exact=True).click()
-            assert card.get_by_label("Default model", exact=True).count() == 0
+            expect(card.get_by_label("Default model", exact=True)).to_have_count(1)
             expect(card.get_by_label("API key", exact=True)).to_have_value("")
 
             phone = login(browser, origin, "alex", 360, errors)
@@ -1702,19 +1784,14 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
             fits(phone)
             model.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
             model.get_by_label("API key", exact=True).fill("browser-model-key-2")
+            model.get_by_label("Default model", exact=True).fill("anthropic/claude-3.5-sonnet")
             model.get_by_role("button", name="Save", exact=True).click()
             expect(model.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(model.get_by_label("Default model", exact=True)).to_have_value("anthropic/claude-3.5-sonnet")
             assert providers.model()["key"] == "browser-model-key-2"
-            assert providers.model()["model"] == fireworks
-            assert node.settings()["default_model"] == fireworks
-            wf = phone.locator("section").filter(has=phone.get_by_role("heading", name="Workflow"))
-            assert not wf.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
-            wf.locator("#f-default_model").fill("anthropic/claude-3.5-sonnet")
-            phone.locator(".admin-save").click()
-            expect(phone.locator(".save-state")).to_contain_text("Saved")
-            assert node.settings()["default_model"] == "anthropic/claude-3.5-sonnet"
             assert providers.model()["model"] == "anthropic/claude-3.5-sonnet"
-            assert providers.model()["key"] == "browser-model-key-2"
+            assert node.settings()["default_model"] == "anthropic/claude-3.5-sonnet"
+            expect(phone.locator(".save-state")).to_contain_text("Saved")
             assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             fits(phone)
             assert not errors

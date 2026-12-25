@@ -31,6 +31,7 @@ const adminSecHead = (title, desc, extra) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })), desc && h('p', { text: desc }), extra);
 const adminSection = (title, desc, body, cls = '', attrs = {}, extra = null) => h('section.form-sec' + (cls ? '.' + cls : ''), attrs, adminSecHead(title, desc, extra), body);
 export let labelPickerApi = null;
+let defaultModelDraft = false;
 
 function buildLabelPicker() {
   const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
@@ -113,10 +114,10 @@ function buildLabelPicker() {
     list[cycleIndex(list.length, index, e.key)]?.focus();
   });
   box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) sync(); });
-  labelPickerApi = { close, refresh };
+  labelPickerApi = { close, refresh, reload: refresh };
   return picker;
 }
-const refreshStartLabels = () => labelPickerApi?.refresh();
+const refreshStartLabels = () => labelPickerApi?.reload?.();
 
 function adminField(f, value) {
   const id = 'f-' + f.name;
@@ -183,9 +184,6 @@ function buildWorkflowSection(set) {
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr })], 'wf-sec', {},
     repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: 'Edit on GitHub' })));
-  const defaultModel = h('div.field.wf-default', h('label', { for: 'f-default_model', text: 'Default model' }),
-    h('div.input-wrap', fieldInput({ id: 'f-default_model', name: 'default_model', value: set.default_model, placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' })),
-    h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
   const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
@@ -248,8 +246,7 @@ function buildWorkflowSection(set) {
     setReset(true);
   };
   $('[data-wf-cancel-reset]', resetNote).onclick = () => setReset(false);
-  editor.append(defaultModel,
-    h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
+  editor.append(h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
     list, checkRow, resetNote, h('div.wf-editor-actions', addBtn, resetBtn));
   section.append(editor, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
       h('div.code-box', h('pre', { text: wfText }))));
@@ -285,7 +282,16 @@ function providerSetup() {
   const formShell = (...kids) => Object.assign(h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
   const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
   const providerField = (label, input) => h('label', label, input);
-  const providerHead = (label, brand) => h('strong.provider-name', brandIcon(brand), h('span', { text: label }));
+  const providerTag = (tag) => h('span.provider-tag' + (tag === 'Required' ? '.is-required' : ''), { text: tag });
+  const providerHead = (label, brand, tag) => h('strong.provider-name', brandIcon(brand), h('span', { text: label }), tag && providerTag(tag));
+  const defaultModelInput = fieldInput({ id: 'f-default_model', name: 'default_model', form: 'settings-form',
+    value: S.settings.default_model ?? '', placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' });
+  defaultModelInput.addEventListener('input', () => {
+    if (!S.adminDirty) defaultModelDraft = true;
+    setAdminDirty(true);
+  });
+  const defaultModel = h('div.field.provider-default', h('label', { for: 'f-default_model', text: 'Default model' }),
+    h('div.input-wrap', defaultModelInput), h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const providerCard = (kind, head, middle, status, toggle, kids = []) => {
     const row = h('div.provider-row', head, middle, status, toggle);
     return { row, card: h('div.provider-card', { 'data-provider-row': kind }, row, ...kids) };
@@ -316,8 +322,9 @@ function providerSetup() {
     ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
   };
   const rowDefs = [
-    ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
-    ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
+    ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
+    ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider'],
+    ['chat', 'Chat', ['slack'], 'Chat provider']
   ];
   const providerName = (name) => specs[name][0].split(' · ').pop();
   function render(data, picked = {}) {
@@ -325,7 +332,7 @@ function providerSetup() {
     async function submit(provider, action, fields, status) {
       if (provider === 'signin' && action === 'disable' && !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
       if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] + '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
-      const controls = $$('button', rows), previous = data.tickets;
+      const controls = $$('button', rows);
       const selection = $('select[aria-label="Ticket source"]', rows)?.value, codeSel = $('select[aria-label="Code provider"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
       status.textContent = action === 'disconnect' ? 'Disconnecting…' : action === 'disable' ? 'Disabling…' : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
@@ -346,9 +353,10 @@ function providerSetup() {
         if (provider === 'model') {
           setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
           await loadSettings();
-          setIf(S.settings && $('#f-default_model'), 'value', S.settings.default_model || '');
+          defaultModelInput.value = next.model?.fields?.model || S.settings.default_model || '';
+          if (defaultModelDraft) setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
         }
-        if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
+        refreshStartLabels();
         showToast(notice.textContent);
       } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
       finally { controls.forEach((b) => { b.disabled = false; }); }
@@ -359,11 +367,13 @@ function providerSetup() {
       const picker = h('select.in', { 'aria-label': aria }, ...options.map((name) => h('option', {
         value: name, selected: name === initial, text: kind === 'tickets' && name === 'github' ? 'GitHub Issues' : providerName(name) })));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
-      const headIcon = providerHead(label, initial), rowStatus = h('span', { 'data-provider-status': '' });
+      const tag = kind === 'chat' ? 'Optional' : 'Required';
+      const headIcon = providerHead(label, initial, tag), rowStatus = h('span', { 'data-provider-status': '' });
       const forms = {};
       let open = null, apply = null;
       const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
       const { row, card } = providerCard(kind, headIcon, picker, rowStatus, toggle);
+      if (kind === 'model') card.append(defaultModel);
       for (const name of options) {
         const state = stateOf(name), status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
@@ -393,6 +403,7 @@ function providerSetup() {
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
           if (name === 'github') fields.pem = pem;
+          if (name === 'model') fields.model = defaultModelInput.value.trim();
           if (inputs.users) {
             const pairs = inputs.users.value.split('\n').map((line) => line.trim()).filter(Boolean)
               .map((line) => line.split('=').map((part) => part.trim()));
@@ -415,7 +426,7 @@ function providerSetup() {
       }
       const sync = () => {
         const choice = options.includes(picker.value) ? picker.value : active, state = stateOf(choice);
-        headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
+        headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }), providerTag(tag));
         rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.' : state.mounted ? 'Configured when the factory was installed.' : '';
         rowStatus.textContent = state.env ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
           : state.configured ? 'Configured' : 'Not set up';
@@ -452,7 +463,7 @@ function providerSetup() {
         form.hidden = !form.hidden;
         toggle.setAttribute('aria-expanded', String(!form.hidden));
       });
-      const { card } = providerCard('signin', providerHead('GitHub sign-in', 'github'), h('span', { text: 'OAuth login' }), rowStatus, toggle, [form]);
+      const { card } = providerCard('signin', providerHead('GitHub sign-in', 'github', 'Optional'), h('span', { text: 'OAuth login' }), rowStatus, toggle, [form]);
       return card;
     })();
     rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
@@ -513,8 +524,8 @@ function buildAdminView() {
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => adminSection(title, desc, h('div.form-grid',
-      showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.', '.wide'),
-      showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
+      showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.'),
+      showRepo && h('div.field', h('span.col-label', 'Labels that start work'),
         buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))), title === 'Limits' ? 'limits-sec' : '')),
@@ -540,6 +551,10 @@ function buildAdminView() {
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
+  form.addEventListener('input', () => { defaultModelDraft = false; });
+  form.addEventListener('click', (e) => {
+    if (e.target.closest('[data-wf-add],[data-wf-del],[data-wf-up],[data-wf-down],[data-wf-reset],[data-wf-cancel-reset],[data-add-person],[data-remove-person]')) defaultModelDraft = false;
+  });
   return form;
 }
 function buildTokensSection() {
@@ -622,6 +637,7 @@ export function renderAdmin() {
 
 export function setAdminDirty(dirty, text) {
   if (dirty && S.route !== 'admin') return;
+  if (!dirty) defaultModelDraft = false;
   S.adminDirty = dirty;
   if (!dirty) hideDiscardBar();
   const el = $('.save-state');
@@ -664,7 +680,7 @@ function serializeSettings(form) {
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
   if (form.elements.auto_merge_level) params.set('auto_merge_level', val('auto_merge_level'));
   params.set('workflow_revision', set.workflow_revision);
-  params.set('default_model', val('default_model'));
+  params.set('default_model', $('#f-default_model')?.value ?? set.default_model ?? '');
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
   const steps = editor ? $$('[data-wf-row]', editor).map(readWorkflowStep) : [];
   if (reset || JSON.stringify(steps) !== JSON.stringify(readWorkflowSteps(set))) params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
