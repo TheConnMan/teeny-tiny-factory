@@ -1103,6 +1103,88 @@ def test_multi_label_and_bounded_repair(system):
     assert a.state()["tickets"][0]["status"] != "queued"
 
 
+def test_removed_start_label_stops_queued_ticket_before_claim(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    repo.issues = lambda label: []
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["dismissed"]
+    assert ticket["summary"] == "Start label removed."
+    assert ticket["group"] == "done" and ticket["ended_at"] > 0
+    a.tick()
+    assert not jobs.started
+    with pool.connection() as c:
+        assert not a.store.job(c, 7)
+
+
+def test_running_label_removal_confirms_label_and_preserves_pr_tickets(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    real = repo.issues
+    calls = []
+
+    def transient(label):
+        calls.append(label)
+        return [] if len(calls) == 1 else real(label)
+
+    repo.issues = transient
+    a.sync()
+    with a.store.lock(7) as c:
+        assert a.store.ticket(c, 7)["status"] == "running"
+    assert len(calls) == 2 and jobs.started
+    repo.issues = real
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {}).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    assert gate.get("/task").status_code == 200
+    a.tick()
+    assert any(step["state"] == "live" for step in a.state()["tickets"][0]["steps"])
+    now = int(time.time())
+    with a.store.lock(8) as c:
+        a.store.save(c, dict(number=8, title="PR ticket", body="", created_at=now, updated_at=now,
+                             status="running", started_by="alex", run=1, pr_number=9, ci="running",
+                             mergeable=True, head_sha="abc", summary="", steps=[], messages=[]))
+    repo.issues = lambda label: []
+    a.sync()
+    tickets = {t["number"]: t for t in a.state()["tickets"]}
+    ticket = tickets[7]
+    assert ticket["status"] == "stopped" and ticket["dismissed"]
+    assert ticket["summary"] == "Start label removed."
+    assert all(step["state"] != "live" for step in ticket["steps"])
+    assert not jobs.started
+    with pool.connection() as c:
+        assert not a.store.job(c, 7)
+    pr_ticket = tickets[8]
+    assert pr_ticket["status"] == "running" and pr_ticket["pr_number"] == 9
+    assert pr_ticket["ci"] == "running" and pr_ticket["mergeable"] is True
+    assert not pr_ticket.get("dismissed") and pr_ticket["summary"] == ""
+
+
+def test_relabel_restarts_removed_ticket_only_for_authorized_actor(system):
+    (a, b), repo, jobs, _ = system
+    issue = repo.issues("teeny-tiny")[0]
+    a.sync()
+    repo.issues = lambda label: []
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "stopped"
+    repo.issues = lambda label: [dict(issue, label_actor="stranger")]
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["dismissed"]
+    assert ticket["summary"] == "Start label removed."
+    a.tick()
+    assert not jobs.started
+    repo.issues = lambda label: [dict(issue, label_actor="alex", label_id=2)]
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and not ticket["dismissed"]
+    assert ticket["summary"] == "" and ticket["started_by"] == "alex"
+    start_worker(a, jobs)
+
+
 def test_output_uses_ticket_run_numbers_even_with_other_jobs_and_paging(system):
     (a, _), repo, jobs, pool = system
     a.sync()
