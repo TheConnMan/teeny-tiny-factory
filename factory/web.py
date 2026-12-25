@@ -53,7 +53,7 @@ class Snapshot:
 
 MD_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "a", "code", "pre", "em", "strong", "blockquote", "hr", "br"}
 STALE_CONFLICT = re.compile(r"The conflict merge state is no longer available\.?", re.I)
-markdown = mistune.create_markdown()
+markdown = mistune.create_markdown(escape=False)
 
 
 def render_md(text):
