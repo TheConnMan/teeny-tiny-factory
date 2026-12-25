@@ -334,3 +334,34 @@ def test_provider_changes_across_nodes(system, monkeypatch):
     providers.update(dict(provider="github", version="3", action="disconnect"))
     refresh_providers(second, other)
     assert isinstance(second.host, Disconnected)
+
+
+def test_disconnected_factory_loads_state_and_connects_provider(system, tmp_path, monkeypatch):
+    from factory.engine import Engine
+    from factory.github import GitHub
+    from factory.main import Disconnected, provider_store, refresh_providers
+    from factory.web import create_app
+
+    (first, _), _, jobs, pool = system
+    (tmp_path / "admin-login").write_text("root:pass\n")
+    origin = {"Origin": "https://factory.test"}
+    config = dict(TF_REPO="org/project", TF_WORKER_SECRET="s" * 32, TF_SECRETS_DIR=str(tmp_path),
+                  TF_ORIGINS=origin["Origin"])
+    providers = provider_store(pool, config, lambda _: "")
+    engine = Engine(first.store, None, None, None, jobs, config)
+    refresh_providers(engine, providers)
+    assert isinstance(engine.host, Disconnected)
+    assert engine.host.can_reopen is False
+    assert engine.state()["tickets"] == []
+
+    client = create_app(engine, pool, config, providers).test_client()
+    assert client.post("/login", data=dict(username="root", password="pass"), headers=origin).status_code == 303
+    state = client.get("/api/state")
+    assert state.status_code == 200 and state.json["tickets"] == []
+    monkeypatch.setattr(GitHub, "verify", lambda self: None)
+    saved = client.post("/api/providers", headers=origin, data=dict(
+        csrf=state.json["csrf"], version="0", provider="github", action="connect",
+        app_id="123", pem="synthetic"))
+    assert saved.status_code == 200 and saved.json["github"]["configured"]
+    refresh_providers(engine, providers)
+    assert isinstance(engine.host, GitHub)
