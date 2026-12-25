@@ -330,6 +330,8 @@ class Engine:
             ctx = {}
         for key in ("prior_question", "prior_summary", "recent_messages"):
             t.pop(key, None)
+        for key in ("impact", "impact_reasons", "review"):
+            t.pop(key, None)
         t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
@@ -689,19 +691,40 @@ class Engine:
         digest = self.cluster.digest(job["id"], attempt + 1)
         self.store.attempt(c, n, digest, now())
 
+    def proof(self, result):
+        impact = result.get("impact")
+        review = result.get("review") if isinstance(result.get("review"), dict) else None
+        if not impact and not review: return ""
+        one = lambda value, limit: " ".join(safe(str(value)).split())[:limit]
+        checks = result.get("checks")
+        if not isinstance(checks, list) or not checks:
+            tested = result.get("tested")
+            checks = [x for x in tested if str(x).startswith("ran `")] if isinstance(tested, list) else []
+        lines = ["## Proof of work", f"- Impact: **{one(impact or 'unknown', 20)}**",
+                 "- Executed checks: " + ("; ".join(one(x, 200) for x in checks[:8]) if checks else "none")]
+        if review:
+            findings = review.get("findings")
+            findings = [one(x, 300) for x in findings[:8]] if isinstance(findings, list) else []
+            lines.append(f"- Reviewer: **{one(review.get('verdict', ''), 40)}**" + (f" ({one(review['model'], 160)})" if review.get("model") else "") + (" — " + "; ".join(findings) if findings else ""))
+        return "\n".join(lines)
+
     def finish(self, c, t, job):
         result = job["result"]
         n = t["number"]
         status = result["status"]
         summary = safe(result.get("summary", ""))[:30000]
         t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []),
-                 ended_at=now(), updated_at=now())
+                 ended_at=now(), updated_at=now(),
+                 **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
         if status == "pr":
             followup = bool(t.get("pr_number"))
             closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("external_id") else f"Closes #{n}"
+            body = f"{summary}\n\n{closing}"
+            if proof := self.proof(result):
+                body += f"\n\n{proof}"
             try:
                 pr = self.publisher.publish(n, t["branch"], job["meta"], result["files"],
-                                            safe(job["task"]["title"])[:180], f"{summary}\n\n{closing}",
+                                            safe(job["task"]["title"])[:180], body,
                                             job["task"]["auto_ci"], job["deadline"])
             except ValueError as exc:
                 if getattr(exc, "sha", None):
