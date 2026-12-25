@@ -14,6 +14,12 @@ def safe(text):
     return text.replace("<!--", "<!\u200b--").replace("@", "@\u200b")
 
 
+def set_starter(t, value):
+    t.pop("started_by_id", None)
+    if type(value) is int and 0 < value < 2**53:
+        t["started_by_id"] = value
+
+
 class Engine:
     def __init__(self, store, tracker, host, publisher, cluster, config, external=None, notifications=False, slack=False):
         self.ticket_source = "both"
@@ -220,7 +226,7 @@ class Engine:
     def _log(self, c, kind, key, n, interface="engine", actor="factory", data=None):
         return self.store.record_decision(c, kind, key, n, interface, actor, data, now())
 
-    def action(self, cmd, number, fields, login, token=None):
+    def action(self, cmd, number, fields, login, token=None, github_id=None):
         with self.store.lock(number or 0) as c:
             if cmd in ("pause", "resume"):
                 self.store.put(c, "paused", cmd == "pause")
@@ -278,13 +284,13 @@ class Engine:
                 t = self.store.ticket(c, number)
                 if not t:
                     raise ValueError("Ticket not found.")
-                self.change(c, t, cmd, fields, login, token)
+                self.change(c, t, cmd, fields, login, token, github_id=github_id)
                 t["updated_at"] = now()
                 self.save(c, t)
                 return {"ticket": view(t, can_reopen=getattr(self.host, "can_reopen", True))}
         return {}
 
-    def change(self, c, t, cmd, fields, login, token, interface="web", source_key=""):
+    def change(self, c, t, cmd, fields, login, token, interface="web", source_key="", github_id=None):
         n = t["number"]
         pr = t.get("pr_number")
         sha = fields.get("sha", "")
@@ -300,7 +306,7 @@ class Engine:
                 raise ValueError("Refresh the ticket before replying.")
             self._comment_reply(t, n, login, body, identity, token)
             if cmd == "answer": self._log(c, "answer", f"decision:answer:{interface}:{n}:{identity}", n, interface, login, {"text": body[:500]})
-            self.queue(c, t, login, body, "message" if cmd == "message" else "work")
+            self.queue(c, t, login, body, "message" if cmd == "message" else "work", github_id=github_id)
         elif cmd == "stop" and t["status"] in ACTIVE:
             job = self.store.job(c, n)
             if job:
@@ -309,7 +315,7 @@ class Engine:
             t.pop("resume", None)
             t.update(status="stopped", ended_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
-            self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
+            self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"), github_id=github_id)
             self._log(c, "retry", f"decision:retry:{interface}:{n}:{source_key or now()}", n, interface, login)
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
             t.pop("approval")
@@ -340,20 +346,19 @@ class Engine:
                 t.update(status="merged", merged_by=login)
                 self._log(c, "merge", f"decision:merge:{interface}:{n}:{pr}:{sha}", n, interface, login, dict(pr_number=pr, head_sha=sha, base=current["base"]["ref"]))
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
-                self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
+                self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict", github_id=github_id)
             else:
                 raise ValueError("Check the current pull request before continuing.")
         else:
             raise ValueError("This action is no longer available.")
 
-    def queue(self, c, t, actor, request="", kind="work"):
+    def queue(self, c, t, actor, request="", kind="work", github_id=None):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
-        ctx = {}
-        if question := str(t.get("question") or "").strip():
-            ctx["prior_question"] = question
-        if summary := str(t.get("summary") or t.get("plan") or "").strip():
-            ctx["prior_summary"] = summary
+        set_starter(t, github_id)
+        values = {"prior_question": str(t.get("question") or "").strip(),
+                  "prior_summary": str(t.get("summary") or t.get("plan") or "").strip()}
+        ctx = {key: value for key, value in values.items() if value}
         if messages := [dict(m, text=str(m.get("text") or "")[:1000]) for m in (t.get("messages") or [])[-10:]]:
             ctx["recent_messages"] = messages
         if not (ctx.get("prior_question") or ctx.get("prior_summary") or t.get("run", 0) > 0 or kind == "message"):
@@ -497,6 +502,42 @@ class Engine:
                 self.store.put(c, "circuit_breaker", detail)
                 self.store.notify(c, hit.get("number"), hit.get("identifier") or f"#{hit['number']}", f"Auto-merge circuit breaker tripped by revert {sha[:7]}; level changed from {prev} to shadow.")
 
+    def _owns_head(self, t, pr, allowed):
+        if t.get("pr_number") != pr["number"]:
+            return False
+        if t.get("published_sha") == pr["head"]["sha"]:
+            return True
+        if (str(t.get("started_by") or "").lower() not in allowed or t.get("run", 0) <= 0
+                or not re.fullmatch(rf"teeny-tiny/{t['number']}-\d+", pr["head"]["ref"])):
+            return False
+        published, base_sha = t.get("published_sha") or "", (pr.get("base") or {}).get("sha") or ""
+        reader = getattr(self.host, "commits", None)
+        if not published or not base_sha or not callable(reader):
+            return False
+        try:
+            rows = reader(pr["head"]["ref"])
+        except Exception:
+            return False
+        head = next((row for row in rows or [] if isinstance(row, dict) and row.get("sha") == pr["head"]["sha"]), None)
+        if not head:
+            return False
+        parents = [p.get("sha") if isinstance(p, dict) else p for p in head.get("parents") or []]
+        if len(parents) != 2 or set(parents) != {published, base_sha}:
+            return False
+        bot = str(getattr(self.tracker, "login", "") or "").casefold()
+        bot_mail = str(getattr(self.host, "author_email", "") or "").casefold()
+        def trusted(role):
+            user = head.get(role) if isinstance(head.get(role), dict) else {}
+            commit = head.get("commit") if isinstance(head.get("commit"), dict) else {}
+            meta = commit.get(role) if isinstance(commit.get(role), dict) else {}
+            login = str(user.get("login") or "").casefold()
+            if login:
+                return login in allowed or login == bot or user.get("type") == "Bot" or login == "web-flow"
+            name, mail = str(meta.get("name") or "").casefold(), str(meta.get("email") or "").casefold()
+            return bool(name or mail) and (name in allowed or name == bot or name == "github"
+                                           or (bot_mail and mail == bot_mail) or mail == "noreply@github.com")
+        return trusted("author") and trusted("committer")
+
     def refresh(self, issue, pull, settings, importing, external=None):
         n = issue["number"]
         with self.store.lock(n) as c:
@@ -514,6 +555,7 @@ class Engine:
             if first:
                 t.update(started_by=actor, run=0, updated_at=epoch(issue["updated_at"]),
                          status="no_pr", summary="Waiting for an authorized label.")
+                set_starter(t, issue.get("label_actor_id"))
             if t["status"] in ACTIVE:
                 return
             prior_status, prior_merged_by = t.get("status"), t.get("merged_by", "")
@@ -527,9 +569,10 @@ class Engine:
                 pr = self.host.pr(pull["number"]) if pull["state"] == "open" else pull
                 # pulls() only returns this app's branches in the configured repository.
                 imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
-                own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
+                exact_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
+                own_head = self._owns_head(t, pr, allowed)
                 owned = not t.get("dismissed") and (imported or (own_head and t["started_by"].lower() in allowed))
-                recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and own_head
+                recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and exact_head
                              and pr["state"] == "open")
                 if recovered:
                     t.pop("unconfirmed", None)
@@ -583,7 +626,7 @@ class Engine:
                 elif importing:
                     t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
                 elif actor.lower() in allowed and issue.get("label_id"):
-                    self.queue(c, t, actor)
+                    self.queue(c, t, actor, github_id=issue.get("label_actor_id"))
             for comment in reversed(comments):
                 user = comment["user"]["login"]
                 text = comment.get("body") or ""
@@ -595,7 +638,7 @@ class Engine:
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
                         and view(t)["can_message"] and not first):
                     if t.get("status") == "question": self._log(c, "answer", f"decision:answer:github:{n}:{comment['id']}", n, "github", user, {"text": text[:500]})
-                    self.queue(c, t, user, text)
+                    self.queue(c, t, user, text, github_id=comment["user"].get("id"))
                     break
             if (t.get("status") == "stopped" and t.get("dismissed")
                     and t.get("summary") == "Start label removed." and actor.lower() in allowed):
@@ -616,7 +659,8 @@ class Engine:
                         request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
                                    "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
                                    + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                        self.queue(c, t, actor if imported else t["started_by"], request, kind)
+                        self.queue(c, t, actor if imported else t["started_by"], request, kind,
+                                   github_id=issue.get("label_actor_id") if imported else t.get("started_by_id"))
             if pull and owned and pr.get("state") == "open" and not self.store.get("paused", c=c): self._auto_merge(c, t, pr, settings, reviews)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments + reviews + inline])
             self.save(c, t)
@@ -636,12 +680,24 @@ class Engine:
 
     def _auto_merge(self, c, t, pr, settings, reviews):
         level = settings.get("auto_merge_level", "off")
-        if level == "off" or not self._eligible(t, level, reviews): return
+        if level == "off": return
+        behind = bool(t.get("behind"))
+        eligible = dict(t, mergeable=True) if behind and not t.get("mergeable") else t
+        if not self._eligible(eligible, level, reviews): return
         n, number, sha = t["number"], pr["number"], pr["head"]["sha"]
         base = (pr.get("base") or {}).get("ref") or t.get("base_branch") or ""
+        base_sha = (pr.get("base") or {}).get("sha") or ""
         data = dict(pr_number=number, head_sha=sha, base=base, impact=t.get("impact"))
         if level == "shadow":
             self._log(c, "shadow", f"shadow:{number}:{sha}", n, data=dict(data, would_auto_merge=True))
+            return
+        if behind:
+            key = [number, sha, base_sha]
+            updates = t.get("branch_updates") or []
+            if key in updates: return
+            t["branch_updates"] = updates + [key]
+            try: self.host.update_branch(number, sha)
+            except (ValueError, RuntimeError): return
             return
         try: self.host.merge(number, sha, base=base)
         except (ValueError, RuntimeError): return
