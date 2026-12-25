@@ -17,7 +17,7 @@ def valid_model(value):
         re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
 
 
-def workflow(text, custom=None, defaults=None):
+def workflow(text, defaults=None):
     try:
         data = yaml.safe_load(text) or {}
         if not isinstance(data, dict) or set(data) - {"check", "setup", "timeout", "check_timeout", "step_timeout", "workflow", "image", "review_model"}:
@@ -31,7 +31,7 @@ def workflow(text, custom=None, defaults=None):
         defaults = defaults or {}
         check_seconds = duration(data["check_timeout"]) if "check_timeout" in data else int(defaults.get("check_timeout", 600))
         step_seconds = duration(data["step_timeout"]) if "step_timeout" in data else int(defaults.get("step_timeout", 900))
-        items = data.get("workflow", DEFAULT_STEPS) if custom is None else custom
+        items = data.get("workflow", DEFAULT_STEPS)
         review_model = data.get("review_model", "")
         if not isinstance(review_model, str) or (review_model.strip() and not valid_model(review_model.strip())): raise ValueError
         review_model = review_model.strip()

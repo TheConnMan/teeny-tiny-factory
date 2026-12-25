@@ -583,15 +583,11 @@ def create_app(engine, db, config, providers=None):
         else:
             fields = {k: v for k, v in fields.items() if k != "csrf"}
         if cmd == "settings":
-            for key, message in (("labels", "Invalid labels."), ("workflow_edit", "Invalid workflow steps.")):
-                if key in fields and not (key == "workflow_edit" and fields[key] == "reset"):
-                    if isinstance(fields[key], str):
-                        try:
-                            fields[key] = json.loads(fields[key])
-                        except (ValueError, RecursionError):
-                            return fail(400, message)
-                    if key == "workflow_edit" and not isinstance(fields[key], list):
-                        return fail(400, message)
+            if "labels" in fields and isinstance(fields["labels"], str):
+                try:
+                    fields["labels"] = json.loads(fields["labels"])
+                except (ValueError, RecursionError):
+                    return fail(400, "Invalid labels.")
             problem = validate_settings(fields, config["TF_REPO"])
             if problem: return fail(200, problem[1], problem[0])
         elif cmd in ("dismiss", "undo"):

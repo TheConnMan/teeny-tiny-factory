@@ -1365,7 +1365,16 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
 
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
-    repo.workflow = lambda: "check: true-command"
+    repo.workflow = lambda: """check: true-command
+workflow:
+  - name: Plan
+    do: Read the ticket.
+    read_only: true
+  - name: Implement
+    do: Make the change.
+"""
+    with node.store.lock(0) as c:
+        node.store.put(c, "base", "feature/a#b")
     node.sync()
     save_ticket(node, 7, status="stopped")
     providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32), lambda _: "")
@@ -1382,25 +1391,33 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
             workflow = pane.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             expect(workflow.locator("#f-default_model")).to_have_count(0)
+            expect(workflow.locator(".wf-steps .wf-step")).to_have_count(2)
+            expect(workflow.locator(".wf-steps .wf-step-name")).to_have_text(["Plan", "Implement"])
+            expect(workflow.locator(".wf-check-row")).to_contain_text("Check")
+            expect(workflow.locator("[data-wf-editor], [data-wf-add], [data-wf-row]")).to_have_count(0)
+            edit = workflow.locator(".wf-edit-btn")
+            expect(edit).to_contain_text("Edit on GitHub")
+            expect(edit).to_have_attribute(
+                "href", "https://github.com/org/project/edit/feature%2Fa%23b/tiny-factory.yaml")
+            raw = workflow.locator("details.wf-raw")
+            expect(raw.locator("summary")).to_have_text("tiny-factory.yaml")
+            raw.locator("summary").click()
+            expect(raw.locator("pre")).to_contain_text("check: true-command")
+            expect(raw.locator("pre")).to_contain_text("name: Plan")
             page.locator(".label-picker-toggle").click()
             page.get_by_label("bug", exact=True).check()
             page.locator("[data-provider-row=model]").locator("#f-default_model").fill("cpa/base")
-            workflow.locator("[data-wf-add]").click()
-            row = workflow.locator("[data-wf-row]").last
-            row.locator("[data-wf=name]").fill("Review")
-            row.locator("[data-wf=do]").fill("Review plan")
-            row.locator("[data-wf=model]").fill("cpa/review")
-            row.locator("[data-wf-up]").click()
             page.locator(".admin-save").click()
             expect(page.locator(".save-state")).to_contain_text("Saved")
             assert node.settings()["labels"] == ["teeny-tiny", "bug"]
-            assert node.settings()["workflow_steps"][1]["model"] == "cpa/review"
+            assert node.settings()["default_model"] == "cpa/base"
+            assert "workflow_custom" not in node.settings()
+            assert [s["name"] for s in node.settings()["workflow_steps"]] == ["Plan", "Implement"]
             page.reload()
-            page.on("dialog", lambda dialog: dialog.accept())
-            workflow.locator("[data-wf-reset]").click()
-            page.locator(".admin-save").click()
-            expect(workflow.locator("[data-wf-row]")).to_have_count(2)
-            assert not node.settings()["workflow_custom"]
+            expect(workflow.locator(".wf-steps .wf-step")).to_have_count(2)
+            expect(workflow.locator(".wf-edit-btn")).to_have_attribute(
+                "href", "https://github.com/org/project/edit/feature%2Fa%23b/tiny-factory.yaml")
+            expect(workflow.locator("details.wf-raw pre")).to_contain_text("check: true-command")
             assert pane.locator(".choice-radio").count() == 0
             assert pane.locator(".switch-row").first.evaluate("el => getComputedStyle(el).display") == "flex"
             for width in [960, 360]:
@@ -2665,6 +2682,8 @@ def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path):
         dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32, TF_BITBUCKET_USER="bot@org.com"),
         lambda name: "btok" if name == "bitbucket-token" else "",
     )
+    with node.store.lock(0) as c:
+        node.store.put(c, "base", "feature/a#b")
     errors = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -2682,6 +2701,11 @@ def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path):
                 expect(admin).to_have_attribute("href", "https://bitbucket.org/org/project")
                 expect(admin).to_have_attribute("target", "_blank")
                 expect(admin).to_have_attribute("rel", "noopener noreferrer")
+                workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+                edit = workflow.locator(".wf-edit-btn")
+                expect(edit).to_contain_text("Edit on Bitbucket")
+                expect(edit).to_have_attribute(
+                    "href", "https://bitbucket.org/org/project/src/feature%2Fa%23b/tiny-factory.yaml?mode=edit")
             for slug in ("org/..", "not-a-slug", ""):
                 node.repo = slug
                 with serve(node, pool, tmp_path) as origin:
