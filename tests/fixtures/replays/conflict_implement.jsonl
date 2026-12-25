@@ -1,0 +1,4 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"tool_use","part":{"type":"tool","tool":"edit","state":{"input":{"path":"a.txt"}}}}
+{"type":"text","part":{"type":"text","text":"{\"outcome\":\"pr\",\"summary\":\"Resolved a.txt conflict without duplicating shared context.\",\"tested\":[\"ran conflict check: passed\"]}"}}
+{"type":"step_finish","part":{"reason":"stop"}}

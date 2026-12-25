@@ -22,13 +22,3 @@
   --ok: #5cd89e; --warn: #efb868; --bad: #f2787a; --info: #78b6e6;
   --sky: radial-gradient(85% 32% at 50% 0%,rgba(234,120,146,.08),transparent 100%);
 }
-[data-look="dusk"][data-mode="light"] {
-  color-scheme: light;
-  --bg: #faf6f7; --surface: #ffffff; --raised: #f2ebed;
-  --line: rgba(35,21,27,.11); --line-strong: rgba(35,21,27,.26);
-  --fg: #23151b; --fg-2: #523d46; --muted: #6c5660;
-  --accent: #b02c52; --accent-soft: rgba(176,44,82,.1);
-  --primary-ink: #ffffff;
-  --ok: #0f7a4f; --warn: #945600; --bad: #b8243a; --info: #2564a8;
-  --sky: none;
-}

@@ -235,6 +235,8 @@ class GitHub:
 
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")
+    def reviews(self, number): return self._pages(f"/pulls/{_id(number)}/reviews")
+    def review_comments(self, number): return self._pages(f"/pulls/{_id(number)}/comments")
 
     def comment(self, number, body, marker, token=None):
         with self._comment_lock:
@@ -331,3 +333,7 @@ class GitHub:
         path = self._root + "/contents/tiny-factory.yaml"
         response = self._request("GET", path, raw=True)
         return "" if response.status_code == 404 else response.text
+
+    def commits(self, branch=None):
+        return [dict(sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
+                for row in self._pages("/commits", **({"sha": branch} if branch else {}))]

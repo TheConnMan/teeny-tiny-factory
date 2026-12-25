@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import io
 import json
 import os
@@ -32,7 +33,38 @@ TOOL_KINDS = {
     **dict.fromkeys(("edit", "write", "apply_patch", "patch", "edit_file", "write_file"), "edit"),
     **dict.fromkeys(("bash", "shell", "run", "execute", "command"), "run"),
 }
+PROTECTED_PATHS = (".github/", "deploy/", "Dockerfile", "auth", "secret", "migration", "schema")
+TEST_CI_PATH = re.compile(
+    r"(?i)(^|[/_.-])(tests?|specs?|__tests__)([/_.-]|$)|Test\.[^.]+$|(^|/)(\.github|\.circleci|\.buildkite|\.gitlab|\.woodpecker)/|"
+    r"(^|/)(\.gitlab-ci\.yml|\.travis\.yml|azure-pipelines\.yml|appveyor\.yml|Jenkinsfile|bitbucket-pipelines\.yml|\.drone\.yml|cloudbuild\.ya?ml)$")
+IMPACT_ORDER = {"low": 0, "medium": 1, "high": 2}
+REVIEW_VERDICTS = {"approve", "revise", "escalate"}
 _STOP = 0
+
+
+def _classify_impact(diff_paths, added, deleted, executed_checks_passed, kind="", extra_protected=()):
+    paths = [str(path) for path in (diff_paths or [])]
+    protected = tuple(PROTECTED_PATHS) + tuple(extra_protected or ())
+    hits = sorted({path for path in paths if any(t.lower() in path.lower() for t in protected)})
+    files, total = len(set(paths)), int(added or 0) + int(deleted or 0)
+    passed = len(executed_checks_passed) if isinstance(executed_checks_passed, (list, tuple, set)) else int(executed_checks_passed or 0)
+    reasons = []
+    if hits: reasons.append("Protected path changed: " + ", ".join(hits[:5]))
+    tests = sorted({path for path in paths if TEST_CI_PATH.search(path)}) if kind == "ci" else []
+    if tests: reasons.append("Test or CI files changed during ci repair: " + ", ".join(tests[:5]))
+    if files > 5: reasons.append(f"{files} changed files exceeds 5.")
+    if total > 150: reasons.append(f"{total} changed lines exceeds 150.")
+    if passed < 1: reasons.append("No executed check passed.")
+    if reasons: return "high", reasons
+    if files <= 5 and total <= 150 and passed >= 1: return "low", [f"{files} changed files and {total} changed lines within limits; {passed} check(s) passed."]
+    return "medium", ["Changes fall between low and high risk thresholds."]
+
+
+def _validate_review(data):
+    if (not isinstance(data, dict) or data.get("verdict") not in REVIEW_VERDICTS or data.get("impact") not in IMPACT_ORDER
+            or not isinstance(data.get("findings"), list) or not all(isinstance(item, str) for item in data["findings"])):
+        raise ValueError("Review needs valid verdict, impact and findings.")
+    return dict(verdict=data["verdict"], impact=data["impact"], findings=[" ".join(x.split())[:300] for x in data["findings"][:20]])
 
 
 def _on_signal(signum: int, _frame: object) -> None:
@@ -227,10 +259,11 @@ class Client:
             **({"partial": True} if partial else {}),
         })
 
-    def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None) -> int:
+    def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None, **extra) -> int:
         self.req("POST", "/result", {
             "status": status, "summary": redact(summary, self.grant), "question": redact(question, self.grant),
             "files": files or {}, "tested": [redact(item, self.grant) for item in (tested or [])],
+            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks") if key in extra},
         })
         return 0 if status != "failed" else 1
 
@@ -367,7 +400,7 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
         "code change is unnecessary. If blocked, put the key fact, a recommendation and one "
         "alternative in the question field. Ask for one decision in under 80 words.\n\n" + prompt
     )
-    key = "decision" if role == "planner" else "outcome"
+    key = "decision" if role == "planner" else "verdict" if role == "reviewer" else "outcome"
     cfg_path = None
     try:
         cfg_path = write_opencode_config(home, getattr(client, "base_url", ""), client.grant, [model])
@@ -446,7 +479,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
     deadline = task.get("deadline")
     kind, check_cmd, steps = (task.get("kind") or "").strip(), (task.get("check") or "").strip(), task.get("steps") or DEFAULT_STEPS
     is_check = lambda s: s.get("key") == "check" or (s.get("name", "").strip().lower() == "check" and not s.get("do", "").strip())
+    is_review = lambda s: s.get("review") is True or s.get("name", "").strip().lower() == "pr review"
     repo, home, tested = work_dir / "repo", Path(os.environ.get("HOME") or str(work_dir / "home")), []
+    executed = []
     unpack_source(client.req("GET", "/source"), repo)
     baseline = scan_repo(repo)
     cp = task.get("checkpoint") if isinstance(task.get("checkpoint"), dict) else None
@@ -504,6 +539,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
             client.log("run", f"Ran {cut(cmd, 80)}: {'passed' if ok else 'failed'}")
             if ok:
                 tested.append(f"ran `{cmd}`: passed")
+                if cmd not in executed:
+                    executed.append(cmd)
                 return None
             if not repair or attempt == 2:
                 raise RuntimeError(f"{label} failed: `{cut(cmd, 300)}`: {cut(output, 600, client.grant)}")
@@ -518,6 +555,17 @@ def execute_task(client: Client, work_dir: Path) -> int:
             if early := _check_early(ans, "outcome", "pr", "implementer"):
                 return early
         return None
+
+    def impact_for(files: dict) -> tuple[str, list[str]]:
+        added = deleted = 0
+        for rel, encoded in files.items():
+            old = baseline.get(rel, b"").decode("utf-8", "replace").splitlines()
+            new = (base64.b64decode(encoded) if encoded is not None else b"").decode("utf-8", "replace").splitlines()
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new).get_opcodes():
+                deleted += i2 - i1 if tag in ("replace", "delete") else 0
+                added += j2 - j1 if tag in ("replace", "insert") else 0
+        return _classify_impact(sorted(files), added, deleted, len(executed), kind,
+                                task.get("extra_protected") or ())
 
     if kind == "check":
         run_check(check_cmd)
@@ -538,7 +586,10 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     p.write_text(_resolve_conflict(p.read_text(encoding="utf-8")), encoding="utf-8")
                     client.log("edit", f"Resolved conflict in {rel}")
                 run_check(check_cmd, label="Conflict check")
-                return client.result("pr", summary=f"Resolved conflicts in {', '.join(targets)}.", files=current_diff(), tested=tested)
+                files = current_diff()
+                impact, reasons = impact_for(files)
+                return client.result("pr", summary=f"Resolved conflicts in {', '.join(targets)}.", files=files,
+                                     tested=tested, impact=impact, impact_reasons=reasons, checks=executed)
             edited = "NOTE.md"
             for i in range(start_index, len(steps)):
                 step = steps[i]
@@ -561,7 +612,10 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     tested.append(f"scripted edit applied to {edited}")
                 completed = i + 1
                 client.checkpoint(i + 1, summary, current_diff(), plan, check_cmd)
-            return client.result("pr", summary=f"Scripted change to {edited}.", files=current_diff(), tested=tested)
+            files = current_diff()
+            impact, reasons = impact_for(files)
+            return client.result("pr", summary=f"Scripted change to {edited}.", files=files, tested=tested,
+                                 impact=impact, impact_reasons=reasons, checks=executed)
         except Exception:
             checkpoint_partial()
             raise
@@ -578,30 +632,75 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if recent := task.get("recent_messages"):
             lines = [f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent]
             ticket += "\n\nRecent conversation:\n" + "\n".join(lines)
+        review_step = next((s for s in steps if is_review(s)), None)
+
+        def call_readonly(step, prompt, role, model):
+            before_modes = {}
+            before = scan_repo(repo, before_modes)
+            ans = call_opencode(client, repo, home, model, prompt, role, deadline=deadline)
+            after_modes = {}
+            if (scan_repo(repo, after_modes) != before or after_modes != before_modes
+                    or any(p.is_symlink() for p in repo.rglob("*"))):
+                restore_repo(repo, before, before_modes)
+                client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
+            return ans
+
+        def run_review(files: dict) -> dict:
+            paths = sorted(files)
+            det_impact, reasons = impact_for(files)
+            model = review_step.get("model") or task.get("review_model") or task["default_model"]
+            preview = "".join("".join(difflib.unified_diff(
+                baseline.get(rel, b"").decode("utf-8", "replace").splitlines(True),
+                (base64.b64decode(enc) if enc is not None else b"").decode("utf-8", "replace").splitlines(True),
+                fromfile=f"a/{rel}", tofile=f"b/{rel}")) for rel, enc in sorted(files.items()))[:16000]
+            prompt = (
+                f"PR reviewer in {repo} (read-only).\nStep: {review_step.get('name', 'PR Review')}\nDo: {review_step.get('do', '')}\n"
+                f"Deterministic impact: {det_impact} ({'; '.join(reasons)}).\nChanged paths: {', '.join(paths)}\n"
+                f"Diff:\n{preview}\n\nTicket:\n{ticket}\n\nReply with ONLY strict JSON: "
+                "{\"verdict\":\"approve|revise|escalate\",\"impact\":\"low|medium|high\",\"findings\":[\"short finding\"]}."
+            )
+            ans = call_readonly(review_step, prompt, "reviewer", model)
+            try:
+                return {**_validate_review(ans), "model": model}
+            except ValueError as exc:
+                raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
+
+        if kind == "conflict":
+            targets = list(task.get("conflict_files") or []) or [r for r, d in scan_repo(repo).items() if b"<<<<<<< " in d and b">>>>>>> " in d]
+            if targets:
+                prompt = (
+                    f"Implementer in {repo}.\nResolve only the merge conflicts in: {', '.join(targets)}. "
+                    "Preserve both sides' intent cleanly and leave no conflict markers. Do not make unrelated changes.\n\n"
+                    f"Ticket:\n{ticket}\n\nReply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested."
+                )
+                ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
+                if isinstance(ans.get("tested"), list):
+                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
+                if early := _check_early(ans, "outcome", "pr", "implementer"):
+                    return finish_early(early)
+                summary = str(ans.get("summary") or summary)
+            if early := run_check(check_cmd, ticket, repair=True, label="Conflict check"):
+                return finish_early(early)
+            return client.result("pr", summary=summary or f"Resolved conflicts in {', '.join(targets)}.", files=current_diff(), tested=tested)
         saw_check = any(is_check(s) for s in steps[:start_index])
         for i in range(start_index, len(steps)):
             step = steps[i]
-            if is_check(step):
+            if is_review(step):
+                pass
+            elif is_check(step):
                 saw_check = True
                 cmd = check_cmd or planner_cmd
                 if early := run_check(cmd, ticket, repair=True):
                     return finish_early(early)
                 summary = "Tests passed." if cmd else "No check command configured."
             elif step.get("read_only"):
-                before_modes = {}
-                before = scan_repo(repo, before_modes)
                 prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner", deadline=deadline)
-                after_modes = {}
-                if (scan_repo(repo, after_modes) != before or after_modes != before_modes
-                        or any(p.is_symlink() for p in repo.rglob("*"))):
-                    restore_repo(repo, before, before_modes)
-                    client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
+                ans = call_readonly(step, prompt, "planner", step.get("model") or task["default_model"])
                 if early := _check_early(ans, "decision", "build", "planner"):
                     return finish_early(early)
                 plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), check_command(str(ans.get("test_command") or planner_cmd))
             else:
-                later = [s["name"] for s in steps[i+1:] if not is_check(s) and not s.get("read_only")]
+                later = [s["name"] for s in steps[i+1:] if not is_check(s) and not is_review(s) and not s.get("read_only")]
                 outcome = "continue" if later else "pr"
                 scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, "
                          "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
@@ -624,7 +723,35 @@ def execute_task(client: Client, work_dir: Path) -> int:
             if kind == "message":
                 return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
             raise RuntimeError("Implementer reported a PR but changed no files.")
-        return client.result("pr", summary=summary, files=final_files, tested=tested)
+        impact, reasons = impact_for(final_files)
+        review = run_review(final_files) if review_step else None
+        if review:
+            if review["verdict"] == "revise":
+                client.log("say", "Reviewer requested revision; asking implementer to repair once.")
+                findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
+                prompt = (
+                    "The PR reviewer requested changes. Fix the findings and reply with JSON "
+                    "(outcome, summary, question, reason, tested). Current-run edits are pending changes relative to the base; keep them.\n"
+                    f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
+                )
+                ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
+                if isinstance(ans.get("tested"), list):
+                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
+                if early := _check_early(ans, "outcome", "pr", "implementer"):
+                    return finish_early(early)
+                summary = str(ans.get("summary") or summary)
+                if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
+                    return finish_early(early)
+                final_files = current_diff()
+                if not final_files:
+                    raise RuntimeError("Implementer reported a PR but changed no files.")
+                impact, reasons = impact_for(final_files)
+                review = run_review(final_files)
+            if IMPACT_ORDER[review["impact"]] > IMPACT_ORDER[impact]:
+                reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
+            impact = max(impact, review["impact"], key=IMPACT_ORDER.get)
+        extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
+        return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
     except Exception:
         checkpoint_partial()
         raise

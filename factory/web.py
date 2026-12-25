@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import math
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from threading import BoundedSemaphore, Lock
 from urllib.parse import urlencode
 
 import httpx
+import mistune
+import nh3
 from cryptography.fernet import Fernet
 from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory
 from werkzeug.exceptions import HTTPException
@@ -47,6 +50,38 @@ class Snapshot:
     checksum: str
     base: tuple | None
     delta: str | None
+
+
+MD_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "a", "code", "pre", "em", "strong", "blockquote", "hr", "br"}
+STALE_CONFLICT = re.compile(r"The conflict merge state is no longer available\.?", re.I)
+markdown = mistune.create_markdown(escape=False)
+
+
+def render_md(text):
+    return nh3.clean(markdown(text or ""), tags=MD_TAGS, attributes={"a": {"href"}}, url_schemes={"http", "https"},
+                     clean_content_tags={"script", "style"}, link_rel="noopener noreferrer",
+                     set_tag_attribute_values={"a": {"target": "_blank"}})
+
+
+def clean_text(value):
+    out = re.sub(r"[^\S\n]+", " ", STALE_CONFLICT.sub("", value if isinstance(value, str) else "")).strip()
+    return "" if re.fullmatch(r"(Update failed|Conflict fix failed|Conflict failed):?", out, re.I) else out
+
+
+def render_inline(text):
+    html = render_md(text).strip()
+    return html[3:-4] if html.startswith("<p>") and html.endswith("</p>") and "<p>" not in html[3:-4] else html
+
+
+def render_ticket(ticket):
+    t = dict(ticket)
+    t["summary_html"] = render_md(clean_text(t.get("summary")))
+    t["question_html"] = render_md(t.get("question") or "")
+    t["failure_html"] = render_md(clean_text(t.get("failure")))
+    t["messages"] = [dict(m, text_html=render_md(clean_text(m.get("text")) if m.get("who") == "agent"
+                                                else (m.get("text") or ""))) for m in t.get("messages") or []]
+    t["tested_html"] = [render_inline(str(item)) for item in (t.get("tested") if isinstance(t.get("tested"), list) else [])]
+    return t
 
 
 def digest(value):
@@ -340,7 +375,7 @@ def create_app(engine, db, config, providers=None):
             if cached is None or revision != cached.revision:
                 data = dict(engine.state())
                 data.pop("now", None)
-                tickets = data.pop("tickets")
+                tickets = [render_ticket(t) for t in data.pop("tickets")]
                 encoded = app.json.dumps(tickets, separators=(",", ":"))
                 old = {t["number"]: t for t in cached.rows} if cached else {}
                 changed = [t for t in tickets if old.get(t["number"]) != t]
@@ -448,6 +483,8 @@ def create_app(engine, db, config, providers=None):
                 outcome = "conflict"
                 return error(409, "Someone is already acting on this. Refresh before trying again.")
             outcome = "ok"
+            if isinstance(result.get("ticket"), dict):
+                result = dict(result, ticket=render_ticket(result["ticket"]))
             return jsonify(dict(result, ok=True))
         finally:
             ids = fields["tickets"] if cmd in ("dismiss", "undo") else [ticket or 0]

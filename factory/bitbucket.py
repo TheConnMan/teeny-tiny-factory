@@ -227,6 +227,11 @@ class Bitbucket:
                 return existing
             return self._norm_comment(self._call(self._raw_pull(number)[1].comment, full))
 
+    def commits(self, branch=None):
+        rev = branch or ((self._repository().data or {}).get("mainbranch") or {}).get("name") or "main"
+        return [dict(sha=row.get("hash", ""), message=row.get("message", "")) for row in
+                self._pages(f"repositories/{self._ws}/{self._slug}/commits/{rev}", params={"pagelen": 100}) if isinstance(row, dict)]
+
     def workflow(self):
         repo = self._repository()
         try:
