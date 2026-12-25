@@ -433,17 +433,14 @@ def create_app(engine, db, config, providers=None):
         if cmd != "settings":
             fields = {k: v for k, v in fields.items() if k in {"number", "sha", "text", "id", "t"}}
         if cmd == "settings":
-            if "labels" in fields:
-                try:
-                    fields["labels"] = json.loads(fields["labels"])
-                except (ValueError, RecursionError):
-                    return error(400, "Invalid labels.")
-            if "workflow_edit" in fields and fields["workflow_edit"] != "reset":
-                try:
-                    fields["workflow_edit"] = json.loads(fields["workflow_edit"])
-                    if not isinstance(fields["workflow_edit"], list): raise ValueError
-                except (ValueError, RecursionError):
-                    return error(400, "Invalid workflow steps.")
+            for key, message in (("labels", "Invalid labels."), ("workflow_edit", "Invalid workflow steps.")):
+                if key in fields and not (key == "workflow_edit" and fields[key] == "reset"):
+                    try:
+                        fields[key] = json.loads(fields[key])
+                        if key == "workflow_edit" and not isinstance(fields[key], list):
+                            raise ValueError
+                    except (ValueError, RecursionError):
+                        return error(400, message)
             problem = validate_settings(fields, config["TF_REPO"])
             if problem:
                 key, message = problem
@@ -491,8 +488,7 @@ def create_app(engine, db, config, providers=None):
         cmd = {"merge/cancel": "cancel_merge", "undismiss": "undo"}.get(route, route.replace("-", "_"))
         app.add_url_rule("/api/" + route, view_func=action, defaults={"cmd": cmd}, methods=["POST"])
     for cmd in ("dismiss", "run_ci"):
-        app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action,
-                         defaults={"cmd": cmd}, methods=["POST"])
+        app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action, defaults={"cmd": cmd}, methods=["POST"])
 
     # Leave request threads available for actions and readiness during reconnect storms.
     stream_slots = BoundedSemaphore(112)

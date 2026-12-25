@@ -292,6 +292,11 @@ class GitHub:
         if result.get("merged") is not True: raise ValueError("GitHub did not merge the pull request.")
         return result
 
+    def update_branch(self, number, sha):
+        self._current(number, sha)
+        return _json(self._request("PUT", f"{self._root}/pulls/{number}/update-branch",
+                                   json={"expected_head_sha": sha}))
+
     def close(self, number, sha):
         self._current(number, sha)
         return self._json("PATCH", f"{self._root}/pulls/{number}", input={"state": "closed"})
@@ -313,5 +318,5 @@ class GitHub:
         return data.decode() if isinstance(data, bytes) else str(data)
 
     def commits(self, branch=None):
-        return [dict(sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
+        return [dict(row, sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
                 for row in self._pages("/commits", **({"sha": branch} if branch else {}))]

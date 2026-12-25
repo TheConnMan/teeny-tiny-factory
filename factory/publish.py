@@ -21,38 +21,38 @@ class PublicationUnconfirmed(ValueError):
         self.sha, self.number = sha, number
 
 def _path(path):
-    if (
-        not isinstance(path, str)
-        or path.startswith(":")
-        or re.search(r"[\x00-\x1f\\\x7f]", path)
-        or any(p.lower() in ("", ".", "..", ".git") for p in path.split("/"))
-    ):
+    if (not isinstance(path, str) or path.startswith(":")
+            or re.search(r"[\x00-\x1f\\\x7f]", path)
+            or any(p.lower() in ("", ".", "..", ".git") for p in path.split("/"))):
         raise ValueError("Unsafe repository path.")
     return path
 
 def _generated(path):
-    return (
-        any(
-            p in (".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-            or p.endswith(".egg-info")
-            for p in path.split("/")
-        )
-        or path.endswith((".pyc", ".pyo"))
-        or (path.split("/")[-1] in (".coverage", ".DS_Store"))
-    )
+    parts = path.split("/")
+    return (any(p in (".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+                or p.endswith(".egg-info") for p in parts)
+            or path.endswith((".pyc", ".pyo"))
+            or parts[-1] in (".coverage", ".DS_Store"))
 
 def _ci(path):
-    return path.startswith((".github/", ".circleci/", ".buildkite/", ".gitlab/", ".woodpecker")) or path in (
-        ".gitlab-ci.yml",
-        ".travis.yml",
-        "azure-pipelines.yml",
-        "appveyor.yml",
-        "Jenkinsfile",
-        "bitbucket-pipelines.yml",
-        ".drone.yml",
-        "cloudbuild.yaml",
-        "cloudbuild.yml",
-    )
+    return path.startswith((".github/", ".circleci/", ".buildkite/", ".gitlab/", ".woodpecker")) or path in {
+        ".gitlab-ci.yml", ".travis.yml", "azure-pipelines.yml", "appveyor.yml", "Jenkinsfile",
+        "bitbucket-pipelines.yml", ".drone.yml", "cloudbuild.yaml", "cloudbuild.yml",
+    }
+
+
+def _check_markers(data, message):
+    if re.search(rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)", data):
+        raise ValueError(message)
+
+
+def _validate_meta(meta, branch, default, sha):
+    head, base = meta["head"], meta["base"]
+    if (branch != meta["branch"] or default != meta["default"] or base != (head or meta["default_sha"])
+            or not all(re.fullmatch("[a-f0-9]{40}", x) for x in (base, meta["default_sha"]))
+            or (meta["conflict"] and (not head or sha != meta["default_sha"]))):
+        raise ValueError("Invalid or stale publication base.")
+    return head, base
 
 def _lines(data):
     if b"\0" in data: raise ValueError("Cannot verify a binary conflict.")
@@ -123,8 +123,8 @@ def _apply(git, directory, meta, files):
             continue
         if type(encoded) is not str or not encoded.isascii(): raise ValueError("Expected base64 file content.")
         data = base64.b64decode(encoded, validate=True)
-        if meta["conflict"] and re.search(rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)", data):
-            raise ValueError("Lost resolution or remaining conflict markers.")
+        if meta["conflict"]:
+            _check_markers(data, "Lost resolution or remaining conflict markers.")
         mode = merged.get(path, ("100644",))[0]
         result[path] = mode, git("hash-object", "-w", "--stdin", data=data).decode().strip()
 
@@ -149,14 +149,14 @@ def _apply(git, directory, meta, files):
         if path.startswith(".github/workflows/") and baseline.get(path) != result.get(path):
             raise ValueError("Workflow changes are forbidden.")
     if meta["conflict"]:
-        if not conflicts and result != merged: raise ValueError("Clean merge must match Git.")
-        for path in merged:
-            if path not in conflicts:
-                if path not in result: raise ValueError("Lost merged file " + path)
-            elif path in result and re.search(
-                    rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)",
-                    git("cat-file", "blob", result[path][1])):
-                raise ValueError("Remaining conflict markers in " + path)
+        if not conflicts and result != merged:
+            raise ValueError("Clean merge must match Git.")
+        for path in (p for p in merged if p not in conflicts):
+            if path not in result:
+                raise ValueError("Lost merged file " + path)
+        for path in set(conflicts) & result.keys():
+            _check_markers(git("cat-file", "blob", result[path][1]),
+                           "Remaining conflict markers in " + path)
     index = "".join(f"{mode} {sha}\t{p}\0" for p, (mode, sha) in sorted(result.items()))
     git("update-index", "-z", "--index-info", data=index.encode())
     tree = git("write-tree").decode().strip()
@@ -169,11 +169,8 @@ class Publisher:
 
     @contextmanager
     def _repo(self, number, branch, deadline=None):
-        if (
-            type(number) != int
-            or number < 1
-            or not re.fullmatch(rf"teeny-tiny/{number}-[0-9]+", branch, re.ASCII)
-        ):
+        if (type(number) != int or number < 1
+                or not re.fullmatch(rf"teeny-tiny/{number}-[0-9]+", branch, re.ASCII)):
             raise ValueError("Invalid factory branch.")
         host = self.host
         remote_url, auth_header, default = host.git_remote()
@@ -188,27 +185,16 @@ class Publisher:
                     "GIT_TERMINAL_PROMPT": "0",
                 }
                 if auth_header:
-                    env.update(
-                        GIT_CONFIG_COUNT="1",
-                        GIT_CONFIG_KEY_0="http.extraHeader",
-                        GIT_CONFIG_VALUE_0="Authorization: " + auth_header,
-                    )
+                    env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader",
+                               GIT_CONFIG_VALUE_0="Authorization: " + auth_header)
                 if date:
-                    for role in ("AUTHOR", "COMMITTER"):
-                        env[f"GIT_{role}_NAME"] = host.login
-                        env[f"GIT_{role}_EMAIL"] = host.author_email
-                        env[f"GIT_{role}_DATE"] = f"@{date} +0000"
+                    env.update({f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
+                                for field, value in (("NAME", host.login), ("EMAIL", host.author_email),
+                                                     ("DATE", f"@{date} +0000"))})
                 timeout = 120 if deadline is None else min(120, max(0, deadline - time.time()))
                 try:
-                    proc = subprocess.run(
-                        ["git", *args],
-                        check=False,
-                        cwd=directory,
-                        env=env,
-                        input=data,
-                        capture_output=True,
-                        timeout=timeout,
-                    )
+                    proc = subprocess.run(["git", *args], check=False, cwd=directory, env=env,
+                                          input=data, capture_output=True, timeout=timeout)
                 except subprocess.TimeoutExpired:
                     raise RuntimeError(f"Git {args[0]} timed out.") from None
                 if proc.returncode not in (0, allow): raise RuntimeError(f"Git {args[0]} failed.")
@@ -228,16 +214,11 @@ class Publisher:
 
     def prepare(self, number, branch, head, conflict=False, deadline=None):
         with self._repo(number, branch, deadline) as (git, _, default, sha, remote, _):
-            if remote != head or (conflict and not head): raise ValueError("Unexpected branch head.")
-            meta = {
-                "branch": branch,
-                "head": head,
-                "base": head or sha,
-                "default": default,
-                "default_sha": sha,
-                "conflict": conflict,
-                "date": int(time.time()),
-            }
+            if remote != head or (conflict and not head):
+                raise ValueError("Unexpected branch head.")
+            meta = {"branch": branch, "head": head, "base": head or sha, "default": default,
+                    "default_sha": sha, "conflict": conflict, "date": int(time.time())}
+            _validate_meta(meta, branch, default, sha)
             _, merged, _, meta["conflict_files"] = _snapshot(git, meta)
             return _archive(git, merged), meta
 
@@ -245,11 +226,7 @@ class Publisher:
         host = self.host
         deadline = deadline if deadline is not None else meta.get("deadline") or time.time() + 2
         with self._repo(number, branch, deadline) as (git, directory, default, sha, remote, remote_url):
-            head, base = meta["head"], meta["base"]
-            if (branch != meta["branch"] or default != meta["default"] or base != (head or meta["default_sha"])
-                    or not all(re.fullmatch("[a-f0-9]{40}", x) for x in (base, meta["default_sha"]))
-                    or (meta["conflict"] and (not head or sha != meta["default_sha"]))):
-                raise ValueError("Invalid or stale publication base.")
+            head, base = _validate_meta(meta, branch, default, sha)
             tree, changed = _apply(git, directory, meta, files)
             if meta.get("repair_ci") and any(_ci(p) or re.search(
                     r"(?i)(^|[/_.-])(tests?|specs?|__tests__)([/_.-]|$)|Test\.[^.]+$", p) for p in changed):
@@ -263,27 +240,19 @@ class Publisher:
             else:
                 message = title.strip() or "Update"
                 # Keep CI held on subsequent revisions of a PR that still edits CI config.
-                pr_files = git(
-                    "diff", "--name-only", "--no-renames",
-                    git("merge-base", base, sha).decode().strip() if not meta["conflict"] else sha,
-                    tree,
-                ).decode().splitlines()
+                pr_files = git("diff", "--name-only", "--no-renames",
+                               git("merge-base", base, sha).decode().strip() if not meta["conflict"] else sha,
+                               tree).decode().splitlines()
                 if not auto_ci or any(_ci(p) for p in pr_files) or any(map(_ci, changed)):
                     message += "\n\n[skip ci]"
                 # A resumed run rebuilds exactly the same object after a lost push response.
-                commit = (
-                    git("commit-tree", tree, *parents, data=(message + "\n").encode(), date=meta["date"])
-                    .decode()
-                    .strip()
-                )
-            if remote not in (head, commit): raise ValueError("Branch moved before publication.")
+                commit = git("commit-tree", tree, *parents, data=(message + "\n").encode(),
+                             date=meta["date"]).decode().strip()
+            if remote not in (head, commit):
+                raise ValueError("Branch moved before publication.")
             pull = host.find_pull(branch)
-            if pull and (
-                not host.owned_pull(pull)
-                or pull["state"] != "open"
-                or pull["base"]["ref"] != default
-                or pull["head"]["sha"] != remote
-            ):
+            if pull and (not host.owned_pull(pull) or pull["state"] != "open"
+                         or pull["base"]["ref"] != default or pull["head"]["sha"] != remote):
                 raise ValueError("Unexpected pull request.")
             if head and not pull: raise ValueError("Missing bot pull request.")
             if remote != commit:
@@ -296,7 +265,8 @@ class Publisher:
                     current = host.pull(pull["number"], timeout=min(10, remaining))
                     if (not host.owned_pull(current) or current["number"] != pull["number"]
                             or current["state"] != "open" or current["head"]["ref"] != branch
-                            or current["base"]["ref"] != default):
+                            or current["base"]["ref"] != default
+                            or current["head"]["sha"] not in (commit, remote)):
                         raise ValueError("Unexpected published pull request.")
                     if current["head"]["sha"] == commit: return current
                     if current["head"]["sha"] != remote: raise ValueError("Unexpected published pull request.")

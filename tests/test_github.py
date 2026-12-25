@@ -311,6 +311,19 @@ def test_merge_close_reopen(github):
         assert json.loads(request.content) == {"state": state}
 
 
+def test_update_branch_checks_head_and_sends_expected_sha(github):
+    gh, pending, calls = github
+    updated = {"message": "Updating", "url": "https://api.github.com/repos/owner/project/pulls/4"}
+    pending.extend([PULL, updated, PULL])
+    assert gh.update_branch(4, HEAD["sha"]) == updated
+    assert calls[1].method == "PUT"
+    assert calls[1].url.path == ROOT + "/pulls/4/update-branch"
+    assert json.loads(calls[1].content) == {"expected_head_sha": HEAD["sha"]}
+    with pytest.raises(ValueError, match="changed"):
+        gh.update_branch(4, "b" * 40)
+    assert [r.method for r in calls[2:]] == ["GET"]
+
+
 def test_rerun_exact_revision(github):
     gh, pending, calls, _ = github
     others = [
