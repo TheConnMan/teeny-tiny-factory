@@ -139,118 +139,33 @@ export const personRow = (p, i) => h('div.person',
   h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
-const WF_MAX = 8;
-const readWorkflowStep = (src = {}) => {
-  const dom = src?.nodeType === 1, get = (key) => $('[data-wf="' + key + '"]', src);
-  const text = (key) => (dom ? get(key)?.value ?? '' : src[key] ?? '').trim();
-  return {
-    name: dom ? text('name') : String(src.name ?? src.key ?? '').trim(),
-    do: dom ? text('do') : String(src.do ?? '').trim(),
-    read_only: dom ? !!get('read_only')?.checked : src.read_only === true,
-    model: dom ? text('model') : typeof src.model === 'string' ? src.model.trim() : ''
-  };
-};
-const readWorkflowSteps = (set) => (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
-  .filter((s) => s && typeof s === 'object').map(readWorkflowStep);
-
-function wfRow(st, i, total) {
-  const n = i + 1;
-  return h('li.wf-row', { 'data-wf-row': '' }, h('div.wf-row-head',
-      h('span.wf-step-num', { text: n + '.' }),
-      fieldInput({ class: 'wf-name', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
-        'aria-label': `Step ${n} name`, spellcheck: null }),
-      h('div.wf-row-tools',
-        btn('button.icon-btn', { 'data-wf-up': '', 'aria-label': `Move step ${n} up`, disabled: i === 0 }, icon('arrowUp', 14)),
-        btn('button.icon-btn.is-down', { 'data-wf-down': '', 'aria-label': `Move step ${n} down`, disabled: i === total - 1 }, icon('arrowUp', 14)),
-        btn('button.icon-btn.danger', { 'data-wf-del': '', 'aria-label': `Delete step ${n}`, disabled: total <= 1 }, icon('x', 14)))),
-    h('label.wf-field', h('span', { text: 'Instructions' }),
-      h('textarea.in.wf-do', { rows: '8', 'data-wf': 'do', 'aria-label': `Step ${n} instructions`,
-        placeholder: 'What this step should do', text: st.do })),
-    h('div.wf-row-meta',
-      h('label.wf-check', h('input', { type: 'checkbox', 'data-wf': 'read_only', checked: st.read_only }),
-        h('span', { text: 'Read only' })),
-      h('label.wf-model-label', h('span', { text: 'Model (optional)' }),
-        fieldInput({ class: 'wf-model', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
-          'aria-label': `Step ${n} model (optional)` }))));
+function workflowEditUrl(set) {
+  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
+  if (!repo) return '';
+  const base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
+  const path = repo.split('/').map(encodeURIComponent).join('/'), branch = encodeURIComponent(base);
+  return S.data?.code === 'bitbucket'
+    ? `https://bitbucket.org/${path}/src/${branch}/tiny-factory.yaml?mode=edit`
+    : `https://github.com/${path}/edit/${branch}/tiny-factory.yaml`;
 }
 
 function buildWorkflowSection(set) {
-  const steps = readWorkflowSteps(set);
+  const steps = (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
+    .filter((s) => s && typeof s === 'object');
   const wfText = typeof set.workflow === 'string' ? set.workflow : '', wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
-  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, ''), base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
-  const checkRow = h('div.wf-check-row', h('span.wf-step-num', { 'data-wf-check-num': '', text: `${steps.length + 1}.` }),
+  const checkRow = h('div.wf-check-row', h('span.wf-step-num', { text: `${steps.length + 1}.` }),
     h('span.wf-step-name', { text: 'Check' }), h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }));
+  const editUrl = workflowEditUrl(set), codeName = S.data?.code === 'bitbucket' ? 'Bitbucket' : 'GitHub';
   const section = adminSection('Workflow', '', [
-    h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
+    h('p.hint.wf-help', { text: 'Steps come from tiny-factory.yaml in the repository. Setup, Check and timeout stay there too.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr })], 'wf-sec', {},
-    repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: 'Edit on GitHub' })));
-  const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
-  const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
-  const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
-  const resetNote = h('div.wf-reset-note', { role: 'status', hidden: true },
-    h('span', { text: 'Repository steps will be restored when you save.' }), btn('button.btn.sm', { 'data-wf-cancel-reset': '' }, h('span', { text: 'Keep editing' })));
-  const editor = h('div.wf-editor', { 'data-wf-editor': '' });
-  const rows = () => $$('[data-wf-row]', list);
-  const sync = () => {
-    const all = rows();
-    all.forEach((row, i) => {
-      const n = i + 1;
-      for (const field of $$('[data-wf][aria-label]', row)) field.ariaLabel = field.ariaLabel.replace(/^Step [0-9]+/, 'Step ' + n);
-      $('.wf-step-num', row).textContent = n + '.';
-      for (const [key, label] of [['up', 'Move step % up'], ['down', 'Move step % down'], ['del', 'Delete step %']]) {
-        const b = $(`[data-wf-${key}]`, row);
-        if (!b) continue;
-        b.setAttribute('aria-label', label.replace('%', n));
-        b.disabled = key === 'up' ? i === 0 : key === 'down' ? i === all.length - 1 : all.length <= 1;
-      }
-    });
-    addBtn.disabled = all.length >= WF_MAX;
-    resetBtn.hidden = !set.workflow_custom;
-    const count = $('[data-wf-count]', editor);
-    if (count) count.textContent = `${all.length} of ${WF_MAX}`;
-    $('[data-wf-check-num]', section).textContent = `${all.length + 1}.`;
-  };
-  const changed = () => { sync(); setAdminDirty(true); };
-  list.replaceChildren(...steps.map((st, i) => wfRow(st, i, steps.length)));
-  list.addEventListener('click', (e) => {
-    const b = e.target.closest('button'), row = b?.closest('[data-wf-row]');
-    if (!row) return;
-    let focus = null;
-    if (b.hasAttribute('data-wf-del')) {
-      if (rows().length <= 1) return;
-      const next = row.nextElementSibling || row.previousElementSibling;
-      row.remove();
-      focus = next || rows()[0];
-    } else if (b.hasAttribute('data-wf-up') && row.previousElementSibling) list.insertBefore(row, row.previousElementSibling);
-    else if (b.hasAttribute('data-wf-down') && row.nextElementSibling) list.insertBefore(row.nextElementSibling, row);
-    else return;
-    changed();
-    if (focus) $('[data-wf="name"]', focus)?.focus();
-  });
-  addBtn.onclick = () => {
-    const all = rows();
-    if (all.length >= WF_MAX) return;
-    const row = wfRow(readWorkflowStep(), all.length, all.length + 1);
-    list.append(row);
-    changed();
-    $('[data-wf="name"]', row)?.focus();
-  };
-  const setReset = (on) => {
-    if (on) editor.dataset.wfReset = 'true'; else delete editor.dataset.wfReset;
-    list.hidden = on; addBtn.hidden = on; resetNote.hidden = !on;
-    resetBtn.hidden = on || !set.workflow_custom;
-    if (on) setAdminDirty(true); else changed();
-  };
-  resetBtn.onclick = () => {
-    if (!confirm('Reset workflow steps to the repository version? Save changes to apply.')) return;
-    setReset(true);
-  };
-  $('[data-wf-cancel-reset]', resetNote).onclick = () => setReset(false);
-  editor.append(h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
-    list, checkRow, resetNote, h('div.wf-editor-actions', addBtn, resetBtn));
-  section.append(editor, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
-      h('div.code-box', h('pre', { text: wfText }))));
-  sync();
+    editUrl && extLink(editUrl, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: `Edit on ${codeName}` })));
+  const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' },
+    ...steps.map((st, i) => h('li.wf-step', h('span.wf-step-num', { text: `${i + 1}.` }),
+      h('span.wf-step-name', { text: st.name || st.key || '' }),
+      st.read_only && h('span.wf-tag', { text: 'read only' }))));
+  section.append(list, checkRow, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
+    h('div.code-box', h('pre', { text: wfText }))));
   return section;
 }
 
@@ -553,7 +468,7 @@ function buildAdminView() {
   form.addEventListener('submit', onSaveSettings);
   form.addEventListener('input', () => { defaultModelDraft = false; });
   form.addEventListener('click', (e) => {
-    if (e.target.closest('[data-wf-add],[data-wf-del],[data-wf-up],[data-wf-down],[data-wf-reset],[data-wf-cancel-reset],[data-add-person],[data-remove-person]')) defaultModelDraft = false;
+    if (e.target.closest('[data-add-person],[data-remove-person]')) defaultModelDraft = false;
   });
   return form;
 }
@@ -681,9 +596,6 @@ function serializeSettings(form) {
   if (form.elements.auto_merge_level) params.set('auto_merge_level', val('auto_merge_level'));
   params.set('workflow_revision', set.workflow_revision);
   params.set('default_model', $('#f-default_model')?.value ?? set.default_model ?? '');
-  const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
-  const steps = editor ? $$('[data-wf-row]', editor).map(readWorkflowStep) : [];
-  if (reset || JSON.stringify(steps) !== JSON.stringify(readWorkflowSteps(set))) params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
   return params;
 }
 

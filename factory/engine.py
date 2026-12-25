@@ -206,8 +206,6 @@ class Engine:
             saved = self.store.get("settings", {}, c=c)
         settings = {k: saved.get(k, v) for k, v in self.defaults.items()}
         settings["labels"] = saved.get("start_labels", {}).get(self.ticket_source, self.defaults["labels"])
-        custom = saved.get("custom_steps")
-        settings["workflow_custom"] = custom is not None
         settings["workflow"] = self.store.get("workflow", "", c=c)
         provider = getattr(self, "providers", None)
         version, model = provider.model_config(c) if provider else (None, None)
@@ -215,9 +213,9 @@ class Engine:
         if model and model.get("model"):
             settings["default_model"] = model["model"]
         settings["workflow_revision"] = hashlib.sha256(repr((
-            settings["workflow"], custom, settings["default_model"], version if model else None)).encode()).hexdigest()
+            settings["workflow"], settings["default_model"], version if model else None)).encode()).hexdigest()
         try:
-            plan = workflow(settings["workflow"], custom)
+            plan = workflow(settings["workflow"])
             settings["workflow_steps"] = plan["steps"][:-1]
         except ValueError as e:
             settings["workflow_error"] = str(e)
@@ -310,18 +308,9 @@ class Engine:
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
                 if maximum < 1:
                     raise ValueError("Enter a whole number of at least one.")
-                custom = saved.get("custom_steps")
-                if ("workflow_edit" in fields or "default_model" in fields) and fields.get("workflow_revision") != s["workflow_revision"]:
+                if "default_model" in fields and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")
-                if "workflow_edit" in fields:
-                    custom = fields["workflow_edit"]
-                    if custom == "reset":
-                        custom = None
-                    elif not isinstance(custom, list):
-                        raise ValueError("Provide a list of workflow steps.")
-                    workflow(s["workflow"], custom)
                 old_default = s["default_model"]
-                s["custom_steps"] = custom
                 for key in ("default_model", "channel"):
                     if key in fields:
                         s[key] = fields[key].strip()
@@ -857,8 +846,8 @@ class Engine:
             s = self.settings(c)
             if "workflow_error" in s:
                 raise ValueError(s["workflow_error"])
-            plan = workflow(s["workflow"], None, dict(check_timeout=s["check_timeout_s"],
-                                                       step_timeout=s["step_timeout_s"]))
+            plan = workflow(s["workflow"], dict(check_timeout=s["check_timeout_s"],
+                                                step_timeout=s["step_timeout_s"]))
             plan["steps"][:-1] = s["workflow_steps"]
             models = [step.get("model") or s["default_model"] for step in s["workflow_steps"]]
             job_id = self.store.claim(c, n, s["max_concurrent"], now())

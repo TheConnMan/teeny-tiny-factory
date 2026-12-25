@@ -237,6 +237,15 @@ def test_settings_validates_timeout_fields(web):
             assert key in result.json["fields"]
 
 
+def test_settings_parses_labels(web):
+    client, node, engine, *_ = web
+    csrf = login(client)
+    result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "labels": "not-json"})
+    assert result.status_code == 400 and result.json["error"] == "Invalid labels."
+    result = client.post("/api/settings", headers=ORIGIN, data={"csrf": csrf, "labels": '["bug"]'})
+    assert result.json["ok"] and engine.action.call_args.args[2]["labels"] == ["bug"]
+
+
 def test_settings_and_stream(web):
     client, node, engine, *_ = web
     csrf = login(client)

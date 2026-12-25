@@ -1223,25 +1223,37 @@ def test_valid_model_accepts_multi_segment_ids():
         assert not valid_model(value)
 
 
-def test_workflow_model_overrides_are_snapshotted(system):
+def test_workflow_steps_come_from_repository_yaml_and_snapshot(system):
     (a, b), repo, _, pool = system
-    repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
+    repo.workflow = lambda: """timeout: 2h
+check: test -f README.md
+workflow:
+  - name: Plan
+    do: Read
+    read_only: true
+  - name: Plan review
+    do: Review
+    read_only: true
+    model: cpa/review
+  - name: Implement
+    do: Build
+"""
     a.sync()
     a.action("stop", 7, {}, "alex")
-    revision = a.settings()["workflow_revision"]
-    steps = [dict(name="Plan", do="Read", read_only=True),
-             dict(name="Plan review", do="Review", read_only=True, model="cpa/review"),
-             dict(name="Implement", do="Build", model="")]
-    def save(items, rev=revision):
-        a.action("settings", None, dict(workflow_edit=items, workflow_revision=rev,
-                                       default_model="cpa/base"), "alex")
-    for bad in [[], steps * 3, [dict(do="")], [dict(do="ok", model="bad model")]]:
-        with pytest.raises(ValueError):
-            save(bad)
-    save(steps)
+    with pool.connection() as c:
+        saved = a.store.get("settings", {}, c=c)
+        saved["custom_steps"] = [dict(name="Custom", do="Old")]
+        a.store.put(c, "settings", saved)
+    settings = a.settings()
+    assert "workflow_custom" not in settings
+    assert [s["name"] for s in settings["workflow_steps"]] == ["Plan", "Plan review", "Implement"]
+    assert settings["workflow_steps"][1]["model"] == "cpa/review"
+    revision = settings["workflow_revision"]
     with pytest.raises(ValueError, match="changed"):
-        save(steps)
-    assert b.settings()["workflow_custom"]
+        a.action("settings", None, dict(default_model="cpa/base", workflow_revision="stale"), "alex")
+    a.action("settings", None, dict(default_model="cpa/base", workflow_revision=revision), "alex")
+    with pool.connection() as c:
+        assert "custom_steps" not in a.store.get("settings", {}, c=c)
     a.action("retry", 7, {}, "alex")
     b.tick()
     b.tick()
@@ -1250,13 +1262,9 @@ def test_workflow_model_overrides_are_snapshotted(system):
     assert task["default_model"] == "cpa/base"
     assert task["steps"][1]["model"] == "cpa/review"
     assert task["timeout"] == 7200 and task["check"] == "test -f README.md"
-    save("reset", a.settings()["workflow_revision"])
-    assert not a.settings()["workflow_custom"]
-    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     with pool.connection() as c:
         assert a.store.job(c, 7)["task"] == task
     a.action("stop", 7, {}, "alex")
-    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     assert a.state()["tickets"][0]["models"] == ["cpa/base", "cpa/review"]
 
 
@@ -1312,12 +1320,19 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
     version, _ = first.read()
     first.update(dict(provider="model", action="connect", version=str(version),
                       base_url="https://provider.test/v1", key="old-key", model="openai/gpt-4.1"))
-    repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
+    repo.workflow = lambda: """timeout: 2h
+check: test -f README.md
+workflow:
+  - name: Plan
+    do: Read
+    read_only: true
+  - name: Implement
+    do: Build
+    model: anthropic/claude-3.5-sonnet
+"""
     a.sync()
     a.action("stop", 7, {}, "alex")
-    steps = [dict(name="Plan", do="Read", read_only=True),
-             dict(name="Implement", do="Build", model="anthropic/claude-3.5-sonnet")]
-    a.action("settings", None, dict(workflow_edit=steps, workflow_revision=a.settings()["workflow_revision"],
+    a.action("settings", None, dict(workflow_revision=a.settings()["workflow_revision"],
                                     default_model="openai/gpt-4.1"), "alex")
     stale_revision = a.settings()["workflow_revision"]
     a.action("retry", 7, {}, "alex")
@@ -1381,13 +1396,14 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
                       base_url="https://provider.test/v1", key="rotated-key"))
     assert second.model()["key"] == "rotated-key" and second.read()[0] == version + 1
     assert second.model()["model"] == "openai/gpt-4.1"
+    repo.workflow = lambda: "timeout: 3h\ncheck: test -f README.md"
+    a.sync()
     with pytest.raises(ValueError, match="changed"):
-        a.action("settings", None, dict(workflow_edit="reset", workflow_revision=stale_revision,
+        a.action("settings", None, dict(workflow_revision=stale_revision,
                                         default_model="openai/gpt-4.1"), "alex")
-    assert a.settings()["workflow_custom"]
-    a.action("settings", None, dict(workflow_edit="reset", workflow_revision=a.settings()["workflow_revision"],
+    a.action("settings", None, dict(workflow_revision=a.settings()["workflow_revision"],
                                     default_model="openai/gpt-4.1"), "alex")
-    assert not a.settings()["workflow_custom"]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
 
 
 def test_running_job_keeps_models_and_route_while_model_settings_save(system, monkeypatch):
@@ -1436,7 +1452,7 @@ def test_queued_ticket_picks_up_model_changes_on_claim(system, monkeypatch):
 
     from factory.providers import Providers
 
-    (a, b), _, _, pool = system
+    (a, b), repo, _, pool = system
     original_resolve = socket.getaddrinfo
 
     def resolve(host, port, *args, **kwargs):
@@ -1450,15 +1466,22 @@ def test_queued_ticket_picks_up_model_changes_on_claim(system, monkeypatch):
     version, _ = providers.read()
     providers.update(dict(provider="model", action="connect", version=str(version),
                           base_url="https://old.test/v1", key="old-key"))
+    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    repo.workflow = lambda: f"""workflow:
+  - name: Plan
+    do: Read
+    read_only: true
+    model: {default}
+  - name: Implement
+    do: Build
+    model: openai/gpt-4.1
+"""
     a.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     version, _ = providers.read()
     providers.update(dict(provider="model", action="save", version=str(version),
                           base_url="https://new.test/v1", key="new-key"))
-    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
-    steps = [dict(name="Plan", do="Read", read_only=True, model=default),
-             dict(name="Implement", do="Build", model="openai/gpt-4.1")]
-    a.action("settings", None, dict(workflow_edit=steps, workflow_revision=a.settings()["workflow_revision"],
+    a.action("settings", None, dict(workflow_revision=a.settings()["workflow_revision"],
                                     default_model=default), "alex")
     assert providers.model()["model"] == default and providers.model()["key"] == "new-key"
     b.tick()
