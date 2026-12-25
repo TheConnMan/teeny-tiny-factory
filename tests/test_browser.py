@@ -63,9 +63,8 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
     save_ticket(node, 80, run=1, started_at=now - 120, ended_at=now - 5,
                 summary="Published change.", failure="Publication is unconfirmed: the push was not confirmed.",
                 pr_number=9, head_sha="a" * 40, published_sha="b" * 40, ci="none",
-                steps=[dict(key="s0", name="Plan", state="done", started_at=now - 120,
-                            ended_at=now - 100, summary="Checked scope", cost_usd=0.01),
-                       dict(key="s1", name="Implement", state="live", started_at=now - 100)])
+                steps=[dict(key="s0", name="Plan", state="done", cost_usd=0.01),
+                       dict(key="s1", name="Implement", state="live")])
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -77,6 +76,11 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
             expect(detail).to_contain_text("Failed")
             expect(detail).not_to_contain_text("Working")
             expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(0)
+            expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-label')).to_have_text("Plan")
+            expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "done")
+            expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-time')).to_have_text("$0.010")
+            expect(page.locator('.tracker-step[data-step="wf_s1"] .tracker-label')).to_have_text("Implement")
+            expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "done")
             expect(page.locator(".work-line.is-running")).to_have_count(0)
             expect(page.locator(".composer-status-text")).to_have_text("Failed")
             page.reload()
@@ -88,19 +92,19 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
 
             save_ticket(node, 80, status="waiting_ci", ci="running", failure="", mergeable=True, conflict=False,
                         head_sha="c" * 40, summary="Confirmed on GitHub.",
-                        steps=[dict(key="s0", name="Plan", state="done", started_at=now - 120,
-                                    ended_at=now - 100, summary="Checked scope", cost_usd=0.01),
-                               dict(key="s1", name="Implement", state="done", started_at=now - 100,
-                                    ended_at=now - 20)])
+                        steps=[dict(key="s0", name="Plan", state="done", cost_usd=0.01),
+                               dict(key="s1", name="Implement", state="done", cost_usd=0.02)])
             expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI", timeout=10000)
             expect(page.locator(".outcome.failure")).to_have_count(0)
-            expect(page.locator(".detail-pane")).not_to_contain_text("Publication is unconfirmed")
-            expect(page.locator(".detail-pane")).to_contain_text("Checked scope")
+            expect(page.locator(".detail-pane")).to_contain_text("Confirmed on GitHub.")
+            expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "done")
+            expect(page.locator('.tracker-step[data-step="wf_s1"] .tracker-time')).to_have_text("$0.020")
             page.reload()
             expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
             expect(page.locator(".outcome.failure")).to_have_count(0)
             expect(page.locator(".detail-pane")).not_to_contain_text("Publication is unconfirmed")
-            expect(page.locator(".detail-pane")).to_contain_text("Checked scope")
+            expect(page.locator(".detail-pane")).to_contain_text("Confirmed on GitHub.")
+            expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "done")
             assert not errors
         finally:
             browser.close()
@@ -113,7 +117,7 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
     seed_tickets(node, [
         {"number": 60, "title": "Tabbed ticket", "status": "stopped", "updated_at": now},
     ])
-    save_ticket(node, 60, plan="1. Inspect tabs\n2. Share helpers", evidence="Tabs covered.")
+    save_ticket(node, 60, tested=["Verified change."])
     errors = []
     with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -121,20 +125,21 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/t/60")
             chat = page.get_by_role("tab", name="Chat")
-            plan = page.get_by_role("tab", name="Plan")
-            evidence = page.get_by_role("tab", name="Evidence")
+            tests = page.get_by_role("tab", name="Tests")
+            expect(page.get_by_role("tab", name="Plan")).to_have_count(0)
+            expect(page.get_by_role("tab", name="Evidence")).to_have_count(0)
             expect(chat).to_have_attribute("aria-selected", "true")
             expect(page.locator("#panel-chat")).to_be_visible()
-            expect(page.locator("#panel-plan")).to_be_hidden()
-            expect(page.locator("#panel-evidence")).to_be_hidden()
+            expect(page.locator("#panel-tests")).to_be_hidden()
+            expect(page.locator(".check-list.tested")).to_contain_text("Verified change.")
 
             chat.focus()
             page.keyboard.press("ArrowLeft")
-            expect(evidence).to_be_focused()
-            expect(evidence).to_have_attribute("aria-selected", "true")
-            expect(evidence).to_have_attribute("tabindex", "0")
+            expect(tests).to_be_focused()
+            expect(tests).to_have_attribute("aria-selected", "true")
+            expect(tests).to_have_attribute("tabindex", "0")
             expect(chat).to_have_attribute("tabindex", "-1")
-            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(page.locator("#panel-tests")).to_be_visible()
             expect(page.locator("#panel-chat")).to_be_hidden()
 
             page.keyboard.press("Home")
@@ -143,30 +148,29 @@ def test_ticket_tabs_keyboard_and_removed_active_tab(system, tmp_path):
             expect(page.locator("#panel-chat")).to_be_visible()
 
             page.keyboard.press("End")
-            expect(evidence).to_be_focused()
-            expect(evidence).to_have_attribute("aria-selected", "true")
-            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(tests).to_be_focused()
+            expect(tests).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-tests")).to_be_visible()
 
             page.keyboard.press("ArrowRight")
             expect(chat).to_be_focused()
             expect(page.locator("#panel-chat")).to_be_visible()
             page.keyboard.press("ArrowRight")
-            expect(plan).to_be_focused()
-            expect(plan).to_have_attribute("aria-selected", "true")
-            expect(page.locator("#panel-plan")).to_be_visible()
-            expect(page.locator("#panel-chat")).to_be_hidden()
+            expect(tests).to_be_focused()
+            expect(tests).to_have_attribute("aria-selected", "true")
+            expect(page.locator("#panel-tests")).to_be_visible()
             page.keyboard.press("ArrowDown")
-            expect(evidence).to_be_focused()
-            expect(page.locator("#panel-evidence")).to_be_visible()
+            expect(chat).to_be_focused()
+            expect(page.locator("#panel-chat")).to_be_visible()
             page.keyboard.press("ArrowUp")
-            expect(plan).to_be_focused()
-            expect(page.locator("#panel-plan")).to_be_visible()
+            expect(tests).to_be_focused()
+            expect(page.locator("#panel-tests")).to_be_visible()
 
-            save_ticket(node, 60, plan="")
-            expect(plan).to_have_count(0, timeout=10000)
+            save_ticket(node, 60, tested=[])
+            expect(tests).to_have_count(0, timeout=10000)
             expect(chat).to_have_attribute("aria-selected", "true")
             expect(page.locator("#panel-chat")).to_be_visible()
-            expect(page.locator("#panel-plan")).to_have_count(0)
+            expect(page.locator("#panel-tests")).to_have_count(0)
             assert not errors
         finally:
             browser.close()
@@ -319,6 +323,145 @@ def test_mobile_merge_rejects_new_head(system, tmp_path):
                 merge.click()
             assert response.value.json()["ok"] is True and repo.merged == 1
             expect(page.locator(".merge-btn")).to_have_count(0)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_sse_head_change_requires_ack(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    node.sync()
+    old_sha = repo.pull()["head"]["sha"]
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+
+            save_ticket(node, 7, title="Unchanged revision")
+            expect(page.locator(".thread-title")).to_have_text("Unchanged revision", timeout=10000)
+            expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+
+            repo.git("commit", "--allow-empty", "-m", "Unreviewed change")
+            new_sha = repo.git("rev-parse", repo.branch)
+            save_ticket(node, 7, title="New revision", head_sha=new_sha)
+            expect(page.locator(".thread-title")).to_have_text("New revision", timeout=10000)
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_be_disabled()
+            expect(page.locator(".thread-head-sub")).to_contain_text(
+                "New revision pushed while viewing. Review it, then acknowledge to merge.")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            posts = []
+            page.on("request", lambda request: posts.append(request.url) if "/api/merge" in request.url else None)
+            merge.click(force=True)
+            page.wait_for_timeout(200)
+            assert not posts and repo.merged == 0
+
+            page.get_by_role("button", name="Acknowledge new revision").click()
+            expect(page.locator(".reviewed-sha")).to_contain_text(new_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+            with page.expect_response("**/api/merge?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"] is True
+            assert parse_qs(response.value.request.post_data)["sha"] == [new_sha]
+            assert repo.merged == 1
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_run_ci_button_for_member_and_hidden_for_viewer_or_ineligible(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    (tmp_path / "team-logins").write_text("reader:viewer:sample\nwriter:member:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    reruns = []
+    repo.rerun = lambda number, sha: reruns.append((number, sha))
+    node.sync()
+    save_ticket(node, 7, status="pr_open", ci="passed", mergeable=True, conflict=False)
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            member = login(browser, origin, "writer", 1280, errors)
+            member.goto(origin + "/t/7")
+            member.get_by_role("tab", name="Tests").click()
+            expect(member.get_by_role("button", name="Run CI")).to_have_count(0)
+
+            save_ticket(node, 7, ci="failed")
+            viewer = login(browser, origin, "reader", 1280, errors)
+            viewer.goto(origin + "/t/7")
+            viewer.get_by_role("tab", name="Tests").click()
+            expect(viewer.get_by_role("button", name="Run CI")).to_have_count(0)
+
+            member.reload()
+            member.get_by_role("tab", name="Tests").click()
+            run_ci = member.get_by_role("button", name="Run CI")
+            expect(run_ci).to_be_visible()
+            state = member.request.get(origin + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 7)
+            assert ticket["can_run_ci"] is True
+            with member.expect_response("**/tickets/7/run-ci") as response:
+                run_ci.click()
+            assert response.value.json()["ok"]
+            expect(member.locator(".composer-status-text")).to_contain_text("Waiting for CI", timeout=10000)
+            expect(member.get_by_role("button", name="Run CI")).to_have_count(0)
+            expect(member.locator('.check-ci[data-ci="running"]')).to_be_visible()
+            assert reruns == [(9, ticket["head_sha"])]
+            state = member.request.get(origin + "/api/state").json()
+            ticket = next(t for t in state["tickets"] if t["number"] == 7)
+            assert ticket["status"] == "waiting_ci" and ticket["ci"] == "running"
+            assert ticket["can_run_ci"] is False
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_deferred_merge_can_be_cancelled(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    repo.pr = lambda number: dict(repo.pull(), ci="running", mergeable=True)
+    node.sync()
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+            with page.expect_response("**/api/merge?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"]
+            assert response.value.json()["ticket"]["status"] == "merging"
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge-cancel", timeout=10000)
+            expect(merge).to_contain_text("Cancel merge")
+            expect(page.locator(".composer-status-text")).to_have_text("Merging")
+            expect(page.locator('.shelf[data-shelf="merging"] .row[data-ticket="7"]')).to_have_count(1)
+
+            with page.expect_response("**/api/merge/cancel?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"]
+            assert response.value.json()["ticket"]["status"] == "waiting_ci"
+            expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge", timeout=10000)
+            expect(page.locator(".composer-status-text")).to_contain_text("Waiting for CI")
+            assert repo.merged == 0
             assert not errors
         finally:
             browser.close()
@@ -646,7 +789,7 @@ def test_waiting_for_contact_shows_queued_shelf_detail_and_stop(system, tmp_path
         {"number": 7, "title": "Waiting worker", "status": "running", "updated_at": now},
     ])
     save_ticket(node, 7, status="running", run=1, started_at=now, steps=[
-        dict(key="s0", name="Plan", state="live", started_at=now),
+        dict(key="s0", name="Plan", state="live"),
         dict(key="s1", name="Implement", state="pending"),
     ])
     grant = "browser-worker-grant"
@@ -851,6 +994,7 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             page.mouse.wheel(0, 3000)
             expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
             workflow = pane.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            page.locator(".label-picker-toggle").click()
             page.get_by_label("bug", exact=True).check()
             workflow.locator("#f-default_model").fill("cpa/base")
             workflow.locator("[data-wf-add]").click()
@@ -884,6 +1028,224 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             browser.close()
 
 
+def test_admin_label_multiselect_and_drafts(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    labels = [f"label-{i:03d}" for i in range(98)] + [
+        "long-label-that-must-truncate-on-a-phone-width-0123456789",
+        "another-long-label-that-must-truncate-on-a-phone-width-9876543210",
+    ]
+    repo.labels = lambda: labels
+    first, second = labels[-2], labels[-1]
+    node.action("settings", None, dict(label_source="github", labels=[first, second]), "alex")
+    warning = "Any selected label can start work, including on existing tickets."
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/admin")
+            ppicker = phone.locator(".label-picker")
+            ptoggle = ppicker.locator(".label-picker-toggle")
+            ppanel = ppicker.locator(".label-picker-panel")
+            expect(phone.get_by_text(warning)).to_be_visible()
+            expect(ptoggle).to_be_visible()
+            expect(ppanel).to_be_hidden()
+            expect(ppicker.locator("button:visible")).to_have_count(1)
+            expect(ppicker.locator(".label-picker-value")).to_contain_text(first)
+            expect(ppicker.locator(".label-picker-more")).to_be_hidden()
+            assert ptoggle.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            fits(phone)
+            ptoggle.click()
+            psearch = ppicker.locator(".label-picker-search")
+            expect(psearch).to_be_focused()
+            expect(ppicker.locator(".label-option:visible")).to_have_count(100)
+            assert ppicker.locator(".label-options").evaluate(
+                "el => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto'")
+            expect(phone.locator(".save-state")).to_have_text("No unsaved changes")
+            psearch.fill("label-002")
+            expect(ppicker.locator(".label-option:visible")).to_have_count(1)
+            expect(phone.locator(".save-state")).to_have_text("No unsaved changes")
+            fits(phone)
+            phone.keyboard.press("Escape")
+            expect(ppanel).to_be_hidden()
+            expect(ptoggle).to_be_focused()
+
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            expect(page.get_by_text(warning)).to_be_visible()
+            picker = page.locator(".label-picker")
+            toggle = picker.locator(".label-picker-toggle")
+            panel = picker.locator(".label-picker-panel")
+            expect(toggle).to_be_visible()
+            expect(panel).to_be_hidden()
+            expect(picker.locator("button:visible")).to_have_count(1)
+            expect(picker.locator(".label-picker-value")).to_contain_text(first)
+            expect(picker.locator(".label-picker-value")).to_contain_text(second)
+            expect(picker.locator(".label-picker-more")).to_be_hidden()
+            assert toggle.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            fits(page)
+
+            posts = []
+            page.on("request", lambda req: posts.append((req.url, req.post_data)) if req.method == "POST" else None)
+            reject_once = {"fail": True}
+
+            def settings_route(route):
+                if route.request.method == "POST" and reject_once["fail"]:
+                    reject_once["fail"] = False
+                    route.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps({"ok": False, "error": "Choose labels from the current ticket source."}))
+                else:
+                    route.continue_()
+
+            page.route("**/api/settings", settings_route)
+            draft = page.locator("#f-max_concurrent")
+            draft.fill("2")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            toggle.click()
+            search = picker.locator(".label-picker-search")
+            expect(panel).to_be_visible()
+            expect(search).to_be_focused()
+            expect(picker.locator(".label-option:visible")).to_have_count(100)
+            fits(page)
+            search.fill("label-002")
+            expect(picker.locator(".label-option:visible")).to_have_count(1)
+            expect(picker.locator(".label-option:visible")).to_contain_text("label-002")
+            search.fill("missing-label")
+            expect(picker.locator(".label-picker-empty")).to_be_visible()
+            expect(picker.locator(".label-picker-empty")).to_have_text("No labels match your search.")
+            expect(picker.locator(".label-option:visible")).to_have_count(0)
+            search.fill("label-002")
+            search.press("ArrowDown")
+            option = picker.locator('.label-option:not([hidden]) input[name="labels"]')
+            expect(option).to_be_focused()
+            page.keyboard.press("Space")
+            expect(option).to_be_checked()
+            expect(picker.locator(".label-picker-more")).to_be_visible()
+            expect(picker.locator(".label-picker-more")).to_have_text("+1")
+            search.focus()
+            search.press("Enter")
+            expect(panel).to_be_visible()
+            assert posts == []
+            assert node.settings()["labels"] == [first, second]
+            assert node.state()["tickets"] == []
+            page.keyboard.press("Escape")
+            expect(panel).to_be_hidden()
+            expect(toggle).to_be_focused()
+
+            toggle.click()
+            expect(search).to_be_focused()
+            draft.click()
+            expect(panel).to_be_hidden()
+            expect(draft).to_be_focused()
+
+            toggle.click()
+            search.fill("label-003")
+            hidden = picker.locator('input[name="labels"][value="label-002"]')
+            expect(hidden).to_be_checked()
+            expect(hidden).to_be_hidden()
+            page.locator(".admin-save").click()
+            expect(page.locator("#form-summary")).to_be_visible()
+            expect(page.locator("#form-summary")).to_contain_text("Choose labels from the current ticket source.")
+            expect(draft).to_have_value("2")
+            expect(hidden).to_be_checked()
+            expect(picker.locator('input[name="labels"][value="' + first + '"]')).to_be_checked()
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            expect(page.locator(".admin-save")).to_be_enabled()
+            page.locator(".admin-save").click()
+            expect(page.locator(".save-state")).to_contain_text("Saved")
+            expect(page.locator("#form-summary")).to_be_hidden()
+            assert set(node.settings()["labels"]) == {first, second, "label-002"}
+            settings_posts = [body for url, body in posts if url.endswith("/api/settings")]
+            assert len(settings_posts) == 2
+            assert "label_source=github" in settings_posts[-1]
+            assert "label-002" in settings_posts[-1]
+            assert node.state()["tickets"] == []
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_label_source_refresh_and_messages(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    state = {"tickets": "github"}
+    payload = {
+        "version": 0, "tickets": "github", "writable": True,
+        "github": {"configured": True, "mounted": False, "fields": {"app_id": "", "pem": ""}},
+        "linear": {"configured": True, "mounted": False, "fields": {"team": "", "users": "", "key": ""}},
+        "slack": {"configured": False, "mounted": False,
+                  "fields": {"channel": "", "users": "", "bot_token": "", "app_token": ""}},
+        "model": {"configured": False, "mounted": False, "key_present": False,
+                  "fields": {"base_url": "", "model": ""}},
+    }
+
+    def providers_route(route):
+        if route.request.method == "POST":
+            state["tickets"] = "linear"
+            payload["tickets"] = "linear"
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    def labels_route(route):
+        data = ({"source": "linear", "labels": ["linear-bug", "linear-ship"], "selected": ["linear-bug"]}
+                if state["tickets"] == "linear"
+                else {"source": "github", "labels": ["gh-bug", "gh-feature"], "selected": ["gh-bug"]})
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            posts = []
+            page.on("request", lambda req: posts.append((req.url, req.post_data)) if req.method == "POST" else None)
+            page.route("**/api/providers", providers_route)
+            page.route("**/api/labels", labels_route)
+            page.goto(origin + "/admin")
+            picker = page.locator(".label-picker")
+            expect(picker.locator(".label-picker-value")).to_have_text("gh-bug")
+            draft = page.locator("#f-max_concurrent")
+            draft.fill("2")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            card = page.locator("[data-provider-row=tickets]")
+            card.get_by_label("Ticket source").select_option("linear")
+            card.get_by_role("button", name="Use Linear for tickets").click()
+            expect(picker.locator(".label-picker-value")).to_have_text("linear-bug")
+            expect(draft).to_have_value("2")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            picker.locator(".label-picker-toggle").click()
+            expect(picker.locator(".label-option")).to_have_count(2)
+            expect(picker.locator('input[value="linear-bug"]')).to_be_checked()
+            expect(picker.locator('input[value="gh-bug"]')).to_have_count(0)
+            assert not [body for url, body in posts if url.endswith("/api/settings")]
+            assert node.state()["tickets"] == []
+            fits(page)
+
+            failed = login(browser, origin, "alex", 1280, errors)
+            failed.route("**/api/labels", lambda route: route.fulfill(
+                status=503, content_type="application/json", body=json.dumps({"error": "down"})))
+            failed.goto(origin + "/admin")
+            fpick = failed.locator(".label-picker")
+            expect(fpick.locator(".label-picker-value")).to_have_text("Labels unavailable")
+            fpick.locator(".label-picker-toggle").click()
+            expect(fpick.locator(".label-picker-empty")).to_be_visible()
+            expect(fpick.locator(".label-picker-empty")).to_have_text("Labels unavailable. Reload to retry.")
+
+            empty = login(browser, origin, "alex", 1280, errors)
+            empty.route("**/api/labels", lambda route: route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"source": "github", "labels": [], "selected": []})))
+            empty.goto(origin + "/admin")
+            epick = empty.locator(".label-picker")
+            expect(epick.locator(".label-picker-value")).to_have_text("No labels available")
+            epick.locator(".label-picker-toggle").click()
+            expect(epick.locator(".label-picker-empty")).to_be_visible()
+            expect(epick.locator(".label-picker-empty")).to_have_text("No labels available.")
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
     import socket
 
@@ -891,6 +1253,11 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
 
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 7, "title": "Queued", "status": "queued", "updated_at": now},
+        {"number": 8, "title": "Running", "status": "running", "updated_at": now},
+    ])
     providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32), lambda _: "")
     original = socket.getaddrinfo
 
@@ -906,44 +1273,114 @@ def test_admin_model_provider_desktop_and_phone(system, tmp_path, monkeypatch):
         try:
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/admin")
+            expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
+            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
             card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
             card.get_by_text("Set up", exact=True).click()
+            assert card.get_by_label("Default model", exact=True).count() == 0
             card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
             card.get_by_label("API key", exact=True).fill("browser-model-key")
-            card.get_by_label("Default model", exact=True).fill("openai/gpt-4.1")
             fits(page)
             card.get_by_role("button", name="Save", exact=True).click()
-            expect(card).to_contain_text("Saved")
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
             status = providers.status()["model"]
             assert status["configured"] and status["key_present"]
-            assert status["fields"] == {"base_url": "https://provider.test/v1", "model": "openai/gpt-4.1"}
+            assert status["fields"]["base_url"] == "https://provider.test/v1"
             assert "browser-model-key" not in page.content()
+            assert providers.model()["key"] == "browser-model-key"
+            fireworks = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+            assert not workflow.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
+            workflow.locator("#f-default_model").fill(fireworks)
+            page.locator(".admin-save").click()
+            expect(page.locator(".save-state")).to_contain_text("Saved")
+            assert node.settings()["default_model"] == fireworks
+            assert providers.model()["model"] == fireworks
+            assert providers.model()["key"] == "browser-model-key"
+            assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             page.reload()
+            expect(page.get_by_label("Default model", exact=True)).to_have_count(1)
+            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            expect(workflow.locator("#f-default_model")).to_have_value(fireworks)
+            assert not workflow.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
             card = page.locator("[data-provider-row=model]")
             expect(card).to_contain_text("Configured")
             card.get_by_text("Configure", exact=True).click()
+            assert card.get_by_label("Default model", exact=True).count() == 0
             expect(card.get_by_label("API key", exact=True)).to_have_value("")
-            workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
-            expect(workflow.locator("#f-default_model")).to_have_value("openai/gpt-4.1")
-            assert workflow.locator("#f-default_model").evaluate("el => el.readOnly")
 
             phone = login(browser, origin, "alex", 360, errors)
             phone.goto(origin + "/admin")
+            expect(phone.get_by_label("Default model", exact=True)).to_have_count(1)
             fits(phone)
             model = phone.locator("[data-provider-row=model]")
             model.get_by_text("Configure", exact=True).click()
             fits(phone)
-            model.get_by_label("Default model", exact=True).fill("anthropic/claude-3.5-sonnet")
+            model.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            model.get_by_label("API key", exact=True).fill("browser-model-key-2")
             model.get_by_role("button", name="Save", exact=True).click()
-            expect(model).to_contain_text("Saved")
-            expect(phone.locator(".providers > .hint")).to_contain_text("Saved")
-            assert providers.status()["model"]["fields"]["model"] == "anthropic/claude-3.5-sonnet"
-            assert providers.model()["key"] == "browser-model-key"
+            expect(model.locator("[data-provider-status]")).to_have_text("Saved")
+            assert providers.model()["key"] == "browser-model-key-2"
+            assert providers.model()["model"] == fireworks
+            assert node.settings()["default_model"] == fireworks
+            wf = phone.locator("section").filter(has=phone.get_by_role("heading", name="Workflow"))
+            assert not wf.locator("#f-default_model").evaluate("el => el.readOnly || el.disabled")
+            wf.locator("#f-default_model").fill("anthropic/claude-3.5-sonnet")
+            phone.locator(".admin-save").click()
+            expect(phone.locator(".save-state")).to_contain_text("Saved")
+            assert node.settings()["default_model"] == "anthropic/claude-3.5-sonnet"
+            assert providers.model()["model"] == "anthropic/claude-3.5-sonnet"
+            assert providers.model()["key"] == "browser-model-key-2"
+            assert {t["number"]: t["status"] for t in node.state()["tickets"]} == {7: "queued", 8: "running"}
             fits(phone)
             assert not errors
         finally:
             browser.close()
 
+def test_admin_model_env_provider_status_and_override(system, tmp_path, monkeypatch):
+    import socket
+
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    secret = "mounted-browser-model-secret"
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32,
+                                          TF_MODEL_UPSTREAM="https://openrouter.ai/api/v1"),
+                               lambda name: secret if name == "model-key" else "")
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "provider.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return original(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text(
+                "Configured (env · OpenRouter/openrouter.ai)")
+            card.get_by_text("Configure", exact=True).click()
+            assert secret not in page.content()
+            card.get_by_label("Base URL", exact=True).fill("https://provider.test/v1")
+            card.get_by_label("API key", exact=True).fill("browser-override-key")
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            assert secret not in page.content() and "browser-override-key" not in page.content()
+            page.reload()
+            card = page.locator("[data-provider-row=model]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Configured")
+            assert "env" not in providers.status()["model"]
+            assert providers.model()["key"] == "browser-override-key"
+            assert secret not in page.content()
+            assert not errors
+        finally:
+            browser.close()
 
 def test_provider_form_switch_preserves_draft(system, tmp_path):
     (node, _), _, _, pool = system
@@ -1272,6 +1709,203 @@ def test_avatar_fallbacks_missing_invalid_failed_blocked_and_local_identity(syst
                 box = badge.bounding_box()
                 assert box and abs(box["width"] - 16) <= 0.5 and abs(box["height"] - 16) <= 0.5
             fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_github_signin_admin_desktop_and_phone(system, tmp_path):
+    from factory.main import provider_store
+
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+    providers = provider_store(pool, dict(TF_REPO=node.repo, TF_WORKER_SECRET="s" * 32,
+                                          TF_PUBLIC_URL="https://factory.test"), lambda _: "")
+    errors = []
+    with serve(node, pool, tmp_path, providers) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            card = page.locator("[data-provider-row=signin]")
+            expect(card).to_be_visible()
+            expect(card.locator("[data-provider-status]")).to_have_text("Not set up")
+            card.get_by_text("Set up", exact=True).click()
+            expect(card.get_by_label("Callback URL")).to_have_value(
+                "https://factory.test/auth/github/callback")
+            expect(card.get_by_role("link", name="GitHub OAuth settings")).to_have_attribute(
+                "href", "https://github.com/settings/developers")
+            expect(card.get_by_role("button", name="Copy callback", exact=True)).to_be_visible()
+            expect(card).to_contain_text("not the repository App ID")
+            card.get_by_label("Client ID").fill("browser-client")
+            card.get_by_label("Client secret").fill("browser-secret")
+            card.get_by_role("button", name="Save", exact=True).click()
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            expect(page.locator(".providers > .hint")).to_contain_text("GitHub sign-in saved")
+            assert providers.status()["signin"]["fields"]["client_id"] == "browser-client"
+            assert "browser-secret" not in page.content()
+            page.reload()
+            card = page.locator("[data-provider-row=signin]")
+            expect(card.locator("[data-provider-status]")).to_have_text("Saved")
+            card.get_by_text("Configure", exact=True).click()
+            expect(card.get_by_label("Client ID")).to_have_value("browser-client")
+            expect(card.get_by_label("Client secret")).to_have_value("")
+            fits(page)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/admin")
+            fits(phone)
+            mobile = phone.locator("[data-provider-row=signin]")
+            expect(mobile.locator("[data-provider-status]")).to_have_text("Saved")
+            mobile.get_by_text("Configure", exact=True).click()
+            fits(phone)
+            expect(mobile.get_by_label("Client secret")).to_have_value("")
+            mobile.get_by_label("Client ID").fill("browser-client-2")
+            mobile.get_by_label("Client secret").fill("browser-secret-2")
+            mobile.get_by_role("button", name="Save", exact=True).click()
+            expect(mobile.locator("[data-provider-status]")).to_have_text("Saved")
+            assert providers.status()["signin"]["fields"]["client_id"] == "browser-client-2"
+            expect(mobile.get_by_label("Client secret")).to_have_value("")
+            fits(phone)
+            phone.on("dialog", lambda dialog: dialog.accept())
+            mobile.get_by_text("Configure", exact=True).click()
+            mobile.get_by_role("button", name="Disable", exact=True).click()
+            expect(mobile.locator("[data-provider-status]")).to_have_text("Disabled")
+            expect(phone.locator(".providers > .hint")).to_contain_text("GitHub sign-in disabled")
+            assert providers.status()["signin"]["state"] == "Disabled"
+            fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 70, "title": "Version check", "status": "failed", "updated_at": now},
+    ])
+    errors = []
+    with serve(node, pool, tmp_path, TF_VERSION=" v0.3.1 ") as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = login(browser, origin, "alex", width, errors)
+                fits(page)
+                version = page.locator(".side-brand .side-version")
+                brand = page.locator(".side-top .brand")
+                expect(version).to_have_text("v0.3.1")
+                assert version.evaluate(
+                    "el => el.tagName === 'SPAN' && !el.closest('a,button')"
+                    " && !el.hasAttribute('href') && !el.hasAttribute('tabindex')"
+                )
+                brand_box = brand.bounding_box()
+                version_box = version.bounding_box()
+                assert version_box["x"] >= brand_box["x"] + brand_box["width"]
+                assert abs(
+                    (version_box["y"] + version_box["height"] / 2)
+                    - (brand_box["y"] + brand_box["height"] / 2)
+                ) < 6
+                page.locator('#side-main .row[data-ticket="70"]').click()
+                expect(page).to_have_url(origin + "/t/70")
+                expect(page.locator("#view")).to_contain_text("Version check")
+                fits(page)
+                if width > 859:
+                    brand.click()
+                else:
+                    page.locator("a.back").click()
+                expect(page).to_have_url(origin + "/")
+                fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 71, "title": "Running work", "status": "running", "updated_at": now},
+        {"number": 72, "title": "Finished work", "status": "stopped", "updated_at": now - 1},
+        {"number": 73, "title": "Fresh work", "status": "running", "updated_at": now - 2},
+    ])
+    save_ticket(node, 71, run=1, started_at=now - 30)
+    save_ticket(node, 72, run=1, started_at=now - 120, ended_at=now - 60)
+    save_ticket(node, 73, run=1, started_at=now - 5)
+    with pool.connection() as conn:
+        for ticket in (71, 72, 73):
+            for offset, kind, body in (
+                (0, "run", "Ran pytest"),
+                (1, "run", "Ran npm test"),
+                (2, "read", "Read app.js"),
+                (3, "read", "Read mode.js"),
+            ):
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (ticket, 1, now - 20 + offset, kind, body),
+                )
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/71")
+            line = page.locator('.work-line[data-ticket="71"]')
+            expect(line).to_have_count(1)
+            expect(line).to_contain_text("Working")
+            toggle = line.locator(".work-toggle")
+            body = line.locator(".work-body")
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+            expect(line.locator(".live-step-group")).to_have_count(2)
+
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            group = line.locator(".live-step-group").first
+            expect(group).to_have_js_property("open", False)
+            expect(group.locator(".live-step-group-body")).to_be_hidden()
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            with pool.connection() as conn:
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (71, 1, int(time.time()), "say", "Still working"),
+                )
+            save_ticket(node, 71, summary="Live update while open")
+            expect(line).to_contain_text("Still working")
+            expect(page.locator(".detail-pane")).to_contain_text("Live update while open")
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", False)
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+
+            page.goto(origin + "/t/72")
+            finished = page.locator('.work-line[data-ticket="72"]')
+            expect(finished).to_have_count(1)
+            expect(finished).to_contain_text("Worked")
+            expect(finished.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(finished.locator(".work-body")).to_be_hidden()
+            expect(finished.locator(".live-step-group")).to_have_count(2)
+
+            page.goto(origin + "/t/73")
+            fresh = page.locator('.work-line[data-ticket="73"]')
+            expect(fresh).to_have_count(1)
+            expect(fresh).to_contain_text("Working")
+            expect(fresh.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(fresh.locator(".work-body")).to_be_hidden()
             assert not errors
         finally:
             browser.close()

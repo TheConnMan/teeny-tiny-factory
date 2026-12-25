@@ -75,13 +75,13 @@ def local_github(path: Path, state_path: Path, issues):
             self._dump()
             return result
 
-        def _request(self, method, path, **kwargs):
-            result = super()._request(method, path, **kwargs)
+        def create_pull(self, branch, base, title, body):
+            result = super().create_pull(branch, base, title, body)
             self._dump()
             return result
 
-        def merge(self, number, sha):
-            result = super().merge(number, sha)
+        def merge(self, number, sha, base=None):
+            result = super().merge(number, sha, base=base)
             self._dump()
             return result
 
@@ -269,7 +269,6 @@ def run_factory(config_path: str, ready_path: str) -> int:
     )
     github = local_github(config["repo_path"], config["github_state_path"], config["issues"])
     publisher = Publisher(github)
-    publisher._url = str(Path(config["repo_path"]))
     engine_config = dict(
         TF_REPO=github.repo,
         TF_ALLOWED_LOGINS=config["allowed_logins"],

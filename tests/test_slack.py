@@ -247,16 +247,6 @@ class SlackGitHub(Repo):
     def pr(self, number):
         return dict(self.pull(), ci=self.pr_ci, ci_url=f"https://example.test/{self.pr_num}/checks", mergeable=True)
 
-    def pull(self):
-        return dict(
-            number=self.pr_num,
-            state="closed" if self.merged else "open",
-            merged=bool(self.merged),
-            head=dict(ref=self.branch, sha=self.git("rev-parse", self.branch)),
-            html_url=f"https://example.test/{self.pr_num}",
-            base=dict(ref="main"),
-        )
-
 
 class FakeSlackAPI:
     def __init__(self, ws_url="ws://127.0.0.1:1/unused"):
@@ -317,7 +307,6 @@ def slack_env(tmp_path):
     gh.git("init", "-b", "main")
     gh.main(**{"README.md": "original\n"})
     publisher = Publisher(gh)
-    publisher._url = str(tmp_path)
     jobs = Jobs()
     cfg = dict(
         TF_REPO=gh.repo,

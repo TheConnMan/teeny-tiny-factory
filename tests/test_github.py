@@ -16,7 +16,9 @@ HEAD = {
 }
 PULL = {
     "number": 4,
+    "state": "open",
     "head": HEAD,
+    "base": {"ref": "main"},
     "user": BOT,
     "html_url": "https://github.com/owner/project/pull/4",
 }
@@ -141,8 +143,9 @@ def test_issue_event_identity_and_cache(github):
     assert len(calls) == 7
 
 
-def test_all_factory_pulls(github):
+def test_open_factory_pulls(github):
     gh, pending, calls = github
+    opened = dict(PULL, state="open")
     closed = dict(PULL, state="closed")
     pending.extend(
         [
@@ -153,13 +156,14 @@ def test_all_factory_pulls(github):
                     dict(PULL, head=dict(HEAD, repo={"full_name": "fork/project"})),
                     dict(PULL, head=dict(HEAD, repo=None)),
                     dict(PULL, head=dict(HEAD, ref="other")),
+                    opened,
                 ]
             ),
             [closed],
         ]
     )
-    assert gh.pulls() == [closed]
-    assert all(r.url.params["state"] == "all" for r in calls)
+    assert gh.pulls() == [opened]
+    assert all(r.url.params["state"] == "open" for r in calls)
     assert gh.login == BOT["login"]
 
 
@@ -203,11 +207,66 @@ def test_pr(github, checks, runs, state):
             more({"check_runs": []}),
             {"check_runs": checks},
             {"workflow_runs": runs},
+            {"state": "pending", "statuses": []},
         ]
     )
     assert gh.pr(4) == dict(PULL, ci=state, ci_url=PULL["html_url"] + "/checks")
     assert calls[1].url.path == ROOT + "/commits/" + HEAD["sha"] + "/check-runs"
-    assert calls[-1].url.params["head_sha"] == HEAD["sha"]
+    assert calls[3].url.params["head_sha"] == HEAD["sha"]
+    assert calls[4].url.path == ROOT + "/commits/" + HEAD["sha"] + "/status"
+
+
+@pytest.mark.parametrize(
+    ("combined", "statuses", "state"),
+    [
+        ("failure", [{"context": "ci", "state": "failure"}], "failed"),
+        ("error", [{"context": "ci", "state": "error"}], "failed"),
+        ("pending", [{"context": "ci", "state": "pending"}], "running"),
+        ("success", [{"context": "ci", "state": "success"}], "passed"),
+        ("failure", [], "none"),
+    ],
+)
+def test_combined_commit_status(github, combined, statuses, state):
+    gh, pending, calls = github
+    pending.extend(
+        [
+            PULL,
+            more({"check_runs": []}),
+            {"check_runs": []},
+            {"workflow_runs": []},
+            {"state": combined, "statuses": statuses},
+        ]
+    )
+    assert gh.pr(4)["ci"] == state
+
+
+def test_commit_status_failure_blocks_merge(github):
+    from factory.domain import project_pr, view
+
+    gh, pending, calls = github
+    pending.extend(
+        [
+            PULL,
+            more({"check_runs": []}),
+            {"check_runs": []},
+            {"workflow_runs": []},
+            {"state": "failure", "statuses": [{"context": "buildkite", "state": "failure"}]},
+        ]
+    )
+    pr = gh.pr(4)
+    assert pr["ci"] == "failed" and pr["failed_checks"] == ["Commit status"]
+    ticket = {}
+    project_pr(ticket, pr)
+    assert ticket["base_branch"] == "main"
+    assert view(ticket)["can_merge"] is False
+
+
+def test_merge_rejects_unexpected_base(github):
+    gh, pending, calls = github
+    pending.append(PULL)
+    with pytest.raises(ValueError, match="base"):
+        gh.merge(4, HEAD["sha"], base="release")
+    assert [r.method for r in calls] == ["GET"]
 
 
 @pytest.mark.parametrize("action", ["merge", "close", "rerun"])
