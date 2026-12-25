@@ -2649,21 +2649,117 @@ const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.fie
 const adminSecHead = (title, desc) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
   h('p', { text: desc }));
-async function refreshStartLabels() {
-  const box = $('.label-options');
-  if (!box) return;
-  delete box.dataset.source;
-  box.textContent = 'Loading labels…';
-  try {
-    const { data } = await fetchJson('/api/labels');
-    if (!data?.labels) throw Error();
-    box.dataset.source = data.source;
-    box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
-      h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved':String(data.selected.includes(name)) }),
-      h('span', { text: name }))));
-    if (!data.labels.length) box.textContent = 'No labels available.';
-  } catch { box.textContent = 'Labels unavailable. Reload to retry.'; }
+let labelPickerApi = null;
+
+function buildLabelPicker() {
+  const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
+  const search = h('input.in.has-prefix.label-picker-search', {
+    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels',
+    autocomplete: 'off', spellcheck: 'false'
+  });
+  const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
+  const value = h('span.label-picker-value', { text: 'Loading labels…' });
+  const more = h('span.label-picker-more', { hidden: true });
+  const toggle = h('button.in.label-picker-toggle', {
+    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false',
+    'aria-controls': 'label-picker-panel'
+  },
+    h('span.sr-only', { text: 'Labels that start work' }),
+    value, more, icon('chevronRight', 12));
+  const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true },
+    h('div.input-wrap', h('span.prefix', icon('search', 13)), search), box, empty);
+  const picker = h('div.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
+  const options = () => $$('.label-option:not([hidden]) input[name="labels"]', box);
+  const summary = () => {
+    const state = picker.dataset.state || 'loading';
+    const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
+    value.textContent = state === 'loading' ? 'Loading labels…'
+      : state === 'empty' ? 'No labels available'
+      : state === 'error' ? 'Labels unavailable'
+      : !selected.length ? 'Select labels'
+      : selected.slice(0, 2).join(', ');
+    more.hidden = state !== 'ready' || selected.length <= 2;
+    more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+  };
+  const filter = () => {
+    const query = search.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of $$('.label-option', box)) {
+      const match = !query || $('input', row).value.toLowerCase().includes(query);
+      row.hidden = !match;
+      if (match) visible++;
+    }
+    const state = picker.dataset.state || 'loading';
+    const noMatch = state === 'ready' && $$('.label-option', box).length > 0 && !visible;
+    empty.hidden = !(noMatch || state === 'empty' || state === 'error');
+    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.'
+      : state === 'empty' ? 'No labels available.'
+      : noMatch ? 'No labels match your search.' : '';
+  };
+  const sync = () => {
+    filter();
+    summary();
+  };
+  const close = (restoreFocus = true) => {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    search.value = '';
+    sync();
+    if (restoreFocus) toggle.focus();
+  };
+  const open = () => {
+    panel.hidden = false;
+    toggle.setAttribute('aria-expanded', 'true');
+    search.value = '';
+    filter();
+    search.focus();
+  };
+  const refresh = async () => {
+    delete box.dataset.source;
+    picker.dataset.state = 'loading';
+    box.replaceChildren();
+    close(false);
+    sync();
+    try {
+      const { data } = await fetchJson('/api/labels');
+      if (!data?.labels) throw Error();
+      box.dataset.source = data.source;
+      box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
+        h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }),
+        h('span', { text: name }))));
+      picker.dataset.state = data.labels.length ? 'ready' : 'empty';
+    } catch { picker.dataset.state = 'error'; }
+    sync();
+  };
+  toggle.onclick = () => toggle.getAttribute('aria-expanded') === 'true' ? close(false) : open();
+  search.addEventListener('input', filter);
+  picker.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key === 'Enter' && e.target === search) { e.preventDefault(); e.stopPropagation(); return; }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    if (e.target !== search && !e.target?.matches?.('input[name="labels"]')) return;
+    const list = options();
+    if (!list.length) return;
+    if (e.target === search) {
+      e.preventDefault();
+      return list[e.key === 'ArrowUp' || e.key === 'End' ? list.length - 1 : 0].focus();
+    }
+    const index = list.indexOf(e.target);
+    if (index < 0) return;
+    e.preventDefault();
+    list[cycleIndex(list.length, index, e.key)]?.focus();
+  });
+  box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) summary(); });
+  labelPickerApi = { close, refresh };
+  return picker;
 }
+const refreshStartLabels = () => labelPickerApi?.refresh();
 
 function adminField(f, value) {
   const id = 'f-' + f.name;
@@ -3175,7 +3271,7 @@ function buildAdminView() {
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
       showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.', '.wide'),
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
-        h('div.label-options', {role:'group', 'aria-label':'Labels that start work'}),
+        buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
     sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
@@ -3414,7 +3510,12 @@ function bindEvents() {
     S.foldState[d.dataset.fold] = !!d.open;
     storeSetJson(KEYS.folds, S.foldState);
   }, true);
+  document.addEventListener('click', (e) => {
+    const picker = $('.label-picker');
+    if (picker && !picker.contains(e.target)) labelPickerApi?.close(false);
+  });
   document.addEventListener('input', (e) => {
+    if (e.target.matches?.('.label-picker-search')) return;
     const form = e.target.closest?.('#settings-form');
     if (!form) return;
     setAdminDirty(true);
