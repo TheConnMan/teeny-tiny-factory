@@ -562,6 +562,40 @@ def test_opencode_timeout_default_override_and_deadline_cap(tmp_path, monkeypatc
     assert 0 < seen[-1] <= 5
 
 
+def test_task_timeouts_override_env_and_are_enforced(tmp_path, monkeypatch):
+    from factory import worker
+
+    seen = []
+
+    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None):
+        seen.append(timeout_s)
+        if on_line:
+            on_line(json.dumps({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build"})}}))
+            on_line(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
+        return 0, "", ""
+
+    monkeypatch.setattr(worker, "run_process", fake_run)
+    client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
+    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=12.5)
+    assert seen[-1] == 12.5
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    srv = FakeServer(base_task(kind="check", check="sleep 5", check_timeout=0.2), archive)
+    try:
+        proc = run_worker(srv, tmp_path / "check", {"TF_AGENT_TEST_TIMEOUT_MS": "10000"})
+    finally:
+        srv.close()
+    assert proc.returncode == 1
+    assert "timed out" in srv.results[-1]["summary"].lower()
+    fake_oc = write_fake_opencode(tmp_path / "slow-opencode", "sleep 5\n")
+    srv2 = FakeServer(base_task(step_timeout=0.2, deadline=time.time() + 30), archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "step", {"OPENCODE_BIN": str(fake_oc)})
+    finally:
+        srv2.close()
+    assert proc2.returncode == 1
+    assert "timed out" in srv2.results[-1]["summary"].lower()
+
+
 def test_opencode_timeout_is_capped_to_task_deadline(tmp_path):
     archive = make_tar_gz([("README.md", "# Demo\n", "file")])
     fake_oc = write_fake_opencode(tmp_path / "slow-opencode", "sleep 2\n")

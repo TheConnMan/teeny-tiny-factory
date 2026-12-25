@@ -1947,6 +1947,49 @@ def test_workflow_review_model_and_pr_review_step():
     assert "review_model" in plain and plain["review_model"] == ""
 
 
+def test_workflow_check_and_step_timeouts_parse_validate_and_clamp():
+    from factory.domain import workflow
+
+    plan = workflow("timeout: 1h\ncheck_timeout: 20m\nstep_timeout: 45m")
+    assert plan["check_timeout"] == 1200 and plan["step_timeout"] == 2700
+    clamped = workflow("timeout: 5m")
+    assert clamped["check_timeout"] == 300 and clamped["step_timeout"] == 300
+    defaults = workflow("")
+    assert defaults["check_timeout"] == 600 and defaults["step_timeout"] == 900
+    for bad in ("check_timeout: 0s", "check_timeout: 25h", "step_timeout: nope",
+                "step_timeout: -1m", "check_timeout: 1d"):
+        with pytest.raises(ValueError):
+            workflow(bad)
+
+
+def test_timeout_settings_save_apply_and_yaml_override(system):
+    (a, b), repo, _, pool = system
+    repo.workflow = lambda: "timeout: 1h\ncheck: test -f README.md"
+    a.sync()
+    a.action("stop", 7, {}, "alex")
+    for key in ("check_timeout_s", "step_timeout_s"):
+        for bad in ("0", "-1", "86401", "abc", "1.5", True):
+            with pytest.raises(ValueError, match="86400"):
+                a.action("settings", None, {key: bad}, "alex")
+    a.action("settings", None, {"check_timeout_s": "1200", "step_timeout_s": "2400"}, "alex")
+    assert b.settings()["check_timeout_s"] == 1200 and b.settings()["step_timeout_s"] == 2400
+    a.action("retry", 7, {}, "alex")
+    b.tick()
+    b.tick()
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert task["check_timeout"] == 1200 and task["step_timeout"] == 2400
+    a.action("stop", 7, {}, "alex")
+    repo.workflow = lambda: "timeout: 1h\ncheck_timeout: 15m\nstep_timeout: 30m\ncheck: test -f README.md"
+    a.sync()
+    a.action("retry", 7, {}, "alex")
+    b.tick()
+    b.tick()
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert task["check_timeout"] == 900 and task["step_timeout"] == 1800
+
+
 def test_finish_persists_impact_review_and_proof_of_work(system):
     (a, _), repo, jobs, pool = system
     a.sync()

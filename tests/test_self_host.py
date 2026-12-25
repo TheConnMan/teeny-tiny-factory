@@ -71,15 +71,18 @@ def git(repo: Path, *args: str) -> str:
     ).decode().strip()
 
 
-def init_fixture_repo(path: Path, *, check_command: str, files: dict[str, str]) -> str:
+def init_fixture_repo(path: Path, *, check_command: str, files: dict[str, str],
+                      check_timeout_ms: int = CHECK_TIMEOUT_MS) -> str:
     path.mkdir(parents=True)
     (path / "README.md").write_text("# Fixture\n", encoding="utf-8")
     for rel, content in files.items():
         dest = path / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content, encoding="utf-8")
+    timeout_s = max(1, (check_timeout_ms + 999) // 1000)
     (path / "tiny-factory.yaml").write_text(
-        yaml.safe_dump({"check": check_command}, sort_keys=True), encoding="utf-8"
+        yaml.safe_dump({"check": check_command, "check_timeout": f"{timeout_s}s"}, sort_keys=True),
+        encoding="utf-8",
     )
     git(path, "init", "-b", "main")
     git(path, "add", "--all")
@@ -136,7 +139,8 @@ class SelfHostSession:
         self.secrets = self.workspace / "secrets"
         self.secrets.mkdir()
         (self.secrets / "admin-login").write_text("alex:sample\n", encoding="utf-8")
-        self.main_sha = init_fixture_repo(self.repo, check_command=self.check_command, files=self.files)
+        self.main_sha = init_fixture_repo(self.repo, check_command=self.check_command, files=self.files,
+                                          check_timeout_ms=self.timeout_ms)
         self.issue_row = issue(
             title="Self-host fixture",
             body="Add the scripted note to the README.",

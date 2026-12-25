@@ -15,11 +15,13 @@ export async function loadSettings() {
 
 const ADMIN_FIELDS = [
   { name: 'spend_limit_usd', label: 'Spending limit per ticket', prefix: '$', inputmode: 'decimal', hint: 'A run stops at this limit. It must be above zero.', num: true },
-  { name: 'max_concurrent', label: 'Tickets at once', inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.', num: true }
+  { name: 'max_concurrent', label: 'Tickets at once', inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.', num: true },
+  { name: 'check_timeout_s', label: 'Check timeout (seconds)', inputmode: 'numeric', hint: 'Setup and check commands stop after this many seconds (1-86400).', num: true },
+  { name: 'step_timeout_s', label: 'Step timeout (seconds)', inputmode: 'numeric', hint: 'Each model step stops after this many seconds (1-86400).', num: true }
 ];
 const ADMIN_SECS = [
   ['Repository', 'Where work starts and where results land.', [], true],
-  ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
+  ['Limits', 'Spending, concurrency and timeout caps.', ['spend_limit_usd', 'max_concurrent', 'check_timeout_s', 'step_timeout_s']]
 ];
 const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
 const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
@@ -515,7 +517,7 @@ function buildAdminView() {
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
         buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
-      ...names.map((n) => adminField(byName[n], set[n]))))),
+      ...names.map((n) => adminField(byName[n], set[n]))), title === 'Limits' ? 'limits-sec' : '')),
     adminSection('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
       h('div.form-grid',
         h('div.field.wide', h('label', { for: 'f-auto_merge_level', text: 'Auto-merge impact level' }),

@@ -33,7 +33,7 @@ class Engine:
         self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
                              repair_ci=False, repair_conflicts=False,
                              max_concurrent=3, spend_limit_usd=5, auto_ci=True, auto_merge_level="off",
-                             default_model=model,
+                             check_timeout_s=600, step_timeout_s=900, default_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
         self.output = store.output
@@ -307,6 +307,12 @@ class Engine:
                 if "people" in fields:
                     s["people"] = [dict(github=row.partition(",")[0].strip(), chat=row.partition(",")[2].strip())
                                    for row in fields["people"].splitlines() if row.strip()]
+                for key in ("check_timeout_s", "step_timeout_s"):
+                    if key in fields:
+                        raw = str(fields[key]).strip() if not isinstance(fields[key], bool) else ""
+                        if not raw.isascii() or not raw.isdecimal() or not 1 <= int(raw) <= 86400:
+                            raise ValueError("Enter a whole number from 1 to 86400 seconds.")
+                        s[key] = int(raw)
                 s.update(max_concurrent=maximum, spend_limit_usd=float(fields.get("spend_limit_usd", s["spend_limit_usd"])),
                          auto_ci=fields.get("auto_ci", str(s["auto_ci"])).lower() == "true")
                 if "auto_merge_level" in fields: s["auto_merge_level"] = fields["auto_merge_level"].strip()
@@ -824,7 +830,8 @@ class Engine:
             s = self.settings(c)
             if "workflow_error" in s:
                 raise ValueError(s["workflow_error"])
-            plan = workflow(s["workflow"])
+            plan = workflow(s["workflow"], None, dict(check_timeout=s["check_timeout_s"],
+                                                       step_timeout=s["step_timeout_s"]))
             plan["steps"][:-1] = s["workflow_steps"]
             models = [step.get("model") or s["default_model"] for step in s["workflow_steps"]]
             job_id = self.store.claim(c, n, s["max_concurrent"], now())

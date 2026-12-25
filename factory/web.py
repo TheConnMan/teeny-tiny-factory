@@ -158,6 +158,11 @@ def validate_settings(fields, repo):
     maximum = number(fields.get("max_concurrent", "1"))
     if not maximum:
         return "max_concurrent", "Enter a whole number of at least one."
+    for key in ("check_timeout_s", "step_timeout_s"):
+        if key in fields:
+            raw = str(fields[key]).strip() if not isinstance(fields[key], bool) else ""
+            if not raw.isascii() or not raw.isdecimal() or not 1 <= int(raw) <= 86400:
+                return key, "Enter a whole number from 1 to 86400 seconds."
     try:
         limit = float(fields.get("spend_limit_usd", "1"))
         if math.isfinite(limit) and limit > 0:
