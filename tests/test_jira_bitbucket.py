@@ -438,7 +438,7 @@ def test_bitbucket_adapter_identity_unmapped_rate_limit_and_sha_guards():
     assert cloud.prs[1].is_merged
 
 
-def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
+def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path, pg_uri):
     def git(*args):
         return subprocess.check_output(
             ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "core.hooksPath=/dev/null", *args],
@@ -478,53 +478,51 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
     jclient = FakeJiraClient(me="bot-acc", project="RD")
     jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "jira-tok", "RD", {"dev-acc": "alex"}, client=jclient)
 
-    import pgserver
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
 
-    with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
-        with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
-            cfg = dict(TF_REPO="org/project", TF_ALLOWED_LOGINS="alex")
-            jobs = Jobs()
-            engine = Engine(Store(pool), None, bb, Publisher(bb), jobs, cfg, external=jira)
-            engine.ticket_source = "jira"
-            engine.sync()
-            jclient.issues_data.append({
-                "id": "501",
-                "key": "RD-501",
-                "fields": {
-                    "summary": "Update readme",
-                    "description": "Add a line.",
-                    "labels": ["teeny-tiny"],
-                    "creator": {"accountId": "dev-acc", "displayName": "Alex"},
-                    "created": "2026-01-01T00:00:00+0000",
-                    "updated": "2026-01-01T00:00:00+0000",
-                },
-                "changelog": {"histories": []},
-            })
-            engine.sync()
-            ticket = engine.state()["tickets"][0]
-            n = ticket["number"]
-            assert ticket["identifier"] == "RD-501" and ticket["status"] == "queued"
-            start_worker(engine, jobs)
-            # First commit edits bitbucket-pipelines.yml -> must hold CI with [skip ci].
-            finish_pr(engine, jobs, pool, {"bitbucket-pipelines.yml": encode("pipelines: {}\n")})
-            ticket = engine.state()["tickets"][0]
-            assert "[skip ci]" in git("log", "-1", "--pretty=%B", ticket["branch"])
-            # Second commit edits README.md -> cumulative diff still touches bitbucket-pipelines.yml -> keeps [skip ci]!
-            engine.action("message", n, {"id": "m1", "text": "Also update readme"}, "alex")
-            start_worker(engine, jobs)
-            finish_pr(engine, jobs, pool, {"README.md": encode("hello\nworld\n")})
-            ticket = engine.state()["tickets"][0]
-            assert "[skip ci]" in git("log", "-1", "--pretty=%B", ticket["branch"])
-            assert ticket["status"] == "pr_open" and ticket["pr_number"] == 1
-            engine.action("close", n, {"sha": ticket["head_sha"]}, "alex")
-            assert engine.state()["tickets"][0]["can_reopen"] is False
-            cloud.prs[1].data["state"] = "OPEN"
-            engine.sync()
-            ticket = engine.state()["tickets"][0]
-            engine.action("merge", n, {"sha": ticket["head_sha"]}, "alex")
-            assert engine.state()["tickets"][0]["status"] == "merged" and cloud.prs[1].is_merged
+    with ConnectionPool(pg_uri, kwargs={"row_factory": dict_row}) as pool:
+        cfg = dict(TF_REPO="org/project", TF_ALLOWED_LOGINS="alex")
+        jobs = Jobs()
+        engine = Engine(Store(pool), None, bb, Publisher(bb), jobs, cfg, external=jira)
+        engine.ticket_source = "jira"
+        engine.sync()
+        jclient.issues_data.append({
+            "id": "501",
+            "key": "RD-501",
+            "fields": {
+                "summary": "Update readme",
+                "description": "Add a line.",
+                "labels": ["teeny-tiny"],
+                "creator": {"accountId": "dev-acc", "displayName": "Alex"},
+                "created": "2026-01-01T00:00:00+0000",
+                "updated": "2026-01-01T00:00:00+0000",
+            },
+            "changelog": {"histories": []},
+        })
+        engine.sync()
+        ticket = engine.state()["tickets"][0]
+        n = ticket["number"]
+        assert ticket["identifier"] == "RD-501" and ticket["status"] == "queued"
+        start_worker(engine, jobs)
+        # First commit edits bitbucket-pipelines.yml -> must hold CI with [skip ci].
+        finish_pr(engine, jobs, pool, {"bitbucket-pipelines.yml": encode("pipelines: {}\n")})
+        ticket = engine.state()["tickets"][0]
+        assert "[skip ci]" in git("log", "-1", "--pretty=%B", ticket["branch"])
+        # Second commit edits README.md -> cumulative diff still touches bitbucket-pipelines.yml -> keeps [skip ci]!
+        engine.action("message", n, {"id": "m1", "text": "Also update readme"}, "alex")
+        start_worker(engine, jobs)
+        finish_pr(engine, jobs, pool, {"README.md": encode("hello\nworld\n")})
+        ticket = engine.state()["tickets"][0]
+        assert "[skip ci]" in git("log", "-1", "--pretty=%B", ticket["branch"])
+        assert ticket["status"] == "pr_open" and ticket["pr_number"] == 1
+        engine.action("close", n, {"sha": ticket["head_sha"]}, "alex")
+        assert engine.state()["tickets"][0]["can_reopen"] is False
+        cloud.prs[1].data["state"] = "OPEN"
+        engine.sync()
+        ticket = engine.state()["tickets"][0]
+        engine.action("merge", n, {"sha": ticket["head_sha"]}, "alex")
+        assert engine.state()["tickets"][0]["status"] == "merged" and cloud.prs[1].is_merged
 
 
 def test_migration_provenance_mixed_host_slack_and_provider_switching(system, monkeypatch):

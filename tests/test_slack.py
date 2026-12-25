@@ -302,7 +302,7 @@ def _blocks_text(blocks):
 
 
 @pytest.fixture
-def slack_env(tmp_path):
+def slack_env(tmp_path, pg_uri):
     gh = SlackGitHub(tmp_path)
     gh.git("init", "-b", "main")
     gh.main(**{"README.md": "original\n"})
@@ -314,9 +314,8 @@ def slack_env(tmp_path):
         TF_PUBLIC_URL="https://factory.test",
         TF_SLACK_COALESCE_SECONDS="0",
     )
-    with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
-        with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
-            yield pool, gh, publisher, jobs, cfg
+    with ConnectionPool(pg_uri, kwargs={"row_factory": dict_row}) as pool:
+        yield pool, gh, publisher, jobs, cfg
 
 
 def test_socket_mode_mention_single_updated_card_restart_and_reply(slack_env):
