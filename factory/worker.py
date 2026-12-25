@@ -665,6 +665,23 @@ def execute_task(client: Client, work_dir: Path) -> int:
             except ValueError as exc:
                 raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
 
+        if kind == "conflict":
+            targets = list(task.get("conflict_files") or []) or [r for r, d in scan_repo(repo).items() if b"<<<<<<< " in d and b">>>>>>> " in d]
+            if targets:
+                prompt = (
+                    f"Implementer in {repo}.\nResolve only the merge conflicts in: {', '.join(targets)}. "
+                    "Preserve both sides' intent cleanly and leave no conflict markers. Do not make unrelated changes.\n\n"
+                    f"Ticket:\n{ticket}\n\nReply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested."
+                )
+                ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline)
+                if isinstance(ans.get("tested"), list):
+                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
+                if early := _check_early(ans, "outcome", "pr", "implementer"):
+                    return finish_early(early)
+                summary = str(ans.get("summary") or summary)
+            if early := run_check(check_cmd, ticket, repair=True, label="Conflict check"):
+                return finish_early(early)
+            return client.result("pr", summary=summary or f"Resolved conflicts in {', '.join(targets)}.", files=current_diff(), tested=tested)
         saw_check = any(is_check(s) for s in steps[:start_index])
         for i in range(start_index, len(steps)):
             step = steps[i]
