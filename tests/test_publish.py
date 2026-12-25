@@ -55,7 +55,9 @@ class Fake:
 
     def main(self, **files):
         for name, content in files.items():
-            (self.path / name).write_text(content)
+            path = self.path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
         self.git("add", ".")
         self.git("commit", "-m", "Main change")
         return self.git("rev-parse", "HEAD")
