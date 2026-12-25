@@ -16,15 +16,24 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
     (tmp_path / "team-logins").write_text("reader:viewer:sample")
     first.import_existing = True
     first.sync()
-    posted, errors = [], []
+    posted, errors, console_errors = [], [], []
     repo.comment = lambda *args: posted.append(args) or {"id": 44}
     with serve(first, pool, tmp_path) as a, serve(second, pool, tmp_path) as b, sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
             desktop = login(browser, a, "alex", 1280, errors)
-            desktop.locator("[data-theme-mode-toggle]").click()
-            desktop.reload()
-            expect(desktop.locator("html")).to_have_attribute("data-mode", "light")
+            desktop.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            expect(desktop.locator("[data-theme-mode-toggle]")).to_have_count(0)
+            expect(desktop.locator('script[src*="mode.js"]')).to_have_count(0)
+            expect(desktop.locator("html")).to_have_attribute("data-look", "dusk")
+            expect(desktop.locator("html")).not_to_have_attribute("data-mode", "light")
+            assert desktop.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+            assert desktop.request.get(a + "/static/mode.js").status == 404
+            expect(desktop.locator("[data-side-resizer]")).to_have_count(0)
+            expect(desktop.locator("[data-sidebar-toggle]")).to_have_count(0)
+            desktop.keyboard.press("Control+b")
+            expect(desktop.locator("#sidebar")).to_be_visible()
+            expect(desktop.locator("#sidebar")).to_have_css("width", "280px")
             desktop.keyboard.press("Control+k")
             expect(desktop.get_by_role("combobox")).to_be_focused()
             desktop.keyboard.press("Escape")
@@ -33,10 +42,15 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             desktop.get_by_role("combobox").fill("Change")
             desktop.keyboard.press("Enter")
             expect(desktop).to_have_url(a + "/t/7")
+            expect(desktop.locator(".tracker-label-line").first).to_be_visible()
+            expect(desktop.locator(".tracker-compact-line")).to_be_hidden()
             phone = login(browser, b, "reader", 360, errors)
+            phone.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
             fits(phone)
             phone.goto(b + "/t/7")
             expect(phone.locator("#view")).to_contain_text("A small change.")
+            expect(phone.locator(".tracker-label-line").first).to_be_hidden()
+            expect(phone.locator(".tracker-compact-line")).to_be_visible()
             fits(phone)
             expect(phone.locator("textarea.composer-input")).to_have_count(0)
             message = "Please keep the regression test."
@@ -46,8 +60,11 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
             assert len(posted) == 1 and posted[0][:2] == (7, "local:alex\n" + message)
             desktop.locator("[data-logout]").click()
             expect(desktop).to_have_url(a + "/login")
+            expect(desktop.locator(".horizon")).to_have_count(0)
+            expect(desktop.locator('script[src*="mode.js"]')).to_have_count(0)
+            expect(desktop.locator("html")).to_have_attribute("data-look", "dusk")
             assert desktop.request.get(a + "/api/state").status == 401
-            assert not errors
+            assert not errors and not console_errors
         finally:
             browser.close()
 
@@ -1471,6 +1488,9 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             expect(toggle).to_have_attribute("aria-expanded", "false")
             expect(body).to_be_hidden()
             expect(line.locator(".live-step-group")).to_have_count(2)
+            expect(line.locator(".work-raw-toggle")).to_have_count(0)
+            expect(line.locator(".live-raw")).to_have_count(0)
+            expect(line.locator('[data-action="toggle-raw"]')).to_have_count(0)
 
             toggle.click()
             expect(toggle).to_have_attribute("aria-expanded", "true")
