@@ -330,3 +330,7 @@ class GitHub:
         path = self._root + "/contents/tiny-factory.yaml"
         response = self._request("GET", path, raw=True)
         return "" if response.status_code == 404 else response.text
+
+    def commits(self, branch=None):
+        return [dict(sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
+                for row in self._pages("/commits", **({"sha": branch} if branch else {}))]
