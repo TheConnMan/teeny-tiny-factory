@@ -34,7 +34,6 @@ const ICONS = {
   question: ['M3 3.5h10v7H8l-3 2.5v-2.5H3z', 'M6.2 6.1a1.8 1.8 0 1 1 2.8 1.5c-.6.4-1 .8-1 1.5', 'M8 11.1v.2'],
   noPr: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M4.5 4.5l7 7'],
   failed: ['M8 2.5 14 13H2L8 2.5z', 'M8 6.3v3.6', 'M8 11.6v.2'],
-  stopped: 'M4.5 4.5h7v7h-7z',
   queued: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M8 4.8V8l2.2 1.4'],
   running: 'M8 2.5a5.5 5.5 0 1 1-5.5 5.5',
   steps: 'M3 4.5h10M3 8h10M3 11.5h6',
@@ -392,7 +391,7 @@ export function changeCounts(t) {
 export const buildCiMark = (state) => h('span.ci-mark', { class: 'is-' + state, 'aria-hidden': 'true' });
 const statusIconName = (status) => ({
   pr_open: 'prOpen', waiting_ci: 'prOpen', merged: 'merged', merging: 'merged',
-  closed: 'closedPr', no_pr: 'noPr'
+  closed: 'closedPr', no_pr: 'noPr', stopped: 'stop'
 }[status] || (ICONS[status] ? status : 'question'));
 
 export function liveStatus(t) {
@@ -837,31 +836,6 @@ function onPopState() {
   showInbox();
 }
 
-function moveSelection(delta) {
-  const vis = S.route === 'inbox' && S.data ? visibleTickets() : [];
-  if (!vis.length) return;
-  const idx = vis.findIndex((x) => x.number === S.selected);
-  const cur = idx < 0 ? (delta > 0 ? -1 : vis.length) : idx;
-  const t = vis[Math.max(0, Math.min(vis.length - 1, cur + delta))];
-  if (!t) return;
-  S.selected = t.number;
-  S.missingTicket = null;
-  if (S.route === 'inbox' && S.detailOpen && location.pathname !== '/t/' + t.number) {
-    history.replaceState(history.state, '', '/t/' + t.number);
-  }
-  if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = t.number;
-  if (isMobile() && S.detailOpen) {
-    renderInbox({ preserve: true, resetDetail: true, resetWindow: true });
-    $('.detail-pane')?.focus({ preventScroll: true });
-    updateDocTitle();
-  } else { renderInbox({ preserve: true, resetDetail: true, reveal: t.number });
-    const row = $(`[data-focus="row-${t.number}"]`);
-    row?.focus({ preventScroll: true });
-    row?.scrollIntoView({ block: 'nearest' });
-  }
-  setSr(`Ticket ${ticketRef(t)}. ${statusWord(t.status)}. ${t.title || ''}`);
-}
-
 /* ---------- actions ---------- */
 
 const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, { updated_at: now, summary: text, summary_html: null, ...extra });
@@ -1152,16 +1126,6 @@ function bindEvents() {
       const toast = $('#toast');
       if (toast && !toast.hidden) return hideToast();
       if (S.route === 'inbox' && isMobile() && S.detailOpen) { e.preventDefault(); return goBackToList(); }
-    }
-    if (S.route !== 'inbox' || !S.data || inField || mod || e.altKey) return;
-    if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); moveSelection(1); }
-    else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
-    else if (e.key === 'e') {
-      const sel = S.selected != null ? findTicket(S.selected) : null;
-      if (sel && sel.group === 'needs' && sel.can_dismiss !== false) {
-        e.preventDefault();
-        dismissRows([sel.number]);
-      }
     }
   });
   addEventListener('popstate', onPopState);
