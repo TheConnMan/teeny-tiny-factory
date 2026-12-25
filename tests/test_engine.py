@@ -1130,6 +1130,65 @@ def test_output_uses_ticket_run_numbers_even_with_other_jobs_and_paging(system):
     assert a.output(7,first["seq"])[0]["run"] == 1
 
 
+def queue_ticket(node, number, kind, updated_at):
+    with node.store.lock(number) as c:
+        node.store.save(c, dict(number=number, title=f"Ticket {number}", body="Change",
+                                created_at=updated_at, updated_at=updated_at, status="queued",
+                                started_by="alex", run=0, request="", kind=kind,
+                                steps=[], messages=[]))
+
+
+def claimed_ticket(pool):
+    with pool.connection() as c:
+        row = c.execute("SELECT ticket FROM jobs").fetchone()
+    return row["ticket"] if row else None
+
+
+def test_queued_conflict_repair_precedes_older_work(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 5, "work", 100)
+    queue_ticket(a, 44, "conflict", 200)
+    a.tick()
+    assert claimed_ticket(pool) == 44
+
+
+def test_queued_ci_repair_precedes_older_work(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 5, "work", 100)
+    queue_ticket(a, 44, "ci", 200)
+    a.tick()
+    assert claimed_ticket(pool) == 44
+
+
+def test_queued_conflict_repair_precedes_ci_repair(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 44, "ci", 100)
+    queue_ticket(a, 45, "conflict", 200)
+    a.tick()
+    assert claimed_ticket(pool) == 45
+
+
+def test_queued_tickets_same_tier_keep_updated_at_order(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 5, "work", 200)
+    queue_ticket(a, 9, "work", 100)
+    a.tick()
+    assert claimed_ticket(pool) == 9
+
+
+def test_queued_tickets_same_tier_keep_number_order(system):
+    (a, _), _, _, pool = system
+    a.action("settings", None, {"max_concurrent": 1}, "alex")
+    queue_ticket(a, 8, "work", 100)
+    queue_ticket(a, 7, "work", 100)
+    a.tick()
+    assert claimed_ticket(pool) == 7
+
+
 def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     (a,b), repo, _, _ = system
     a.action("settings", None, {"repair_conflicts":"true"}, "alex")
