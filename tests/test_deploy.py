@@ -82,25 +82,41 @@ esac
     pod = deployment["template"]["spec"]
     assert pod["topologySpreadConstraints"][0]["topologyKey"] == "kubernetes.io/hostname"
     assert pod["volumes"][0]["secret"]["secretName"] == "factory"
+    expected_config = {
+        "AGENT_IMAGE": env["AGENT_IMAGE"],
+        "TF_PUBLIC_URL": "",
+        "TF_GITHUB_CLIENT_ID": "",
+        "TF_IMPORT_EXISTING": env["TF_IMPORT_EXISTING"],
+        "TF_LINEAR_TEAM": "",
+        "TF_JIRA_URL": "",
+        "TF_JIRA_PROJECT": "",
+        "TF_JIRA_EMAIL": "",
+        "TF_BITBUCKET_USER": "",
+        "TF_SLACK_CHANNEL": env["TF_SLACK_CHANNEL"],
+        "TF_REPO": env["TF_REPO"],
+        "TF_ALLOWED_LOGINS": env["TF_ALLOWED_LOGINS"],
+        "TF_GITHUB_ADMIN": "",
+        "TF_ORIGINS": env["TF_ORIGINS"],
+        "TF_MODEL_UPSTREAM": env["TF_MODEL_UPSTREAM"],
+        "TF_PRICE_INPUT_PER_M": "1",
+        "TF_PRICE_CACHED_INPUT_PER_M": "0.1",
+        "TF_PRICE_OUTPUT_PER_M": "2",
+    }
+    assert resources["ConfigMap", "factory-env"]["data"] == expected_config
     app, = pod["containers"]
     assert app["image"] == env["IMAGE"]
     assert app["readinessProbe"]["httpGet"] == {"path": "/ready", "port": 8080}
     assert app["livenessProbe"]["httpGet"] == {"path": "/healthz", "port": 8080}
-    values = {item["name"]: item["value"] for item in app["env"]}
-    for name in ("AGENT_IMAGE", "TF_REPO", "TF_ORIGINS", "TF_IMPORT_EXISTING", "TF_MODEL_UPSTREAM", "TF_SLACK_CHANNEL"):
-        assert values[name] == env[name]
-    assert values["TF_PRICE_INPUT_PER_M"] == "1"
-    assert values["TF_PRICE_CACHED_INPUT_PER_M"] == "0.1"
-    assert values["TF_PRICE_OUTPUT_PER_M"] == "2"
+    assert "env" not in app
+    assert app["envFrom"] == [{"configMapRef": {"name": "factory-env"}}]
+    assert app["volumeMounts"] == [{"name": "secrets", "mountPath": "/secrets", "readOnly": True}]
     env.update(TF_PRICE_INPUT_PER_M="3.5", TF_PRICE_CACHED_INPUT_PER_M="0.7", TF_PRICE_OUTPUT_PER_M="12")
     subprocess.run(["deploy/ship.sh"], env=env, check=True, timeout=10)
     custom_resources = {(r["kind"], r["metadata"]["name"]): r for r in yaml.safe_load_all((tmp_path / "rendered").read_text())}
-    custom = custom_resources["Deployment", "factory"]["spec"]
-    custom_app, = custom["template"]["spec"]["containers"]
-    custom_values = {item["name"]: item["value"] for item in custom_app["env"]}
-    assert custom_values["TF_PRICE_INPUT_PER_M"] == "3.5"
-    assert custom_values["TF_PRICE_CACHED_INPUT_PER_M"] == "0.7"
-    assert custom_values["TF_PRICE_OUTPUT_PER_M"] == "12"
+    custom_config = custom_resources["ConfigMap", "factory-env"]["data"]
+    assert custom_config["TF_PRICE_INPUT_PER_M"] == "3.5"
+    assert custom_config["TF_PRICE_CACHED_INPUT_PER_M"] == "0.7"
+    assert custom_config["TF_PRICE_OUTPUT_PER_M"] == "12"
     service = resources["Service", "factory"]["spec"]
     assert service["selector"] == deployment["template"]["metadata"]["labels"]
     assert {p["name"]: p["port"] for p in service["ports"]} == {"web": 8080, "gate": 8081, "hooks": 8083}
