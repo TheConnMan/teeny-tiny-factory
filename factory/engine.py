@@ -379,6 +379,7 @@ class Engine:
                             rows[row["number"]] = row
                 return rows.values()
             issues = [] if self.ticket_source in ("linear", "jira") or not self.tracker else matching(self.tracker)
+            visible = {issue["number"] for issue in issues}
             pulls = {}
             for p in self.host.pulls():
                 match = re.fullmatch(r"teeny-tiny/(\d+)-\d+", p["head"]["ref"])
@@ -417,11 +418,14 @@ class Engine:
                 except Exception:
                     continue
             external = self.external
+            external_visible = set()
             if external and self.ticket_source != "github":
                 src = getattr(external, "source", "external")
                 initial = not self.store.get(f"external_synced:{src}")
                 try:
-                    for issue in matching(external):
+                    external_issues = list(matching(external))
+                    external_visible = {issue["number"] for issue in external_issues}
+                    for issue in external_issues:
                         try:
                             self.refresh(issue, pulls.get(issue["number"]), settings, initial, external=external)
                         except Exception:
@@ -431,6 +435,40 @@ class Engine:
                 else:
                     self.store.put(sync, f"external_delayed:{src}", False)
                     self.store.put(sync, f"external_synced:{src}", started)
+            for ticket in self.store.tickets():
+                n = ticket["number"]
+                if ticket.get("status") not in ("queued", "running") or ticket.get("pr_number"):
+                    continue
+                if ticket.get("external_id"):
+                    tracker, active = (self.external if self._external_match(ticket) else None), external_visible
+                else:
+                    tracker, active = self.tracker, visible
+                if not tracker or n in active:
+                    continue
+                if not settings["labels"]:
+                    continue
+                try:
+                    if any(row["number"] == n for label in settings["labels"] for row in tracker.issues(label)):
+                        continue
+                except Exception:
+                    continue
+                try:
+                    with self.store.lock(n) as c:
+                        current = self.store.ticket(c, n)
+                        if current.get("status") not in ("queued", "running") or current.get("pr_number"):
+                            continue
+                        job = self.store.job(c, n)
+                        if job:
+                            self.cluster.delete(job["id"], job["attempt"])
+                        self.store.cancel(c, n)
+                        for step in current.get("steps", []):
+                            if step["state"] == "live":
+                                step["state"] = "done"
+                        current.update(status="stopped", summary="Start label removed.", dismissed=True,
+                                       ended_at=now(), updated_at=now())
+                        self.save(c, current)
+                except Exception:
+                    continue
             self._sync_reverts(sync)
             self.store.put(sync, "failures", 0)
             self.store.put(sync, "synced", started)
@@ -559,6 +597,9 @@ class Engine:
                     if t.get("status") == "question": self._log(c, "answer", f"decision:answer:github:{n}:{comment['id']}", n, "github", user, {"text": text[:500]})
                     self.queue(c, t, user, text)
                     break
+            if (t.get("status") == "stopped" and t.get("dismissed")
+                    and t.get("summary") == "Start label removed." and actor.lower() in allowed):
+                self.queue(c, t, actor)
             if pull and owned and pr.get("state") == "open" and not first and view(t)["can_message"]:
                 self._queue_review(c, t, reviews, inline, allowed, bot)
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
