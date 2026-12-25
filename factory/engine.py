@@ -281,6 +281,7 @@ class Engine:
             if job:
                 self.cluster.delete(job["id"], job["attempt"])
             self.store.cancel(c, n)
+            t.pop("resume", None)
             t.update(status="stopped", ended_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
             self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
@@ -301,6 +302,7 @@ class Engine:
             project_pr(t, current)
             if cmd == "close":
                 self.host.close(pr, sha)
+                t.pop("resume", None)
                 t["status"] = "closed"
             elif cmd == "merge" and view(t)["can_merge"]:
                 if current["ci"] == "running":
@@ -515,7 +517,14 @@ class Engine:
             except Exception:
                 continue
 
+    def keep_resume(self, t, job):
+        checkpoint, meta = (job or {}).get("checkpoint"), (job or {}).get("meta")
+        if isinstance(checkpoint, dict) and isinstance(meta, dict) and (checkpoint.get("index") or 0) > 0:
+            t["resume"] = dict(branch=meta.get("branch"), head=meta.get("head"),
+                               default_sha=meta.get("default_sha"), checkpoint=checkpoint)
+
     def fail(self, c, t, reason):
+        self.keep_resume(t, self.store.job(c, t["number"]))
         self.store.cancel(c, t["number"])
         for step in t.get("steps", []):
             if step["state"] == "live":
@@ -569,6 +578,11 @@ class Engine:
                                                  t["kind"] == "conflict", deadline=deadline)
             meta["repair_ci"] = t["kind"] == "ci"
             task = t.pop("task")
+            resume = t.pop("resume", None)
+            if (isinstance(resume, dict) and isinstance(resume.get("checkpoint"), dict)
+                    and (resume.get("branch"), resume.get("head"), resume.get("default_sha"))
+                    == (meta.get("branch"), meta.get("head"), meta.get("default_sha"))):
+                task["checkpoint"] = resume["checkpoint"]
             task["conflict_files"] = meta["conflict_files"]
             self.store.prepare(c, n, source, meta, task, deadline)
             return
@@ -630,4 +644,8 @@ class Engine:
                 self.tracker.comment(n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
+        if status == "failed":
+            self.keep_resume(t, job)
+        else:
+            t.pop("resume", None)
         self.store.cancel(c, n)

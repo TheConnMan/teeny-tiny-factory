@@ -73,6 +73,18 @@ def test_boundary(gate, pool):
         assert row["result"]["summary"] == "[redacted]"
 
 
+def test_partial_checkpoint_replaces_same_index_only(gate):
+    step = {"index": 2, "summary": "plan", "files": {}}
+    assert gate.post("/checkpoint", json=step).status_code == 200
+    partial = dict(step, summary="partial", files={"a": "YQ=="}, partial=True)
+    assert gate.post("/checkpoint", json=partial).status_code == 200
+    assert gate.get("/task").json["checkpoint"]["summary"] == "partial"
+    assert gate.post("/checkpoint", json=dict(step, index=1, partial=True)).status_code == 409
+    assert gate.post("/checkpoint", json=dict(step, index=2)).status_code == 409
+    assert gate.post("/checkpoint", json=dict(step, index=3)).status_code == 200
+    assert gate.post("/checkpoint", json=dict(step, index=3, partial=True)).status_code == 200
+
+
 def test_revoked_while_waiting(gate, pool, monkeypatch):
     import factory.gate as module
 

@@ -128,6 +128,32 @@ def finish_pr(node, jobs, pool, files):
     node.tick()
 
 
+def run_gate_worker(gate, jobs, key, tmp_path):
+    server = make_server("127.0.0.1", 0, gate, threaded=True)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
+                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+        subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
+    finally:
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+
+
+def fail_with_checkpoint(node, jobs, pool, key):
+    gate = create_gate(pool, {}).test_client()
+    headers = {"Authorization": "Bearer " + jobs.token(*key)}
+    cp = dict(index=1, summary="Plan done", plan="saved plan", test_command="test -f README.md",
+              files={"partial.txt": encode("partial\n")})
+    assert gate.post("/checkpoint", json=cp, headers=headers).status_code == 200
+    assert gate.post("/result", json=dict(status="failed", summary="Spending limit reached."),
+                     headers=headers).status_code == 200
+    node.tick()
+    return cp
+
+
 def existing_pr(node, repo, jobs, pool):
     node.sync()
     start_worker(node, jobs)
@@ -792,6 +818,123 @@ def test_cache_across_nodes(system):
     b.action("stop", 7, {}, "alex")
     changed = client.get("/api/state", headers=headers)
     assert changed.status_code == 200 and changed.json["tickets"][0]["status"] == "stopped"
+
+
+def test_retry_restores_checkpoint_and_skips_plan(system, tmp_path):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    cp = fail_with_checkpoint(a, jobs, pool, key)
+    with pool.connection() as c:
+        stored = a.store.ticket(c, 7)
+        assert not a.store.job(c, 7)
+    assert stored["status"] == "failed"
+    assert stored["resume"]["branch"] == stored["branch"]
+    assert stored["resume"]["checkpoint"] == cp
+    assert "resume" not in a.state()["tickets"][0]
+
+    a.action("retry", 7, {}, "alex")
+    start_worker(a, jobs)
+    new_key = max(jobs.started)
+    assert new_key[0] > key[0]
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        assert job["task"]["checkpoint"] == cp
+        assert job["checkpoint"] == cp and job["progress"] == 1
+        assert "resume" not in a.store.ticket(c, 7)
+    gate = create_gate(pool, {})
+    run_gate_worker(gate, jobs, new_key, tmp_path)
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    assert repo.git("show", repo.branch + ":partial.txt") == "partial"
+    assert "Scripted agent run" in repo.git("show", repo.branch + ":README.md")
+    assert not any(row["text"].startswith("Scripted plan") for row in a.output(7, 0))
+    with pool.connection() as c:
+        stored = a.store.ticket(c, 7)
+    assert "resume" not in stored and "resume" not in ticket
+
+
+@pytest.mark.parametrize("moved", ["base", "head"])
+def test_retry_discards_checkpoint_when_base_or_head_moved(system, moved):
+    (a, _), repo, jobs, pool = system
+    if moved == "head":
+        repo.git("checkout", "-b", "teeny-tiny/7-1")
+        (repo.path / "README.md").write_text("branch\n")
+        repo.git("add", "README.md")
+        repo.git("commit", "-m", "Branch change")
+        branch_sha = repo.git("rev-parse", "HEAD")
+        repo.git("checkout", "main")
+    a.sync()
+    if moved == "head":
+        with a.store.lock(7) as c:
+            ticket = a.store.ticket(c, 7)
+            ticket.update(branch="teeny-tiny/7-1", head_sha=branch_sha)
+            a.save(c, ticket)
+    start_worker(a, jobs)
+    fail_with_checkpoint(a, jobs, pool, max(jobs.started))
+    with pool.connection() as c:
+        assert a.store.ticket(c, 7)["resume"]["checkpoint"]["index"] == 1
+    if moved == "base":
+        (repo.path / "README.md").write_text("moved base\n")
+        repo.git("add", "README.md")
+        repo.git("commit", "-m", "Move base")
+    else:
+        repo.git("checkout", "teeny-tiny/7-1")
+        (repo.path / "README.md").write_text("moved head\n")
+        repo.git("add", "README.md")
+        repo.git("commit", "-m", "Move head")
+        new_sha = repo.git("rev-parse", "HEAD")
+        repo.git("checkout", "main")
+        with a.store.lock(7) as c:
+            ticket = a.store.ticket(c, 7)
+            ticket["head_sha"] = new_sha
+            a.save(c, ticket)
+    a.action("retry", 7, {}, "alex")
+    start_worker(a, jobs)
+    new_key = max(jobs.started)
+    with pool.connection() as c:
+        job = a.store.job(c, 7)
+        stored = a.store.ticket(c, 7)
+    assert "resume" not in stored
+    assert job["task"].get("checkpoint") is None
+    assert job["checkpoint"] is None and job["progress"] is None
+    gate = create_gate(pool, {})
+    response = gate.test_client().get(
+        "/task", headers={"Authorization": "Bearer " + jobs.token(*new_key)})
+    assert response.status_code == 200 and response.json["checkpoint"] is None
+
+
+def test_stop_clears_saved_resume(system):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    fail_with_checkpoint(a, jobs, pool, max(jobs.started))
+    a.action("retry", 7, {}, "alex")
+    a.action("stop", 7, {}, "alex")
+    with pool.connection() as c:
+        assert "resume" not in a.store.ticket(c, 7)
+    assert a.state()["tickets"][0]["status"] == "stopped"
+
+
+def test_close_clears_saved_resume(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    with a.store.lock(7) as c:
+        stored = a.store.ticket(c, 7)
+        stored["resume"] = dict(branch=stored["branch"], head=stored["head_sha"], default_sha="x",
+                                checkpoint=dict(index=1))
+        a.save(c, stored)
+    repo.close = lambda number, sha: None
+    a.action("close", 7, {"sha": ticket["head_sha"]}, "alex")
+    with pool.connection() as c:
+        stored = a.store.ticket(c, 7)
+    assert stored["status"] == "closed" and "resume" not in stored
 
 
 def test_declined_work_is_done_and_retryable():
