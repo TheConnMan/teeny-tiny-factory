@@ -172,7 +172,11 @@ def _apply(git, directory, meta, files):
     tree = git("write-tree").decode().strip()
     if _tree(git, tree) != result:
         raise ValueError("Conflicting file paths.")
-    return tree, {p for p in original.keys() | result.keys() if original.get(p) != result.get(p)}
+    return (
+        tree,
+        {p for p in original.keys() | result.keys() if original.get(p) != result.get(p)},
+        {p for p in baseline.keys() | result.keys() if baseline.get(p) != result.get(p)},
+    )
 
 
 class Publisher:
@@ -266,9 +270,10 @@ class Publisher:
                     or not all(re.fullmatch("[a-f0-9]{40}", x) for x in (base, meta["default_sha"]))
                     or (meta["conflict"] and (not head or sha != meta["default_sha"]))):
                 raise ValueError("Invalid or stale publication base.")
-            tree, changed = _apply(git, directory, meta, files)
+            tree, changed, destination_changed = _apply(git, directory, meta, files)
             if meta.get("repair_ci") and any(_ci(p) or re.search(
-                    r"(?i)(^|[/_.-])(tests?|specs?|__tests__)([/_.-]|$)|Test\.[^.]+$", p) for p in changed):
+                    r"(?i)(^|[/_.-])(tests?|specs?|__tests__)([/_.-]|$)|Test\.[^.]+$", p)
+                    for p in destination_changed):
                 raise ValueError("Automatic repair cannot edit tests or CI configuration.")
             parents = ["-p", base]
             if meta["conflict"] and git("merge-base", base, sha).decode().strip() != sha:
@@ -285,7 +290,7 @@ class Publisher:
                     git("merge-base", base, sha).decode().strip() if not meta["conflict"] else sha,
                     tree,
                 ).decode().splitlines()
-                if not auto_ci or any(_ci(p) for p in pr_files) or any(map(_ci, changed)):
+                if not auto_ci or any(_ci(p) for p in pr_files) or any(map(_ci, destination_changed)):
                     message += "\n\n[skip ci]"
                 # A resumed run rebuilds exactly the same object after a lost push response.
                 commit = (

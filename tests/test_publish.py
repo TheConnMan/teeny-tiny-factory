@@ -285,3 +285,46 @@ def test_automatic_repair_cannot_rewrite_verification(repo, path):
     with pytest.raises(ValueError, match="Automatic repair"):
         repo.publish(dict(meta, repair_ci=True), {path: encode("skip checks")})
     assert not repo.created
+
+
+def test_conflict_skip_ci_main_workflow_does_not_skip(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"test": encode("keep\nleft\nkeep\n")})["head"]["sha"]
+    workflows = repo.path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "check.yml").write_text("on: push\n")
+    repo.main(test="keep\nright\nkeep\n")
+    _, meta = repo.prepare(head, True)
+    assert meta["conflict_files"] == ["test"]
+    pull = repo.publish(meta, {"test": encode("keep\nright\nleft\nkeep\n")})
+    assert "[skip ci]" not in repo.git("log", "-1", "--format=%B", pull["head"]["sha"])
+
+
+def test_conflict_skip_ci_auto_ci_false_still_skips(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"test": encode("keep\nleft\nkeep\n")}, False)["head"]["sha"]
+    repo.main(test="keep\nright\nkeep\n")
+    _, meta = repo.prepare(head, True)
+    pull = repo.publish(meta, {"test": encode("keep\nright\nleft\nkeep\n")}, False)
+    assert "[skip ci]" in repo.git("log", "-1", "--format=%B", pull["head"]["sha"])
+
+
+def test_conflict_skip_ci_pr_ci_change_and_workflow_rejected(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {
+        "test": encode("keep\nleft\nkeep\n"),
+        ".circleci/config.yml": encode("version: 1\n"),
+    })["head"]["sha"]
+    workflows = repo.path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "check.yml").write_text("on: push\n")
+    repo.main(test="keep\nright\nkeep\n")
+    _, meta = repo.prepare(head, True)
+    resolved = {"test": encode("keep\nright\nleft\nkeep\n")}
+    with pytest.raises(ValueError, match="Workflow changes"):
+        repo.publish(meta, {
+            **resolved,
+            ".github/workflows/check.yml": encode("on: pull_request\n"),
+        })
+    pull = repo.publish(meta, resolved)
+    assert "[skip ci]" in repo.git("log", "-1", "--format=%B", pull["head"]["sha"])
