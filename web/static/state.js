@@ -16,6 +16,7 @@ const ICONS = {
   arrowRight: 'M3 8h9.4M8.8 4.2 12.6 8l-3.8 3.8',
   arrowUp: 'M8 13V3.2M4.2 7 8 3.2 11.8 7',
   arrowLeft: 'M13 8H3.6M7.2 4.2 3.4 8l3.8 3.8',
+  inbox: ['M2.5 3.5h11v9h-11z', 'M2.5 8.5h3l1.2 1.8h2.6l1.2-1.8h3'],
   external: 'M6.4 3.2h6.4v6.4M12.8 3.2 6.6 9.4M9.4 3.2H4.2a1 1 0 0 0-1 1v7.6a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V6.6',
   stop: 'M4.5 4.5h7v7h-7z',
   retry: 'M12.8 8a4.8 4.8 0 1 1-1.5-3.5M12.8 2.9v2.8H10',
@@ -34,7 +35,6 @@ const ICONS = {
   question: ['M3 3.5h10v7H8l-3 2.5v-2.5H3z', 'M6.2 6.1a1.8 1.8 0 1 1 2.8 1.5c-.6.4-1 .8-1 1.5', 'M8 11.1v.2'],
   noPr: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M4.5 4.5l7 7'],
   failed: ['M8 2.5 14 13H2L8 2.5z', 'M8 6.3v3.6', 'M8 11.6v.2'],
-  stopped: 'M4.5 4.5h7v7h-7z',
   queued: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M8 4.8V8l2.2 1.4'],
   running: 'M8 2.5a5.5 5.5 0 1 1-5.5 5.5',
   steps: 'M3 4.5h10M3 8h10M3 11.5h6',
@@ -42,7 +42,6 @@ const ICONS = {
   run: ['M3 4l4 4-4 4M8.5 12h4.5'],
   ticket: ['M2.5 4.5h11v2a1.5 1.5 0 0 0 0 3v2h-11v-2a1.5 1.5 0 0 0 0-3z', 'M6.5 4.5v1M6.5 7.5v1M6.5 10.5v1'],
   cost: ['M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z', 'M9.4 6.1c-.4-.4-1-.6-1.6-.6-1 0-1.7.5-1.7 1.3 0 .7.5 1 1.7 1.3 1.2.3 1.7.6 1.7 1.3 0 .8-.7 1.3-1.7 1.3-.7 0-1.3-.2-1.8-.7'],
-  inbox: ['M2.5 9.5 4 4h8l1.5 5.5v3h-11z', 'M2.5 9.5h3.2l.8 1.5h3l.8-1.5h3.2'],
   logout: ['M6 2.5H3.5v11H6', 'M9.5 5 12.5 8l-3 3', 'M6 8h6.5'],
   link: ['M6.8 9.2a2.8 2.8 0 0 0 4 0l2-2a2.8 2.8 0 0 0-4-4l-1 1', 'M9.2 6.8a2.8 2.8 0 0 0-4 0l-2 2a2.8 2.8 0 0 0 4 4l1-1'],
   repo: ['M4 2.8h7l2 2v8.4H4z', 'M6 5.8h4.5M6 8.2h5.5M6 10.6h3.5'],
@@ -392,7 +391,7 @@ export function changeCounts(t) {
 export const buildCiMark = (state) => h('span.ci-mark', { class: 'is-' + state, 'aria-hidden': 'true' });
 const statusIconName = (status) => ({
   pr_open: 'prOpen', waiting_ci: 'prOpen', merged: 'merged', merging: 'merged',
-  closed: 'closedPr', no_pr: 'noPr'
+  closed: 'closedPr', no_pr: 'noPr', stopped: 'stop'
 }[status] || (ICONS[status] ? status : 'question'));
 
 export function liveStatus(t) {
@@ -837,31 +836,6 @@ function onPopState() {
   showInbox();
 }
 
-function moveSelection(delta) {
-  const vis = S.route === 'inbox' && S.data ? visibleTickets() : [];
-  if (!vis.length) return;
-  const idx = vis.findIndex((x) => x.number === S.selected);
-  const cur = idx < 0 ? (delta > 0 ? -1 : vis.length) : idx;
-  const t = vis[Math.max(0, Math.min(vis.length - 1, cur + delta))];
-  if (!t) return;
-  S.selected = t.number;
-  S.missingTicket = null;
-  if (S.route === 'inbox' && S.detailOpen && location.pathname !== '/t/' + t.number) {
-    history.replaceState(history.state, '', '/t/' + t.number);
-  }
-  if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = t.number;
-  if (isMobile() && S.detailOpen) {
-    renderInbox({ preserve: true, resetDetail: true, resetWindow: true });
-    $('.detail-pane')?.focus({ preventScroll: true });
-    updateDocTitle();
-  } else { renderInbox({ preserve: true, resetDetail: true, reveal: t.number });
-    const row = $(`[data-focus="row-${t.number}"]`);
-    row?.focus({ preventScroll: true });
-    row?.scrollIntoView({ block: 'nearest' });
-  }
-  setSr(`Ticket ${ticketRef(t)}. ${statusWord(t.status)}. ${t.title || ''}`);
-}
-
 /* ---------- actions ---------- */
 
 const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, { updated_at: now, summary: text, summary_html: null, ...extra });
@@ -1152,16 +1126,6 @@ function bindEvents() {
       const toast = $('#toast');
       if (toast && !toast.hidden) return hideToast();
       if (S.route === 'inbox' && isMobile() && S.detailOpen) { e.preventDefault(); return goBackToList(); }
-    }
-    if (S.route !== 'inbox' || !S.data || inField || mod || e.altKey) return;
-    if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); moveSelection(1); }
-    else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
-    else if (e.key === 'e') {
-      const sel = S.selected != null ? findTicket(S.selected) : null;
-      if (sel && sel.group === 'needs' && sel.can_dismiss !== false) {
-        e.preventDefault();
-        dismissRows([sel.number]);
-      }
     }
   });
   addEventListener('popstate', onPopState);

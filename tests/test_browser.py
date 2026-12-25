@@ -247,15 +247,6 @@ def test_dismiss_and_clear_act_immediately(system, tmp_path):
             expect(page.locator(".detail-pane")).to_contain_text("Cleared by you.")
             expect(page.locator('[data-focus="close-70"]')).to_have_count(0)
 
-            page.goto(origin + "/t/71")
-            expect(page.locator(".detail-pane")).to_contain_text("Dismiss shortcut")
-            page.evaluate("document.activeElement?.blur()")
-            with page.expect_response("**/api/dismiss") as response:
-                page.keyboard.press("e")
-            assert response.value.json()["ok"]
-            assert parse_qs(response.value.request.post_data)["t"] == ["71"]
-            expect(page.locator(".detail-pane")).to_contain_text("Cleared by you.")
-
             page.goto(origin + "/")
             page.keyboard.press("Control+k")
             page.get_by_role("combobox").fill("Clear finished")
@@ -263,7 +254,7 @@ def test_dismiss_and_clear_act_immediately(system, tmp_path):
                 page.keyboard.press("Enter")
             assert response.value.json()["ok"]
             ids = set(parse_qs(response.value.request.post_data)["t"][0].split(","))
-            assert ids == {"72", "73"}
+            assert ids == {"71", "72", "73"}
             expect(page.locator("#undo-bar")).to_have_count(0)
 
             state = page.request.get(origin + "/api/state").json()
@@ -827,23 +818,6 @@ def test_collapsed_shelf_pins_current_ticket_and_keyboard(system, tmp_path):
             expect(working.locator(".row")).to_have_count(1)
             expect(working.locator(".row")).to_have_attribute("data-ticket", "9")
             expect(page.locator('.sidebar .row[data-ticket="10"]')).to_have_count(0)
-
-            page.keyboard.press("k")
-            expect(working.locator(".row")).to_have_count(1)
-            expect(working.locator(".row")).to_have_attribute("data-ticket", "10")
-            expect(page.locator('[data-focus="row-10"]')).to_be_focused()
-            page.keyboard.press("j")
-            expect(working.locator(".row")).to_have_count(1)
-            expect(working.locator(".row")).to_have_attribute("data-ticket", "9")
-            expect(page.locator('[data-focus="row-9"]')).to_be_focused()
-            page.keyboard.press("j")
-            expect(done.locator(".row")).to_have_count(1)
-            expect(done.locator(".row")).to_have_attribute("data-ticket", "11")
-            expect(page.locator('.sidebar .row[data-ticket="9"]')).to_have_count(0)
-            expect(page.locator('[data-focus="row-11"]')).to_be_focused()
-            page.keyboard.press("k")
-            expect(working.locator(".row")).to_have_count(1)
-            expect(working.locator(".row")).to_have_attribute("data-ticket", "9")
 
             working.locator(".shelf-head").click()
             expect(working.locator(".shelf-head")).to_have_attribute("aria-expanded", "true")
@@ -2418,7 +2392,7 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             browser.close()
 
 
-def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
+def test_needs_rows_render_directly_and_click_navigation(system, tmp_path):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
     now = int(time.time())
@@ -2435,15 +2409,10 @@ def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
             count = page.locator("#side-main .grp-needs .grp-count")
             expect(count).to_have_text("30")
             expect(count.locator("svg")).to_have_count(0)
-            for _ in range(30):
-                page.keyboard.press("j")
             last = page.locator('#side-main .row[data-ticket="1"]')
-            expect(last.locator(".row-link")).to_be_focused()
-            clip = page.locator("#side-main").bounding_box()
-            row = last.bounding_box()
-            assert row["y"] >= clip["y"] - 1
-            assert row["y"] + row["height"] <= clip["y"] + clip["height"] + 1
-            assert page.locator("#side-main").evaluate("el => el.scrollTop") > 0
+            last.locator(".row-link").click()
+            page.wait_for_url(origin + "/t/1")
+            expect(page.locator(".detail-pane")).to_contain_text("Needs ticket 1")
             assert not errors
         finally:
             browser.close()

@@ -351,8 +351,6 @@ def test_size_budget_exempts_self_test_dockerfile_only(tmp_path, monkeypatch):
         "deploy/agent/Dockerfile",
         "deploy/ship.sh",
         "deploy/teardown.sh",
-        "deploy/port-forward.sh",
-        "deploy/port-forward.service",
     ]
     expected = 0
     for rel in counted:

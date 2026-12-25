@@ -87,7 +87,7 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .outcome-label.bad{color:var(--bad)}
 .outcome-label.warn{color:var(--note)}
 .outcome-label.info{color:var(--info)}
-.q-text{max-width:64ch; font:calc(var(--fs-base) + 1px)/var(--lh-base) var(--font-body); color:var(--fg); overflow-wrap:anywhere}
+.q-text.md{max-width:64ch; font:calc(var(--fs-base) + 1px)/var(--lh-base) var(--font-body); color:var(--fg); overflow-wrap:anywhere}
 .outcome-hint{font:var(--fs-small)/var(--lh-tight) var(--font-body); color:var(--muted)}
 .det-actions{display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px; margin-top:16px}
 .det-actions:empty{display:none}
@@ -105,6 +105,7 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .check-col .sec-label{margin-bottom:4px}
 .check-list li{display:flex; align-items:flex-start; gap:8px; padding:6px 0; border-top:1px solid var(--line); font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2); overflow-wrap:anywhere}
 .check-list .ico{margin-top:3px}
+.check-list li span strong{color:var(--fg); font-weight:600}
 .tested .ico{color:var(--ok)}
 .check-list li:first-child{border-top:0; padding-top:2px}
 .btn.quiet{border-color:transparent; color:var(--muted); padding:0 8px}
@@ -130,12 +131,8 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .md strong{color:var(--fg); font-weight:600}
 .md blockquote{margin:8px 0; padding:2px 0 2px 12px; border-left:2px solid var(--line-strong); color:var(--muted)}
 .md hr{border:0; border-top:1px solid var(--line); margin:10px 0}
-.det-summary.md{max-width:64ch; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2)}
-.det-summary.md p{font:inherit; color:inherit; margin:0 0 6px}
-.q-text.md{max-width:64ch; font:calc(var(--fs-base) + 1px)/var(--lh-base) var(--font-body); color:var(--fg)}
 .q-text.md p{font:inherit; font-size:15.5px; line-height:1.55; color:inherit; margin:0 0 8px}
 .outcome > .md p{max-width:64ch; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2)}
-.check-list li span strong{color:var(--fg); font-weight:600}
 .live-cap{display:flex; align-items:center; gap:7px; margin:0 0 8px; padding:6px 9px; border-left:2px solid var(--note);
   background:color-mix(in srgb, var(--note) 7%, transparent); font:var(--fs-small)/var(--lh-tight) var(--font-data); color:var(--fg-2)}
 .live-cap .mark{color:var(--note)}
@@ -288,7 +285,6 @@ dialog.quick-overlay{
 .quick-item.is-active .quick-item-ico{color:var(--fg-2)}
 .quick-item-title{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:var(--fs-code)/var(--lh-code) 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace}
 .quick-item-num{flex:none; font:var(--fs-small)/var(--lh-tight) 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:var(--muted); opacity:.78}
-.quick-hl{color:var(--fg); font-weight:600}
 .quick-empty{padding:16px 12px; font:var(--fs-code)/var(--lh-code) 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:var(--muted)}
 @keyframes quick-in{from{opacity:0; transform:translateY(-6px) scale(.99)} to{opacity:1; transform:none}}
 
@@ -359,7 +355,6 @@ dialog.quick-overlay{
 .thread-msg.is-agent .msg-text{color:var(--fg-2)}
 .thread-reply .outcome{margin-top:20px; padding-top:0; padding-bottom:0}
 .answer-input{font:var(--fs-base)/1.45 var(--font-body)}
-.answer-error{margin:0}
 
 .quick-item.is-notice{cursor:default; color:var(--muted)}
 .quick-item.is-notice:hover{background:transparent}
@@ -424,6 +419,7 @@ dialog.quick-overlay{
 .composer-send.is-stop .ico path{fill:currentColor;stroke:currentColor}
 .composer-send:disabled{opacity:.45;cursor:default}
 .composer-error{max-width:760px;margin:0 auto 8px;text-align:left}
+.answer-error{margin:0}
 .msg-sending{color:var(--muted);font-style:italic}
 .thread-head-line{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:2px 12px;margin:0;font-size:var(--fs-small);line-height:var(--lh-tight);color:var(--muted);text-align:left}
 .thread-head-line .merge-message,.thread-head-line .ci-note,.thread-head-line .outcome-hint{text-align:left;margin:0;max-width:none;font-size:var(--fs-small)}
@@ -683,7 +679,6 @@ dialog.quick-overlay{
 .wf-steps-head{display:flex; align-items:baseline; justify-content:space-between; gap:10px; margin:14px 0 6px}
 .wf-steps-head .hint{font-size:12px; color:var(--muted)}
 .wf-subtitle{margin:0; font:600 13px/1.35 var(--font-data); color:var(--fg); letter-spacing:.01em}
-.wf-steps{margin:0; padding:0; list-style:none}
 .wf-step-num{color:var(--muted); font-variant-numeric:tabular-nums; flex:none; font-size:12.5px}
 .wf-step-name{font-size:13.5px; line-height:1.4; font-weight:500; color:var(--fg)}
 .wf-tag{display:inline-flex; align-items:center; padding:2px 7px; border:1px solid var(--line-strong); border-radius:999px; color:var(--muted); font-size:11px; line-height:1.5; white-space:nowrap}
@@ -750,7 +745,7 @@ dialog.quick-overlay{
   .thread-head .back{display:inline-flex; min-height:40px; margin:0; flex:none; font-size:12px}
   .thread-head-main{gap:2px}
   .thread-head .det-meta{gap:2px 8px}
-  .thread{gap:14px}
+  .thread{gap:14px;padding:16px 22px 24px}
   .thread-msg.is-person .msg-text{max-width:92%}
   .al-long{display:none}
   .al-short{display:inline}
@@ -784,7 +779,6 @@ dialog.quick-overlay{
   .main-pane .view > .tracker.tracker-pizza{padding:10px 22px 2px}
   .thread-tabbar-wrap{padding:0 22px}
   .tab-panel-body{padding:12px 22px 24px}
-  .thread{padding:16px 22px 24px}
   .thread-actions .btn.view-pr-btn{width:36px; min-width:36px; max-width:36px; padding:0}
   .thread-head-sub{right:12px;max-width:calc(100vw - 24px)}
   .work-line .work-toggle{min-height:36px}
