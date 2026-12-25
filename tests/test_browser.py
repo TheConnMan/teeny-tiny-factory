@@ -1333,3 +1333,90 @@ def test_version_displayed_beside_brand_desktop_and_phone(system, tmp_path):
             assert not errors
         finally:
             browser.close()
+
+
+def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 71, "title": "Running work", "status": "running", "updated_at": now},
+        {"number": 72, "title": "Finished work", "status": "stopped", "updated_at": now - 1},
+        {"number": 73, "title": "Fresh work", "status": "running", "updated_at": now - 2},
+    ])
+    save_ticket(node, 71, run=1, started_at=now - 30)
+    save_ticket(node, 72, run=1, started_at=now - 120, ended_at=now - 60)
+    save_ticket(node, 73, run=1, started_at=now - 5)
+    with pool.connection() as conn:
+        for ticket in (71, 72, 73):
+            for offset, kind, body in (
+                (0, "run", "Ran pytest"),
+                (1, "run", "Ran npm test"),
+                (2, "read", "Read app.js"),
+                (3, "read", "Read mode.js"),
+            ):
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (ticket, 1, now - 20 + offset, kind, body),
+                )
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/71")
+            line = page.locator('.work-line[data-ticket="71"]')
+            expect(line).to_have_count(1)
+            expect(line).to_contain_text("Working")
+            toggle = line.locator(".work-toggle")
+            body = line.locator(".work-body")
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+            expect(line.locator(".live-step-group")).to_have_count(2)
+
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            group = line.locator(".live-step-group").first
+            expect(group).to_have_js_property("open", False)
+            expect(group.locator(".live-step-group-body")).to_be_hidden()
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            with pool.connection() as conn:
+                conn.execute(
+                    "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                    (71, 1, int(time.time()), "say", "Still working"),
+                )
+            save_ticket(node, 71, summary="Live update while open")
+            expect(line).to_contain_text("Still working")
+            expect(page.locator(".detail-pane")).to_contain_text("Live update while open")
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(body).to_be_visible()
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
+
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", False)
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            expect(body).to_be_hidden()
+
+            page.goto(origin + "/t/72")
+            finished = page.locator('.work-line[data-ticket="72"]')
+            expect(finished).to_have_count(1)
+            expect(finished).to_contain_text("Worked")
+            expect(finished.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(finished.locator(".work-body")).to_be_hidden()
+            expect(finished.locator(".live-step-group")).to_have_count(2)
+
+            page.goto(origin + "/t/73")
+            fresh = page.locator('.work-line[data-ticket="73"]')
+            expect(fresh).to_have_count(1)
+            expect(fresh).to_contain_text("Working")
+            expect(fresh.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
+            expect(fresh.locator(".work-body")).to_be_hidden()
+            assert not errors
+        finally:
+            browser.close()
