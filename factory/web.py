@@ -391,7 +391,8 @@ def create_app(engine, db, config, providers=None):
         user = g.user
         current = snapshot()
         data = dict(current.shared, me=user["login"], role=user["role"], csrf=user["csrf"],
-                    comment_author=user["author"], online=online(), version=version)
+                    comment_author=user["author"], online=online(), version=version,
+                    code=providers.status().get("code", "github") if providers is not None else "github")
         tag = digest(current.checksum + app.json.dumps(data, sort_keys=True))
         if request.if_none_match.contains_weak(tag):
             response = Response(status=304)
