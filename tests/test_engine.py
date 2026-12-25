@@ -20,6 +20,7 @@ from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
+from support import write_scripted_opencode
 from test_publish import Fake, encode
 
 
@@ -139,12 +140,14 @@ def finish_result(node, jobs, pool, files, **extra):
 
 
 def run_gate_worker(gate, jobs, key, tmp_path):
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
-                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}",
+                   OPENCODE_BIN=str(fake))
         subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
     finally:
         server.shutdown()
@@ -320,12 +323,14 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
     assert old.post("/result", json=dict(status="no_pr", summary="Late")).status_code == 401
     assert jobs.images == ["worker:v1", "worker:v1"]
     assert len(jobs.started) == 2
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
-                   TF_GRANT=jobs.token(key[0], 2), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+                   TF_GRANT=jobs.token(key[0], 2), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}",
+                   OPENCODE_BIN=str(fake))
         subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
     finally:
         server.shutdown()
