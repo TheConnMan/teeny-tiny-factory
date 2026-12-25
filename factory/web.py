@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS web_oauth (
     expires timestamptz);
 CREATE TABLE IF NOT EXISTS web_audit (
     at timestamptz DEFAULT now(), actor text, github boolean, action text, tickets bigint[], outcome text);
+CREATE TABLE IF NOT EXISTS web_tokens (
+    token_hash text PRIMARY KEY, name text NOT NULL, role text NOT NULL, created timestamptz DEFAULT now());
 """
 
 
@@ -109,11 +111,28 @@ def accounts(config, directory):
     return users
 
 
+def mounted_tokens(directory):
+    tokens, path = {}, directory / "api-tokens"
+    for line in path.read_text().splitlines() if path.exists() else ():
+        name, _, rest = line.partition(":")
+        role, _, token = rest.partition(":")
+        if line.strip() and (role not in {"admin", "member", "viewer"} or not name.strip() or not token.strip() or digest(token.strip()) in tokens):
+            raise ValueError("Invalid or duplicate API token.")
+        if line.strip():
+            tokens[digest(token.strip())] = (name.strip(), role)
+    return tokens
+def redact(value):
+    if isinstance(value, dict): return {k: redact(v) for k, v in value.items() if k not in ("key", "pem") and not any(x in k.lower() for x in ("secret", "token", "password", "private"))}
+    return [redact(v) for v in value] if isinstance(value, list) else value
+MCP_TOOLS = {name: {} for name in "get_state get_ticket get_output get_settings ticket_action factory_control update_settings".split()}
+TICKET_ACTIONS = set("retry stop merge cancel_merge close reopen answer message fix_conflict run_ci dismiss undo".split())
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
 
 
 def number(raw, default=None):
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw < 2**63:
+        return raw
     value = (raw or "").strip()
     if value.isascii() and value.isdecimal() and len(value) <= 19 and 0 < int(value) < 2**63:
         return int(value)
@@ -142,6 +161,7 @@ def create_app(engine, db, config, providers=None):
         engine.providers = providers
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
     users = accounts(config, directory)
+    api_tokens = mounted_tokens(directory)
     origins = {s.strip().rstrip("/").lower() for s in config.get("TF_ORIGINS", "").split(",")
                if s.strip().lower().startswith(("https://", "http://"))}
     origins.update(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8080, 18590))
@@ -205,22 +225,33 @@ def create_app(engine, db, config, providers=None):
     def authorize():
         if request.endpoint in (None, "health", "ready", "asset", "login", "github_start", "github_callback"):
             return
-        g.sid = digest(request.cookies.get(COOKIE, ""))
-        g.user = session(g.sid)
-        if not g.user:
-            if request.endpoint in ("page", "logout"):
-                return redirect("/login", 303)
-            return error(401, "Sign in required.")
-        if request.method == "POST" or (request.endpoint == "stream" and "Origin" in request.headers):
-            if request.headers.get("Origin", "").lower().rstrip("/") not in origins:
-                return error(403, "Cross-site request refused.")
-        if request.method == "POST":
-            if not secrets.compare_digest(request.form.get("csrf", "").encode(), g.user["csrf"].encode()):
-                return error(403, "Invalid form token.")
-            if request.endpoint != "logout" and g.user["role"] == "viewer":
-                return error(403, "Your account has read-only access.")
+        api = request.path == "/mcp" or request.path.startswith("/api/")
+        auth = request.headers.get("Authorization", "")
+        if api and any(k.lower() in ("token", "access_token", "access-token", "api_token", "api-token", "api_key") or v.startswith("tf_") for k, v in request.args.items()):
+            return error(401, "[redacted] required.")
+        g.token_auth = bool(api and (auth or request.path == "/mcp"))
+        if g.token_auth:
+            token = auth[7:] if auth.lower().startswith("bearer ") else ""
+            if not token: return error(401, "[redacted] required.")
+            token_hash = digest(token)
+            with db.connection() as conn:
+                row = conn.execute("SELECT name,role FROM web_tokens WHERE token_hash=%s", (token_hash,)).fetchone()
+            name, role = (row["name"], row["role"]) if row else api_tokens.get(token_hash, (None, None))
+            if not role: return error(401, "Invalid API token.")
+            g.user = dict(sid="", login=name, csrf="", github=None, role=role, author=name, token_hash=token_hash)
+        else:
+            g.sid = digest(request.cookies.get(COOKIE, ""))
+            g.user = session(g.sid)
+            if not g.user: return redirect("/login", 303) if request.endpoint in ("page", "logout") else error(401, "Sign in required.")
+
+        if not g.token_auth and (request.method == "POST" or (request.endpoint == "stream" and "Origin" in request.headers)) and request.headers.get("Origin", "").lower().rstrip("/") not in origins:
+            return error(403, "Cross-site request refused.")
+        if request.method == "POST" and not g.token_auth and not secrets.compare_digest(request.form.get("csrf", "").encode(), g.user["csrf"].encode()):
+            return error(403, "Invalid form token.")
+        if request.method == "POST" and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
+            return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
-        if cmd in ("provider_settings", "labels", "settings", "pause", "resume") and g.user["role"] != "admin":
+        if cmd in ("provider_settings", "labels", "settings", "pause", "resume", "tokens", "token_revoke") and g.user["role"] != "admin":
             return error(403, "Administrator access is required.")
 
     @app.get("/healthz")
@@ -424,66 +455,91 @@ def create_app(engine, db, config, providers=None):
         lines = engine.output(ticket, after)
         return jsonify(lines=lines, next=max((line["seq"] for line in lines), default=after))
 
-    def action(cmd, n=None):
-        fields = request.form.to_dict()
-        fields.pop("csrf", None)
+    def audit(action, ids, outcome):
+        user = g.user
+        with db.connection() as conn:
+            conn.execute("INSERT INTO web_audit(actor,github,action,tickets,outcome) VALUES (%s,%s,%s,%s,%s)",
+                         (user["login"], user["github"] is not None, action, ids, outcome))
+    @app.route("/api/tokens", methods=["GET", "POST"])
+    def tokens():
+        if request.method == "POST":
+            data = request.get_json(silent=True) or request.form.to_dict()
+            name, role = str(data.get("name", "")).strip(), str(data.get("role", "")).strip()
+            if not name or len(name) > 100 or role not in {"viewer", "member", "admin"}: return error(400, "Enter a token name and choose a valid role.")
+            token = "tf_" + secrets.token_urlsafe(24)
+            with db.connection() as conn:
+                conn.execute("INSERT INTO web_tokens(token_hash,name,role) VALUES (%s,%s,%s)", (digest(token), name, role))
+            audit("create_token", [0], "ok")
+            return jsonify(ok=True, id=digest(token), token=token, name=name, role=role)
+        with db.connection() as conn:
+            rows = conn.execute("SELECT token_hash,token_hash AS id,name,role,created FROM web_tokens ORDER BY created,name").fetchall()
+        items = [dict(r, mounted=False) for r in rows] + [dict(id=h, token_hash=h, name=n, role=r, created=None, mounted=True) for h, (n, r) in api_tokens.items()]
+        return jsonify(ok=True, tokens=items)
+    @app.post("/api/tokens/revoke")
+    def token_revoke():
+        data = request.get_json(silent=True) or request.form.to_dict()
+        key = str(data.get("id") or data.get("token_hash") or data.get("token") or data.get("name") or "").strip()
+        key = digest(key) if key.startswith("tf_") else key
+        with db.connection() as conn:
+            deleted = conn.execute("DELETE FROM web_tokens WHERE token_hash=%s OR name=%s", (key, key)).rowcount
+        if not deleted: return error(404, "Token not found.")
+        audit("revoke_token", [0], "ok")
+        return jsonify(ok=True)
+    fail = lambda status, message, key=None: (status, {"ok": False, "error": message, "fields": {key: message} if key else {}})
+    def perform(cmd, fields, n=None, token=None, raw=None):
         ticket = None
         if cmd != "settings":
-            fields = {k: v for k, v in fields.items() if k in {"number", "sha", "text", "id", "t"}}
+            fields = {k: v for k, v in fields.items() if k in {"number", "sha", "text", "id", "t", "tickets"}}
+        else:
+            fields = {k: v for k, v in fields.items() if k != "csrf"}
         if cmd == "settings":
-            if "labels" in fields:
-                try:
-                    fields["labels"] = json.loads(fields["labels"])
-                except (ValueError, RecursionError):
-                    return error(400, "Invalid labels.")
-            if "workflow_edit" in fields and fields["workflow_edit"] != "reset":
+            if isinstance(fields.get("labels"), str):
+                try: fields["labels"] = json.loads(fields["labels"])
+                except (ValueError, RecursionError): return fail(400, "Invalid labels.")
+            if isinstance(fields.get("workflow_edit"), str) and fields["workflow_edit"] != "reset":
                 try:
                     fields["workflow_edit"] = json.loads(fields["workflow_edit"])
                     if not isinstance(fields["workflow_edit"], list):
                         raise ValueError
                 except (ValueError, RecursionError):
-                    return error(400, "Invalid workflow steps.")
+                    return fail(400, "Invalid workflow steps.")
             problem = validate_settings(fields, config["TF_REPO"])
-            if problem:
-                key, message = problem
-                return error(200, message, {key: message})
+            if problem: return fail(200, problem[1], problem[0])
         elif cmd in ("dismiss", "undo"):
-            raw = n if n is not None else fields.get("t", "")
+            raw = raw if raw is not None else (n if n is not None else fields.get("t", fields.get("tickets", fields.get("number", ""))))
+            raw = ",".join(str(x) for x in raw) if isinstance(raw, list) else str(raw)
             tickets = list(dict.fromkeys(number(s) for s in raw.split(",") if s.strip()))
-            if not tickets or None in tickets or len(tickets) > 500 or (n is not None and not number(n)):
-                return error(400, "Provide between 1 and 500 positive ticket numbers.")
+            if not tickets or None in tickets or len(tickets) > 500 or (n is not None and not number(n)): return fail(400, "Provide between 1 and 500 positive ticket numbers.")
             fields = {"tickets": tickets}
         elif cmd not in ("pause", "resume"):
-            raw = n or request.args.get("t")
+            raw = raw if raw is not None else (n if n is not None else fields.get("t", fields.get("number", "")))
             ticket = number(fields.get("number", raw) if cmd == "message" else raw)
-            if not ticket:
-                return error(400, "A ticket number is required.")
-            if cmd in ("merge", "close", "fix_conflict") and not fields.get("sha", "").strip():
-                return error(400, "A commit id is required.")
+            if not ticket: return fail(400, "A ticket number is required.")
+            if cmd in ("merge", "close", "fix_conflict") and not str(fields.get("sha", "")).strip(): return fail(400, "A commit id is required.")
         user = g.user
         github = user["github"] is not None
         outcome = "error"
         try:
-            token = None
             if github:
                 key = base64.urlsafe_b64encode(bytes.fromhex(request.cookies[COOKIE]))
                 token = Fernet(key).decrypt(user["github"]).decode()
             try:
                 result = engine.action(cmd, ticket, fields, user["login"], token=token)
-            except ValueError as exc:
-                return error(200, str(exc))
+            except ValueError as exc: return fail(200, str(exc))
             except BlockingIOError:
                 outcome = "conflict"
-                return error(409, "Someone is already acting on this. Refresh before trying again.")
+                return fail(409, "Someone is already acting on this. Refresh before trying again.")
             outcome = "ok"
             if isinstance(result.get("ticket"), dict):
                 result = dict(result, ticket=render_ticket(result["ticket"]))
-            return jsonify(dict(result, ok=True))
+            return 200, dict(result, ok=True)
         finally:
             ids = fields["tickets"] if cmd in ("dismiss", "undo") else [ticket or 0]
-            with db.connection() as conn:
-                conn.execute("INSERT INTO web_audit(actor,github,action,tickets,outcome) VALUES (%s,%s,%s,%s,%s)",
-                             (user["login"], github, cmd, ids, outcome))
+            audit(cmd, ids, outcome)
+    def action(cmd, n=None):
+        fields = request.get_json(silent=True) if request.is_json else request.form.to_dict()
+        status, data = perform(cmd, fields if isinstance(fields, dict) else {}, n=n, raw=n or request.args.get("t"))
+        return jsonify(data), status
 
     for route in ("settings", "stop", "merge", "merge/cancel", "close", "reopen", "answer", "message",
                   "fix-conflict", "retry", "pause", "resume", "dismiss", "undismiss"):
@@ -492,6 +548,61 @@ def create_app(engine, db, config, providers=None):
     for cmd in ("dismiss", "run_ci"):
         app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action,
                          defaults={"cmd": cmd}, methods=["POST"])
+
+    def rpc(rid, result=None, error=None):
+        return jsonify(jsonrpc="2.0", id=rid, **({"error": error} if error else {"result": result}))
+    def tool(name, args):
+        if name == "get_state":
+            state = {k: v for k, v in engine.state().items() if k != "now"}
+            return dict(state, tickets=[t for t in state.get("tickets", []) if not args.get("status") or t.get("status") == args["status"]])
+        if name == "get_ticket":
+            n = number(args.get("number", args.get("ticket")))
+            ticket = next((t for t in engine.state().get("tickets", []) if t.get("number") == n), None) if n else None
+            if not ticket: raise ValueError("A valid ticket number is required.")
+            return ticket
+        if name == "get_output":
+            n, after = number(args.get("ticket", args.get("number"))), number(args.get("after"), 0) if args.get("after") is not None else 0
+            if not n: raise ValueError("A ticket number is required.")
+            lines = engine.output(n, after)
+            return dict(lines=lines, next=max((line["seq"] for line in lines), default=after))
+        if name == "get_settings":
+            settings, status = dict(engine.settings()), redact(providers.status()) if providers is not None else {}
+            return dict(settings, settings=settings, providers=status, provider_status=status)
+        if name == "ticket_action":
+            cmd = str(args.get("action") or args.get("command") or "").replace("-", "_")
+            if cmd not in TICKET_ACTIONS: raise ValueError("Invalid ticket action.")
+            fields = {k: v for k, v in args.items() if k in ("number", "sha", "text", "id", "t", "tickets")}
+            status, result = perform(cmd, fields, raw=args.get("ticket", args.get("number", args.get("t"))))
+        elif name == "factory_control":
+            cmd = str(args.get("action") or args.get("command") or "")
+            if cmd not in ("pause", "resume"): raise ValueError("Invalid factory action.")
+            status, result = perform(cmd, {})
+        else:
+            status, result = perform("settings", dict(args["settings"] if isinstance(args.get("settings"), dict) else args))
+        if status >= 400 or not result.get("ok"): raise ValueError(result.get("error", "Invalid request."))
+        return result
+    @app.post("/mcp")
+    def mcp():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or data.get("jsonrpc") != "2.0" or not isinstance(data.get("method"), str):
+            return rpc(data.get("id") if isinstance(data, dict) else None, error={"code": -32602, "message": "Invalid request."})
+        rid, method, params = data.get("id"), data["method"], data.get("params") or {}
+        if method.startswith("notifications/"): return Response(status=202)
+        if method == "initialize":
+            return rpc(rid, {"protocolVersion": params.get("protocolVersion", "2025-03-26") if isinstance(params, dict) else "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "tiny-factory", "version": version}})
+        if method == "tools/list":
+            return rpc(rid, {"tools": [{"name": k, "description": k.replace("_", " ").capitalize(), "inputSchema": {"type": "object", "properties": p}} for k, p in MCP_TOOLS.items()]})
+        if method != "tools/call": return rpc(rid, error={"code": -32601, "message": "Method not found."})
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not isinstance(params.get("arguments") or {}, dict):
+            return rpc(rid, error={"code": -32602, "message": "Invalid parameters."})
+        name, args = params["name"], params.get("arguments") or {}
+        if name not in MCP_TOOLS: return rpc(rid, error={"code": -32601, "message": "Unknown tool."})
+        role = g.user["role"]
+        if (role != "admin" and name in {"get_settings", "factory_control", "update_settings"}) or (role == "viewer" and name == "ticket_action"):
+            return rpc(rid, error={"code": -32601, "message": "Your account has read-only access." if role == "viewer" else "Administrator access is required."})
+        try: return rpc(rid, {"content": [{"type": "text", "text": json.dumps(tool(name, args))}], "isError": False})
+        except ValueError as exc: return rpc(rid, error={"code": -32602, "message": str(exc)})
+        except Exception: return rpc(rid, error={"code": -32603, "message": "Internal error."})
 
     # Leave request threads available for actions and readiness during reconnect storms.
     stream_slots = BoundedSemaphore(112)

@@ -196,7 +196,15 @@ def create_gate(db, config, providers=None):
 
     @app.errorhandler(Exception)
     def error(exc):
-        return {"error": "Request rejected"}, exc.code if isinstance(exc, HTTPException) else 500
+        code = exc.code if isinstance(exc, HTTPException) else 500
+        if getattr(g, "job", None):
+            try:
+                with db.connection() as conn:
+                    conn.execute("INSERT INTO logs(ticket,run,at,kind,body) SELECT ticket,id," + NOW + ",'gate',%s FROM jobs WHERE " + LIVE,
+                                 (f"Gate rejected request (HTTP {code})", g.digest))
+            except Exception:
+                pass
+        return {"error": "Request rejected"}, code
 
     def model_provider():
         return providers.model() if providers else None

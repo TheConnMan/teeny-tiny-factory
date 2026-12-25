@@ -1892,3 +1892,43 @@ def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
             assert not errors
         finally:
             browser.close()
+
+
+def test_admin_api_tokens_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = login(browser, origin, "alex", width, errors)
+                page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+                page.on("dialog", lambda dialog: dialog.accept())
+                page.goto(origin + "/admin")
+                fits(page)
+                section = page.locator(".tokens-sec")
+                expect(section).to_be_visible()
+                section.get_by_label("Token name").fill(f"agent-{width}")
+                section.get_by_label("Role").select_option("member")
+                section.get_by_role("button", name="Create token", exact=True).click()
+                expect(section.locator("[data-token-secret]")).to_be_visible()
+                token = section.get_by_label("New API token").input_value()
+                assert token.startswith("tf_")
+                expect(section).to_contain_text(f"agent-{width}")
+                section.get_by_role("button", name="Copy", exact=True).click()
+                expect(page.locator(".toast")).to_contain_text("Copied")
+                assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 200
+                page.reload()
+                expect(section.locator("[data-token-secret]")).to_be_hidden()
+                assert token not in page.content()
+                row = section.locator("[data-token-row]").filter(has_text=f"agent-{width}")
+                row.get_by_role("button", name="Revoke").click()
+                expect(section.locator("[data-token-row]").filter(has_text=f"agent-{width}")).to_have_count(0)
+                expect(page.locator(".toast")).to_contain_text("revoked")
+                assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 401
+                fits(page)
+                page.close()
+            assert not errors
+        finally:
+            browser.close()
