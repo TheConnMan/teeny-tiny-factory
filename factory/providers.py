@@ -82,8 +82,8 @@ class Providers:
     private = dict(github=("pem",), bitbucket=("token",), linear=("key",),
                    jira=("token",), slack=("bot_token", "app_token"), model=("key",))
 
-    def __init__(self, pool, key, defaults, github, linear, local_admin=None, jira=None, bitbucket=None):
-        self.pool, self.defaults = pool, defaults
+    def __init__(self, pool, key, defaults, github, linear, local_admin=None, jira=None, bitbucket=None, env_model=None):
+        self.pool, self.defaults, self.env_model = pool, defaults, env_model
         self.github, self.linear, self.local_admin = github, linear, local_admin
         self.jira, self.bitbucket = jira, bitbucket
         self.box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
@@ -159,6 +159,9 @@ class Providers:
                 result[name]["key_present"] = bool(values.get("key"))
                 if not values.get("model"):
                     result[name]["fields"].pop("model", None)
+                if not changes.get("model") and self.env_model:
+                    result[name].update(configured=True, mounted=True, key_present=True,
+                                        env=dict(self.env_model))
         return result
 
     def model_config(self, c=None):
