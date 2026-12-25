@@ -102,7 +102,7 @@ def system(tmp_path):
     gh.main(**{"README.md": "original\n"})
     publisher = Publisher(gh)
     jobs = Jobs()
-    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true")
+    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex")
     with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
         with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
             nodes = [Engine(Store(pool), gh, gh, publisher, jobs, cfg) for _ in range(2)]
@@ -1711,35 +1711,31 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
 
 
 def test_classify_impact_boundaries_protected_ci_and_zero_checks():
-    from factory.domain import classify_impact, effective_impact, validate_review
+    from factory.worker import _classify_impact, _validate_review
 
-    assert classify_impact(["src/app.py"], 150, 0, 1) == (
+    assert _classify_impact(["src/app.py"], 150, 0, 1) == (
         "low", ["1 changed files and 150 changed lines within limits; 1 check(s) passed."])
-    assert classify_impact(["f1", "f2", "f3", "f4", "f5"], 0, 0, 1)[0] == "low"
-    assert classify_impact(["f1", "f2", "f3", "f4", "f5", "f6"], 0, 0, 1)[0] == "high"
-    assert classify_impact(["src/app.py"], 151, 0, 1)[0] == "high"
-    assert classify_impact(["src/app.py"], 100, 51, 1)[0] == "high"
+    assert _classify_impact(["f1", "f2", "f3", "f4", "f5"], 0, 0, 1)[0] == "low"
+    assert _classify_impact(["f1", "f2", "f3", "f4", "f5", "f6"], 0, 0, 1)[0] == "high"
+    assert _classify_impact(["src/app.py"], 151, 0, 1)[0] == "high"
+    assert _classify_impact(["src/app.py"], 100, 51, 1)[0] == "high"
     for path in (".github/workflows/ci.yml", "deploy/k8s.yaml", "Dockerfile", "src/auth.py",
                  "config/secret.txt", "db/migration/001.sql", "db/schema.json"):
-        assert classify_impact([path], 0, 0, 1)[0] == "high"
-    assert classify_impact(["tests/test_app.py"], 0, 0, 1, kind="ci")[0] == "high"
-    assert classify_impact(["src/app.py"], 0, 0, 1, kind="ci")[0] == "low"
-    assert classify_impact(["src/app.py"], 1, 0, 0)[0] == "high"
-    assert classify_impact(["src/app.py"], 1, 0, [])[0] == "high"
-    assert classify_impact(["custom/x.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "high"
-    assert classify_impact(["src/app.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "low"
-    assert effective_impact("high", "low") == "high"
-    assert effective_impact("medium", "low") == "medium"
-    assert effective_impact("low", "medium") == "medium"
-    assert effective_impact("low", "high") == "high"
-    assert validate_review({"verdict": "approve", "impact": "low", "findings": []}) == {
+        assert _classify_impact([path], 0, 0, 1)[0] == "high"
+    assert _classify_impact(["tests/test_app.py"], 0, 0, 1, kind="ci")[0] == "high"
+    assert _classify_impact(["src/app.py"], 0, 0, 1, kind="ci")[0] == "low"
+    assert _classify_impact(["src/app.py"], 1, 0, 0)[0] == "high"
+    assert _classify_impact(["src/app.py"], 1, 0, [])[0] == "high"
+    assert _classify_impact(["custom/x.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "high"
+    assert _classify_impact(["src/app.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "low"
+    assert _validate_review({"verdict": "approve", "impact": "low", "findings": []}) == {
         "verdict": "approve", "impact": "low", "findings": []}
     for bad in ({"verdict": "ok", "impact": "low", "findings": []},
                 {"verdict": "approve", "impact": "huge", "findings": []},
                 {"verdict": "approve", "impact": "low", "findings": "none"},
                 {"verdict": "approve", "impact": "low"}):
         with pytest.raises(ValueError):
-            validate_review(bad)
+            _validate_review(bad)
 
 
 def test_workflow_review_model_and_pr_review_step():

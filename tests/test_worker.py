@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from support import write_scripted_opencode
+
 WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
 GRANT = "secret-grant-token-987654321"
 
@@ -142,7 +144,6 @@ def base_task(**overrides) -> dict:
         "check": "",
         "default_model": "cpa/fw-deepseek-v4.1-flash-ultrafast",
         "checkpoint": None,
-        "scripted": False,
         "conflict_files": [],
     }
     task.update(overrides)
@@ -186,9 +187,10 @@ def test_safe_tar_unpack_excludes_unsafe_paths(tmp_path):
         ("badlink", "/etc/passwd", "symlink"),
         ("badhard", "README.md", "hardlink"),
     ])
-    srv = FakeServer(base_task(scripted=True), archive)
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
+    srv = FakeServer(base_task(), archive)
     try:
-        proc = run_worker(srv, tmp_path)
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
     finally:
         srv.close()
 
@@ -204,11 +206,12 @@ def test_safe_tar_unpack_excludes_unsafe_paths(tmp_path):
     assert not (repo / "badhard").exists()
 
 
-def test_scripted_offline_pr_checkpoints_question_no_pr_and_conflict(tmp_path):
+def test_fake_opencode_pr_checkpoints_question_no_pr_and_conflict(tmp_path):
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
     archive = make_tar_gz([("README.md", "# Demo\n", "file")])
-    srv = FakeServer(base_task(scripted=True), archive)
+    srv = FakeServer(base_task(), archive)
     try:
-        proc = run_worker(srv, tmp_path / "pr")
+        proc = run_worker(srv, tmp_path / "pr", {"OPENCODE_BIN": str(fake)})
     finally:
         srv.close()
 
@@ -221,9 +224,9 @@ def test_scripted_offline_pr_checkpoints_question_no_pr_and_conflict(tmp_path):
     assert "Scripted agent run: ticket #42" in base64.b64decode(res["files"]["README.md"]).decode()
 
     for marker, expected in [("scripted: question", "question"), ("scripted: no_pr", "no_pr")]:
-        srv2 = FakeServer(base_task(scripted=True, body=marker), archive)
+        srv2 = FakeServer(base_task(body=marker), archive)
         try:
-            proc2 = run_worker(srv2, tmp_path / expected)
+            proc2 = run_worker(srv2, tmp_path / expected, {"OPENCODE_BIN": str(fake)})
         finally:
             srv2.close()
         assert proc2.returncode == 0
@@ -234,9 +237,9 @@ def test_scripted_offline_pr_checkpoints_question_no_pr_and_conflict(tmp_path):
     conflict_archive = make_tar_gz([
         ("a.txt", "top\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\nbottom\n", "file"),
     ])
-    srv3 = FakeServer(base_task(scripted=True, kind="conflict", conflict_files=["a.txt"], check="grep -q right a.txt"), conflict_archive)
+    srv3 = FakeServer(base_task(kind="conflict", conflict_files=["a.txt"], check="grep -q right a.txt"), conflict_archive)
     try:
-        proc3 = run_worker(srv3, tmp_path / "conflict")
+        proc3 = run_worker(srv3, tmp_path / "conflict", {"OPENCODE_BIN": str(fake)})
     finally:
         srv3.close()
     assert proc3.returncode == 0
@@ -641,7 +644,8 @@ def test_missing_env_exits_nonzero_and_system_python3_works(tmp_path):
     assert proc.returncode == 1
 
     archive = make_tar_gz([("README.md", "# Demo\n", "file")])
-    srv = FakeServer(base_task(scripted=True), archive)
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
+    srv = FakeServer(base_task(), archive)
     try:
         home = tmp_path / "sys_home"
         home.mkdir(parents=True, exist_ok=True)
@@ -652,6 +656,7 @@ def test_missing_env_exits_nonzero_and_system_python3_works(tmp_path):
                 "HOME": str(home),
                 "TF_INTERNAL": srv.url,
                 "TF_GRANT": srv.grant,
+                "OPENCODE_BIN": str(fake),
             },
             capture_output=True,
             text=True,
