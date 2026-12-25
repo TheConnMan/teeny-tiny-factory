@@ -53,11 +53,11 @@ Other OpenAI-compatible endpoints keep the static rate card. Set `TF_PRICE_INPUT
 
 ### Install from a published release
 
-1. Clone the requested release tag. The checkout supplies `deploy/ship.sh` and `deploy/k8s.yaml`; the container images come from GHCR. Set these example values to your own, including your GitHub login in `TF_ALLOWED_LOGINS`, then pull the published engine and worker images for that tag.
+1. Clone the requested release tag. Replace `<tag>` with the release being installed, such as the tag that published these docs. The checkout supplies `deploy/ship.sh` and `deploy/k8s.yaml`; the container images come from GHCR. Set these example values to your own, including your GitHub login in `TF_ALLOWED_LOGINS`, then pull the published engine and worker images for that tag.
 
 ```sh
 set -eu
-export RELEASE_TAG=v0.5.1
+export RELEASE_TAG=<tag>
 git clone --branch "$RELEASE_TAG" --depth 1 https://github.com/curie-eng/tiny-factory.git
 cd tiny-factory
 export KUBECTL_CONTEXT=example-context NAMESPACE=factory-team
@@ -162,7 +162,72 @@ Use `postgresql://factory:<password>@factory-postgres.<namespace>.svc:5432/facto
 
 #### HTTPS proxy
 
-The default NetworkPolicy allows Service `factory` port 8080 only from pods labeled `factory-access=web` in the same namespace. Deploy a TLS-terminating proxy with that label that preserves the browser `Origin` header and streams responses without buffering. Create a TLS Secret named `factory-tls` containing `tls.crt` and `tls.key`, then apply the example below. Its proxy Service is `ClusterIP` so it stays private: expose it only through an internal ingress or internal load balancer in your cluster. If you change the Service to `LoadBalancer`, add your provider's internal-only annotation (for example `service.beta.kubernetes.io/aws-load-balancer-scheme: internal` on AWS or `networking.gke.io/loadBalancerType: Internal` on GKE); never use a public load balancer.
+The default NetworkPolicy allows Service `factory` port 8080 only from pods labeled `factory-access=web` in the same namespace. When an external TLS-terminating ingress such as Traefik, NGINX or Tailscale Serve already handles HTTPS, deploy a same-namespace nginx proxy pod with that label. The ingress forwards plain HTTP to the proxy Service, which preserves the browser `Origin` header and streams responses to `http://factory:8080` without buffering. Its proxy Service is `ClusterIP` so it stays private: expose it only to your internal ingress or an internal load balancer in your cluster. If you change the Service to `LoadBalancer`, add your provider's internal-only annotation (for example `service.beta.kubernetes.io/aws-load-balancer-scheme: internal` on AWS or `networking.gke.io/loadBalancerType: Internal` on GKE); never use a public load balancer.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: factory-web-proxy
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      location / {
+        proxy_pass http://factory:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-web-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: factory-web-proxy
+  template:
+    metadata:
+      labels:
+        app: factory-web-proxy
+        factory-access: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+      volumes:
+        - name: config
+          configMap:
+            name: factory-web-proxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: factory-web-proxy
+spec:
+  type: ClusterIP
+  selector:
+    app: factory-web-proxy
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+```
+
+For optional direct TLS termination without an external ingress, create a TLS Secret named `factory-tls` containing `tls.crt` and `tls.key` and use this NodePort variant. It terminates TLS inside the same-namespace proxy pod and forwards to `http://factory:8080` with the same Origin and buffering settings. Restrict NodePort access with firewall rules or an internal load balancer; never expose it publicly.
 
 ```yaml
 apiVersion: v1
@@ -226,7 +291,7 @@ kind: Service
 metadata:
   name: factory-web-proxy
 spec:
-  type: ClusterIP
+  type: NodePort
   selector:
     app: factory-web-proxy
   ports:
