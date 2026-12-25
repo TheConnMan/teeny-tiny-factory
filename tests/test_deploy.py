@@ -211,3 +211,33 @@ def test_engine_image_declares_version_build_arg_and_env():
     assert "ARG TF_VERSION=dev" in steps
     assert "ENV TF_VERSION=${TF_VERSION}" in steps
     assert steps.index("ARG TF_VERSION=dev") < steps.index("ENV TF_VERSION=${TF_VERSION}")
+
+
+def test_size_budget_exempts_self_test_dockerfile_only(tmp_path, monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_size", ROOT / "deploy/check-size.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    counted = [
+        "deploy/agent/Dockerfile.self-test",
+        "deploy/k8s.yaml",
+        "deploy/Dockerfile",
+        "deploy/agent/Dockerfile",
+        "deploy/ship.sh",
+        "deploy/teardown.sh",
+        "deploy/port-forward.sh",
+        "deploy/port-forward.service",
+    ]
+    expected = 0
+    for rel in counted:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = 5 if rel.endswith("self-test") else 2
+        path.write_text("".join(f"# {rel} {i}\n" for i in range(lines)))
+        if rel != "deploy/agent/Dockerfile.self-test":
+            expected += lines
+    monkeypatch.setattr(module.subprocess, "check_output",
+                        lambda *args, **kwargs: "\0".join(counted + [""]).encode())
+    totals = module.count(tmp_path)
+    assert totals["deploy"] == expected

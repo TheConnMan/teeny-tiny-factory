@@ -60,7 +60,6 @@ const CI_LABELS = {
   none: 'No CI in this repo', running: 'CI running', passed: 'CI passed', failed: 'CI failed'
 };
 const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
-const ROW_PITCH = 51;
 const MOBILE_MQ = '(max-width: 859px)';
 
 const S = {
@@ -138,6 +137,23 @@ function appendKids(el, kids) {
     else el.appendChild(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
 }
+function replaceKeeping(el, ...kids) {
+  const open = $$('details[open]', el).map((d) => d.dataset.fold || d.dataset.key).filter(Boolean);
+  const ae = document.activeElement;
+  const fk = el.contains(ae) ? ae.dataset?.focus : null;
+  const field = fk && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)
+    ? { value: ae.value, checked: ae.checked, sel: typeof ae.selectionStart === 'number' ? [ae.selectionStart, ae.selectionEnd] : null } : null;
+  el.replaceChildren(...kids);
+  for (const key of open) {
+    const d = $$('details', el).find((x) => (x.dataset.fold || x.dataset.key) === key);
+    if (d) d.open = true;
+  }
+  const target = fk && $(`[data-focus="${fk}"]`, el);
+  if (!target) return;
+  if (field) Object.assign(target, { value: field.value, checked: field.checked });
+  target.focus({ preventScroll: true });
+  if (field?.sel) { try { target.setSelectionRange(field.sel[0], field.sel[1]); } catch {} }
+}
 
 function h(spec, ...args) {
   const [tag, ...cls] = spec.split('.');
@@ -172,69 +188,6 @@ const extLink = (href, spec, ...args) => {
 const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
-
-const KEY_ATTRS = ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-ticket'];
-const nodeKey = (n) => (n?.nodeType === 1 ? KEY_ATTRS.map((a) => n.getAttribute(a)).find(Boolean) || null : null);
-
-function patchChildren(existing, desired) {
-  const oldKids = Array.from(existing.childNodes);
-  const newKids = Array.from(desired.childNodes);
-  const keyed = new Map();
-  for (const k of oldKids) {
-    const key = nodeKey(k);
-    if (key && !keyed.has(key)) keyed.set(key, k);
-  }
-  const used = new Set();
-  const out = newKids.map((want, i) => {
-    const key = nodeKey(want);
-    let pick = (key && !used.has(keyed.get(key))) ? keyed.get(key) : null;
-    const byPos = oldKids[i];
-    if (!pick && byPos && !used.has(byPos) && !nodeKey(byPos) && !key
-      && byPos.nodeType === want.nodeType
-      && (byPos.nodeType !== 1 || byPos.tagName === want.tagName)) pick = byPos;
-    if (!pick) return want;
-    used.add(pick);
-    patchNode(pick, want);
-    return pick;
-  });
-  for (const k of oldKids) { if (!used.has(k) && !out.includes(k) && k.parentNode === existing) k.remove(); }
-  out.forEach((node, i) => {
-    if (existing.childNodes[i] !== node) existing.insertBefore(node, existing.childNodes[i] || null);
-  });
-}
-
-function patchNode(existing, desired) {
-  if (!existing || !desired) return existing || desired;
-  if (existing.nodeType !== desired.nodeType
-    || (existing.nodeType === 1 && existing.tagName !== desired.tagName)) {
-    existing.parentNode?.replaceChild(desired, existing);
-    return desired;
-  }
-  if (existing.nodeType !== 1) {
-    if (existing.nodeValue !== desired.nodeValue) existing.nodeValue = desired.nodeValue;
-    return existing;
-  }
-  const tag = existing.tagName;
-  const isDetails = tag === 'DETAILS';
-  const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-  const focused = document.activeElement === existing;
-  const skip = (name) => (isDetails && name === 'open') || (focused && isField && (name === 'value' || name === 'checked'));
-  for (const a of Array.from(existing.attributes)) {
-    if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name);
-  }
-  for (const a of Array.from(desired.attributes)) {
-    if (!skip(a.name) && existing.getAttribute(a.name) !== a.value) existing.setAttribute(a.name, a.value);
-  }
-  if (isDetails && existing.open !== desired.hasAttribute('open')) { existing.open = desired.hasAttribute('open'); }
-  if (isField && !focused) {
-    if (tag === 'INPUT' && (existing.type === 'checkbox' || existing.type === 'radio')) {
-      existing.checked = desired.checked;
-    } else if (existing.value !== desired.value) { existing.value = desired.value;
-    }
-  }
-  patchChildren(existing, desired);
-  return existing;
-}
 
 const svgEl = (tag, attrs) => {
   const el = document.createElementNS(SVG_NS, tag);
@@ -1289,7 +1242,7 @@ function renderStepList(box, t, run, lines, live) {
   const items = buildStepItems(lines, live);
   if (!items.length) {
     const text = lines.length ? 'No readable steps yet. Raw output is behind the toggle.' : 'Waiting for the first step…';
-    return patchChildren(box, h('div', h('div.live-empty', { text })));
+    return replaceKeeping(box, h('div', h('div.live-empty', { text })));
   }
   const frag = document.createDocumentFragment();
   for (const it of items) {
@@ -1311,7 +1264,7 @@ function renderStepList(box, t, run, lines, live) {
         h('div.live-step-group-body', ...it.lines.map((ln) => stepActionEl(stepActionText(ln), 'step-' + ln.seq)))));
     }
   }
-  patchChildren(box, frag);
+  replaceKeeping(box, frag);
 }
 
 const buildRawRow = (ln) => h('div.raw-line', { 'data-key': 'raw-' + ln.seq },
@@ -2122,27 +2075,6 @@ function buildRow(t) {
     err && h('div.row-error', { role: 'alert', text: 'Not cleared: ' + err }));
 }
 
-function needsWindow(side, rows, top) {
-  const start = Math.min(Math.floor(top / ROW_PITCH), Math.max(0, rows.length - 1));
-  const first = Math.max(0, start - 12);
-  const end = Math.min(rows.length, start + Math.ceil(innerHeight / ROW_PITCH) + 12);
-  // Replace resized spacers rather than patching style attributes blocked by CSP.
-  const spacer = (edge, count) => {
-    const el = h('div', { 'aria-hidden': 'true', 'data-key': edge + count });
-    el.style.height = count * ROW_PITCH + 'px';
-    return el;
-  };
-  const nodes = rows.slice(first, end).map(buildRow);
-  if (first) nodes.unshift(spacer('above', first));
-  if (end < rows.length) nodes.push(spacer('below', rows.length - end));
-  const height = innerHeight;
-  side.onscroll = () => {
-    if (height === innerHeight && Math.abs(Math.floor(side.scrollTop / ROW_PITCH) - start) < 6) return;
-    patchChildren(side, h('div', buildNeedsHeading(rows), ...needsWindow(side, rows, side.scrollTop)));
-  };
-  return nodes;
-}
-
 function renderInbox(opts = {}) {
   if (!S.data || (S.route !== 'inbox' && S.route !== 'admin')) return;
   const oldView = $('#view');
@@ -2150,26 +2082,19 @@ function renderInbox(opts = {}) {
   const oldList = $('#side-main'), oldDet = oldView && $('.detail-pane', oldView);
   const listTop = oldList ? oldList.scrollTop : S.listScroll, detTop = oldDet ? oldDet.scrollTop : 0;
   const oldChatBottom = oldDet ? chatAtBottom(oldDet) : true, oldTicket = S.tabTicket, winY = scrollY;
-  const ae = document.activeElement, fk = ae?.dataset?.focus || null;
-  const caret = (ae?.tagName === 'INPUT' && typeof ae.selectionStart === 'number') ? [ae.selectionStart, ae.selectionEnd] : null;
-  const inDet = !!ae?.closest?.('.main-pane'), inList = !!ae?.closest?.('#side-main, #side-shelves, .sidebar');
 
   const visible = visibleTickets(), needsRows = visible.filter((t) => displayGroup(t) === 'needs');
   if (oldList) {
-    let target = opts.preserve && !opts.resetList ? listTop : 0;
-    oldList.onscroll = null;
+    const target = opts.preserve && !opts.resetList ? listTop : 0;
     const nodes = [buildNeedsHeading(needsRows)];
     if (!visible.length) {
       nodes.push(h('div.empty', h('span.empty-k', { text: 'Inbox' }), h('p', { text: 'All clear. Nothing needs you right now.' })));
     } else if (!needsRows.length) nodes.push(h('div.side-empty', { text: 'Nothing needs you right now.' }));
-    else {
-      const idx = opts.reveal ? needsRows.findIndex((t) => t.number === opts.reveal) : -1;
-      if (idx >= 0 && Math.abs(idx - Math.floor(target / ROW_PITCH)) > 10) target = idx * ROW_PITCH;
-      nodes.push(...needsWindow(oldList, needsRows, target));
-    }
-    patchChildren(oldList, h('div', ...nodes));
+    else nodes.push(...needsRows.map(buildRow));
+    replaceKeeping(oldList, ...nodes);
     oldList.scrollTop = target;
-    if (oldList.offsetParent !== null) S.listScroll = target;
+    if (opts.reveal) $(`[data-ticket="${opts.reveal}"]`, oldList)?.scrollIntoView({ block: 'nearest' });
+    if (oldList.offsetParent !== null) S.listScroll = oldList.scrollTop;
   }
 
   const sideShelves = $('#side-shelves');
@@ -2179,7 +2104,7 @@ function renderInbox(opts = {}) {
       ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
       ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
     ];
-    patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
+    replaceKeeping(sideShelves, ...defs.map(([key, label, open]) => {
       const rows = groupRows(all, key);
       if (!rows.length) open = S.emptyOpen.has(key);
       const pinned = !open && !!cur && rows.some((t) => t.number === cur.number);
@@ -2190,7 +2115,7 @@ function renderInbox(opts = {}) {
         (open || pinned) && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) :
           h('div.shelf-list', { class: pinned && 'is-pinned', 'data-shelf-list': key },
             ...(open ? rows : [cur]).map(buildRow))));
-    })));
+    }));
   }
 
   const selectedRow = $('.shelf-list .row.is-selected');
@@ -2237,7 +2162,10 @@ function renderInbox(opts = {}) {
     view.appendChild(detPane);
   }
 
-  if (oldView.parentNode) patchNode(oldView, view);
+  if (oldView.parentNode) {
+    oldView.className = view.className;
+    replaceKeeping(oldView, ...view.childNodes);
+  }
   $('#app')?.classList.toggle('detail-open', !!S.detailOpen);
   $('#app')?.classList.remove('view-admin');
   $('.main-pane')?.classList.remove('is-admin');
@@ -2262,14 +2190,6 @@ function renderInbox(opts = {}) {
   }
   if (opts.resetWindow) scrollTo(0, 0);
   else if (opts.preserve) scrollTo(0, winY);
-  if (fk) {
-    const el = $(`[data-focus="${fk}"]`);
-    if (el) {
-      el.focus({ preventScroll: true });
-      if (caret && el.tagName === 'INPUT') { try { el.setSelectionRange(caret[0], caret[1]); } catch {} }
-    } else if (inDet) pane?.focus({ preventScroll: true });
-    else if (inList) oldList?.focus({ preventScroll: true });
-  }
   const ansBox = $('.answer-input', $('#view'));
   if (ansBox) autosizeAnswer(ansBox);
   if (sel && S.focusAnswerPending === sel.number) {
@@ -2954,43 +2874,31 @@ function providerSetup() {
   const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
   const providerRow = (head, middle, status, toggle) => h('div.provider-row', head, middle, status, toggle);
   const providerCard = (kind, ...kids) => h('div.provider-card', { 'data-provider-row': kind }, ...kids);
-  const providerSpecs = () => ({
+  const specs = {
     github: ['Code · GitHub', [
-      h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
-      actionBar(link('Create GitHub App', github),
-        link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
-      h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
-      h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
+      h('p', 'Create a private GitHub App (webhooks off) installed on ' + repo + ' only. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
+      actionBar(link('Create GitHub App', github), link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo))
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
     bitbucket: ['Code · Bitbucket', [
-      h('p', 'Use a Bitbucket service account email and API token with account read, repository write and pull request write scopes for ' + repo + '.')
+      h('p', 'Use a service account email and API token with account read, repository write and pull request write access to ' + repo + '.')
     ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
     linear: ['Tickets · Linear', [
-      h('p', '1. Create a personal API key with read and comment access.'),
-      actionBar(link('Create API key', 'https://linear.app/settings/api'),
-        link('Workspace members', 'https://linear.app/settings/members')),
-      h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
-      h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
+      h('p', 'Create a personal API key with read and comment access. Team key is the prefix in ENG-123. Add members as member_id=github_login, one per line.'),
+      actionBar(link('Create API key', 'https://linear.app/settings/api'), link('Workspace members', 'https://linear.app/settings/members'))
     ], [['team', 'Team key', 'ENG'], ['users', 'Team members'], ['key', 'API key', 'lin_api_…', true]]],
     jira: ['Tickets · Jira', [
-      h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
+      h('p', 'Enter your Jira Cloud site URL, project key, service account email and API token. Add members as member_id=github_login, one per line.')
     ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
       ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
     slack: ['Chat · Slack', [
-      h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
-      actionBar(copy('Copy manifest', manifest),
-        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
-        link('Manage Slack apps', 'https://api.slack.com/apps')),
-      h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
-      copy('Copy scope', 'connections:write'),
-      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
-    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
-      ['app_token', 'App token', 'xapp-…', true]]],
+      h('p', 'Create a Slack app from this manifest, install it, invite the bot to your channel, and enter the tokens and channel ID. Add members as member_id=github_login, one per line.'),
+      actionBar(copy('Copy manifest', manifest), link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
+        link('Manage Slack apps', 'https://api.slack.com/apps'), copy('Copy scope', 'connections:write'))
+    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true], ['app_token', 'App token', 'xapp-…', true]]],
     model: ['Model', [
-      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
-      h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
+      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint for new runs. Leave the base URL free of credentials, query and fragment; leave the key blank to keep it for the same URL.')
     ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
-  });
+  };
   const rowDefs = [
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
@@ -2999,7 +2907,7 @@ function providerSetup() {
     async function submit(provider, action, fields, status) {
       if (provider === 'signin' && action === 'disable' &&
           !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
-      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
+      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
       const selection = $('select[aria-label="Ticket source"]', rows)?.value;
@@ -3025,11 +2933,9 @@ function providerSetup() {
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
-          const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
-          if (rowStatus) rowStatus.textContent = 'Saved';
+          setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
           await loadSettings();
-          const field = $('#f-default_model');
-          if (field && S.settings) field.value = S.settings.default_model || '';
+          setIf(S.settings && $('#f-default_model'), 'value', S.settings.default_model || '');
         }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
@@ -3037,7 +2943,6 @@ function providerSetup() {
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
-      const specs = providerSpecs();
       const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
         : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
@@ -3055,22 +2960,9 @@ function providerSetup() {
         const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
         const form = formShell(...(!shared ? specs[name][1] : [
-          h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
-          h('p', '2. Select the labels that start work under Repository and save changes.'),
-          h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
+          h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')
         ]));
-        const inputs = {}, members = h('div.provider-members');
-        const addMember = (id = '', login = '') => {
-          const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
-          const loginLabel = name === 'jira' ? 'Factory login' : 'GitHub login';
-          const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': loginLabel }, h('option', { value: '' }, loginLabel),
-            ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = actionBar(
-            h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
-            select, button('Remove', () => memberRow.remove()));
-          members.append(memberRow);
-        };
+        const inputs = {};
         let pem = '';
         if (!shared) for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
           if (key === 'pem') {
@@ -3083,25 +2975,25 @@ function providerSetup() {
             form.append(h('label', fieldLabel, file));
             continue;
           }
-          const input = inputs[key] = fieldInput({ type: secret ? 'password' : 'text', autocapitalize: 'none',
-            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-            value: state.fields[key] || '' });
-          if (key === 'users') {
-            const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
-            if (!saved.length) addMember();
-            for (const [id, login] of saved) addMember(id, login);
-            form.append(members, button('Add member', () => addMember()));
-          } else form.append(h('label', fieldLabel, input));
+          const input = inputs[key] = key === 'users'
+            ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off',
+                spellcheck: 'false', autocapitalize: 'none' })
+            : h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
+                placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
+                value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
+          if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}'))
+            .map(([id, login]) => `${id}=${login}`).join('\n');
+          form.append(h('label', fieldLabel, input));
         }
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
           if (name === 'github') fields.pem = pem;
           if (inputs.users) {
-            const pairs = [...members.children].map((memberRow) => [$('input', memberRow).value.trim(), $('select', memberRow).value]);
-            if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
-              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
-              return;
-            }
+            const pairs = inputs.users.value.split('\n').map((line) => line.trim()).filter(Boolean)
+              .map((line) => line.split('=').map((part) => part.trim()));
+            const valid = pairs.length && pairs.every((p) => p.length === 2 && p[0] && p[1])
+              && new Set(pairs.map(([id]) => id)).size === pairs.length;
+            if (!valid) { status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.'; return; }
             fields.users = JSON.stringify(Object.fromEntries(pairs));
           }
           submit(name, action, fields, status);
@@ -3121,8 +3013,7 @@ function providerSetup() {
         const choice = options.includes(picker.value) ? picker.value : active;
         const state = data[choice] || { configured: false, mounted: false, fields: {} };
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
-        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.'
-          : state.mounted ? 'Configured when the factory was installed.' : '';
+        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.' : state.mounted ? 'Configured when the factory was installed.' : '';
         rowStatus.textContent = state.env
           ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
           : state.configured ? 'Configured' : 'Not set up';
@@ -3154,16 +3045,15 @@ function providerSetup() {
         autocomplete: 'new-password' });
       const status = h('p.hint', { role: 'status' });
       const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
-      const save = button('Save', () => submit('signin', 'save',
-        { client_id: clientId.value, client_secret: secret.value }, status), true);
+      const save = button('Save', () => submit('signin', 'save', { client_id: clientId.value, client_secret: secret.value }, status), true);
       form.append(
-        h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
-        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'),
-          copy('Copy callback', signin.callback || '')), h('label', 'Callback URL', callback),
-        h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
-        h('label', 'Client ID', clientId), h('label', 'Client secret', secret),
-        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
-        actionBar(save, disable), status);
+        h('p', 'Create a GitHub OAuth App under Developer settings and register the callback URL exactly. Client ID and secret here are for user sign-in, not the repository App ID or .pem key used by Code. Allowed logins sign in as members; TF_GITHUB_ADMIN maps one to admin. Keep a local admin for recovery.'),
+        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', signin.callback || '')),
+        h('label', 'Callback URL', callback),
+        h('label', 'Client ID', clientId),
+        h('label', 'Client secret', secret),
+        actionBar(save, disable),
+        status);
       const toggle = toggleButton(configured || signin.disabled ? 'Configure' : 'Set up', () => {
         form.hidden = !form.hidden;
         toggle.setAttribute('aria-expanded', String(!form.hidden));
@@ -3565,7 +3455,7 @@ function bindEvents() {
     }
   });
   addEventListener('popstate', onPopState);
-  addEventListener('resize', () => { $('#side-main')?.onscroll?.(); $$('[data-tracker]').forEach(layoutTracker); });
+  addEventListener('resize', () => { $$('[data-tracker]').forEach(layoutTracker); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
     $$('[data-tracker]').forEach(layoutTracker);
     if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
