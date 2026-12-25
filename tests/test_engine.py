@@ -97,17 +97,16 @@ class Jobs(Cluster):
 
 
 @pytest.fixture
-def system(tmp_path):
+def system(tmp_path, pg_uri):
     gh = Repo(tmp_path)
     gh.git("init", "-b", "main")
     gh.main(**{"README.md": "original\n"})
     publisher = Publisher(gh)
     jobs = Jobs()
     cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex")
-    with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
-        with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
-            nodes = [Engine(Store(pool), gh, gh, publisher, jobs, cfg) for _ in range(2)]
-            yield nodes, gh, jobs, pool
+    with ConnectionPool(pg_uri, kwargs={"row_factory": dict_row}) as pool:
+        nodes = [Engine(Store(pool), gh, gh, publisher, jobs, cfg) for _ in range(2)]
+        yield nodes, gh, jobs, pool
 
 
 def race(nodes, func):
