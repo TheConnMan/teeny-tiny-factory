@@ -2,7 +2,7 @@
 import hashlib
 import re
 import time
-from .domain import (ACTIVE, WAITING_LABEL, decline_id, epoch, is_decline, normalize_review,
+from .domain import (ACTIVE, WAITING_LABEL, decline_id, epoch, normalize_review,
                      normalize_review_comment, project_pr, restore, review_comment_text, thread,
                      valid_model, view, workflow)
 
@@ -274,7 +274,7 @@ class Engine:
                 self.store.put(c, "dirty", time.time())
                 self.store.put(c, "settings", {k: v for k, v in s.items() if not k.startswith("workflow")})
             elif cmd in ("dismiss", "undo"):
-                self.store.dismiss(c, fields["tickets"], cmd == "dismiss", skip=is_decline if cmd == "dismiss" else None)
+                self.store.dismiss(c, fields["tickets"], cmd == "dismiss", skip=decline_id if cmd == "dismiss" else None)
             else:
                 t = self.store.ticket(c, number)
                 if not t:
@@ -311,10 +311,9 @@ class Engine:
             t.update(status="stopped", ended_at=now())
         elif cmd == "acknowledge":
             decision = decline_id(t)
-            if not decision:
-                raise ValueError("There is no declined decision to acknowledge.")
-            if str(fields.get("id", "")).strip() != decision:
-                raise ValueError("This decision changed. Refresh before acknowledging.")
+            if not decision or str(fields.get("id", "")).strip() != decision:
+                raise ValueError("There is no declined decision to acknowledge." if not decision
+                                 else "This decision changed. Refresh before acknowledging.")
             t["acknowledged_id"] = decision
         elif cmd == "retry" and view(t)["can_retry"]:
             self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
@@ -420,8 +419,7 @@ class Engine:
                         if not number or ticket["status"] not in ("pr_open", "waiting_ci", "merging", "no_pr"):
                             continue
                         current = self.host.pr(number)
-                        if not (is_decline(ticket) and current["state"] == "open"
-                                and ticket.get("head_sha") == current["head"]["sha"]):
+                        if not (decline_id(ticket) and current["state"] == "open" and ticket.get("head_sha") == current["head"]["sha"]):
                             project_pr(ticket, current)
                         if ticket["status"] in ("merged", "closed"):
                             ticket.pop("approval", None)
@@ -549,7 +547,7 @@ class Engine:
                     for step in t.get("steps", []):
                         step["state"] = "done"
                     project_pr(t, pr)
-                if not recovered and not (is_decline(t) and pr["state"] == "open"
+                if not recovered and not (decline_id(t) and pr["state"] == "open"
                         and t.get("head_sha") == pr["head"]["sha"]) and not (
                         t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
                         and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
@@ -598,7 +596,7 @@ class Engine:
                         t.update(status="stopped", summary="Imported existing ticket. Retry to start work.")
                     elif actor.lower() in allowed and issue.get("label_id"):
                         self.queue(c, t, actor)
-            if is_decline(t) and not t.get("decision_id"):
+            if decline_id(t) and not t.get("decision_id"):
                 t["decision_id"] = (previous.get("decision_id") if previous.get("status") == "no_pr" else "") or f"run:{t.get('run', 0)}"
             for comment in reversed(comments):
                 user = comment["user"]["login"]

@@ -2273,17 +2273,15 @@ const doClose = (t) => t && ticketAction(t.number, {
   onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error')
 });
 
-async function ticketAction(n, { can, url, data, fields, pending = S.pending, mutate, okSr, errVerb, reload, applyRes, onErr }) {
+async function ticketAction(n, { can, url, data, pending = S.pending, mutate, okSr, errVerb, reload, applyRes, onErr }) {
   if (pending.has(n)) return;
   const t = findTicket(n);
   if (!t || !can(t)) return;
-  const snapshot = { ...t };
-  const now = Math.floor(Date.now() / 1000);
+  const snapshot = { ...t }, now = Math.floor(Date.now() / 1000);
   pending.add(n);
   mutate?.(t, now);
   renderInbox({ preserve: true });
   const params = { csrf: S.data?.csrf || '', ...(data?.(t) || {}) };
-  Object.entries(fields?.(t) || {}).forEach(([key, value]) => { params[key] = String(value ?? ''); });
   const res = await postAction(typeof url === 'function' ? url(t) : url, new URLSearchParams(params));
   pending.delete(n);
   if (res?.ok) {
@@ -2302,38 +2300,32 @@ async function ticketAction(n, { can, url, data, fields, pending = S.pending, mu
 const doStop = (n) => ticketAction(n, {
   can: (t) => t.can_stop, url: '/api/stop?t=' + n, errVerb: 'stop', okSr: (id) => `Stopped #${id}.`,
   mutate: (t, now) => {
-    const text = 'Stopped by you. No PR was opened.';
-    setOutcomeSummary(t, text, now, {
+    setOutcomeSummary(t, 'Stopped by you. No PR was opened.', now, {
       group: 'done', status: 'stopped', can_stop: false, can_retry: true, can_dismiss: false, ended_at: now
     });
   }
 });
 const doRetry = (n) => ticketAction(n, {
   can: (t) => t.can_retry && t.status !== 'no_pr', url: '/api/retry?t=' + n, errVerb: 'retry',
-  okSr: (id) => `Retry queued for #${id}.`,
-  mutate: (t, now) => {
+  okSr: (id) => `Retry queued for #${id}.`, mutate: (t, now) => {
     setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
       status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1,
-      can_retry: false, can_stop: false, can_dismiss: false,
-      started_at: null, created_at: now, ended_at: 0
+      can_retry: false, can_stop: false, can_dismiss: false, started_at: null, created_at: now, ended_at: 0
     });
   }
 });
 const doAcknowledge = (n) => ticketAction(n, {
   can: (t) => t.can_acknowledge === true, url: '/api/acknowledge?t=' + n, errVerb: 'acknowledge',
-  okSr: (id) => `Acknowledged #${id}.`, fields: (t) => ({ id: t.decision_id }),
-  applyRes: (t, res) => Object.assign(t, res.ticket)
+  okSr: (id) => `Acknowledged #${id}.`, data: (t) => ({ id: t.decision_id }), applyRes: applyTicket
 });
 const doRunCi = (n) => ticketAction(n, {
   can: (t) => t.can_run_ci === true, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
   okSr: (id) => `CI requested for #${id}.`,
-  mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }),
-  applyRes: applyTicket
+  mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }), applyRes: applyTicket
 });
 const doReopen = (n) => ticketAction(n, {
   can: (t) => t.can_reopen === true, url: '/api/reopen?t=' + n, errVerb: 'reopen',
-  okSr: (id) => `Reopened #${id}.`, reload: true,
-  applyRes: applyTicket
+  okSr: (id) => `Reopened #${id}.`, reload: true, applyRes: applyTicket
 });
 
 async function doPauseToggle() {

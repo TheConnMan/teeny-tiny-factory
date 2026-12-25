@@ -149,20 +149,16 @@ def restore(comments, bot):
         marker, _, text = (comment.get("body") or "").partition("\n")
         match = re.fullmatch(r"<!-- tf:run:(\d+):(question|no_pr|failed|stopped) -->", marker)
         if match:
-            result = dict(status=match[2], summary=text, question=text if match[2] == "question" else "")
-            if match[2] == "no_pr":
-                result["decision_id"] = match[1]
+            result = dict(status=match[2], summary=text, question=text if match[2] == "question" else "",
+                          **({"decision_id": match[1]} if match[2] == "no_pr" else {}))
             return result
     return {}
 
 
-def is_decline(t):
-    return (t.get("status") == "no_pr" and (bool(t.get("decision_id")) or not (
-        t.get("summary") == WAITING_LABEL and not t.get("ended_at") and not t.get("run"))))
-
-
 def decline_id(t):
-    return str(t.get("decision_id") or f"run:{t.get('run', 0)}") if is_decline(t) else ""
+    waiting = t.get("summary") == WAITING_LABEL and not t.get("ended_at") and not t.get("run")
+    return str(t.get("decision_id") or f"run:{t.get('run', 0)}") if (
+        t.get("status") == "no_pr" and (t.get("decision_id") or not waiting)) else ""
 
 
 def member_user(users, member_id, fallback, bot=False, bot_login="", extra=None):
@@ -202,12 +198,10 @@ def view(t, waiting=False, can_reopen=True):
     status = "queued" if waiting else t["status"]
     active = t["status"] in ACTIVE
     opened = status in ("pr_open", "waiting_ci")
-    declined = is_decline(t)
     decision = decline_id(t)
-    acknowledged = declined and t.get("acknowledged_id") == decision
-    done = (status in ("merged", "closed", "stopped")
-            or (status == "no_pr" and (not declined or acknowledged))
-            or (t.get("dismissed") and not declined))
+    acknowledged = bool(decision) and t.get("acknowledged_id") == decision
+    done = (status in ("merged", "closed", "stopped") or (t.get("dismissed") and not decision)
+            or (status == "no_pr" and (not decision or acknowledged)))
     group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
     public = {k: v for k, v in t.items() if k not in ("task", "resume", "approval", "sent", "last_comment", "external_id", "external_source")}
@@ -216,10 +210,10 @@ def view(t, waiting=False, can_reopen=True):
     return dict(public, group=group, status="running" if status == "publishing" else status,
                 decision_id=decision, acknowledged=acknowledged,
                 can_answer=status == "question", can_stop=active, can_close=opened,
-                can_reopen=can_reopen and status == "closed", can_dismiss=group == "needs" and not declined,
-                can_acknowledge=declined and not acknowledged,
+                can_reopen=can_reopen and status == "closed", can_dismiss=group == "needs" and not decision,
+                can_acknowledge=bool(decision) and not acknowledged,
                 can_message=not active and status not in ("merged", "closed", "merging"),
-                can_retry=status in ("failed", "stopped") or (status == "no_pr" and not declined),
+                can_retry=status in ("failed", "stopped") or (status == "no_pr" and not decision),
                 can_run_ci=opened and t.get("ci") in ("failed", "none"),
                 can_merge=opened and not dirty and bool(t.get("mergeable")) and t.get("ci") in ("passed", "none", "running"),
                 can_fix_conflict=opened and dirty, ci_expected=t.get("ci", "none") != "none")
