@@ -659,7 +659,7 @@ def test_listen_builds_socket_client_from_injected_factory():
     )
     bot.listen(lambda event: None, timeout=7)
     assert seen == dict(app_token="xapp-test", web_client=api.web_client,
-                        auto_reconnect_enabled=False, request_timeout=7)
+                        auto_reconnect_enabled=False)
     assert clients[0].closed
 
 

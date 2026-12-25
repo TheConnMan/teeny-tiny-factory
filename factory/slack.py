@@ -159,7 +159,7 @@ class SlackBot:
         self.auth()
         self.resolve_channel()
         client = (self.socket_client or SocketModeClient)(
-            app_token=self.app_token, web_client=self.web_client, auto_reconnect_enabled=False, request_timeout=timeout)
+            app_token=self.app_token, web_client=self.web_client, auto_reconnect_enabled=False)
         done, failure = Event(), []
 
         def handle_request(sock, request):
