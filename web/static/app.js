@@ -2833,7 +2833,7 @@ function buildTokensSection() {
   const role = h('select.in', { id: 'token-role', name: 'role', 'data-token-role': '' }, ...['viewer', 'member', 'admin'].map((value) => h('option', { value, selected: value === 'member', text: value })));
   const create = btn('button.btn.sm.primary', { 'data-token-create': '' }, h('span', { text: 'Create token' }));
   const secret = h('div.field.wide', { 'data-token-secret': '', hidden: true });
-  const list = h('div.providers', { 'data-token-list': '' }, 'Loading tokens…');
+  const list = h('div.tokens-list', { 'data-token-list': '' }, 'Loading tokens…');
   const load = async () => {
     try {
       const rows = (await fetchJson('/api/tokens')).data?.tokens || [];
