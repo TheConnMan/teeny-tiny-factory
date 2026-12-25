@@ -626,7 +626,8 @@ dialog.quick-overlay{
 /* ---------- thread actions, badges and filters ---------- */
 .close-btn{justify-content:center;flex:none;width:84px;min-width:84px;max-width:84px;height:30px;min-height:30px;padding:0 6px}
 .view-pr-btn{width:92px;min-width:92px;max-width:92px;padding:0 6px}
-.row-badge{display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:50%;font-size:9px;font-weight:700;line-height:1;letter-spacing:0;color:var(--primary-ink);background:var(--accent);margin-left:auto}
+.row-badge{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:50%;font-size:9px;font-weight:700;line-height:1;letter-spacing:0;color:var(--primary-ink);background:var(--accent);margin-left:auto}
+.row-avatar{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%}
 .row-badge[data-tone="1"]{background:var(--info)}
 .row-badge[data-tone="2"]{background:var(--ok)}
 .row-badge[data-tone="3"]{background:var(--warn)}
