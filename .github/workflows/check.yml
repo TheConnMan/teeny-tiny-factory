@@ -34,6 +34,6 @@ jobs:
           key: playwright-${{ runner.os }}-${{ hashFiles('tests/requirements.txt') }}
       - run: python3 -m playwright install --with-deps chromium --only-shell
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-      - run: python3 -m playwright install-deps chromium --only-shell
+      - run: python3 -m playwright install-deps chromium-headless-shell
         if: steps.playwright-cache.outputs.cache-hit == 'true'
       - run: python3 -m pytest -q
