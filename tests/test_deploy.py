@@ -71,6 +71,9 @@ esac
     bad = subprocess.run(["deploy/ship.sh"], env=dict(env, TF_REPO="org/repo\ninvalid"),
                          capture_output=True, timeout=10)
     assert bad.returncode and b"Invalid REPO" in bad.stderr
+    missing = subprocess.run(["deploy/ship.sh"], env={k: v for k, v in env.items() if k != "TF_REPO"},
+                             capture_output=True, timeout=10)
+    assert missing.returncode and b"TF_REPO: parameter not set" in missing.stderr
     assert not (tmp_path / "ready").exists()
     subprocess.run(["deploy/ship.sh"], env=env, check=True, timeout=10)
     assert (tmp_path / "ready").exists()
