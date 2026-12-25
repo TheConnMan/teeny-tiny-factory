@@ -64,13 +64,16 @@ class Fake:
         return str(self.path), "", "main"
 
     def commits(self, branch=None):
-        out = self.git("log", "--format=%H%x1f%B%x1e", "-n", "100", branch or "main")
+        out = self.git("log", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e", "-n", "100", branch or "main")
         rows = []
         for item in out.split("\x1e"):
             item = item.strip()
             if item:
-                sha, _, message = item.partition("\x1f")
-                rows.append(dict(sha=sha.strip(), message=message.strip()))
+                sha, parents, an, ae, cn, ce, message = item.split("\x1f", 6)
+                rows.append(dict(
+                    sha=sha.strip(), message=message.strip(),
+                    parents=[{"sha": p} for p in parents.split()],
+                    commit=dict(author=dict(name=an, email=ae), committer=dict(name=cn, email=ce))))
         return rows
 
     def pull(self, number=None, timeout=None):

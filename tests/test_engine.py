@@ -1578,6 +1578,36 @@ def test_auto_ci_repair_dedups_head_and_caps(system):
     assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
 
 
+def test_branch_update_preserves_ownership_and_rejects_external_head(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="updated-head"),
+                base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda n: pull
+    repo.commits = lambda branch=None: [dict(
+        sha="updated-head", parents=[{"sha": "published-head"}, {"sha": "base-1"}],
+        author=dict(login="web-flow", type="User"), committer=dict(login="web-flow", type="User"))]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="published-head",
+                  published_sha="published-head", started_by="alex")
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "ci"
+
+    external = dict(pull, head=dict(ref="teeny-tiny/7-1", sha="external-head"))
+    repo.pulls = lambda: [external]
+    repo.pr = lambda n: external
+    repo.commits = lambda branch=None: [dict(
+        sha="external-head", parents=[{"sha": "published-head"}, {"sha": "base-1"}],
+        author=dict(login="stranger", type="User"), committer=dict(login="stranger", type="User"))]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="published-head",
+                  published_sha="published-head", started_by="alex")
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+
+
 def test_auto_repair_stops_at_five_attempts(system):
     (a, _), repo, _, _ = system
     a.action("settings", None, {"repair_conflicts": "true"}, "alex")
@@ -2006,6 +2036,39 @@ def test_auto_merge_eligibility_blocks_and_then_merges(system):
         a.save(c, t)
     a.sync()
     assert repo.merged == 1 and a.state()["tickets"][0]["merged_by"] == "factory-auto"
+
+
+def test_behind_auto_merge_updates_branch_once_then_merges_after_ci(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("low\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    old, branch, updates = repo.pull()["head"]["sha"], repo.branch, []
+    repo.update_branch = lambda number, sha: updates.append((number, sha))
+    state = {"pull": dict(number=9, state="open", head=dict(ref=branch, sha=old),
+                          base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                          ci="passed", mergeable=False, mergeable_state="behind")}
+    repo.pulls = lambda: [state["pull"]]
+    repo.pr = lambda number: state["pull"]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert updates == [(9, old)] and repo.merged == 0
+    assert ticket["status"] == "pr_open" and ticket["branch_updates"] == [[9, old, "base-1"]]
+    a.sync()
+    assert updates == [(9, old)] and repo.merged == 0
+
+    updated = "b" * 40
+    repo.commits = lambda branch=None: [dict(
+        sha=updated, parents=[{"sha": old}, {"sha": "base-1"}],
+        author=dict(login="alex", type="User"), committer=dict(login="alex", type="User"))]
+    state["pull"] = dict(state["pull"], head=dict(ref=branch, sha=updated),
+                         mergeable=True, mergeable_state="clean")
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert updates == [(9, old)]
+    assert repo.merged == 1 and ticket["status"] == "merged" and ticket["merged_by"] == "factory-auto"
 
 
 def test_shadow_records_would_auto_merge_and_human_decisions_across_interfaces(system):
