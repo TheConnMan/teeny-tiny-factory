@@ -144,7 +144,10 @@ class Store:
 
     def active(self, c=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
-               "ORDER BY (data->>'status'='queued'),data->>'updated_at',number LIMIT 32")
+               "ORDER BY (data->>'status'='queued'),"
+               "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
+               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 ELSE 2 END END,"
+               "data->>'updated_at',number LIMIT 32")
         if c is None:
             with self.pool.connection() as c:
                 return [r["number"] for r in c.execute(sql)]
