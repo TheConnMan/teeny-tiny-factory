@@ -245,6 +245,26 @@ class Engine:
                     review_revision_rate=len(revised & reviewed) / len(reviewed) if reviewed else 0.0,
                     cost_per_merged_pr=sum(costs) / len(merged) if merged else 0.0)
 
+    def _missing_setup(self):
+        p = getattr(self, "providers", None)
+        if not p:
+            return []
+        try:
+            s = p.status()
+
+            def ok(name):
+                return bool((s.get(name) or {}).get("configured"))
+
+            tickets = s.get("tickets", "github")
+            if tickets == "both":
+                tickets = ok("github") and (ok("linear") or ok("jira"))
+            else:
+                tickets = ok(tickets)
+            return [k for k, r in (("tickets", tickets), ("code", ok(s.get("code", "github"))),
+                                   ("model", ok("model"))) if not r]
+        except (AttributeError, KeyError):
+            return ["tickets", "code", "model"]
+
     def state(self):
         contacts, can_reopen = self.store.contacts(), self._can_reopen()
         ext_src = getattr(self.external, "source", "")
@@ -253,6 +273,7 @@ class Engine:
                     paused=self.store.get("paused", False),
                     sync_delayed=self.store.get("failures", 0) >= 3 or bool(self.external and self.store.get(f"external_delayed:{ext_src}")),
                     auto_merge_level=self.settings()["auto_merge_level"],
+                    missing_setup=self._missing_setup(),
                     north_star=self._north_star(tickets),
                     tickets=[view(t, t.get("status") == "running" and not contacts.get(t["number"], True), can_reopen)
                              for t in tickets])
