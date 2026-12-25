@@ -129,6 +129,15 @@ def finish_pr(node, jobs, pool, files):
     node.tick()
 
 
+def finish_result(node, jobs, pool, files, **extra):
+    key = max(jobs.started)
+    response = create_gate(pool, {}).test_client().post(
+        "/result", json=dict(status="pr", summary="Done", files=files, **extra),
+        headers={"Authorization": "Bearer " + jobs.token(*key)})
+    assert response.status_code == 200
+    node.tick()
+
+
 def run_gate_worker(gate, jobs, key, tmp_path):
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
@@ -1860,3 +1869,157 @@ def test_inline_mention_queues_followup_and_publish_comments_sha(system):
     assert number == 9 and sha in body and "Done" in body and sha in marker
     a.sync()
     assert len(calls) == 1
+
+
+def test_low_auto_merge_merges_only_low_impact_bound_to_head_and_base(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    for bad in ("high", "auto", ""):
+        with pytest.raises(ValueError):
+            a.action("settings", None, {"auto_merge_level": bad}, "alex")
+    assert a.settings()["auto_merge_level"] == "off"
+    for level in ("shadow", "low_medium", "off"):
+        a.action("settings", None, {"auto_merge_level": level}, "alex")
+        assert a.settings()["auto_merge_level"] == level
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("low\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    sha = repo.pull()["head"]["sha"]
+    calls = []
+    original = repo.merge
+
+    def merge(number, sha, base=None):
+        calls.append((number, sha, base))
+        return original(number, sha, base=base)
+
+    repo.merge = merge
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "merged" and ticket["merged_by"] == "factory-auto"
+    assert calls == [(9, sha, "main")]
+    with pool.connection() as c:
+        rows = c.execute("SELECT kind, data FROM decision_events WHERE kind='auto_merge'").fetchall()
+    assert len(rows) == 1 and rows[0]["data"]["head_sha"] == sha and rows[0]["data"]["base"] == "main"
+
+
+def test_auto_merge_impact_policy():
+    engine = Engine.__new__(Engine)
+    engine.tracker = SimpleNamespace(login="demo[bot]")
+    base = dict(status="pr_open", mergeable=True, ci="passed", tested=["ran `pytest`: passed"])
+    assert engine._eligible(dict(base, impact="low"), "shadow", []) is True
+    assert engine._eligible(dict(base, impact="medium"), "low", []) is False
+    assert engine._eligible(dict(base, impact="high"), "low", []) is False
+    assert engine._eligible(dict(base, impact="medium"), "low_medium", []) is True
+    assert engine._eligible(dict(base, impact="high"), "low_medium", []) is False
+    assert engine._eligible(dict(base, impact="low"), "off", []) is False
+
+
+def test_auto_merge_eligibility_blocks_and_then_merges(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("x\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "revise", "findings": []})
+    state = {"ci": "passed"}
+    repo.pr = lambda number: dict(repo.pull(), ci=state["ci"], mergeable=True)
+    repo.reviews = lambda number: []
+    a.sync()
+    assert repo.merged == 0
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t["review"] = {"verdict": "approve", "findings": []}
+        a.save(c, t)
+    repo.reviews = lambda number: [{"id": 0, "state": "CHANGES_REQUESTED", "body": "Fix",
+                                    "submitted_at": "2026-01-01T00:00:00Z", "user": {"login": "alex", "type": "User"}}]
+    a.sync()
+    assert repo.merged == 0
+    repo.reviews = lambda number: []
+    state["ci"] = "failed"
+    a.sync()
+    assert repo.merged == 0
+    state["ci"] = "passed"
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t["tested"] = []
+        a.save(c, t)
+    a.sync()
+    assert repo.merged == 0
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t["tested"] = ["ran `pytest`: passed"]
+        a.save(c, t)
+    a.sync()
+    assert repo.merged == 1 and a.state()["tickets"][0]["merged_by"] == "factory-auto"
+
+
+def test_shadow_records_would_auto_merge_and_human_decisions_across_interfaces(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "shadow"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("x\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    repo.comment = lambda *args: {"id": 500}
+    with a.store.lock(8) as c:
+        stamp = int(time.time())
+        a.store.save(c, dict(number=8, title="Question", body="Which?", created_at=stamp,
+                             updated_at=stamp, status="question", question="Which?", started_by="alex",
+                             run=0, messages=[]))
+        a.store.bind_slack_thread(c, "C1", "100.1", 8)
+    assert a.handle_slack(dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="Use A.")) == 8
+    repo.reviews = lambda number: [{"id": 77, "state": "APPROVED", "body": "Looks good",
+                                    "submitted_at": "2026-01-01T00:00:00Z", "user": {"login": "alex", "type": "User"}}]
+    a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert repo.merged == 0 and ticket["status"] == "pr_open"
+    with pool.connection() as c:
+        rows = c.execute("SELECT data FROM decision_events WHERE kind='shadow'").fetchall()
+    assert len(rows) == 1 and rows[0]["data"]["would_auto_merge"] is True
+    a.action("merge", 7, {"sha": ticket["head_sha"]}, "alex")
+    state = a.state()
+    assert state["north_star"]["shadow_agreement_streak"] == 1
+    assert state["north_star"]["decisions_per_merged_pr"] == 3.0
+    with pool.connection() as c:
+        rows = [(r["kind"], r["interface"], r["actor"]) for r in c.execute(
+            "SELECT kind, interface, actor FROM decision_events ORDER BY id")]
+    assert ("answer", "slack", "alex") in rows
+    assert ("review", "github", "alex") in rows
+    assert ("merge", "web", "alex") in rows
+
+
+@pytest.mark.parametrize("reference", ["pr", "sha"])
+def test_revert_demotes_to_shadow_notifies_and_is_idempotent(system, reference):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("x\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "merged"
+    repo.git("checkout", "main")
+    message = "Revert auto merge (#9)" if reference == "pr" else f"Revert commit {ticket['head_sha']}"
+    repo.git("commit", "--allow-empty", "-m", message)
+    a.sync()
+    state = a.state()
+    assert state["auto_merge_level"] == "shadow"
+    assert state["north_star"]["circuit_breaker"] == "tripped"
+    with pool.connection() as c:
+        events = c.execute("SELECT data FROM decision_events WHERE kind='circuit_breaker'").fetchall()
+        notices = c.execute("SELECT ticket, message FROM notices").fetchall()
+    assert len(events) == 1 and events[0]["data"]["pr_number"] == 9
+    assert len(notices) == 1 and "revert" in notices[0]["message"].lower()
+    a.sync()
+    with pool.connection() as c:
+        assert c.execute("SELECT count(*) AS n FROM decision_events WHERE kind='circuit_breaker'").fetchone()["n"] == 1
+        assert c.execute("SELECT count(*) AS n FROM notices").fetchone()["n"] == 1
+    a.action("settings", None, {"auto_merge_level": "off"}, "alex")
+    repo.git("commit", "--allow-empty", "-m", "Revert again (#9)")
+    a.sync()
+    assert a.settings()["auto_merge_level"] == "off"
+    with pool.connection() as c:
+        row = c.execute("SELECT data FROM decision_events WHERE kind='circuit_breaker' ORDER BY id DESC LIMIT 1").fetchone()
+    assert row and row["data"]["demoted"] is False

@@ -833,7 +833,6 @@ dialog.quick-overlay{
 .wf-raw > summary{cursor:pointer; color:var(--fg-2); font-size:12.5px; line-height:1.4; font-weight:500}
 .wf-raw .code-box{margin-top:8px}
 .admin-tabs-wrap{flex:none;width:100%;max-width:900px;margin:0 auto;padding:0 24px;background:var(--bg)} .admin-tabbar{margin:0;gap:22px} .admin-tabbar .tab-btn{padding:8px 0 10px;font-size:var(--fs-base);font-weight:600}
-.analytics .analytics-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:0} .analytics .fixed-value{min-height:36px;font-variant-numeric:tabular-nums}
 @media (max-width:859px){
   .admin-tabs-wrap{padding:0 14px} .admin-tabbar{gap:20px} .admin-tabbar .tab-btn{min-height:44px;padding:10px 0 11px;font-size:var(--fs-small)}
   .admin-wrap{padding:16px 14px 44px}
@@ -858,12 +857,5 @@ dialog.quick-overlay{
   .admin-wrap .providers .provider-row .btn,
   .admin-wrap .providers .provider-row select.in{height:44px; min-height:44px}
 }
-.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:16px;margin-top:20px}
-.chart{padding:16px;border:1px solid var(--line);border-radius:10px;min-width:0}
-.chart h3{font:600 14px/1.4 var(--font-data);margin:0 0 12px}
-.bar{display:grid;grid-template-columns:minmax(80px,40%) 1fr auto;gap:10px;align-items:center;font:12px/2 var(--font-data);font-variant-numeric:tabular-nums}
-.bar span:first-child{overflow-wrap:anywhere;color:var(--fg-2)}
-.bar progress{width:100%;height:9px;accent-color:var(--accent);border:none;border-radius:5px;overflow:hidden}
-.bar progress::-webkit-progress-bar{background:var(--line)}
-.bar progress::-webkit-progress-value{background:var(--accent);border-radius:5px}
-@media(max-width:480px){.analytics .analytics-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.impact-badge{display:inline-flex;align-items:center;flex:none;padding:1px 6px;border:1px solid var(--line-strong);border-radius:999px;font:600 10px/1.4 var(--font-data);color:var(--muted);text-transform:uppercase;letter-spacing:.02em}
+.impact-badge[data-impact="low"]{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,var(--line-strong))} .impact-badge[data-impact="medium"]{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,var(--line-strong))} .impact-badge[data-impact="high"]{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--line-strong))}

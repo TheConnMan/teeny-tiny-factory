@@ -63,6 +63,16 @@ class Fake:
     def git_remote(self):
         return str(self.path), "", "main"
 
+    def commits(self, branch=None):
+        out = self.git("log", "--format=%H%x1f%B%x1e", "-n", "100", branch or "main")
+        rows = []
+        for item in out.split("\x1e"):
+            item = item.strip()
+            if item:
+                sha, _, message = item.partition("\x1f")
+                rows.append(dict(sha=sha.strip(), message=message.strip()))
+        return rows
+
     def pull(self, number=None, timeout=None):
         assert number is None or number == 9
         return {
