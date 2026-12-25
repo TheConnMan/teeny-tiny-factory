@@ -384,10 +384,7 @@ def create_app(engine, db, config, providers=None):
 
     @app.get("/api/settings")
     def settings():
-        values = engine.settings()
-        if values.get("watch_alerts"):
-            values["alerts"] = engine.store.get("dependency_alerts", "pending")
-        return jsonify(values)
+        return jsonify(engine.settings())
 
     @app.get("/api/output")
     def output():

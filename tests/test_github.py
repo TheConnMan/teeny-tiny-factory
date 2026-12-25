@@ -403,12 +403,32 @@ def test_invalid_pem():
     gh._client.close()
 
 
-def test_repo_labels_and_dependency_recommendations(github):
+def test_repo_labels(github):
     gh, pending, calls = github
-    pending.extend([more([{"name":"bug"}]), [{"name":"run"}], [
-        {"number":4,"security_advisory":{"severity":"low"},"dependency":{"package":{"name":"example"}}},
-        {"number":5,"security_advisory":{"severity":"critical"},"dependency":{"package":{"name":"lib"}},
-         "security_vulnerability":{"first_patched_version":{"identifier":"2.0"}}}]])
+    pending.extend([more([{"name": "bug"}]), [{"name": "run"}]])
     assert gh.labels() == ["bug", "run"]
-    assert gh.alerts() == [(5, "critical", "lib", "2.0"), (4, "low", "example", None)]
-    assert calls[-1].url.params["state"] == "open"
+    assert not hasattr(gh, "alerts")
+    assert calls[-1].url.path == ROOT + "/labels"
+
+
+def test_domain_member_user_and_comment_dedupe():
+    from factory.domain import dedupe_comment, member_user
+
+    users = {"u1": "alex"}
+    assert member_user(users, "u1", "Name", True, "factory[bot]") == {"login": "alex", "type": "User"}
+    assert member_user(users, "bot", "Name", True, "factory[bot]") == {"login": "factory[bot]", "type": "Bot"}
+    assert member_user(users, "x", "Name", False, "factory[bot]") == {"login": "Name", "type": "Unmapped"}
+    assert member_user(users, "u1", "Name", extra={"uuid": "{u1}"}) == {
+        "login": "alex", "type": "User", "uuid": "{u1}"}
+    marker = "<!-- tf:test -->"
+    bot = {"user": {"login": "factory[bot]", "type": "Bot"}, "body": "hi\n\n" + marker}
+    assert dedupe_comment([bot], "hi", marker, "factory[bot]", True) == (bot, "hi")
+    assert dedupe_comment([], "hi", marker, "factory[bot]", True) == (None, "hi\n\n" + marker)
+    assert dedupe_comment([], "hi\n\n" + marker, marker, "factory[bot]", True) == (None, "hi\n\n" + marker)
+    human = {"user": {"login": "factory[bot]", "type": "User"}, "body": marker}
+    assert dedupe_comment([human], "hi", marker, "factory[bot]", True) == (None, "hi\n\n" + marker)
+    assert dedupe_comment([human], "hi", marker, "factory[bot]", False) == (human, "hi")
+    called = []
+    with pytest.raises(ValueError, match="marker"):
+        dedupe_comment(lambda: called.append(True), "hi", "   ", "factory[bot]")
+    assert not called

@@ -136,9 +136,6 @@ class SyntheticGitHub(Fake):
         assert self.pull()["head"]["sha"] == sha
         self.pr_ci = "running"
 
-    def alerts(self):
-        return []
-
 
 # Backwards-compatible names used by the eval suite.
 EvalGitHub = SyntheticGitHub

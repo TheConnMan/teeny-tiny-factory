@@ -30,7 +30,7 @@ class Engine:
         self.allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
         model = config.get("TF_MODEL", "openai/gpt-4.1-mini")
         self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
-                             repair_ci=False, repair_conflicts=False, watch_alerts=False,
+                             repair_ci=False, repair_conflicts=False,
                              max_concurrent=3, spend_limit_usd=5, auto_ci=True,
                              default_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
@@ -242,7 +242,7 @@ class Engine:
                         raise ValueError("Choose labels from the current ticket source.")
                     s["start_labels"][self.ticket_source] = list(dict.fromkeys(labels))
                 s.pop("labels")
-                for flag in ("repair_ci", "repair_conflicts", "watch_alerts"):
+                for flag in ("repair_ci", "repair_conflicts"):
                     if flag in fields:
                         s[flag] = fields[flag] == "true"
                 if "people" in fields:
@@ -250,8 +250,6 @@ class Engine:
                                    for row in fields["people"].splitlines() if row.strip()]
                 s.update(max_concurrent=maximum, spend_limit_usd=float(fields.get("spend_limit_usd", s["spend_limit_usd"])),
                          auto_ci=fields.get("auto_ci", str(s["auto_ci"])).lower() == "true")
-                if not s["watch_alerts"]:
-                    self.store.put(c, "dependency_alerts", "pending")
                 self.store.put(c, "dirty", time.time())
                 self.store.put(c, "settings", {k: v for k, v in s.items() if not k.startswith("workflow")})
             elif cmd in ("dismiss", "undo"):
@@ -343,12 +341,6 @@ class Engine:
         started = time.time()
         with self.store.lock(-1) as sync:
             settings = self.settings()
-            if settings["watch_alerts"]:
-                try:
-                    alerts = self.host.alerts()
-                except (ValueError, RuntimeError, KeyError, TypeError):
-                    alerts = None
-                self.store.put(sync, "dependency_alerts", alerts)
             importing = self.import_existing and not self.store.get("synced")
             def matching(tracker):
                 rows = {}
