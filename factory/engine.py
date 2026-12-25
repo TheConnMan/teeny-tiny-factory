@@ -341,6 +341,7 @@ class Engine:
                             rows[row["number"]] = row
                 return rows.values()
             issues = [] if self.ticket_source in ("linear", "jira") or not self.tracker else matching(self.tracker)
+            visible = {issue["number"] for issue in issues}
             pulls = {}
             for p in self.host.pulls():
                 match = re.fullmatch(r"teeny-tiny/(\d+)-\d+", p["head"]["ref"])
