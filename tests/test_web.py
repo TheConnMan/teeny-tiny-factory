@@ -757,3 +757,79 @@ def test_mcp_tools_roles_and_audit(web, tmp_path):
         audit = conn.execute("SELECT actor,action,outcome FROM web_audit").fetchall()
     rows = {(r["actor"], r["action"], r["outcome"]) for r in audit}
     assert ("mem", "retry", "ok") in rows and ("adm", "pause", "ok") in rows and ("adm", "settings", "ok") in rows
+
+
+def test_run_trace_redacts_and_requires_member(web, tmp_path):
+    from factory.store import Store
+
+    _, node, _, pool, _ = web
+    Store(pool)
+    (tmp_path / "api-tokens").write_text("mounted:member:tf_mounted_secret\n")
+    (tmp_path / "github-client-secret").write_text("mounted-client-secret\n")
+    client = node()
+    login(client, "write")
+    admin = node()
+    login(admin)
+    viewer = node()
+    login(viewer, "read")
+    anonymous = node()
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM inbox WHERE number=88")
+        conn.execute("DELETE FROM logs WHERE ticket=88")
+        conn.execute("DELETE FROM jobs WHERE ticket=88")
+        conn.execute("INSERT INTO inbox(number,data) VALUES (88,%s::jsonb)", (json.dumps({
+            "number": 88, "title": "Trace ticket", "body": "Fix trace", "status": "pr_open",
+            "run": 1, "ticket_url": "https://example.test/88", "started_by": "alex",
+            "created_at": 100, "updated_at": 200, "cost_usd": 1.5,
+            "tested": ["ran `pytest`: ok"], "impact": "low", "review": {"verdict": "approve", "findings": []},
+            "secret": "raw-ticket-secret", "task": {"prompt": "raw-task-secret"},
+        }),))
+        job_id = conn.execute(
+            "INSERT INTO jobs(ticket,spent,result,source,grant_hash,task,meta) VALUES (88,1.25,%s::jsonb,%s,%s,%s::jsonb,%s::jsonb) RETURNING id",
+            (json.dumps({"status": "pr", "summary": "raw-summary-secret", "files": {"README.md": "raw-file-secret"},
+                         "checks": ["pytest"], "tested": ["ran `pytest`: ok"], "impact": "low",
+                         "impact_reasons": ["small"], "review": {"verdict": "approve", "findings": ["clean"]}}),
+             b"raw-source-secret", "raw-grant-secret", json.dumps({"prompt": "raw-task-secret"}),
+             json.dumps({"secret": "raw-meta-secret"}))
+        ).fetchone()["id"]
+        token_a = "gh" + "p_" + "tokenvalue"
+        token_b = "gh" + "o_" + "secretvalue"
+        token_c = "github_" + "pat_" + "secretvalue"
+        token_d = "sk-" + "secretvalue"
+        bodies = [
+            ("run", token_a),
+            ("agent", f"{token_b}123 and {token_c}"),
+            ("agent", f"{token_d} and mounted-client-secret and tf_mounted_secret"),
+            ("gate", f"login pass and {token_a}"),
+        ]
+        for offset, (kind, body) in enumerate(bodies):
+            conn.execute("INSERT INTO logs(ticket,run,at,kind,body) VALUES (88,%s,%s,%s,%s)",
+                         (job_id, 1000 + offset, kind, body))
+    try:
+        response = client.get("/api/runs/88/1/trace")
+        assert response.status_code == 200
+        data = response.json
+        assert data["run"] == 1
+        assert data["ticket"]["number"] == 88 and data["ticket"]["title"] == "Trace ticket"
+        assert data["checks"] == ["pytest"] and data["tested"] == ["ran `pytest`: ok"]
+        assert data["impact"] == "low" and data["review"] == {"verdict": "approve", "findings": ["clean"]}
+        assert data["cost_usd"] == 1.5 and data["spend"] == 1.25 and data["status"] == "pr"
+        assert [line["kind"] for line in data["logs"]] == ["run", "agent", "agent", "gate"]
+        assert [line["seq"] for line in data["logs"]] == sorted(line["seq"] for line in data["logs"])
+        text = response.get_data(as_text=True)
+        for secret in (token_a, token_b, token_c, token_d, "mounted-client-secret",
+                       "tf_mounted_secret", "raw-source-secret", "raw-grant-secret",
+                       "raw-task-secret", "raw-meta-secret", "raw-ticket-secret", "raw-summary-secret",
+                       "raw-file-secret", "login pass"):
+            assert secret not in text
+        assert "[redacted]" in data["logs"][0]["text"] and "[redacted]" in data["logs"][3]["text"]
+        assert admin.get("/api/runs/88/1/trace").status_code == 200
+        assert viewer.get("/api/runs/88/1/trace").status_code == 403
+        assert anonymous.get("/api/runs/88/1/trace").status_code == 401
+        assert client.get("/api/runs/999/1/trace").status_code == 404
+        assert client.get("/api/runs/88/2/trace").status_code == 404
+    finally:
+        with pool.connection() as conn:
+            conn.execute("DELETE FROM inbox WHERE number=88")
+            conn.execute("DELETE FROM logs WHERE ticket=88")
+            conn.execute("DELETE FROM jobs WHERE ticket=88")

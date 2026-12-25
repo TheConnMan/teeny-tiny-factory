@@ -109,7 +109,7 @@ def accounts(config, directory):
     return users
 
 
-def mounted_tokens(directory):
+def mounted_tokens(directory, raw=None):
     tokens, path = {}, directory / "api-tokens"
     for line in path.read_text().splitlines() if path.exists() else ():
         name, _, rest = line.partition(":")
@@ -118,10 +118,23 @@ def mounted_tokens(directory):
             raise ValueError("Invalid or duplicate API token.")
         if line.strip():
             tokens[digest(token.strip())] = (name.strip(), role)
+            if raw is not None:
+                raw.append(token.strip())
     return tokens
 def redact(value):
     if isinstance(value, dict): return {k: redact(v) for k, v in value.items() if k not in ("key", "pem") and not any(x in k.lower() for x in ("secret", "token", "password", "private"))}
     return [redact(v) for v in value] if isinstance(value, list) else value
+TRACE_SECRET_RE = re.compile(r"(?i)\b(bearer\s+|gh[pousr]_|github_pat_|sk-)[\w.~-]+")
+def scrub_trace(value, secrets):
+    if isinstance(value, dict):
+        return {scrub_trace(k, secrets): scrub_trace(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_trace(v, secrets) for v in value]
+    if not isinstance(value, str):
+        return value
+    for secret in secrets:
+        value = value.replace(secret, "[redacted]")
+    return TRACE_SECRET_RE.sub("[redacted]", value)
 MCP_TOOLS = {name: {} for name in "get_state get_ticket get_output get_settings ticket_action factory_control update_settings".split()}
 TICKET_ACTIONS = set("retry stop merge cancel_merge close reopen answer message fix_conflict run_ci dismiss undo".split())
 def error(status, message, fields=None):
@@ -159,7 +172,8 @@ def create_app(engine, db, config, providers=None):
         engine.providers = providers
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
     users = accounts(config, directory)
-    api_tokens = mounted_tokens(directory)
+    raw_tokens = []
+    api_tokens = mounted_tokens(directory, raw_tokens)
     origins = {s.strip().rstrip("/").lower() for s in config.get("TF_ORIGINS", "").split(",")
                if s.strip().lower().startswith(("https://", "http://"))}
     origins.update(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8080, 18590))
@@ -170,6 +184,7 @@ def create_app(engine, db, config, providers=None):
     version = (config.get("TF_VERSION") or "").strip() or "dev"
     secret_path = directory / "github-client-secret"
     mounted_secret = secret_path.read_text().strip() if secret_path.exists() else ""
+    trace_secrets = sorted({mounted_secret, *(pw for _, pw in users.values()), *raw_tokens} - {""}, key=len, reverse=True)
 
     def signin(c=None):
         if providers is not None and hasattr(providers, "signin"):
@@ -456,6 +471,56 @@ def create_app(engine, db, config, providers=None):
         if not ticket:
             return error(400, "A ticket number is required.")
         return jsonify(output_page(ticket, number(request.args.get("after"), 0)))
+
+    @app.get("/api/runs/<int:ticket>/<int:run>/trace")
+    def run_trace(ticket, run):
+        if g.user["role"] == "viewer":
+            return error(403, "Your account has read-only access.")
+        with db.connection() as conn:
+            row = conn.execute("""
+                WITH runs AS (
+                  SELECT run FROM logs WHERE ticket=%(ticket)s GROUP BY run
+                  UNION SELECT id FROM jobs WHERE ticket=%(ticket)s
+                ), ordinals AS (
+                  SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
+                  FROM runs JOIN inbox ON number=%(ticket)s
+                )
+                SELECT o.ordinal, o.run AS run_id, inbox.data->'number' AS number,
+                       inbox.data->>'title' AS title, inbox.data->>'body' AS body,
+                       inbox.data->>'ticket_url' AS ticket_url, inbox.data->>'identifier' AS identifier,
+                       inbox.data->>'started_by' AS started_by, inbox.data->'created_at' AS created_at,
+                       inbox.data->'updated_at' AS updated_at, inbox.data->'run' AS run,
+                       inbox.data->>'status' AS status, inbox.data->'cost_usd' AS cost_usd,
+                       inbox.data->'tested' AS tested, inbox.data->'impact' AS impact,
+                       inbox.data->'impact_reasons' AS impact_reasons, inbox.data->'review' AS review,
+                       j.spent, j.result->'checks' AS job_checks, j.result->'tested' AS job_tested,
+                       j.result->'impact' AS job_impact, j.result->'impact_reasons' AS job_impact_reasons,
+                       j.result->'review' AS job_review, j.result->>'status' AS job_status
+                FROM ordinals o JOIN inbox ON number=%(ticket)s
+                LEFT JOIN jobs j ON j.id=o.run
+                WHERE o.ordinal=%(run)s
+            """, dict(ticket=ticket, run=run)).fetchone()
+            if not row:
+                return error(404, "Run trace not found.")
+            logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
+                                (ticket, row["run_id"])).fetchall()
+        pick = lambda key, fallback: row[key] if row[key] is not None else row[fallback]
+        tested = pick("job_tested", "tested") or []
+        checks = row["job_checks"]
+        if checks is None:
+            checks = [item for item in tested if isinstance(item, str) and item.startswith("ran `")]
+        ticket_keys = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
+                       "updated_at", "run", "status", "cost_usd", "tested", "impact", "impact_reasons", "review")
+        ticket_data = {key: row[key] for key in ticket_keys if row[key] is not None}
+        trace = {
+            "ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs],
+            "checks": checks, "tested": tested,
+            "impact": pick("job_impact", "impact"), "impact_reasons": pick("job_impact_reasons", "impact_reasons"),
+            "review": pick("job_review", "review"),
+            "cost_usd": row["cost_usd"] if row["cost_usd"] is not None else row["spent"], "spend": row["spent"],
+            "status": row["job_status"] or row["status"],
+        }
+        return jsonify(scrub_trace(redact(trace), trace_secrets))
 
     def audit(action, ids, outcome):
         user = g.user
