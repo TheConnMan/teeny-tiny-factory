@@ -1,0 +1,3 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"{\"verdict\":\"approve\",\"impact\":\"low\",\"findings\":[]}"}}
+{"type":"step_finish","part":{"reason":"stop"}}
