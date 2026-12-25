@@ -232,6 +232,8 @@ class GitHub:
 
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")
+    def reviews(self, number): return self._pages(f"/pulls/{_id(number)}/reviews")
+    def review_comments(self, number): return self._pages(f"/pulls/{_id(number)}/comments")
 
     def comment(self, number, body, marker, token=None):
         with self._comment_lock:
