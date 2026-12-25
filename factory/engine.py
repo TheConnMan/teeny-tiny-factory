@@ -497,12 +497,18 @@ class Engine:
             if pull and owned and t["status"] == "pr_open" and not self.store.get("paused", c=c):
                 kind = "conflict" if t["conflict"] else "ci" if t["ci"] == "failed" else ""
                 enabled = settings["repair_conflicts"] if kind == "conflict" else settings["repair_ci"]
-                if kind and enabled and t.get("auto_repair") != t["pr_number"]:
-                    t["auto_repair"] = t["pr_number"]
-                    request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
-                               "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
-                               + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
-                    self.queue(c, t, actor if imported else t["started_by"], request, kind)
+                if kind and enabled:
+                    base_sha = (pr.get("base") or {}).get("sha", "")
+                    state = ([t["pr_number"], t["head_sha"], base_sha] if kind == "conflict"
+                             else [t["pr_number"], t["head_sha"]])
+                    repairs = t.get("auto_repairs") or []
+                    if (state not in repairs and len(repairs) < 5
+                            and float(t.get("cost_usd") or 0) < settings["spend_limit_usd"]):
+                        t["auto_repairs"] = repairs + [state]
+                        request = ("Resolve the conflict and keep both sides' changes." if kind == "conflict" else
+                                   "Reproduce the failing checks locally and fix the cause. Do not weaken checks. " + t["ci_url"]
+                                   + " Failed checks: " + ", ".join(pr.get("failed_checks", []))[:400])
+                        self.queue(c, t, actor if imported else t["started_by"], request, kind)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments])
             self.save(c, t)
 

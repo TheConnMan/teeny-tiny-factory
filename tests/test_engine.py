@@ -1435,6 +1435,89 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     assert a.state()["tickets"][0]["kind"] == "conflict"
 
 
+def reset_pr_open(node, **fields):
+    with node.store.lock(7) as c:
+        t = node.store.ticket(c, 7)
+        t.update(status="pr_open", **fields)
+        node.save(c, t)
+
+
+def test_auto_conflict_repair_dedups_state_and_caps(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true"}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="passed", mergeable_state="dirty")
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert a.state()["tickets"][0]["kind"] == "conflict"
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    p = dict(p, base=dict(ref="main", sha="base-2"))
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
+
+
+def test_auto_ci_repair_dedups_head_and_caps(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="head-1"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert a.state()["tickets"][0]["kind"] == "ci"
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    p = dict(p, head=dict(ref="teeny-tiny/7-1", sha="head-2"))
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
+
+
+def test_auto_repair_stops_at_five_attempts(system):
+    (a, _), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true"}, "alex")
+    a.sync()
+    for i in range(6):
+        p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+                 base=dict(ref="main", sha=f"base-{i}"), html_url="https://example.test/9",
+                 ci="passed", mergeable_state="dirty")
+        repo.pulls = lambda: [p]
+        repo.pr = lambda n: p
+        reset_pr_open(a)
+        a.sync()
+        expected = "queued" if i < 5 else "pr_open"
+        assert a.state()["tickets"][0]["status"] == expected
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 5
+
+
+def test_auto_repair_stops_at_spend_limit(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true", "spend_limit_usd": 2}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="passed", mergeable_state="dirty")
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a, cost_usd=2)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    assert not a.state()["tickets"][0].get("auto_repairs")
+
+
 def test_sync_reconciles_tracked_pulls_without_label(system):
     (a, b), repo, _, _ = system
     a.sync()
