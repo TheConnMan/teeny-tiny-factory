@@ -21,10 +21,31 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
     with serve(first, pool, tmp_path) as a, serve(second, pool, tmp_path) as b, sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
+            login_page = browser.new_page(viewport={"width": 1280, "height": 800}, color_scheme="light")
+            login_page.on("pageerror", lambda error: errors.append(str(error)))
+            login_page.goto(a + "/login")
+            expect(login_page.locator("svg.horizon")).to_have_count(0)
+            expect(login_page.locator('script[src="/static/mode.js"]')).to_have_count(0)
+            expect(login_page.locator("html")).to_have_attribute("data-look", "dusk")
+            assert login_page.evaluate("() => getComputedStyle(document.documentElement).colorScheme") == "dark"
+            login_page.close()
             desktop = login(browser, a, "alex", 1280, errors)
-            desktop.locator("[data-theme-mode-toggle]").click()
+            expect(desktop.locator("[data-theme-mode-toggle]")).to_have_count(0)
+            expect(desktop.locator("[data-side-resizer]")).to_have_count(0)
+            expect(desktop.locator("[data-sidebar-toggle]")).to_have_count(0)
+            expect(desktop.locator("#theme-toast")).to_have_count(0)
+            sidebar = desktop.locator(".sidebar")
+            expect(sidebar).to_be_visible()
+            assert abs(sidebar.bounding_box()["width"] - 280) < 1
+            desktop.keyboard.press("Control+b")
+            assert not desktop.locator("#app").evaluate("el => el.classList.contains('sidebar-hidden')")
+            assert abs(sidebar.bounding_box()["width"] - 280) < 1
+            desktop.evaluate("() => localStorage.setItem('ttf.mode.v1', 'light')")
+            desktop.emulate_media(color_scheme="light")
             desktop.reload()
-            expect(desktop.locator("html")).to_have_attribute("data-mode", "light")
+            expect(desktop.locator("html")).to_have_attribute("data-look", "dusk")
+            assert desktop.evaluate("() => document.documentElement.dataset.mode || ''") == ""
+            assert desktop.evaluate("() => getComputedStyle(document.documentElement).colorScheme") == "dark"
             desktop.keyboard.press("Control+k")
             expect(desktop.get_by_role("combobox")).to_be_focused()
             desktop.keyboard.press("Escape")
@@ -75,6 +96,11 @@ def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
             expect(detail).to_contain_text("Failed")
             expect(detail).not_to_contain_text("Working")
             expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(0)
+            expect(page.locator("[data-tracker] .tracker-compact-line")).to_have_count(0)
+            expect(page.locator("[data-tracker] canvas")).to_have_count(0)
+            expect(page.locator("[data-tracker] .tracker-steps")).to_be_visible()
+            assert page.locator("[data-tracker] .tracker-label-line").first.evaluate(
+                "el => getComputedStyle(el).textOverflow") == "ellipsis"
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-label')).to_have_text("Plan")
             expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "done")
             expect(page.locator('.tracker-step[data-step="wf_s0"] .tracker-time')).to_have_text("$0.010")
@@ -1774,9 +1800,12 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             expect(body).to_be_hidden()
             expect(line.locator(".live-step-group")).to_have_count(2)
 
+            expect(line.locator("[data-action='toggle-raw']")).to_have_count(0)
+            expect(line.locator(".live-raw")).to_have_count(0)
             toggle.click()
             expect(toggle).to_have_attribute("aria-expanded", "true")
             expect(body).to_be_visible()
+            expect(line.locator(".live-steps")).to_be_visible()
             group = line.locator(".live-step-group").first
             expect(group).to_have_js_property("open", False)
             expect(group.locator(".live-step-group-body")).to_be_hidden()
@@ -1836,6 +1865,9 @@ def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
         try:
             page = login(browser, origin, "alex", 960, errors)
             expect(page.locator("#side-main .row")).to_have_count(30)
+            count = page.locator("#side-main .grp-needs .grp-count")
+            expect(count).to_have_text("30")
+            expect(count.locator("svg")).to_have_count(0)
             for _ in range(29):
                 page.keyboard.press("j")
             last = page.locator('#side-main .row[data-ticket="1"]')
