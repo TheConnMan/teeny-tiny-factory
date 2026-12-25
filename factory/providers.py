@@ -92,43 +92,56 @@ class Providers:
             c.execute("""CREATE TABLE IF NOT EXISTS provider_settings (
                 singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea)""")
             c.execute("INSERT INTO provider_settings VALUES(true,0,NULL) ON CONFLICT DO NOTHING")
-            c.execute("ALTER TABLE provider_settings ADD COLUMN IF NOT EXISTS signin_version bigint NOT NULL DEFAULT 0")
-            c.execute("ALTER TABLE provider_settings ADD COLUMN IF NOT EXISTS signin_payload bytea")
+            self._migrate_signin(c)
 
-    def _read(self, c, version_col, payload_col):
-        query = f"SELECT {version_col},{payload_col} FROM provider_settings"
+    def _migrate_signin(self, c):
+        cols = {r["column_name"] for r in c.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name='provider_settings'")}
+        if not self.box or not {"signin_version", "signin_payload"} <= cols:
+            return
+        row = c.execute("SELECT version,payload,signin_version,signin_payload FROM provider_settings").fetchone()
+        if not row or (not row["signin_version"] and row["signin_payload"] is None):
+            return
+        changes = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
+        if row["signin_payload"]:
+            changes["signin"] = json.loads(self.box.decrypt(row["signin_payload"]))
+        version = max(row["version"] or 0, row["signin_version"] or 0) + 1
+        c.execute("UPDATE provider_settings SET version=%s, payload=%s, signin_version=0, signin_payload=NULL",
+                  (version, self.box.encrypt(json.dumps(changes).encode())))
+
+    def _read(self, c):
         with (self.pool.connection() if c is None else nullcontext(c)) as conn:
-            row = conn.execute(query).fetchone()
+            row = conn.execute("SELECT version,payload FROM provider_settings").fetchone()
         if not row:
             return 0, {}
-        payload = row[payload_col]
-        return row[version_col], json.loads(self.box.decrypt(payload)) if payload else {}
+        payload = row["payload"]
+        return row["version"], json.loads(self.box.decrypt(payload)) if payload else {}
 
-    def _write(self, c, version, value, prefix=""):
-        col = prefix + "version"
-        result = c.execute(f"UPDATE provider_settings SET {col}={col}+1,{prefix}payload=%s WHERE {col}=%s",
+    def _save(self, c, version, value, error=InvalidSetup):
+        result = c.execute("UPDATE provider_settings SET version=version+1,payload=%s WHERE version=%s",
                            (self.box.encrypt(json.dumps(value).encode()), version))
-        return result.rowcount
+        if not result.rowcount:
+            raise error("Settings changed. Reload Admin before saving.")
 
-    def read(self, c=None): return self._read(c, "version", "payload")
-    def read_signin(self, c=None): return self._read(c, "signin_version", "signin_payload")
+    def read(self, c=None): return self._read(c)
 
     def signin(self, c=None):
-        version, saved = self.read_signin(c)
+        version, changes = self.read(c)
+        saved = changes.get("signin")
         mounted = self.defaults.get("signin") or {}
         public = (mounted.get("public") or "").rstrip("/")
-        value = mounted if version == 0 else (saved or {})
-        enabled = bool(value.get("client_id") and value.get("secret") and public
-                       and (version == 0 or value.get("enabled")))
-        source = "mounted" if version == 0 else ("saved" if value.get("enabled") else "disabled")
-        if version == 0 and not enabled:
+        is_mounted = saved is None
+        value = mounted if is_mounted else (saved or {})
+        enabled = bool(value.get("client_id") and value.get("secret") and public and (is_mounted or value.get("enabled")))
+        source = "mounted" if is_mounted else ("saved" if value.get("enabled") else "disabled")
+        if is_mounted and not enabled:
             source = "off"
-        active = version == 0 or bool(value.get("enabled"))
+        active = is_mounted or bool(value.get("enabled"))
         client_id, secret = (value.get("client_id", ""), value.get("secret", "")) if active else ("", "")
         state = dict(mounted="Mounted", saved="Saved", disabled="Disabled", off="Not set up")[source]
-        return dict(version=version, configured=enabled, mounted=source == "mounted",
-                    disabled=source == "disabled", state=state, client_id=client_id,
-                    secret=secret, public=public, callback=public + "/auth/github/callback" if public else "")
+        return dict(version=version, configured=enabled, mounted=source == "mounted", disabled=source == "disabled",
+                    state=state, client_id=client_id, secret=secret, public=public,
+                    callback=public + "/auth/github/callback" if public else "")
 
     def signin_public(self):
         value = self.signin()
@@ -138,8 +151,8 @@ class Providers:
     def status(self):
         version, changes = self.read()
         data = self.defaults | changes
-        result = dict(version=version, tickets=data["tickets"], code=data.get("code", "github"), writable=bool(self.box))
-        result["signin"] = self.signin_public()
+        result = dict(version=version, tickets=data["tickets"], code=data.get("code", "github"),
+                      writable=bool(self.box), signin=self.signin_public())
         result["signin_version"] = result["signin"]["version"]
         for name, fields in self.public.items():
             values = data.get(name) or {}
@@ -150,8 +163,7 @@ class Providers:
                 if not values.get("model"):
                     result[name]["fields"].pop("model", None)
                 if not changes.get("model") and self.env_model:
-                    result[name].update(configured=True, mounted=True, key_present=True,
-                                        env=dict(self.env_model))
+                    result[name].update(configured=True, mounted=True, key_present=True, env=dict(self.env_model))
         return result
 
     def model_config(self, c=None):
@@ -171,8 +183,7 @@ class Providers:
         if not isinstance(old, dict) or old.get("model") == model:
             return
         changes["model"] = dict(old, model=model)
-        if not self._write(c, version, changes):
-            raise ValueError("Settings changed. Reload Admin before saving.")
+        self._save(c, version, changes, ValueError)
 
     def model(self, c=None):
         return self.model_config(c)[1]
@@ -220,7 +231,7 @@ class Providers:
         else:
             raise InvalidSetup("Unknown provider action.")
         with self.pool.connection() as c:
-            _require(self._write(c, version, changes), "Settings changed. Reload Admin before saving.")
+            self._save(c, version, changes)
 
     def update_signin(self, form):
         action = form.get("action")
@@ -230,20 +241,19 @@ class Providers:
         public = ((self.defaults.get("signin") or {}).get("public") or "").rstrip("/")
         with self.pool.connection() as c, c.transaction():
             c.execute("SELECT pg_advisory_xact_lock(74129005)")
-            version, _ = self.read_signin(c)
+            version, changes = self.read(c)
             _require(str(version) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
             if enabled:
-                _require(public.startswith(("https://", "http://")),
-                         "Set TF_PUBLIC_URL before enabling GitHub sign-in.")
+                _require(public.startswith(("https://", "http://")), "Set TF_PUBLIC_URL before enabling GitHub sign-in.")
                 client_id = form.get("client_id", "").strip()
                 secret = (form.get("client_secret") or form.get("secret") or "").strip()
                 _require(client_id and secret, "Enter the GitHub OAuth Client ID and client secret.")
                 value = dict(enabled=True, client_id=client_id, secret=secret)
             else:
-                _require(self.local_admin and self.local_admin(),
-                         "Keep a local administrator account before disabling GitHub sign-in.")
+                _require(self.local_admin and self.local_admin(), "Keep a local administrator account before disabling GitHub sign-in.")
                 value = dict(enabled=False)
-            _require(self._write(c, version, value, "signin_"), "Settings changed. Reload Admin before saving.")
+            changes["signin"] = value
+            self._save(c, version, changes)
             if c.execute("SELECT to_regclass('web_oauth') AS t").fetchone()["t"]:
                 c.execute("DELETE FROM web_oauth")
             if not enabled and c.execute("SELECT to_regclass('web_sessions') AS t").fetchone()["t"]:
@@ -275,12 +285,11 @@ class Providers:
                 if c.execute("SELECT to_regclass('jobs') AS t").fetchone()["t"]:
                     c.execute("UPDATE jobs SET model_route=%s WHERE model_route IS NULL", (token,))
             changes["model"] = dict(base_url=base, key=key, **({"model": model} if model else {}))
-            _require(self._write(c, version, changes), "Settings changed. Reload Admin before saving.")
+            self._save(c, version, changes)
 
     def check(self, name, v):
         if name == "model":
-            _require(all(v.get(k) for k in ("base_url",) + self.private[name]),
-                     "Enter an HTTPS base URL and API key.")
+            _require(all(v.get(k) for k in ("base_url",) + self.private[name]), "Enter an HTTPS base URL and API key.")
             _, host, port = model_url(v["base_url"])
             _require(not v.get("model") or valid_model(v["model"]), "Enter a valid default model name.")
             model_addresses(host, port)
@@ -302,8 +311,7 @@ class Providers:
                 _require(re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net", base.lower()),
                          "Use a Jira Cloud site URL (https://your-site.atlassian.net).")
                 model_addresses(host, port)
-                _require(re.fullmatch(r"[A-Z][A-Z0-9_]*", v["project"]),
-                         "Enter an uppercase Jira project key (for example ENG).")
+                _require(re.fullmatch(r"[A-Z][A-Z0-9_]*", v["project"]), "Enter an uppercase Jira project key (for example ENG).")
             if name in ("github", "bitbucket", "linear", "jira"):
                 factory = getattr(self, name)
                 _require(factory, f"{name.title()} setup unavailable.")
@@ -312,8 +320,7 @@ class Providers:
                 except ValueError as exc:
                     raise InvalidSetup(str(exc)) from None
             elif name == "slack":
-                _require(all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users),
-                         "Copy each Slack member ID from their profile.")
+                _require(all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users), "Copy each Slack member ID from their profile.")
                 _require(v["bot_token"].startswith("xoxb-") and v["app_token"].startswith("xapp-")
                          and re.fullmatch("[CG][A-Z0-9]+", v["channel"]),
                          "Use xoxb and xapp tokens and a channel ID starting with C or G.")

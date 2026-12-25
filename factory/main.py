@@ -43,8 +43,7 @@ def provider_store(pool, config, secret):
     defaults = dict(
         code="bitbucket" if has_bb and not has_gh else "github",
         tickets=("both" if (lkey or jtok) else "github") if has_gh else ("jira" if jtok else "linear" if lkey else "github"),
-        signin=dict(client_id=config.get("TF_GITHUB_CLIENT_ID", ""),
-                    secret=secret("github-client-secret"),
+        signin=dict(client_id=config.get("TF_GITHUB_CLIENT_ID", ""), secret=secret("github-client-secret"),
                     public=config.get("TF_PUBLIC_URL", "").rstrip("/")),
     )
     if has_gh:

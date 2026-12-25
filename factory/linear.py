@@ -1,10 +1,9 @@
 """One Linear team. Trust immutable member IDs, never display names."""
 import hashlib
 import re
-from datetime import datetime
 from uuid import NAMESPACE_URL, uuid5
 
-import httpx
+from .adapter import HTTPAdapter, marker_comment, timestamp_us
 
 MARKER = re.compile(r"<!--[^>]{1,200}-->")
 
@@ -17,18 +16,17 @@ class Linear:
         if not team or not isinstance(users, dict) or not all(isinstance(u, str) and u for u in users.values()):
             raise ValueError("Configure a Linear team and a member ID to GitHub login mapping.")
         self.team, self.users = team, users
-        self.client = client or httpx.Client(timeout=20, headers={"Authorization": key})
+        self.client = client if isinstance(client, HTTPAdapter) else HTTPAdapter(
+            "Linear", client=client, headers={"Authorization": key})
         self.viewer = None
 
     def query(self, doc, **variables):
         try:
-            response = self.client.post("https://api.linear.app/graphql",
-                                        json={"query": doc, "variables": variables})
-            data = response.raise_for_status().json()
+            data = self.client.json("POST", "https://api.linear.app/graphql", json={"query": doc, "variables": variables})
             if data.get("errors") or not data.get("data"):
                 raise ValueError
             return data["data"]
-        except (httpx.HTTPError, ValueError):
+        except (ValueError, AttributeError, TypeError):
             raise RuntimeError("Linear request failed.") from None
 
     def pages(self, field, fields, **variables):
@@ -104,8 +102,7 @@ class Linear:
             uid = row["id"]
             labels = {item["id"] for item in self.pages("labels", "id name", id=uid) if item["name"] == label}
             events = self.pages("history", "createdAt actorId addedLabelIds removedLabelIds", id=uid)
-            latest = max((e for e in events if labels.intersection((e["addedLabelIds"] or []) +
-                                                                  (e["removedLabelIds"] or []))),
+            latest = max((e for e in events if labels.intersection((e["addedLabelIds"] or []) + (e["removedLabelIds"] or []))),
                          key=lambda e: e["createdAt"], default=None)
             actor = self.users.get(latest["actorId"], "") if latest and labels.intersection(latest["addedLabelIds"] or []) else ""
             # Reserve the high half of JavaScript's safe integer range for Linear.
@@ -117,8 +114,7 @@ class Linear:
 
     def normalize(self, row, issue_id=None):
         author = dict(login=self.login, type="Bot") if self._factory_comment(row, issue_id) else self.user(row.get("user"))
-        return dict(id=int(datetime.fromisoformat(row["createdAt"]).timestamp() * 1000000),
-                    created_at=row["createdAt"], user=author, body=row["body"])
+        return dict(id=timestamp_us(row["createdAt"]), created_at=row["createdAt"], user=author, body=row["body"])
 
     def comments(self, uid):
         self._viewer()
@@ -133,8 +129,7 @@ class Linear:
                 return comment
         doc = """mutation($input:CommentCreateInput!){
           commentCreate(input:$input){success comment{id body createdAt user{id displayName}}}}"""
-        payload = dict(issueId=uid, id=str(uuid5(NAMESPACE_URL, uid + marker)),
-                       body=body if marker in body else body + "\n\n" + marker)
+        payload = dict(issueId=uid, id=str(uuid5(NAMESPACE_URL, uid + marker)), body=marker_comment(body, marker))
         result = self.query(doc, input=payload)["commentCreate"]
         if not result["success"]:
             raise RuntimeError("Linear did not accept the comment.")

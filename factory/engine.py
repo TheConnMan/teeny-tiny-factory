@@ -24,9 +24,8 @@ class Engine:
         self.allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
         model = config.get("TF_MODEL", "openai/gpt-4.1-mini")
         self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
-                             repair_ci=False, repair_conflicts=False, watch_alerts=False,
-                             max_concurrent=3, spend_limit_usd=5, auto_ci=True,
-                             default_model=model,
+                             repair_ci=False, repair_conflicts=False, watch_alerts=False, max_concurrent=3,
+                             spend_limit_usd=5, auto_ci=True, default_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
         self.scripted = config.get("TF_SCRIPTED") == "true"
@@ -70,8 +69,7 @@ class Engine:
             status="queued" if waiting else t["status"], run=run, steps=steps, activity=activity,
             summary=t.get("summary", ""), question=t.get("question", ""), failure=t.get("failure", ""),
             ticket_url=t.get("ticket_url", ""), pr_number=t.get("pr_number"), pr_url=t.get("pr_url", ""),
-            ci=t.get("ci", "none"), ci_url=t.get("ci_url", ""), cost_usd=round(float(t.get("cost_usd") or 0), 4),
-        )
+            ci=t.get("ci", "none"), ci_url=t.get("ci_url", ""), cost_usd=round(float(t.get("cost_usd") or 0), 4))
         digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
         urgent = (not old or old.get("status") != t["status"]
                   or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
@@ -80,26 +78,35 @@ class Engine:
     def _external_match(self, t):
         return bool(self.external and getattr(self.external, "source", None) == t.get("external_source"))
 
-    def _comment_reply(self, t, number, login, text, identity, token=None):
+    def _allowed(self, settings):
+        return self.allowed & {p["github"].lower() for p in settings["people"]}
+
+    def _require_external(self, t):
+        if not self._external_match(t):
+            raise ValueError("External ticket tracker is disconnected.")
+        return self.external
+
+    def _post_comment(self, t, number, marker, body, token=None):
         if t.get("external_id"):
-            if not self._external_match(t):
-                raise ValueError("External ticket tracker is disconnected.")
-            marker = f"<!-- tf:local:{identity} -->"
-            reply = self.external.comment(t["external_id"], f"{safe(login)}\n{safe(text)}", marker)
-        else:
-            if not self.tracker:
-                raise ValueError("Ticket tracker is disconnected.")
-            marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
-            body = text if token else f"local:{safe(login)}\n{safe(text)}"
-            target = (t.get("pr_number") or number) if self.tracker is self.host else number
-            reply = self.tracker.comment(target, body, marker, token)
+            return self._require_external(t).comment(t["external_id"], body, marker)
+        if not self.tracker:
+            raise ValueError("Ticket tracker is disconnected.")
+        target = (t.get("pr_number") or number) if self.tracker is self.host else number
+        return self.tracker.comment(target, body, marker, token)
+
+    def _comment_reply(self, t, number, login, text, identity, token=None):
+        external = bool(t.get("external_id"))
+        marker = (f"<!-- tf:local:{identity} -->" if external
+                  else f"<!-- tf:{'answer' if token else 'local'}:{identity} -->")
+        body = f"{safe(login)}\n{safe(text)}" if external or not token else text
+        reply = self._post_comment(t, number, marker, body, token)
         t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
         t["sent"] = (t.get("sent", []) + [identity])[-100:]
         t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
 
     def handle_slack(self, msg):
         settings = self.settings()
-        allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
+        allowed = self._allowed(settings)
         login = (msg.get("login") or "").strip()
         if not login or login.lower() not in allowed:
             return None
@@ -334,6 +341,27 @@ class Engine:
         t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
                  summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
+    def _matching(self, tracker, labels):
+        rows = {}
+        for label in labels:
+            for row in tracker.issues(label):
+                prior = rows.get(row["number"], {}).get("label_id")
+                if not prior or (row.get("label_id") and row["label_id"] > prior):
+                    rows[row["number"]] = row
+        return rows.values()
+
+    def _refresh_many(self, issues, pulls, settings, importing, external=None):
+        refreshed = set()
+        for issue in issues:
+            pull = pulls.get(issue["number"])
+            try:
+                self.refresh(issue, pull, settings, importing, external=external)
+            except Exception:
+                continue
+            if pull:
+                refreshed.add(issue["number"])
+        return refreshed
+
     def sync(self):
         started = time.time()
         with self.store.lock(-1) as sync:
@@ -345,15 +373,8 @@ class Engine:
                     alerts = None
                 self.store.put(sync, "dependency_alerts", alerts)
             importing = self.import_existing and not self.store.get("synced")
-            def matching(tracker):
-                rows = {}
-                for label in settings["labels"]:
-                    for row in tracker.issues(label):
-                        prior = rows.get(row["number"], {}).get("label_id")
-                        if not prior or (row.get("label_id") and row["label_id"] > prior):
-                            rows[row["number"]] = row
-                return rows.values()
-            issues = [] if self.ticket_source in ("linear", "jira") or not self.tracker else matching(self.tracker)
+            issues = ([] if self.ticket_source in ("linear", "jira") or not self.tracker
+                      else self._matching(self.tracker, settings["labels"]))
             pulls = {}
             for p in self.host.pulls():
                 match = re.fullmatch(r"teeny-tiny/(\d+)-\d+", p["head"]["ref"])
@@ -364,16 +385,7 @@ class Engine:
             self.store.put(sync, "workflow", self.host.workflow())
             if pulls:
                 self.store.put(sync, "base", next(iter(pulls.values()))["base"]["ref"])
-            refreshed = set()
-            for issue in issues:
-                n = issue["number"]
-                pull = pulls.get(n)
-                try:
-                    self.refresh(issue, pull, settings, importing)
-                except Exception:
-                    continue
-                if pull:
-                    refreshed.add(n)
+            refreshed = self._refresh_many(issues, pulls, settings, importing)
             # Reconcile tracked pull requests that no longer match an active issue label.
             for row in self.store.pending_reviews(sync):
                 n = row["number"]
@@ -396,11 +408,8 @@ class Engine:
                 src = getattr(external, "source", "external")
                 initial = not self.store.get(f"external_synced:{src}")
                 try:
-                    for issue in matching(external):
-                        try:
-                            self.refresh(issue, pulls.get(issue["number"]), settings, initial, external=external)
-                        except Exception:
-                            continue
+                    self._refresh_many(self._matching(external, settings["labels"]), pulls,
+                                       settings, initial, external=external)
                 except RuntimeError:
                     self.store.put(sync, f"external_delayed:{src}", True)
                 else:
@@ -420,9 +429,9 @@ class Engine:
             if external_id:
                 t.update(external_id=external_id, external_source=external_source, identifier=issue["identifier"])
             actor = issue.get("label_actor", "")
-            allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
-            t.update(number=n, title=issue["title"], body=issue.get("body") or "",
-                     created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"])
+            allowed = self._allowed(settings)
+            t.update(number=n, title=issue["title"], body=issue.get("body") or "", created_at=epoch(issue["created_at"]),
+                     ticket_url=issue["html_url"])
             if first:
                 t.update(started_by=actor, run=0, updated_at=epoch(issue["updated_at"]),
                          status="no_pr", summary="Waiting for an authorized label.")
@@ -439,14 +448,12 @@ class Engine:
                 imported = not t.get("run") and issue.get("label_id") and actor.lower() in allowed
                 own_head = t.get("pr_number") == pr["number"] and t.get("published_sha") == pr["head"]["sha"]
                 owned = not t.get("dismissed") and (imported or (own_head and t["started_by"].lower() in allowed))
-                recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and own_head
-                             and pr["state"] == "open")
+                recovered = (t.get("status") == "failed" and t.get("unconfirmed") and owned and own_head and pr["state"] == "open")
                 if recovered:
                     t.pop("unconfirmed", None)
                     t.pop("errors", None)
                     t.update(failure="", ended_at=t.get("ended_at") or now())
-                    for step in t.get("steps", []):
-                        step["state"] = "done"
+                    self._complete_steps(t, True)
                     project_pr(t, pr)
                 if not recovered and not (t.get("status") in ("question", "failed", "stopped") and pr["state"] == "open"
                         and (t.get("head_sha") == pr["head"]["sha"] or t.get("unconfirmed"))):
@@ -534,18 +541,27 @@ class Engine:
             t["resume"] = dict(branch=meta.get("branch"), head=meta.get("head"),
                                default_sha=meta.get("default_sha"), checkpoint=checkpoint)
 
-    def fail(self, c, t, reason):
-        self.keep_resume(t, self.store.job(c, t["number"]))
-        self.store.cancel(c, t["number"])
+    def _complete_steps(self, t, all_steps=False):
         for step in t.get("steps", []):
-            if step["state"] == "live":
+            if all_steps or step["state"] == "live":
                 step["state"] = "done"
+
+    def _end(self, c, t, job=None, keep_resume=False):
+        if keep_resume:
+            self.keep_resume(t, job)
+        else:
+            t.pop("resume", None)
+        self.store.cancel(c, t["number"])
+
+    def fail(self, c, t, reason):
+        self._end(c, t, self.store.job(c, t["number"]), keep_resume=True)
+        self._complete_steps(t)
         t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
 
     def advance(self, c, t):
         n = t["number"]
-        if t.get("external_id") and not self._external_match(t):
-            raise ValueError("External ticket tracker is disconnected.")
+        if t.get("external_id"):
+            self._require_external(t)
         if t["status"] == "queued":
             if self.store.get("paused", c=c):
                 return
@@ -628,8 +644,7 @@ class Engine:
         n = t["number"]
         status = result["status"]
         summary = safe(result.get("summary", ""))[:30000]
-        t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []),
-                 ended_at=now(), updated_at=now())
+        t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []), ended_at=now(), updated_at=now())
         if status == "pr":
             closing = f"Fixes {t['identifier']}\n{t['ticket_url']}" if t.get("external_id") else f"Closes #{n}"
             try:
@@ -642,25 +657,13 @@ class Engine:
                 raise
             project_pr(t, pr)
             t["published_sha"] = t["head_sha"]
-            for step in t["steps"]:
-                step["state"] = "done"
+            self._complete_steps(t, True)
         else:
             text = safe(result.get("question") or summary)[:30000]
             if status == "failed" and job["task"].get("budget_blocked"):
                 text = "Spending limit reached. The next model request exceeds the remaining budget."
             marker = f"<!-- tf:run:{job['id']}:{status} -->"
-            if t.get("external_id"):
-                if not self._external_match(t):
-                    raise ValueError("External ticket tracker is disconnected.")
-                self.external.comment(t["external_id"], marker + "\n" + text, marker)
-            else:
-                if not self.tracker:
-                    raise ValueError("Ticket tracker is disconnected.")
-                self.tracker.comment(n, marker + "\n" + text, marker)
+            self._post_comment(t, n, marker, marker + "\n" + text)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
-        if status == "failed":
-            self.keep_resume(t, job)
-        else:
-            t.pop("resume", None)
-        self.store.cancel(c, n)
+        self._end(c, t, job, keep_resume=status == "failed")

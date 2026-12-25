@@ -9,11 +9,11 @@ from threading import Lock
 import httpx
 import jwt
 
+from .adapter import check_revision, marker_body, marker_comment, positive_int
+
 
 def _id(value):
-    if type(value) is not int or value < 1:
-        raise ValueError("Expected a positive GitHub number.")
-    return value
+    return positive_int(value, "Expected a positive GitHub number.")
 
 
 def _json(response):
@@ -39,10 +39,7 @@ class GitHub:
     can_reopen = True
 
     def __init__(self, repo, app_id, pem, api="https://api.github.com"):
-        if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (
-            ".",
-            "..",
-        ):
+        if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (".", ".."):
             raise ValueError("Expected an owner/repository name.")
         self.repo = repo
         self._root = f"/repos/{repo}"
@@ -118,9 +115,7 @@ class GitHub:
             token = self._installation_token()
         if not token:
             raise ValueError("Missing GitHub token.")
-        accept = (
-            "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
-        )
+        accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
         for attempt in range(3):
             headers = {"Authorization": f"Bearer {token}", "Accept": accept}
             try:
@@ -162,9 +157,7 @@ class GitHub:
             data = _json(response)
             if field and isinstance(data, dict):
                 data = data.get(field)
-            if not isinstance(data, list) or not all(
-                isinstance(row, dict) for row in data
-            ):
+            if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
                 raise RuntimeError("Invalid GitHub page.")
             items.extend(data)
             if "next" not in response.links:
@@ -189,26 +182,16 @@ class GitHub:
         for row in rows:
             if "pull_request" in row or row.get("state") == "closed":
                 continue
-            if "labels" in row and not any(
-                _label_name(item) == label.casefold() for item in row["labels"]
-            ):
+            if "labels" in row and not any(_label_name(item) == label.casefold() for item in row["labels"]):
                 continue
             number = _id(row["number"])
             key = (number, label.casefold(), row.get("updated_at"))
             event = self._labels.get(key)
             if event is None:
                 events = self._pages(f"/issues/{number}/events")
-                matches = (
-                    e
-                    for e in events
-                    if e.get("event") == "labeled"
-                    and _label_name(e.get("label")) == label.casefold()
-                )
-                event = max(
-                    matches,
-                    key=lambda e: (e.get("created_at", ""), e["id"]),
-                    default={},
-                )
+                matches = (e for e in events if e.get("event") == "labeled"
+                           and _label_name(e.get("label")) == label.casefold())
+                event = max(matches, key=lambda e: (e.get("created_at", ""), e["id"]), default={})
             if key[2] and event.get("id"):
                 current[key] = event
             row["label_actor"] = (event.get("actor") or {}).get("login", "")
@@ -255,8 +238,7 @@ class GitHub:
                     continue
                 if marker in (comment.get("body") or ""):
                     return comment
-            if marker not in body:
-                body += "\n\n" + marker
+            body = marker_comment(body, marker)
             path = f"{self._root}/issues/{number}/comments"
             return _json(self._request("POST", path, token=token, json={"body": body}))
 
@@ -274,7 +256,7 @@ class GitHub:
                     continue
                 if marker in (issue.get("body") or ""):
                     return issue
-            full_body = body if marker in body else (f"{body}\n\n{marker}" if body else marker)
+            full_body = marker_body(body, marker)
             payload = {"title": title.strip()[:256], "body": full_body, "labels": clean_labels}
             return _json(self._request("POST", f"{self._root}/issues", json=payload))
 
@@ -288,10 +270,7 @@ class GitHub:
 
     def _current(self, number, sha, base=None):
         pull = self.pull(number)
-        if not sha or pull["head"]["sha"] != sha:
-            raise ValueError("The pull request changed. Refresh before continuing.")
-        if base is not None and (pull.get("base") or {}).get("ref") != base:
-            raise ValueError("The pull request base branch changed. Refresh before continuing.")
+        check_revision(pull, sha, base)
         return pull
 
     def _runs(self, head):

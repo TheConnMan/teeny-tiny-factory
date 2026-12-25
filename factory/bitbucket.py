@@ -1,31 +1,16 @@
-"""Bitbucket Cloud code host adapter via atlassian-python-api."""
+"""Bitbucket Cloud code host adapter via REST 2.0."""
 import base64
 import re
-from datetime import datetime
 from threading import Lock
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-from atlassian.bitbucket import Cloud
-from requests import HTTPError, RequestException, Session
+from .adapter import HTTPAdapter, check_revision, marker_comment, paginate, positive_int, timestamp_us
 
 STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 
 
 def _id(value):
-    if type(value) is not int or value < 1:
-        raise ValueError("Expected a positive Bitbucket pull request number.")
-    return value
-
-
-class _Session(Session):
-    def request(self, *args, **kwargs):
-        kwargs["allow_redirects"], kwargs["timeout"] = False, 20
-        resp = super().request(*args, **kwargs)
-        if 300 <= resp.status_code < 400:
-            raise RequestException("Redirects are not allowed.")
-        if resp.status_code == 429:
-            resp.raise_for_status()
-        return resp
+    return positive_int(value, "Expected a positive Bitbucket pull request number.")
 
 
 class Bitbucket:
@@ -38,32 +23,28 @@ class Bitbucket:
             raise ValueError("Expected a workspace/repository name and token.")
         self.repo, self._ws, self._slug = repo, *repo.split("/", 1)
         self._token, self._username, self.users = token.strip(), (username or "").strip(), dict(users or {})
-        self._api = api.rstrip("/")
-        if client is not None:
-            self._cloud = client
-        else:
-            kw = dict(url=api, timeout=20, retry_with_header=False, session=_Session())
-            self._cloud = Cloud(username=self._username, password=self._token, **kw) if self._username else Cloud(token=self._token, **kw)
+        root = api.rstrip("/")
+        self._root = root if root.endswith("/2.0") else root + "/2.0"
+        auth = ("Basic " + base64.b64encode(f"{self._username}:{self._token}".encode()).decode()
+                if self._username else "Bearer " + self._token)
+        self.client = client if isinstance(client, HTTPAdapter) else HTTPAdapter(
+            "Bitbucket", client=client, headers={"Authorization": auth, "Accept": "application/json"})
         self._auth_lock, self._comment_lock, self._actor = Lock(), Lock(), None
 
-    def _call(self, fn, *args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except HTTPError as exc:
-            code = getattr(exc.response, "status_code", 0)
-            if 400 <= code < 500 and code != 429:
-                raise ValueError(f"Bitbucket refused the request (HTTP {code}).") from None
-            raise RuntimeError("Bitbucket request failed.") from None
-        except (RequestException, KeyError, TypeError):
-            raise RuntimeError("Bitbucket request failed.") from None
+    def _get(self, path, params=None, *, absolute=False):
+        url = path if absolute else f"{self._root}/{path.lstrip('/')}"
+        return self.client.json("GET", url, params=params) or {}
 
-    def _repository(self): return self._call(self._call(self._cloud.workspaces.get, self._ws).repositories.get, self._slug)
+    def _post(self, path, payload=None):
+        return self.client.json("POST", f"{self._root}/{path.lstrip('/')}", json=payload) or {}
+
+    def _repository(self): return self._get(f"repositories/{self._ws}/{self._slug}")
     def _owned_author(self, author): uuid, _ = self._identity(); return bool(uuid and (author or {}).get("uuid") == uuid)
 
     def _identity(self):
         with self._auth_lock:
             if self._actor is None:
-                me = self._call(self._cloud.get, "user")
+                me = self._get("user")
                 if not isinstance(me, dict) or not me.get("uuid"):
                     raise ValueError("Bitbucket did not return a verified account identity.")
                 self._actor = (me["uuid"], me.get("nickname") or me.get("username") or me.get("display_name") or "factory")
@@ -75,28 +56,28 @@ class Bitbucket:
     def author_email(self): return self.login + "@users.noreply.bitbucket.org"
 
     def git_remote(self):
-        default = ((self._repository().data or {}).get("mainbranch") or {}).get("name")
+        default = ((self._repository().get("mainbranch") or {}).get("name"))
         if not default:
             raise RuntimeError("Bitbucket did not report a main branch.")
-        return f"https://bitbucket.org/{self.repo}.git", "Basic " + base64.b64encode(f"x-token-auth:{self._token}".encode()).decode(), default
+        auth = "Basic " + base64.b64encode(f"x-token-auth:{self._token}".encode()).decode()
+        return f"https://bitbucket.org/{self.repo}.git", auth, default
 
     def verify(self):
         try:
             self._identity()
             repo = self._repository()
-            if (repo.data or {}).get("full_name", "").lower() != self.repo.lower():
+            if (repo.get("full_name") or "").lower() != self.repo.lower():
                 raise ValueError("Grant access to the configured Bitbucket repository.")
-            if not ((repo.data or {}).get("mainbranch") or {}).get("name"):
+            if not ((repo.get("mainbranch") or {}).get("name")):
                 raise ValueError("Bitbucket repository has no main branch.")
-            self._call(self._cloud.get, f"repositories/{self._ws}/{self._slug}/pullrequests",
-                       params=dict(state="OPEN", pagelen=1))
+            self._get(f"repositories/{self._ws}/{self._slug}/pullrequests", params=dict(state="OPEN", pagelen=1))
         finally:
-            self._cloud.close()
+            self.client.close()
 
     def _full_sha(self, repo, sha):
-        if sha and len(sha) < 40 and hasattr(repo, "commits"):
-            commit = self._call(repo.commits.get, sha)
-            return getattr(commit, "hash", None) or (commit.data or {}).get("hash") or sha
+        if sha and len(sha) < 40:
+            commit = self._get(f"repositories/{self._ws}/{self._slug}/commit/{sha}")
+            return commit.get("hash") or sha
         return sha
 
     def _user_dict(self, user):
@@ -107,8 +88,7 @@ class Bitbucket:
             return dict(type="User", login=self.users[auuid], uuid=auuid)
         return dict(type="Unmapped", login=(user or {}).get("nickname") or (user or {}).get("display_name") or "Bitbucket", uuid=auuid)
 
-    def _norm_pr(self, pr, repo=None, *, full=False, resolve_sha=False):
-        data = pr.data if hasattr(pr, "data") else pr
+    def _norm_pr(self, data, repo=None, *, full=False, resolve_sha=False):
         src, dst = data.get("source") or {}, data.get("destination") or {}
         state_raw = (data.get("state") or "").upper()
         is_open, is_merged = state_raw == "OPEN", state_raw == "MERGED"
@@ -124,39 +104,35 @@ class Bitbucket:
             html_url=html_url, user=self._user_dict(data.get("author")),
             head=dict(ref=(src.get("branch") or {}).get("name") or "", sha=sha,
                       repo=dict(full_name=(src.get("repository") or {}).get("full_name") or "")),
-            base=dict(ref=(dst.get("branch") or {}).get("name") or ""),
-        )
+            base=dict(ref=(dst.get("branch") or {}).get("name") or ""))
         if full:
-            statuses = self._call(lambda: list(pr.statuses()))
+            number = row["number"]
+            statuses = self._pages(f"repositories/{self._ws}/{self._slug}/pullrequests/{number}/statuses")
             ci = ("none" if not statuses else "running" if any((s.get("state") or "").upper() == "INPROGRESS" for s in statuses)
                   else "passed" if all((s.get("state") or "").upper() == "SUCCESSFUL" for s in statuses) else "failed")
             failed = [s["name"] for s in statuses if s.get("name") and (s.get("state") or "").upper() in ("FAILED", "STOPPED")]
             if failed:
                 row["failed_checks"] = list(dict.fromkeys(failed))[:8]
-            conflict = bool(self._call(lambda: pr.has_conflict)) if is_open else False
-            row.update(ci=ci, ci_url=html_url, mergeable=is_open and not conflict,
-                       mergeable_state="dirty" if conflict else "clean")
+            conflict = bool(self._pages(f"repositories/{self._ws}/{self._slug}/pullrequests/{number}/conflicts")) if is_open else False
+            row.update(ci=ci, ci_url=html_url, mergeable=is_open and not conflict, mergeable_state="dirty" if conflict else "clean")
         return row
 
     def owned_pull(self, pull):
         user, head = pull.get("user") or {}, pull.get("head") or {}
-        return (user.get("type") == "Bot"
-                and (head.get("repo") or {}).get("full_name", "").casefold() == self.repo.casefold()
+        return (user.get("type") == "Bot" and (head.get("repo") or {}).get("full_name", "").casefold() == self.repo.casefold()
                 and head.get("ref", "").startswith("teeny-tiny/"))
 
     def _pages(self, path, params=None):
-        origin = urlsplit(getattr(self._cloud, "url", self._api))
-        items, target, query, absolute = [], path, params, False
-        while True:
-            page = self._call(self._cloud.get, target, params=query, absolute=absolute) or {}
-            items.extend(page.get("values") or [])
-            nxt = page.get("next")
-            if not nxt:
-                return items
-            parsed = urlsplit(nxt)
-            if parsed.scheme != origin.scheme or parsed.netloc != origin.netloc:
-                raise RuntimeError("Bitbucket returned an unexpected pagination URL.")
-            target, query, absolute = nxt, None, True
+        origin = urlsplit(self._root)
+        def fetch(next_url):
+            if next_url is not None:
+                parsed = urlsplit(next_url)
+                if parsed.scheme != origin.scheme or parsed.netloc != origin.netloc:
+                    raise RuntimeError("Bitbucket returned an unexpected pagination URL.")
+                return self._get(next_url, absolute=True)
+            return self._get(path, params=params)
+        return [item for page in paginate(fetch, token_of=lambda page: page.get("next"))
+                for item in page.get("values") or []]
 
     def _list_prs(self, query):
         rows = self._pages(f"repositories/{self._ws}/{self._slug}/pullrequests",
@@ -175,12 +151,14 @@ class Bitbucket:
         return best
 
     def create_pull(self, branch, base, title, body):
-        repo = self._repository()
-        return self._norm_pr(self._call(repo.pullrequests.create, title, branch, base, description=body), repo, resolve_sha=True)
+        pr = self._post(f"repositories/{self._ws}/{self._slug}/pullrequests", dict(
+            title=title, source=dict(branch=dict(name=branch)), destination=dict(branch=dict(name=base)),
+            description=body, close_source_branch=None, reviewers=[]))
+        return self._norm_pr(pr, self._repository(), resolve_sha=True)
 
     def _raw_pull(self, number):
         repo = self._repository()
-        pr = self._call(repo.pullrequests.get, _id(number))
+        pr = self._get(f"repositories/{self._ws}/{self._slug}/pullrequests/{_id(number)}")
         row = self._norm_pr(pr, repo, resolve_sha=True)
         if not self.owned_pull(row):
             raise ValueError("This pull request does not belong to the factory.")
@@ -193,51 +171,58 @@ class Bitbucket:
 
     def _current(self, number, sha, base=None):
         repo, pr, row = self._raw_pull(number)
-        if (not sha or row["head"]["sha"] != sha or row["state"] != "open"
-                or (base is not None and (row.get("base") or {}).get("ref") != base)):
+        if row["state"] != "open":
             raise ValueError("The pull request changed. Refresh before continuing.")
+        check_revision(row, sha, base)
         return repo, pr, row
 
     def merge(self, number, sha, base=None):
-        res = self._call(self._current(number, sha, base=base)[1].merge)
+        repo, pr, _ = self._current(number, sha, base=base)
+        res = self._post(f"repositories/{self._ws}/{self._slug}/pullrequests/{_id(number)}/merge",
+                         dict(close_source_branch=pr.get("close_source_branch"), merge_strategy=None))
         if not isinstance(res, dict) or (res.get("state") or "").upper() != "MERGED":
             raise RuntimeError("Bitbucket merge did not complete.")
         return res
 
-    def close(self, number, sha): return self._call(self._current(number, sha)[1].decline)
+    def close(self, number, sha):
+        return self._post(f"repositories/{self._ws}/{self._slug}/pullrequests/{_id(number)}/decline", dict(id=_id(number)))
     def reopen(self, number): self._raw_pull(number); raise ValueError("Bitbucket cannot reopen declined pull requests.")
-    def rerun(self, number, sha): repo, _, row = self._current(number, sha); self._call(repo.pipelines.trigger, branch=row["head"]["ref"], commit=sha)
+    def rerun(self, number, sha):
+        repo, _, row = self._current(number, sha)
+        self._post(f"repositories/{self._ws}/{self._slug}/pipelines/", dict(target=dict(
+            ref_type="branch", type="pipeline_ref_target", ref_name=row["head"]["ref"],
+            commit=dict(type="commit", hash=sha))))
 
     def _norm_comment(self, row):
-        data = row.data if hasattr(row, "data") else row
-        return dict(id=int(datetime.fromisoformat(data["created_on"]).timestamp() * 1000000),
-                    created_at=data["created_on"], user=self._user_dict(data.get("user")),
-                    body=((data.get("content") or {}).get("raw") or ""))
+        return dict(id=timestamp_us(row["created_on"]), created_at=row["created_on"],
+                    user=self._user_dict(row.get("user")), body=((row.get("content") or {}).get("raw") or ""))
 
     def comments(self, number):
-        rows = self._call(lambda: list(self._raw_pull(number)[1].comments()))
-        return [self._norm_comment(c) for c in rows if not ((c.data if hasattr(c, "data") else c) or {}).get("deleted")]
+        rows = self._pages(f"repositories/{self._ws}/{self._slug}/pullrequests/{_id(number)}/comments")
+        return [self._norm_comment(c) for c in rows if not (c or {}).get("deleted")]
 
     def comment(self, number, body, marker, token=None):
         if not marker or not marker.strip():
             raise ValueError("Missing comment marker.")
         with self._comment_lock:
-            for existing in self.comments(number):
-                if existing["user"]["type"] == "Bot" and marker in existing["body"]:
-                    return existing
-            return self._norm_comment(self._call(self._raw_pull(number)[1].comment,
-                                                 body if marker in body else body + "\n\n" + marker))
+            existing = next((c for c in self.comments(number)
+                             if c["user"]["type"] == "Bot" and marker in c["body"]), None)
+            if existing:
+                return existing
+            created = self._post(f"repositories/{self._ws}/{self._slug}/pullrequests/{_id(number)}/comments",
+                                 dict(content=dict(raw=marker_comment(body, marker))))
+            return self._norm_comment(created)
 
     def workflow(self):
         repo = self._repository()
+        branch = ((repo.get("mainbranch") or {}).get("name")) or "main"
+        path = f"repositories/{self._ws}/{self._slug}/src/{quote(branch, safe='')}/tiny-factory.yaml"
         try:
-            raw = repo.get_source_file(((repo.data or {}).get("mainbranch") or {}).get("name") or "main", "tiny-factory.yaml")
-            return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw or "")
-        except HTTPError as exc:
-            if getattr(exc.response, "status_code", 0) == 404:
+            response = self.client.request("GET", f"{self._root}/{path}")
+        except ValueError as exc:
+            if getattr(exc, "status", None) == 404:
                 return ""
             raise RuntimeError("Bitbucket request failed.") from None
-        except RequestException:
-            raise RuntimeError("Bitbucket request failed.") from None
+        return response.content.decode("utf-8")
 
     alerts = staticmethod(lambda: [])

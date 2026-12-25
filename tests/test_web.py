@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import secrets
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
@@ -427,9 +428,51 @@ def test_github_signin_admin_saves_rotation_across_replicas(web):
     assert admin_b.get("/api/providers").json["signin"]["fields"]["client_id"] == "client-two"
     assert second.signin()["secret"] == "secret-two"
     with pool.connection() as conn:
-        row = conn.execute("SELECT payload,signin_payload FROM provider_settings").fetchone()
-        stored = bytes(row["payload"] or b"") + bytes(row["signin_payload"] or b"")
+        row = conn.execute("SELECT payload FROM provider_settings").fetchone()
+        stored = bytes(row["payload"] or b"")
         assert b"secret-one" not in stored and b"secret-two" not in stored
+
+
+def test_github_signin_legacy_columns_migrate(web):
+    from cryptography.fernet import Fernet
+    from factory.main import provider_store
+
+    _, _, _, pool, config = web
+    config.update(TF_WORKER_SECRET="g" * 32, TF_PUBLIC_URL=ORIGIN["Origin"])
+    key = config["TF_WORKER_SECRET"]
+    box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
+        b"factory/providers/v1\0" + key.encode()).digest()))
+    legacy = box.encrypt(json.dumps(dict(enabled=True, client_id="legacy-id", secret="legacy-secret")).encode())
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+        conn.execute("""CREATE TABLE provider_settings (
+            singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea,
+            signin_version bigint NOT NULL DEFAULT 0, signin_payload bytea)""")
+        conn.execute("INSERT INTO provider_settings VALUES(true,2,%s,5,%s)",
+                     (box.encrypt(json.dumps({"tickets": "github"}).encode()), legacy))
+    providers = provider_store(pool, config, lambda _: "")
+    signin = providers.signin()
+    assert signin["version"] == 6 and signin["state"] == "Saved"
+    assert signin["client_id"] == "legacy-id" and signin["secret"] == "legacy-secret"
+    assert providers.status()["signin"]["version"] == 6
+    with pool.connection() as conn:
+        row = conn.execute("SELECT version,payload,signin_payload FROM provider_settings").fetchone()
+        columns = {r["column_name"] for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name='provider_settings'")}
+        assert row["version"] == 6 and row["signin_payload"] is None
+        assert {"signin_version", "signin_payload"} <= columns
+        assert b"legacy-secret" not in bytes(row["payload"] or b"")
+        payload = json.loads(box.decrypt(row["payload"]))
+        assert payload["tickets"] == "github" and payload["signin"]["secret"] == "legacy-secret"
+    providers.update_signin(dict(provider="signin", action="rotate", version="6",
+                                 client_id="rotated-id", client_secret="rotated-secret"))
+    assert providers.signin()["version"] == 7 and providers.signin()["client_id"] == "rotated-id"
+    assert providers.signin()["secret"] == "rotated-secret"
+    with pool.connection() as conn:
+        row = conn.execute("SELECT version,payload,signin_payload FROM provider_settings").fetchone()
+        assert row["version"] == 7 and row["signin_payload"] is None
+        assert b"rotated-secret" not in bytes(row["payload"] or b"")
+        assert json.loads(box.decrypt(row["payload"]))["signin"]["secret"] == "rotated-secret"
 
 
 def test_github_signin_stale_callback_and_disable(web, monkeypatch):

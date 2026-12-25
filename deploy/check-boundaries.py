@@ -7,6 +7,7 @@ allowed = {
     "domain": {"datetime", "re", "yaml"},
     "engine": {"domain", "hashlib", "re", "time"},
 }
+adapters = {"github", "bitbucket", "jira", "linear", "slack"}
 modules = {p.stem for p in root.glob("*.py")}
 for file in root.glob("*.py"):
     if file.stem == "main":
@@ -21,6 +22,8 @@ for file in root.glob("*.py"):
         for name in names:
             if file.stem in allowed:
                 forbidden = name not in allowed[file.stem]
+            elif file.stem in adapters:
+                forbidden = name in (modules | {"factory"}) - {"adapter"}
             else:
                 forbidden = name in modules | {"factory"}
             if forbidden:

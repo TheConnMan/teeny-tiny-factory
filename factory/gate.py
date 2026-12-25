@@ -76,6 +76,18 @@ def reserve_for(price, inputs, outputs):
             + outputs * max(tier[1] for tier in tiers) + max(tier[4] for tier in tiers))
 
 
+def _usage_tokens(usage, writes=False):
+    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    details = usage.get("prompt_tokens_details") or {}
+    if not isinstance(details, dict):
+        return None
+    hits = details.get("cached_tokens", 0)
+    extra = details.get("cache_write_tokens", details.get("cache_creation_input_tokens", 0)) if writes else 0
+    if not all(type(n) is int and n >= 0 for n in (prompt, completion, hits, extra)) or hits + extra > prompt:
+        return None
+    return prompt, completion, hits, extra
+
+
 def usage_cost(price, usage):
     if not isinstance(usage, dict):
         return None
@@ -93,17 +105,41 @@ def usage_cost(price, usage):
                     if cost is not None and isinstance(details, dict) else None)
         except ValueError:
             return None
-    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
-    details = usage.get("prompt_tokens_details") or {}
-    if not isinstance(details, dict):
+    tokens = _usage_tokens(usage, writes=True)
+    if tokens is None:
         return None
-    hits = details.get("cached_tokens", 0)
-    writes = details.get("cache_write_tokens", details.get("cache_creation_input_tokens", 0))
-    if not all(type(n) is int and n >= 0 for n in (prompt, completion, hits, writes)) or hits + writes > prompt:
-        return None
+    prompt, completion, hits, writes = tokens
     tier = max([(-1, price[0])] + [(m, t) for m, t in price[1] if m <= prompt], key=lambda x: x[0])[1]
     return ((prompt - hits - writes) * tier[0] + hits * tier[2] + writes * tier[3]
             + completion * tier[1] + tier[4])
+
+
+def _chat_payload(data, tokens, openrouter, stream):
+    keys = ("model", "messages", "temperature", "tools", "tool_choice", "response_format", "stop", "top_p")
+    extra = ({"usage": {"include": True}} if openrouter else {}) | (
+        {"stream": True, "stream_options": {"include_usage": True}} if stream else {})
+    return dict({k: data[k] for k in keys if k in data}, max_tokens=tokens, **extra)
+
+
+def _actual_cost(price, usage, reserve, prices):
+    if price is not None:
+        return usage_cost(price, usage)
+    tokens = _usage_tokens(usage)
+    if tokens is None:
+        return reserve
+    prompt, completion, hits, _ = tokens
+    inp, cached, out = prices
+    return ((prompt - hits) * inp + hits * cached + completion * out) / 1e6
+
+
+def _reply(raw, stream):
+    chunks = ([json.loads(s[5:]) for s in raw.splitlines()
+               if s.startswith(b"data:") and s[5:].strip() != b"[DONE]"] if stream else [json.loads(raw)])
+    reply = (Response("".join(f"data: {json.dumps(scrub(c))}\n\n" for c in chunks) + "data: [DONE]\n\n",
+                      mimetype="text/event-stream") if stream else scrub(chunks[0]))
+    if not chunks or not all(isinstance(c, dict) and "error" not in c for c in chunks):
+        abort(502)
+    return reply, next((c.get("usage") for c in reversed(chunks) if c.get("usage")), {})
 
 
 def scrub(value):
@@ -182,10 +218,8 @@ def create_gate(db, config, providers=None):
     key = config.get("TF_MODEL_KEY", "")
     base = config.get("TF_MODEL_UPSTREAM", "").rstrip("/")
     ceiling = int(config.get("TF_MODEL_MAX_TOKENS", 16384))
-    prices = [
-        float(config.get(f"TF_PRICE_{name}_PER_M", default))
-        for name, default in (("INPUT", 1), ("CACHED_INPUT", 0.1), ("OUTPUT", 2))
-    ]
+    price_defaults = (("INPUT", 1), ("CACHED_INPUT", 0.1), ("OUTPUT", 2))
+    prices = [float(config.get(f"TF_PRICE_{name}_PER_M", default)) for name, default in price_defaults]
     if not all(math.isfinite(p) and p >= 0 for p in prices) or ceiling <= 0:
         raise ValueError("Invalid model pricing or token ceiling")
 
@@ -381,26 +415,8 @@ def create_gate(db, config, providers=None):
         if type(tokens) is not int or tokens <= 0 or data.get("n", 1) != 1:
             abort(400)
         tokens = min(tokens, ceiling)
-        payload = {
-            k: data[k]
-            for k in (
-                "model",
-                "messages",
-                "temperature",
-                "tools",
-                "tool_choice",
-                "response_format",
-                "stop",
-                "top_p",
-            )
-            if k in data
-        }
-        payload.update(max_tokens=tokens)
-        if openrouter:
-            payload["usage"] = {"include": True}
         stream = data.get("stream") is True
-        if stream:
-            payload.update(stream=True, stream_options={"include_usage": True})
+        payload = _chat_payload(data, tokens, openrouter, stream)
         encoded = json.dumps(payload, ensure_ascii=False).encode()
         if len(encoded) > MAX_BODY:
             abort(413)
@@ -421,30 +437,8 @@ def create_gate(db, config, providers=None):
         try:
             raw = upstream_public(providers, up_base, up_key, encoded, g.job["deadline"]) if provider else upstream(
                 up_base, up_key, encoded, g.job["deadline"])
-            if stream:
-                chunks = [
-                    json.loads(s[5:])
-                    for s in raw.splitlines()
-                    if s.startswith(b"data:") and s[5:].strip() != b"[DONE]"
-                ]
-                reply = Response(
-                    "".join(f"data: {json.dumps(scrub(c))}\n\n" for c in chunks) + "data: [DONE]\n\n",
-                    mimetype="text/event-stream",
-                )
-            else:
-                chunks = [json.loads(raw)]
-                reply = scrub(chunks[0])
-            if not chunks or not all(isinstance(c, dict) and "error" not in c for c in chunks):
-                abort(502)
-            usage = next((c.get("usage") for c in reversed(chunks) if c.get("usage")), {})
-            if price is not None:
-                actual = usage_cost(price, usage)
-            else:
-                prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
-                hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-                actual = reserve
-                if all(type(n) is int and n >= 0 for n in (prompt, completion, hits)) and hits <= prompt:
-                    actual = ((prompt - hits) * inp + hits * cached + completion * out) / 1e6
+            reply, usage = _reply(raw, stream)
+            actual = _actual_cost(price, usage, reserve, prices)
         except (httpx.HTTPError, ValueError, RecursionError, AttributeError, OverflowError):
             abort(502)
         if actual is not None:

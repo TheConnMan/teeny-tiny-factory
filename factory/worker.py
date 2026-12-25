@@ -25,13 +25,11 @@ EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 DEFAULT_STEPS = [
     {"name": "Plan", "read_only": True, "do": "Read the ticket and repo, decide build, question or no_pr, and return the plan."},
     {"name": "Implement", "read_only": False, "do": "Implement the plan with the smallest complete change and run tests."},
-    {"name": "Check", "read_only": False, "do": ""},
-]
+    {"name": "Check", "read_only": False, "do": ""}]
 TOOL_KINDS = {
     **dict.fromkeys(("read", "read_file", "view", "cat", "glob", "grep", "ls", "list"), "read"),
     **dict.fromkeys(("edit", "write", "apply_patch", "patch", "edit_file", "write_file"), "edit"),
-    **dict.fromkeys(("bash", "shell", "run", "execute", "command"), "run"),
-}
+    **dict.fromkeys(("bash", "shell", "run", "execute", "command"), "run")}
 _STOP = 0
 
 
@@ -181,11 +179,8 @@ def diff_files(baseline: dict[str, bytes], current: dict[str, bytes], setup_befo
                     eff[rel] = setup_before[rel]
                 else:
                     eff.pop(rel, None)
-    return {
-        rel: None if (new := eff.get(rel)) is None else base64.b64encode(new).decode("ascii")
-        for rel in sorted(set(baseline) | set(eff))
-        if baseline.get(rel) != eff.get(rel)
-    }
+    return {rel: None if (new := eff.get(rel)) is None else base64.b64encode(new).decode("ascii")
+            for rel in sorted(set(baseline) | set(eff)) if baseline.get(rel) != eff.get(rel)}
 
 
 class Client:
@@ -221,17 +216,16 @@ class Client:
                 pass
 
     def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "", test_command: str = "", partial: bool = False) -> None:
-        self.req("POST", "/checkpoint", {
-            "index": index, "summary": redact(summary, self.grant), "files": files,
-            "plan": redact(plan, self.grant), "test_command": redact(test_command, self.grant),
-            **({"partial": True} if partial else {}),
-        })
+        payload = dict(index=index, summary=redact(summary, self.grant), files=files,
+                       plan=redact(plan, self.grant), test_command=redact(test_command, self.grant))
+        if partial:
+            payload["partial"] = True
+        self.req("POST", "/checkpoint", payload)
 
     def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None) -> int:
-        self.req("POST", "/result", {
-            "status": status, "summary": redact(summary, self.grant), "question": redact(question, self.grant),
-            "files": files or {}, "tested": [redact(item, self.grant) for item in (tested or [])],
-        })
+        payload = dict(status=status, summary=redact(summary, self.grant), question=redact(question, self.grant),
+                       files=files or {}, tested=[redact(item, self.grant) for item in (tested or [])])
+        self.req("POST", "/result", payload)
         return 0 if status != "failed" else 1
 
 
@@ -293,14 +287,9 @@ def model_id(raw: str) -> str:
 def write_opencode_config(home: Path, internal_url: str, grant: str, models: list[str]) -> Path:
     cfg_dir = home / ".config" / "opencode"
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    entries = {
-        mid: {
-            "name": mid,
-            "tool_call": True, "reasoning": False, "attachment": False,
-            "limit": {"context": 1000000, "output": 16384},
-        }
-        for raw in models if (mid := model_id(raw))
-    }
+    entries = {mid: {"name": mid, "tool_call": True, "reasoning": False, "attachment": False,
+                     "limit": {"context": 1000000, "output": 16384}}
+               for raw in models if (mid := model_id(raw))}
     cfg = {
         "$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False, "snapshot": False, "lsp": False, "formatter": False,
         "permission": {"*": "allow", "webfetch": "deny", "websearch": "deny", "external_directory": "deny", "doom_loop": "deny"},
@@ -523,9 +512,80 @@ def execute_task(client: Client, work_dir: Path) -> int:
         run_check(check_cmd)
         return client.result("pr", summary="Check passed." if check_cmd else "No check command configured.", tested=tested)
 
-    if task.get("scripted"):
-        planner_cmd = check_cmd
-        try:
+    scripted = bool(task.get("scripted"))
+    edited = "NOTE.md"
+    ticket = f"#{task.get('number', 0)}: {task.get('title', '')}\n\n{task.get('body') or ''}"
+    if task.get("request"):
+        ticket += f"\n\nRequest:\n{task['request']}"
+    if kind == "conflict" and task.get("conflict_files"):
+        ticket += f"\n\nConflicting files: {', '.join(task['conflict_files'])}"
+    for label, field in (("Prior question", "prior_question"), ("Prior summary", "prior_summary")):
+        if task.get(field):
+            ticket += f"\n\n{label}:\n{task[field]}"
+    if recent := task.get("recent_messages"):
+        ticket += "\n\nRecent conversation:\n" + "\n".join(
+            f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent)
+    saw_check = any(is_check(s) for s in steps[:start_index])
+
+    def run_step(i, step):
+        nonlocal summary, plan, planner_cmd, edited, saw_check
+        if is_check(step):
+            if scripted:
+                run_check(check_cmd)
+                summary = "Scripted check passed." if check_cmd else "No check command configured."
+            else:
+                saw_check = True
+                cmd = check_cmd or planner_cmd
+                if early := run_check(cmd, ticket, repair=True):
+                    return early
+                summary = "Tests passed." if cmd else "No check command configured."
+        elif step.get("read_only") and scripted:
+            summary = plan = f"Scripted plan from {step.get('name', 'Plan')}."
+            client.log("plan", summary)
+        elif step.get("read_only"):
+            before_modes = {}
+            before = scan_repo(repo, before_modes)
+            prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
+            ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner", deadline=deadline)
+            after_modes = {}
+            if (scan_repo(repo, after_modes) != before or after_modes != before_modes
+                    or any(p.is_symlink() for p in repo.rglob("*"))):
+                restore_repo(repo, before, before_modes)
+                client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
+            if early := _check_early(ans, "decision", "build", "planner"):
+                return early
+            plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), check_command(str(ans.get("test_command") or planner_cmd))
+        elif scripted:
+            mds = sorted(p for p in repo.glob("*.md") if p.is_file() and not p.is_symlink())
+            target = repo / "README.md" if (repo / "README.md").is_file() and not (repo / "README.md").is_symlink() else (mds[0] if mds else repo / "NOTE.md")
+            content = target.read_text(encoding="utf-8") if target.exists() else ""
+            note = f"\nScripted agent run: ticket #{task.get('number', 0)} ({task.get('title', '')}).\n"
+            if not content.endswith(note):
+                target.write_text(content + ("" if not content or content.endswith("\n") else "\n") + note, encoding="utf-8")
+            edited = target.relative_to(repo).as_posix()
+            summary = f"Scripted edit applied to {edited}."
+            client.log("edit", f"Edited {edited}")
+            tested.append(f"scripted edit applied to {edited}")
+        else:
+            later = [s["name"] for s in steps[i+1:] if not is_check(s) and not s.get("read_only")]
+            outcome = "continue" if later else "pr"
+            scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, "
+                     "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
+            prior = f"Prior work in this run: {summary}. Edits already made here count toward this PR, not the base."
+            if cp and start_index > 0:
+                prior += " Partial edits from the previous failed run were restored; continue from them and finish cleanly."
+            prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
+            ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", deadline=deadline)
+            if isinstance(ans.get("tested"), list):
+                tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
+            if early := _check_early(ans, "outcome", outcome, "implementer"):
+                return early
+            summary = str(ans.get("summary") or summary)
+        return None
+
+    try:
+        if scripted:
+            planner_cmd = check_cmd
             marker = f"{task.get('body') or ''}\n{task.get('request') or ''}".lower()
             if "scripted: question" in marker:
                 return finish_early(("question", "Scripted run asked one question.", f"Should ticket #{task.get('number', 0)} be handled as requested?"))
@@ -539,84 +599,13 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     client.log("edit", f"Resolved conflict in {rel}")
                 run_check(check_cmd, label="Conflict check")
                 return client.result("pr", summary=f"Resolved conflicts in {', '.join(targets)}.", files=current_diff(), tested=tested)
-            edited = "NOTE.md"
-            for i in range(start_index, len(steps)):
-                step = steps[i]
-                if is_check(step):
-                    run_check(check_cmd)
-                    summary = "Scripted check passed." if check_cmd else "No check command configured."
-                elif step.get("read_only"):
-                    summary = plan = f"Scripted plan from {step.get('name', 'Plan')}."
-                    client.log("plan", summary)
-                else:
-                    mds = sorted(p for p in repo.glob("*.md") if p.is_file() and not p.is_symlink())
-                    target = repo / "README.md" if (repo / "README.md").is_file() and not (repo / "README.md").is_symlink() else (mds[0] if mds else repo / "NOTE.md")
-                    content = target.read_text(encoding="utf-8") if target.exists() else ""
-                    note = f"\nScripted agent run: ticket #{task.get('number', 0)} ({task.get('title', '')}).\n"
-                    if not content.endswith(note):
-                        target.write_text(content + ("" if not content or content.endswith("\n") else "\n") + note, encoding="utf-8")
-                    edited = target.relative_to(repo).as_posix()
-                    summary = f"Scripted edit applied to {edited}."
-                    client.log("edit", f"Edited {edited}")
-                    tested.append(f"scripted edit applied to {edited}")
-                completed = i + 1
-                client.checkpoint(i + 1, summary, current_diff(), plan, check_cmd)
-            return client.result("pr", summary=f"Scripted change to {edited}.", files=current_diff(), tested=tested)
-        except Exception:
-            checkpoint_partial()
-            raise
-
-    try:
-        ticket = f"#{task.get('number', 0)}: {task.get('title', '')}\n\n{task.get('body') or ''}"
-        if task.get("request"):
-            ticket += f"\n\nRequest:\n{task['request']}"
-        if kind == "conflict" and task.get("conflict_files"):
-            ticket += f"\n\nConflicting files: {', '.join(task['conflict_files'])}"
-        for label, field in (("Prior question", "prior_question"), ("Prior summary", "prior_summary")):
-            if task.get(field):
-                ticket += f"\n\n{label}:\n{task[field]}"
-        if recent := task.get("recent_messages"):
-            lines = [f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent]
-            ticket += "\n\nRecent conversation:\n" + "\n".join(lines)
-        saw_check = any(is_check(s) for s in steps[:start_index])
         for i in range(start_index, len(steps)):
-            step = steps[i]
-            if is_check(step):
-                saw_check = True
-                cmd = check_cmd or planner_cmd
-                if early := run_check(cmd, ticket, repair=True):
-                    return finish_early(early)
-                summary = "Tests passed." if cmd else "No check command configured."
-            elif step.get("read_only"):
-                before_modes = {}
-                before = scan_repo(repo, before_modes)
-                prompt = f"Planner in {repo} (read-only).\nStep: {step.get('name', 'Plan')}\nDo: {step.get('do', '')}\nPrior:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: decision (build|question|no_pr), summary, plan, test_command, question, reason.\ntest_command must contain only executable shell, with no prose or markdown wrapper."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "planner", deadline=deadline)
-                after_modes = {}
-                if (scan_repo(repo, after_modes) != before or after_modes != before_modes
-                        or any(p.is_symlink() for p in repo.rglob("*"))):
-                    restore_repo(repo, before, before_modes)
-                    client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
-                if early := _check_early(ans, "decision", "build", "planner"):
-                    return finish_early(early)
-                plan, summary, planner_cmd = str(ans.get("plan") or plan), str(ans.get("summary") or summary), check_command(str(ans.get("test_command") or planner_cmd))
-            else:
-                later = [s["name"] for s in steps[i+1:] if not is_check(s) and not s.get("read_only")]
-                outcome = "continue" if later else "pr"
-                scope = ("Later: " + ", ".join(later) + ". Do only this step. If asked to write failing tests, "
-                         "leave production unchanged and report the observed failure.") if later else "Finish the change for publication."
-                prior = f"Prior work in this run: {summary}. Edits already made here count toward this PR, not the base."
-                if cp and start_index > 0:
-                    prior += " Partial edits from the previous failed run were restored; continue from them and finish cleanly."
-                prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", deadline=deadline)
-                if isinstance(ans.get("tested"), list):
-                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
-                if early := _check_early(ans, "outcome", outcome, "implementer"):
-                    return finish_early(early)
-                summary = str(ans.get("summary") or summary)
+            if early := run_step(i, steps[i]):
+                return finish_early(early)
             completed = i + 1
-            client.checkpoint(i + 1, summary, current_diff(), plan, planner_cmd)
+            client.checkpoint(i + 1, summary, current_diff(), plan, check_cmd if scripted else planner_cmd)
+        if scripted:
+            return client.result("pr", summary=f"Scripted change to {edited}.", files=current_diff(), tested=tested)
         if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
             return finish_early(early)
         final_files = current_diff()

@@ -7,10 +7,11 @@ import socket
 import subprocess
 from types import SimpleNamespace
 
+import httpx
 import pytest
-import requests
-from requests import HTTPError, Response
 
+from factory.adapter import (HTTPAdapter, check_revision, marker_body, marker_comment, paginate,
+                             positive_int, timestamp_us)
 from factory.bitbucket import Bitbucket
 from factory.engine import Engine
 from factory.hooks import hooks
@@ -23,13 +24,13 @@ from test_engine import Jobs, finish_pr, start_worker, system  # noqa: F401
 from test_publish import encode
 
 
-def http_error(status):
-    r = Response()
-    r.status_code = status
-    return HTTPError(f"HTTP {status}", response=r)
+def reply(request, data=None, status=200, content=None):
+    if content is not None:
+        return httpx.Response(status, content=content, request=request)
+    return httpx.Response(status, json=data, request=request)
 
 
-class FakeJiraClient:
+class FakeJira:
     def __init__(self, me="acc-bot", project="RD"):
         self.me = me
         self.project = project
@@ -38,44 +39,38 @@ class FakeJiraClient:
         self.changelogs = {}
         self.comments_by_id = {}
         self.created = []
-        self.closed = False
         self.create_pages = None
 
-    def myself(self):
-        return {"accountId": self.me}
-
-    def get_project(self, key):
-        if key != self.project:
-            raise http_error(404)
-        return {"key": key}
-
-    def enhanced_jql(self, jql, fields="*all", nextPageToken=None, limit=None, expand=None):
-        if "description ~" in jql:
-            if self.create_pages is not None:
-                idx = 0 if nextPageToken is None else int(nextPageToken)
-                return self.create_pages[idx]
-            return {"issues": [i for i in self.issues_data if i["key"] in {c["key"] for c in self.created}], "isLast": True}
-        return {"issues": self.issues_data, "isLast": True}
-
-    def get(self, path, params=None):
-        if path == "rest/api/3/label":
-            idx = 0 if (params or {}).get("startAt", 0) == 0 else 1
-            return self.labels_pages[idx]
-        if path.endswith("/changelog"):
+    def __call__(self, request):
+        path, params = request.url.path, request.url.params
+        if path == "/rest/api/2/myself":
+            return reply(request, {"accountId": self.me})
+        if path == f"/rest/api/2/project/{self.project}":
+            return reply(request, {"key": self.project})
+        if path.startswith("/rest/api/2/project/"):
+            return reply(request, {"errorMessages": ["not found"]}, 404)
+        if path == "/rest/api/3/search/jql":
+            if "description ~" in params.get("jql", ""):
+                if self.create_pages is not None:
+                    token = params.get("nextPageToken")
+                    return reply(request, self.create_pages[0 if token is None else int(token)])
+                keys = {c["key"] for c in self.created}
+                return reply(request, {"issues": [i for i in self.issues_data if i["key"] in keys], "isLast": True})
+            return reply(request, {"issues": self.issues_data, "isLast": True})
+        if path == "/rest/api/3/label":
+            return reply(request, self.labels_pages[0 if int(params.get("startAt", 0)) == 0 else 1])
+        if path.startswith("/rest/api/3/issue/") and path.endswith("/changelog"):
             uid = path.split("/")[-2]
             rows = self.changelogs.get(uid, [])
-            start = int((params or {}).get("startAt", 0))
+            start = int(params.get("startAt", 0))
             chunk = rows[start:start + 1]
-            return {"values": chunk, "total": len(rows), "isLast": start + len(chunk) >= len(rows)}
-        if path.endswith("/comment"):
+            return reply(request, {"values": chunk, "total": len(rows), "isLast": start + len(chunk) >= len(rows)})
+        if path.startswith("/rest/api/2/issue/") and path.endswith("/comment"):
             uid = path.split("/")[-2]
-            rows = self.comments_by_id.get(uid, [])
-            return {"comments": rows, "total": len(rows)}
-        raise AssertionError(f"Unexpected Jira GET {path}")
-
-    def post(self, path, data=None):
-        if path.endswith("/comment"):
-            uid = path.split("/")[-2]
+            if request.method == "GET":
+                rows = self.comments_by_id.get(uid, [])
+                return reply(request, {"comments": rows, "total": len(rows)})
+            data = json.loads(request.content)
             rows = self.comments_by_id.setdefault(uid, [])
             row = {
                 "id": str(len(rows) + 1),
@@ -85,30 +80,27 @@ class FakeJiraClient:
                 "properties": data.get("properties") or [],
             }
             rows.append(row)
-            return row
-        raise AssertionError(f"Unexpected Jira POST {path}")
-
-    def issue_create(self, fields):
-        num = len(self.created) + 100
-        key = f"{self.project}-{num}"
-        row = {
-            "id": str(num),
-            "key": key,
-            "fields": {
-                "summary": fields["summary"],
-                "description": fields["description"],
-                "labels": fields.get("labels", []),
-                "creator": {"accountId": self.me, "displayName": "Bot"},
-                "created": "2026-01-01T00:00:00+0000",
-                "updated": "2026-01-01T00:00:00+0000",
-            },
-        }
-        self.created.append(row)
-        self.issues_data.append(row)
-        return {"id": str(num), "key": key}
-
-    def close(self):
-        self.closed = True
+            return reply(request, row)
+        if path == "/rest/api/2/issue" and request.method == "POST":
+            fields = json.loads(request.content)["fields"]
+            num = len(self.created) + 100
+            key = f"{self.project}-{num}"
+            row = {
+                "id": str(num),
+                "key": key,
+                "fields": {
+                    "summary": fields["summary"],
+                    "description": fields["description"],
+                    "labels": fields.get("labels", []),
+                    "creator": {"accountId": self.me, "displayName": "Bot"},
+                    "created": "2026-01-01T00:00:00+0000",
+                    "updated": "2026-01-01T00:00:00+0000",
+                },
+            }
+            self.created.append(row)
+            self.issues_data.append(row)
+            return reply(request, {"id": str(num), "key": key})
+        raise AssertionError(f"Unexpected Jira {request.method} {path}")
 
 
 class FakeBBPR:
@@ -118,121 +110,132 @@ class FakeBBPR:
         self._conflict = conflict
         self._comments = list(comments or [])
         self.merge_result = None
+        self.statuses_error = False
 
     @property
     def is_merged(self):
         return self.data["state"] == "MERGED"
 
-    @property
-    def has_conflict(self):
-        return self._conflict
 
-    def statuses(self):
-        return iter(self._statuses)
-
-    def comments(self):
-        return iter(SimpleNamespace(data=c) for c in self._comments)
-
-    def comment(self, raw):
-        row = {
-            "id": len(self._comments) + 1,
-            "user": self.data["author"],
-            "created_on": f"2026-01-01T00:01:{len(self._comments) + 1:02d}+00:00",
-            "content": {"raw": raw},
-            "deleted": False,
-        }
-        self._comments.append(row)
-        return SimpleNamespace(data=row)
-
-    def merge(self):
-        if self.merge_result is not None:
-            return self.merge_result
-        self.data["state"] = "MERGED"
-        self.data["closed_by"] = {"nickname": "alex"}
-        return self.data
-
-    def decline(self):
-        self.data["state"] = "DECLINED"
-        return self.data
-
-
-class FakeBBCloud:
-    url = "https://api.bitbucket.org/2.0"
-
+class FakeBitbucket:
     def __init__(self, full_name="org/project", user=None, mainbranch="main", workflow_yaml="check: true\n"):
         self.full_name = full_name
         self._user = user if user is not None else {"uuid": "{bot-uuid}", "nickname": "factory[bot]"}
+        self.mainbranch = mainbranch
         self.prs = {}
         self.commits = {}
         self.triggered = []
         self.workflow_yaml = workflow_yaml
-        self.closed = False
-        self.get_calls = []
         self.commit_gets = 0
-        self.repo_obj = SimpleNamespace(
-            data={"full_name": full_name, "mainbranch": {"name": mainbranch}},
-            pullrequests=SimpleNamespace(get=self._get_pr, create=self._create_pr),
-            commits=SimpleNamespace(get=self._get_commit),
-            pipelines=SimpleNamespace(trigger=lambda branch, commit=None: self.triggered.append((branch, commit))),
-            get_source_file=self._source_file,
-        )
-        self.workspaces = SimpleNamespace(
-            get=lambda ws: SimpleNamespace(repositories=SimpleNamespace(get=lambda slug: self.repo_obj))
-        )
+        self.get_calls = []
 
-    def _get_commit(self, sha):
-        self.commit_gets += 1
-        return SimpleNamespace(hash=self.commits.get(sha, sha))
-
-    def get(self, path, params=None, absolute=False):
-        self.get_calls.append((path, params, absolute))
-        if path == "user":
-            if self._user is False:
-                raise http_error(403)
-            return self._user
-        if path == f"repositories/{self.full_name}/pullrequests":
-            states = set((params or {}).get("state") or [])
-            if isinstance((params or {}).get("state"), str):
-                states = {params["state"]}
-            rows = [p.data for p in self.prs.values() if not states or p.data["state"] in states]
-            return {"values": rows}
-        raise AssertionError(f"Unexpected BB GET {path}")
-
-    def _source_file(self, ref, path):
-        if self.workflow_yaml is None:
-            raise http_error(404)
-        return self.workflow_yaml.encode()
-
-    def _get_pr(self, pr_id):
+    def get_pr(self, pr_id):
         if pr_id not in self.prs:
-            raise http_error(404)
+            raise LookupError(pr_id)
         return self.prs[pr_id]
 
-    def _create_pr(self, title, source_branch, destination_branch=None, description=None):
+    def create_pr(self, payload):
         pr_id = max(self.prs, default=0) + 1
-        sha = self.commits.get(source_branch, "a" * 40)
+        source = payload["source"]["branch"]["name"]
+        destination = ((payload.get("destination") or {}).get("branch") or {}).get("name") or self.mainbranch
+        sha = self.commits.get(source, "a" * 40)
         data = {
             "id": pr_id,
             "state": "OPEN",
-            "title": title,
-            "description": description,
+            "title": payload.get("title"),
+            "description": payload.get("description"),
             "updated_on": "2026-01-01T00:02:00+00:00",
             "author": self._user,
             "links": {"html": {"href": f"https://bitbucket.org/{self.full_name}/pull-requests/{pr_id}"}},
-            "source": {"branch": {"name": source_branch}, "commit": {"hash": sha}, "repository": {"full_name": self.full_name}},
-            "destination": {"branch": {"name": destination_branch or "main"}},
+            "source": {"branch": {"name": source}, "commit": {"hash": sha}, "repository": {"full_name": self.full_name}},
+            "destination": {"branch": {"name": destination}},
         }
         pr = FakeBBPR(data)
         self.prs[pr_id] = pr
         return pr
 
-    def close(self):
-        self.closed = True
+    def __call__(self, request):
+        path, params = request.url.path, request.url.params
+        prefix = f"/2.0/repositories/{self.full_name}"
+        self.get_calls.append((path, dict(params)))
+        if path == "/2.0/user":
+            if self._user is False:
+                return reply(request, {"error": {"message": "denied"}}, 403)
+            return reply(request, self._user)
+        if path == prefix and request.method == "GET":
+            return reply(request, {"full_name": self.full_name, "mainbranch": {"name": self.mainbranch}})
+        if path == prefix + "/pullrequests" and request.method == "GET":
+            states = set(params.get_list("state"))
+            rows = [p.data for p in self.prs.values() if not states or p.data["state"] in states]
+            return reply(request, {"values": rows})
+        if path == prefix + "/pullrequests" and request.method == "POST":
+            return reply(request, self.create_pr(json.loads(request.content)).data)
+        if path.startswith(prefix + "/pullrequests/"):
+            rest = path[len(prefix + "/pullrequests/"):].split("/")
+            try:
+                pr = self.get_pr(int(rest[0]))
+            except LookupError:
+                return reply(request, {"error": {"message": "missing"}}, 404)
+            tail = rest[1] if len(rest) > 1 else ""
+            if not tail and request.method == "GET":
+                return reply(request, pr.data)
+            if tail == "statuses":
+                if pr.statuses_error:
+                    return reply(request, {"error": {"message": "unavailable"}}, 503)
+                return reply(request, {"values": list(pr._statuses)})
+            if tail == "conflicts":
+                return reply(request, {"values": [{"path": "README.md"}] if pr._conflict else []})
+            if tail == "comments" and request.method == "GET":
+                return reply(request, {"values": list(pr._comments)})
+            if tail == "comments" and request.method == "POST":
+                raw = json.loads(request.content)["content"]["raw"]
+                row = {
+                    "id": len(pr._comments) + 1,
+                    "user": pr.data["author"],
+                    "created_on": f"2026-01-01T00:01:{len(pr._comments) + 1:02d}+00:00",
+                    "content": {"raw": raw},
+                    "deleted": False,
+                }
+                pr._comments.append(row)
+                return reply(request, row)
+            if tail == "merge" and request.method == "POST":
+                if pr.merge_result is not None:
+                    return reply(request, pr.merge_result)
+                pr.data["state"] = "MERGED"
+                pr.data["closed_by"] = {"nickname": "alex"}
+                return reply(request, pr.data)
+            if tail == "decline" and request.method == "POST":
+                pr.data["state"] = "DECLINED"
+                return reply(request, pr.data)
+        if path.startswith(prefix + "/commit/"):
+            sha = path.rsplit("/", 1)[-1]
+            self.commit_gets += 1
+            return reply(request, {"hash": self.commits.get(sha, sha)})
+        if path == prefix + "/pipelines/" and request.method == "POST":
+            target = json.loads(request.content)["target"]
+            self.triggered.append((target["ref_name"], (target.get("commit") or {}).get("hash")))
+            return reply(request, {"uuid": "{pipeline}"})
+        if path.startswith(prefix + "/src/"):
+            if self.workflow_yaml is None:
+                return reply(request, {"error": {"message": "missing"}}, 404)
+            return reply(request, content=self.workflow_yaml.encode())
+        raise AssertionError(f"Unexpected Bitbucket {request.method} {path}")
+
+
+def make_jira(fake, users=None, project="RD"):
+    client = httpx.Client(transport=httpx.MockTransport(fake))
+    return JiraTracker("https://org.atlassian.net", "bot@org.com", "secret-tok", project,
+                       users or {}, client=client), client
+
+
+def make_bitbucket(fake, token="bb-token", username="bot@org.com", users=None):
+    client = httpx.Client(transport=httpx.MockTransport(fake))
+    return Bitbucket("org/project", token, username=username, users=users, client=client), client
 
 
 def test_jira_issues_adf_changelog_creation_label_pagination_and_create():
-    client = FakeJiraClient(me="user-acc", project="RD")
-    client.issues_data.extend([
+    fake = FakeJira(me="user-acc", project="RD")
+    fake.issues_data.extend([
         {
             "id": "30129",
             "key": "RD-2152",
@@ -268,20 +271,23 @@ def test_jira_issues_adf_changelog_creation_label_pagination_and_create():
             "changelog": None,
         },
     ])
-    client.changelogs["30130"] = []
-    client.changelogs["30129"] = [
+    fake.issues_data[0]["changelog"] = {"total": 2, "histories": []}
+    fake.changelogs["30130"] = []
+    fake.changelogs["30129"] = [
         {"id": "10", "created": "2026-01-01T00:01:00+0000", "author": {"accountId": "stranger"},
          "items": [{"field": "labels", "fromString": "", "toString": "teeny-tiny"}]},
         {"id": "12", "created": "2026-01-01T00:03:00+0000", "author": {"accountId": "user-acc"},
          "items": [{"field": "labels", "fromString": "", "toString": "teeny-tiny"}]},
     ]
     with pytest.raises(ValueError, match="atlassian.net"):
-        JiraTracker("https://evil.example.com", "bot@org.com", "tok", "RD", {"user-acc": "alex"}, client=client)
+        JiraTracker("https://evil.example.com", "bot@org.com", "tok", "RD", {"user-acc": "alex"},
+                    client=httpx.Client(transport=httpx.MockTransport(fake)))
 
-    jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "secret-tok", "RD",
-                       {"user-acc": "alex"}, client=client)
-    jira.verify()
-    assert client.closed and jira.labels() == ["bug", "teeny-tiny"]
+    verifying, verify_http = make_jira(fake, {"user-acc": "alex"})
+    verifying.verify()
+    assert verify_http.is_closed
+    jira, _ = make_jira(fake, {"user-acc": "alex"})
+    assert jira.labels() == ["bug", "teeny-tiny"]
     rows = {r["identifier"]: r for r in jira.issues("teeny-tiny")}
     r1, r2 = rows["RD-2152"], rows["RD-2153"]
     assert r1["external_id"] == "30129" and r1["external_source"] == "jira"
@@ -292,7 +298,7 @@ def test_jira_issues_adf_changelog_creation_label_pagination_and_create():
 
     # Human quoting marker in personal-account mode is NOT treated as Bot.
     marker = "<!-- tf:run:1:question -->"
-    client.comments_by_id["30129"] = [{
+    fake.comments_by_id["30129"] = [{
         "id": "1",
         "author": {"accountId": "user-acc", "displayName": "Alex"},
         "body": f"Quoting {marker}",
@@ -305,11 +311,11 @@ def test_jira_issues_adf_changelog_creation_label_pagination_and_create():
     first = jira.comment("30129", "Which layout?", marker)
     second = jira.comment("30129", "Which layout?", marker)
     assert first == second and first["user"] == {"login": "factory[bot]", "type": "Bot"}
-    assert len(client.comments_by_id["30129"]) == 2
+    assert len(fake.comments_by_id["30129"]) == 2
 
     # Idempotent issue creation exhausts pagination before creating.
     sm = "<!-- tf:local:slack:C1:1.1 -->"
-    client.create_pages = [
+    fake.create_pages = [
         {"issues": [], "nextPageToken": "1", "isLast": False},
         {"issues": [{
             "id": "999", "key": "RD-999",
@@ -319,61 +325,74 @@ def test_jira_issues_adf_changelog_creation_label_pagination_and_create():
         }], "isLast": True},
     ]
     found = jira.create_issue("Fix bug", "Details", ["teeny-tiny"], sm)
-    assert found["identifier"] == "RD-999" and found["external_id"] == "999" and not client.created
+    assert found["identifier"] == "RD-999" and found["external_id"] == "999" and not fake.created
 
 
-def test_real_atlassian_clients_url_retry_and_redirect_guards(monkeypatch):
-    # Verify real atlassian-python-api clients fail fast on 429 (even on nested Bitbucket clients), block redirects, and use /2.0/user.
-    jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "jtok", "RD", {"acc": "alex"})
-    assert jira.client.retry_with_header is False
+def test_shared_adapter_transport_guards():
+    adapter = HTTPAdapter("Guard")
+    assert adapter.client.timeout.read == 20
+    assert adapter.client.follow_redirects is False
+    adapter.close()
 
-    bb = Bitbucket("org/project", "bb-tok", username="bot@org.com")
-    assert bb._cloud.retry_with_header is False
+    def respond(request):
+        code = int(request.url.path.strip("/"))
+        if code == 0:
+            raise httpx.ConnectError("down", request=request)
+        headers = {"Location": "http://169.254.169.254/latest/meta-data/"} if 300 <= code < 400 else {}
+        return httpx.Response(code, headers=headers, request=request)
 
-    seen = []
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    adapter = HTTPAdapter("Guard", client=client)
+    for code in (301, 302, 307, 429, 500, 503):
+        with pytest.raises(RuntimeError, match="Guard request failed"):
+            adapter.json("GET", f"https://example.test/{code}")
+    for code in (400, 403, 404):
+        with pytest.raises(ValueError, match=f"Guard refused the request \\(HTTP {code}\\)"):
+            adapter.json("GET", f"https://example.test/{code}")
+    with pytest.raises(RuntimeError, match="Guard request failed"):
+        adapter.json("GET", "https://example.test/0")
 
-    def fake_send(request, **kwargs):
-        seen.append((request.url, kwargs.get("allow_redirects"), kwargs.get("timeout")))
-        resp = requests.Response()
-        resp.url = request.url
-        if request.url == "https://api.bitbucket.org/2.0/user":
-            resp.status_code = 200
-            resp._content = json.dumps({"uuid": "{bot-1}", "nickname": "bot"}).encode()
-            resp.headers["Content-Type"] = "application/json"
-            return resp
-        if request.url == "https://api.bitbucket.org/2.0/workspaces/org":
-            resp.status_code = 429
-            resp.headers["Retry-After"] = "1800"
-            resp._content = b"rate limited"
-            return resp
-        if request.url.startswith("https://api.bitbucket.org/2.0/repositories/org/project/pullrequests"):
-            resp.status_code = 302
-            resp.headers["Location"] = "http://169.254.169.254/latest/meta-data/"
-            return resp
-        raise AssertionError(f"Unexpected URL {request.url}")
+    pages = iter([{"nextPageToken": "same"}, {"nextPageToken": "same"}])
+    with pytest.raises(RuntimeError, match="pagination"):
+        list(paginate(lambda token: next(pages)))
+    marker = "<!-- tf:run:1 -->"
+    assert marker_body("body", marker) == "body\n\n" + marker
+    assert marker_body("body\n\n" + marker, marker) == "body\n\n" + marker
+    assert marker_body("", marker) == marker
+    assert marker_comment("body", marker) == "body\n\n" + marker
+    assert marker_comment(marker, marker) == marker
+    check_revision({"head": {"sha": "abc"}, "base": {"ref": "main"}}, "abc", "main")
+    with pytest.raises(ValueError, match="changed"):
+        check_revision({"head": {"sha": "other"}, "base": {"ref": "main"}}, "abc")
+    with pytest.raises(ValueError, match="base"):
+        check_revision({"head": {"sha": "abc"}, "base": {"ref": "dev"}}, "abc", "main")
+    assert positive_int(1) == 1 and timestamp_us("1970-01-01T00:00:01+00:00") == 1000000
+    with pytest.raises(ValueError):
+        positive_int(0)
 
-    monkeypatch.setattr(bb._cloud._session, "send", fake_send)
-    assert bb.login == "bot"
-    assert seen[0] == ("https://api.bitbucket.org/2.0/user", False, 20)
-    # Nested workspaces.get() hitting HTTP 429 with Retry-After: 1800 must fail immediately without sleeping.
-    with pytest.raises(RuntimeError, match="Bitbucket request failed"):
-        bb.git_remote()
-    # 302 redirect to metadata IP must be blocked immediately.
-    with pytest.raises(RuntimeError, match="Bitbucket request failed"):
+    def hostile(request):
+        if request.url.path.endswith("/pullrequests"):
+            return reply(request, {"values": [], "next": "http://169.254.169.254/latest"})
+        return reply(request, {"full_name": "org/project", "mainbranch": {"name": "main"}})
+
+    bb = Bitbucket("org/project", "tok", username="bot",
+                   client=httpx.Client(transport=httpx.MockTransport(hostile)))
+    with pytest.raises(RuntimeError, match="unexpected pagination"):
         bb.pulls()
 
 
 def test_bitbucket_adapter_identity_unmapped_rate_limit_and_sha_guards():
     # Fail closed if /user refuses access (never accept arbitrary authors).
-    denied = FakeBBCloud("org/project", user=False)
-    bb_denied = Bitbucket("org/project", "bb-tok", username="bot@org.com", client=denied)
+    denied = FakeBitbucket("org/project", user=False)
+    bb_denied, _ = make_bitbucket(denied)
     with pytest.raises(ValueError, match="403"):
         bb_denied.verify()
 
-    cloud = FakeBBCloud("org/project", user={"uuid": "{bot}", "nickname": "bot"}, workflow_yaml="check: pytest\n")
-    bb = Bitbucket("org/project", "bb-secret-token", username="bot@org.com", users={"{alex}": "alex"}, client=cloud)
-    bb.verify()
-    assert cloud.closed and bb.can_reopen is False
+    fake = FakeBitbucket("org/project", user={"uuid": "{bot}", "nickname": "bot"}, workflow_yaml="check: pytest\n")
+    verifying, verify_http = make_bitbucket(fake, token="bb-secret-token", users={"{alex}": "alex"})
+    verifying.verify()
+    assert verify_http.is_closed and verifying.can_reopen is False
+    bb, _ = make_bitbucket(fake, token="bb-secret-token", users={"{alex}": "alex"})
 
     # Git always uses x-token-auth even when Atlassian email is used for REST API.
     remote, auth, default = bb.git_remote()
@@ -382,18 +401,18 @@ def test_bitbucket_adapter_identity_unmapped_rate_limit_and_sha_guards():
     assert bb.workflow() == "check: pytest\n" and bb.alerts() == []
 
     full_sha = "b" * 40
-    cloud.commits["teeny-tiny/7-1"] = full_sha[:12]
-    cloud.commits[full_sha[:12]] = full_sha
+    fake.commits["teeny-tiny/7-1"] = full_sha[:12]
+    fake.commits[full_sha[:12]] = full_sha
     created = bb.create_pull("teeny-tiny/7-1", "main", "Fix", "Body")
     assert created["number"] == 1 and created["head"]["sha"] == full_sha and bb.owned_pull(created)
 
     # pulls() lists rows directly with ZERO commit GETs (rate-limit safe).
-    cloud.commit_gets = 0
-    assert len(bb.pulls()) == 1 and cloud.commit_gets == 0
+    fake.commit_gets = 0
+    assert len(bb.pulls()) == 1 and fake.commit_gets == 0
     assert bb.find_pull("teeny-tiny/7-1")["head"]["sha"] == full_sha
 
     # Spoofed nickname without mapped UUID becomes Unmapped; mapped UUID becomes User.
-    cloud.prs[1]._comments.extend([
+    fake.prs[1]._comments.extend([
         {"id": 10, "user": {"uuid": "{impostor}", "nickname": "alex"}, "created_on": "2026-01-01T00:00:02+00:00",
          "content": {"raw": "@bot run"}, "deleted": False},
         {"id": 11, "user": {"uuid": "{alex}", "nickname": "renamed"}, "created_on": "2026-01-01T00:00:03+00:00",
@@ -406,17 +425,14 @@ def test_bitbucket_adapter_identity_unmapped_rate_limit_and_sha_guards():
     assert comments[1]["user"]["login"] == "alex"
 
     # Pagination error during statuses() is wrapped as RuntimeError.
-    def broken_statuses():
-        yield {"name": "a", "state": "SUCCESSFUL"}
-        raise http_error(503)
-
-    cloud.prs[1].statuses = broken_statuses
+    fake.prs[1].statuses_error = True
     with pytest.raises(RuntimeError, match="Bitbucket request failed"):
         bb.pr(1)
 
     # Status and conflict projection.
-    cloud.prs[1].statuses = lambda: iter([{"name": "build", "state": "FAILED"}])
-    cloud.prs[1]._conflict = True
+    fake.prs[1].statuses_error = False
+    fake.prs[1]._statuses = [{"name": "build", "state": "FAILED"}]
+    fake.prs[1]._conflict = True
     pr = bb.pr(1)
     assert pr["ci"] == "failed" and pr["failed_checks"] == ["build"] and not pr["mergeable"] and pr["mergeable_state"] == "dirty"
 
@@ -424,18 +440,18 @@ def test_bitbucket_adapter_identity_unmapped_rate_limit_and_sha_guards():
     with pytest.raises(ValueError, match="changed"):
         bb.merge(1, "c" * 40)
     bb.rerun(1, full_sha)
-    assert cloud.triggered == [("teeny-tiny/7-1", full_sha)]
-    cloud.prs[1].merge_result = {"task_status": "PENDING"}
+    assert fake.triggered == [("teeny-tiny/7-1", full_sha)]
+    fake.prs[1].merge_result = {"task_status": "PENDING"}
     with pytest.raises(RuntimeError, match="did not complete"):
         bb.merge(1, full_sha)
-    cloud.prs[1].merge_result = None
+    fake.prs[1].merge_result = None
     bb.close(1, full_sha)
-    assert cloud.prs[1].data["state"] == "DECLINED"
+    assert fake.prs[1].data["state"] == "DECLINED"
     with pytest.raises(ValueError, match="cannot reopen"):
         bb.reopen(1)
-    cloud.prs[1].data["state"] = "OPEN"
+    fake.prs[1].data["state"] = "OPEN"
     bb.merge(1, full_sha)
-    assert cloud.prs[1].is_merged
+    assert fake.prs[1].is_merged
 
 
 def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
@@ -452,17 +468,18 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
     git("add", ".")
     git("commit", "-m", "Initial")
 
-    cloud = FakeBBCloud("org/project", user={"uuid": "{bot}", "nickname": "factory[bot]"})
-    cloud.workflow_yaml = "check: test -f README.md\n"
-    orig_create = cloud._create_pr
+    fake = FakeBitbucket("org/project", user={"uuid": "{bot}", "nickname": "factory[bot]"})
+    fake.workflow_yaml = "check: test -f README.md\n"
+    orig_create = fake.create_pr
 
-    def create_with_real_sha(title, source_branch, destination_branch=None, description=None):
-        cloud.commits[source_branch] = git("rev-parse", source_branch)
-        pr = orig_create(title, source_branch, destination_branch, description)
+    def create_with_real_sha(payload):
+        branch = payload["source"]["branch"]["name"]
+        fake.commits[branch] = git("rev-parse", branch)
+        pr = orig_create(payload)
         pr._statuses = [{"name": "ci", "state": "SUCCESSFUL"}]
         return pr
 
-    orig_get_pr = cloud._get_pr
+    orig_get_pr = fake.get_pr
 
     def get_with_real_sha(pr_id):
         pr = orig_get_pr(pr_id)
@@ -470,13 +487,13 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
         pr.data["source"]["commit"]["hash"] = git("rev-parse", branch)
         return pr
 
-    cloud.repo_obj.pullrequests.create = create_with_real_sha
-    cloud.repo_obj.pullrequests.get = get_with_real_sha
-    bb = Bitbucket("org/project", "bb-token", username="bot@org.com", client=cloud)
+    fake.create_pr = create_with_real_sha
+    fake.get_pr = get_with_real_sha
+    bb, _ = make_bitbucket(fake, token="bb-token")
     bb.git_remote = lambda: (str(tmp_path), "", "main")
 
-    jclient = FakeJiraClient(me="bot-acc", project="RD")
-    jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "jira-tok", "RD", {"dev-acc": "alex"}, client=jclient)
+    jfake = FakeJira(me="bot-acc", project="RD")
+    jira, _ = make_jira(jfake, {"dev-acc": "alex"})
 
     import pgserver
     from psycopg.rows import dict_row
@@ -489,7 +506,7 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
             engine = Engine(Store(pool), None, bb, Publisher(bb), jobs, cfg, external=jira)
             engine.ticket_source = "jira"
             engine.sync()
-            jclient.issues_data.append({
+            jfake.issues_data.append({
                 "id": "501",
                 "key": "RD-501",
                 "fields": {
@@ -520,11 +537,11 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
             assert ticket["status"] == "pr_open" and ticket["pr_number"] == 1
             engine.action("close", n, {"sha": ticket["head_sha"]}, "alex")
             assert engine.state()["tickets"][0]["can_reopen"] is False
-            cloud.prs[1].data["state"] = "OPEN"
+            fake.prs[1].data["state"] = "OPEN"
             engine.sync()
             ticket = engine.state()["tickets"][0]
             engine.action("merge", n, {"sha": ticket["head_sha"]}, "alex")
-            assert engine.state()["tickets"][0]["status"] == "merged" and cloud.prs[1].is_merged
+            assert engine.state()["tickets"][0]["status"] == "merged" and fake.prs[1].is_merged
 
 
 def test_migration_provenance_mixed_host_slack_and_provider_switching(system, monkeypatch):
@@ -546,7 +563,7 @@ def test_migration_provenance_mixed_host_slack_and_provider_switching(system, mo
     assert store.get("linear_synced") is None
 
     # 2. Switching to Jira refuses replying or Slack-retrying an existing Linear ticket and keeps Jira import protection.
-    jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "jtok", "RD", {"u": "alex"}, client=FakeJiraClient())
+    jira, _ = make_jira(FakeJira(), {"u": "alex"})
     first.external, first.ticket_source = jira, "jira"
     with pytest.raises(ValueError, match="disconnected"):
         first.action("answer", 9001, {"id": "a1", "text": "Nope"}, "alex")
@@ -564,7 +581,7 @@ def test_migration_provenance_mixed_host_slack_and_provider_switching(system, mo
         first.handle_slack(dict(login="alex", channel="C1", ts="9.1", text="Do thing", mentioned=True))
 
     # 4. Mixed-host (GitHub Issues + Bitbucket Code) replies go to GitHub issue number, NOT Bitbucket PR number.
-    bb = Bitbucket("org/project", "bb-tok", username="bot@org.com", client=FakeBBCloud("org/project"))
+    bb, _ = make_bitbucket(FakeBitbucket("org/project"))
     posted = []
     repo.comment = lambda num, body, marker, token=None: posted.append(num) or {"id": 88}
     first.tracker, first.host, first.external, first.ticket_source = repo, bb, None, "github"

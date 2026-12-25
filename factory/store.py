@@ -212,6 +212,13 @@ class Store:
                      WHERE slack_runs.digest IS DISTINCT FROM excluded.digest""",
                   (ticket, run, channel, thread_ts, Jsonb(payload), digest, urgent, coalesce))
 
+    def _retry(self, c, table, where, params, row, exc=None):
+        delay = getattr(exc, "retry_after", None) or 10 * 2 ** row["attempts"]
+        c.execute(f"UPDATE {table} SET attempts=attempts+1, due=now()+make_interval(secs => %s) WHERE {where}",
+                  (delay, *params))
+        if row["attempts"] == 5:
+            print(f"Slack delivery failed for ticket {row['ticket']}", flush=True)
+
     def deliver_slack(self, slack):
         with self.pool.connection() as c:
             row = c.execute("""SELECT * FROM slack_runs
@@ -222,12 +229,7 @@ class Store:
             try:
                 channel_id, message_ts = slack.send_run(row)
             except Exception as exc:
-                delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
-                c.execute("""UPDATE slack_runs SET attempts=attempts+1,
-                             due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""",
-                          (delay, row["ticket"], row["run"]))
-                if row["attempts"] == 5:
-                    print(f"Slack run update failed for ticket {row['ticket']}", flush=True)
+                self._retry(c, "slack_runs", "ticket=%s AND run=%s", (row["ticket"], row["run"]), row, exc)
                 return False
             c.execute("""UPDATE slack_runs SET channel=%s, thread_ts=COALESCE(thread_ts, %s),
                          message_ts=%s, sent_digest=%s, attempts=0, sent_at=now()
@@ -249,7 +251,4 @@ class Store:
             if slack.send(event):
                 c.execute("DELETE FROM notices WHERE id=%s", (event["id"],))
             else:
-                c.execute("""UPDATE notices SET attempts=attempts+1,
-                             due=now()+interval '10 seconds'*power(2,attempts) WHERE id=%s""", (event["id"],))
-                if event["attempts"] == 5:
-                    print(f"Slack delivery failed for ticket {event['ticket']}", flush=True)
+                self._retry(c, "notices", "id=%s", (event["id"],), event)

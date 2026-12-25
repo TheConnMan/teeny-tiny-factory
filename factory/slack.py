@@ -204,9 +204,7 @@ class SlackBot:
             raise ValueError("This run belongs to a different Slack channel.")
         text, blocks = self.render_run(row["payload"])
         if row.get("message_ts"):
-            data = self._call("chat.update", dict(
-                channel=channel_id, ts=row["message_ts"], text=text, blocks=blocks
-            ))
+            data = self._call("chat.update", dict(channel=channel_id, ts=row["message_ts"], text=text, blocks=blocks))
             return channel_id, data.get("ts") or row["message_ts"]
         body = dict(channel=channel_id, text=text, blocks=blocks, unfurl_links=False, unfurl_media=False)
         if row.get("thread_ts"):
