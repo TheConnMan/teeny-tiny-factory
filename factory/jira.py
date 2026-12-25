@@ -61,6 +61,18 @@ class JiraTracker:
         except (RequestException, ValueError, KeyError, TypeError):
             raise RuntimeError("Jira request failed.") from None
 
+    def _paged(self, fn, *args, key="values", total=False, **params):
+        start = 0
+        while True:
+            page = self._call(fn, *args, params=dict(startAt=start, maxResults=100, **params)) or {}
+            rows = page.get(key) or []
+            if not rows:
+                return
+            yield rows
+            start += len(rows)
+            if page.get("isLast", start >= int(page.get("total", start)) if total else True):
+                return
+
     def _myself(self):
         if not self._me:
             self._me = (self._call(self.client.myself) or {}).get("accountId")
@@ -111,25 +123,14 @@ class JiraTracker:
         histories = list(cl.get("histories") or []) if isinstance(cl, dict) else []
         if isinstance(cl, dict) and "total" in cl and int(cl["total"]) <= len(histories):
             return histories
-        start, items = 0, []
-        while True:
-            page = self._call(self.client.get, f"rest/api/3/issue/{row['id']}/changelog",
-                              params=dict(startAt=start, maxResults=100)) or {}
-            values = page.get("values") or []
-            items.extend(values)
-            start += len(values)
-            if not values or page.get("isLast", start >= int(page.get("total", len(items)))):
-                return items
+        return [item for values in self._paged(self.client.get, f"rest/api/3/issue/{row['id']}/changelog", total=True)
+                for item in values]
 
     def labels(self):
-        start, names = 0, set()
-        while True:
-            page = self._call(self.client.get, "rest/api/3/label", params=dict(startAt=start, maxResults=100)) or {}
-            values = page.get("values") or []
+        names = set()
+        for values in self._paged(self.client.get, "rest/api/3/label"):
             names.update(v for v in values if isinstance(v, str) and v)
-            if page.get("isLast", True) or not values:
-                return sorted(names)
-            start += len(values)
+        return sorted(names)
 
     def issues(self, label):
         self._myself()
@@ -166,15 +167,9 @@ class JiraTracker:
 
     def comments(self, uid):
         self._myself()
-        start, items = 0, []
-        while True:
-            page = self._call(self.client.get, f"rest/api/2/issue/{uid}/comment",
-                              params=dict(startAt=start, maxResults=100, expand="properties")) or {}
-            rows = page.get("comments") or []
-            items.extend(self._normalize_comment(row) for row in rows)
-            start += len(rows)
-            if not rows or start >= int(page.get("total", len(items))):
-                return items
+        return [self._normalize_comment(row) for rows in self._paged(
+            self.client.get, f"rest/api/2/issue/{uid}/comment", key="comments", total=True, expand="properties")
+            for row in rows]
 
     def comment(self, uid, body, marker):
         existing, full = dedupe_comment(lambda: self.comments(uid), body, marker, self.login, True)

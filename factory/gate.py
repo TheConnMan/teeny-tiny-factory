@@ -25,18 +25,6 @@ PRICE_KEYS = {"prompt", "completion", "input_cache_read", "input_cache_write", "
 OPTIONAL_PRICE_KEYS = {"web_search", "image", "image_output", "image_token", "audio", "audio_output", "input_audio_cache"}
 CHAT_FIELDS = ("model", "messages", "temperature", "tools", "tool_choice", "response_format",
                "stop", "top_p")
-REJECTION_REASONS = {
-    400: "invalid request",
-    401: "unauthorized or expired grant",
-    403: "model not allowed",
-    409: "stale checkpoint",
-    413: "payload exceeds size limit",
-    429: "upstream rate limited",
-    502: "upstream model error",
-    503: "model provider not configured",
-}
-
-
 class SpendLimit(HTTPException):
     code = 402
 
@@ -146,10 +134,6 @@ def body():
 
 def strings(value):
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
-
-
-def model_id(raw):
-    return raw.strip()
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -352,7 +336,7 @@ def create_gate(db, config, providers=None):
     def chat():
         data, task = body(), g.job["task"]
         model = data.get("model")
-        allowed = {model_id(step.get("model") or task["default_model"]) for step in [*task["steps"], {}]}
+        allowed = {(step.get("model") or task["default_model"]).strip() for step in [*task["steps"], {}]}
         if not isinstance(model, str) or model not in allowed:
             abort(403)
         provider = getattr(g, "provider", None)

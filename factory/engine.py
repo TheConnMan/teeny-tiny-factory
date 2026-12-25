@@ -86,19 +86,40 @@ class Engine:
     def _external_match(self, t):
         return bool(self.external and getattr(self.external, "source", None) == t.get("external_source"))
 
-    def _comment_reply(self, t, number, login, text, identity, token=None):
+    def _require_external(self, t, external=None):
+        ext = external or self.external
+        if not ext or getattr(ext, "source", None) != t.get("external_source"):
+            raise ValueError("External ticket tracker is disconnected.")
+        return ext
+
+    def _post_comment(self, t, target, body, marker, token=None):
         if t.get("external_id"):
-            if not self._external_match(t):
-                raise ValueError("External ticket tracker is disconnected.")
+            return self._require_external(t).comment(t["external_id"], body, marker)
+        if not self.tracker:
+            raise ValueError("Ticket tracker is disconnected.")
+        return self.tracker.comment(target, body, marker, token)
+
+    def _issue_ticket(self, issue):
+        ticket = dict(number=issue["number"], title=issue["title"], body=issue.get("body") or "",
+                      created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"])
+        if issue.get("external_id"):
+            ticket.update(external_id=issue["external_id"], external_source=issue.get("external_source"), identifier=issue["identifier"])
+        return ticket
+
+    def _cancel_job(self, c, t):
+        job = self.store.job(c, t["number"])
+        if job:
+            self.cluster.delete(job["id"], job["attempt"])
+        self.store.cancel(c, t["number"])
+
+    def _comment_reply(self, t, number, login, text, identity, token=None):
+        marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
+        body = text if token else f"local:{safe(login)}\n{safe(text)}"
+        if t.get("external_id"):
             marker = f"<!-- tf:local:{identity} -->"
-            reply = self.external.comment(t["external_id"], f"{safe(login)}\n{safe(text)}", marker)
-        else:
-            if not self.tracker:
-                raise ValueError("Ticket tracker is disconnected.")
-            marker = f"<!-- tf:{'answer' if token else 'local'}:{identity} -->"
-            body = text if token else f"local:{safe(login)}\n{safe(text)}"
-            target = (t.get("pr_number") or number) if self.tracker is self.host else number
-            reply = self.tracker.comment(target, body, marker, token)
+            body = f"{safe(login)}\n{safe(text)}"
+        target = (t.get("pr_number") or number) if self.tracker is self.host else number
+        reply = self._post_comment(t, target, body, marker, token)
         t.setdefault("messages", []).append(dict(at=now(), who="person", name=login, text=text))
         t["sent"] = (t.get("sent", []) + [identity])[-100:]
         t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
@@ -154,13 +175,8 @@ class Engine:
                 return None
             t = self.store.ticket(c, n)
             if not t:
-                t = dict(number=n, title=issue["title"], body=issue.get("body") or "",
-                         created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"],
-                         started_by=login, run=0, updated_at=now(), status="no_pr", summary="",
-                         messages=thread(issue, [], creator.login))
-                if issue.get("external_id"):
-                    t.update(external_id=issue["external_id"], external_source=issue.get("external_source"),
-                             identifier=issue["identifier"])
+                t = dict(self._issue_ticket(issue), started_by=login, run=0, updated_at=now(), status="no_pr",
+                         summary="", messages=thread(issue, [], creator.login))
             self.store.bind_slack_thread(c, channel, thread_ts or ts, n)
             self.queue(c, t, login, text)
             self.save(c, t)
@@ -352,10 +368,7 @@ class Engine:
             if cmd == "answer": self._log(c, "answer", f"decision:answer:{interface}:{n}:{identity}", n, interface, login, {"text": body[:500]})
             self.queue(c, t, login, body, "message" if cmd == "message" and not closed else "work", github_id=github_id)
         elif cmd == "stop" and t["status"] in ACTIVE:
-            job = self.store.job(c, n)
-            if job:
-                self.cluster.delete(job["id"], job["attempt"])
-            self.store.cancel(c, n)
+            self._cancel_job(c, t)
             t.pop("resume", None)
             t.update(status="stopped", ended_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
@@ -508,10 +521,7 @@ class Engine:
                         current = self.store.ticket(c, n)
                         if current.get("status") not in ("queued", "running") or current.get("pr_number"):
                             continue
-                        job = self.store.job(c, n)
-                        if job:
-                            self.cluster.delete(job["id"], job["attempt"])
-                        self.store.cancel(c, n)
+                        self._cancel_job(c, current)
                         self._complete_steps(current)
                         current.update(status="stopped", summary="Start label removed.", dismissed=True,
                                        ended_at=now(), updated_at=now())
@@ -592,12 +602,9 @@ class Engine:
                 raise ValueError("Ticket identity mismatch.")
             if pull and pull.get("state") != "open" and (not t or t.get("pr_number") != pull["number"]):
                 pull = None
-            if external_id:
-                t.update(external_id=external_id, external_source=external_source, identifier=issue["identifier"])
+            t.update(self._issue_ticket(issue))
             actor = issue.get("label_actor", "")
             allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
-            t.update(number=n, title=issue["title"], body=issue.get("body") or "",
-                     created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"])
             if first:
                 t.update(started_by=actor, run=0, updated_at=epoch(issue["updated_at"]),
                          status="no_pr", summary="Waiting for an authorized label.")
@@ -605,9 +612,7 @@ class Engine:
             if t["status"] in ACTIVE:
                 return
             prior_status, prior_merged_by = t.get("status"), t.get("merged_by", "")
-            ext = external or self.external
-            if external_id and (not ext or getattr(ext, "source", None) != external_source):
-                raise ValueError("External ticket tracker is disconnected.")
+            ext = self._require_external(t, external) if external_id else None
             comments = ext.comments(external_id) if external_id else (
                 self.tracker.comments(n) if issue.get("comments") else [])
             reviews, inline = [], []
@@ -821,8 +826,8 @@ class Engine:
 
     def advance(self, c, t):
         n = t["number"]
-        if t.get("external_id") and not self._external_match(t):
-            raise ValueError("External ticket tracker is disconnected.")
+        if t.get("external_id"):
+            self._require_external(t)
         if t["status"] == "queued":
             if self.store.get("paused", c=c):
                 return
@@ -951,14 +956,7 @@ class Engine:
             if status == "failed" and job["task"].get("budget_blocked"):
                 text = "Spending limit reached. The next model request exceeds the remaining budget."
             marker = f"<!-- tf:run:{job['id']}:{status} -->"
-            if t.get("external_id"):
-                if not self._external_match(t):
-                    raise ValueError("External ticket tracker is disconnected.")
-                self.external.comment(t["external_id"], marker + "\n" + text, marker)
-            else:
-                if not self.tracker:
-                    raise ValueError("Ticket tracker is disconnected.")
-                self.tracker.comment(n, marker + "\n" + text, marker)
+            self._post_comment(t, n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
         if status == "failed":

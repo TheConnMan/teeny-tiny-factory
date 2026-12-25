@@ -117,18 +117,13 @@ class SlackBot:
             return None
         channel_id = self.resolve_channel()
         bot_user_id = self.auth()
-        if event.get("channel") != channel_id:
-            return None
-        if event.get("bot_id") or event.get("bot_profile") or event.get("subtype"):
+        if (event.get("channel") != channel_id
+                or event.get("bot_id") or event.get("bot_profile") or event.get("subtype")):
             return None
         user_id = str(event.get("user") or "")
-        if not user_id or user_id == bot_user_id:
-            return None
         login = self.users.get(user_id)
-        if not login:
-            return None
         ts = str(event.get("ts") or "")
-        if not ts:
+        if not user_id or user_id == bot_user_id or not login or not ts:
             return None
         thread_ts = str(event.get("thread_ts") or "")
         if thread_ts == ts:
