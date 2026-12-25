@@ -847,6 +847,51 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_removed_label_receives_open_and_closed_updates_without_duplicate_lookups(system):
+    (a, b), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    ci = ["running"]
+    original = gh.pr
+    calls = []
+
+    def pr(number):
+        calls.append(number)
+        return dict(original(number), ci=ci[0], mergeable=True)
+
+    gh.pr = pr
+    a.sync()
+    assert calls == [9]
+    assert a.state()["tickets"][0]["status"] == "waiting_ci"
+    gh.issues = lambda label: []
+    ci[0] = "passed"
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["ci"] == "passed"
+    gh.merged = 1
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "merged" and ticket["group"] == "done"
+
+
+def test_removed_label_settles_deferred_approval(system):
+    (a, b), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    checks = ["running"]
+    gh.pr = lambda n: dict(gh.pull(), ci=checks[0], mergeable=True)
+    a.sync()
+    fields = {"sha": gh.pull()["head"]["sha"]}
+    assert a.action("merge", 7, fields, "alex")["ticket"]["status"] == "merging"
+    gh.issues = lambda label: []
+    checks[0] = "passed"
+    b.sync()
+    assert gh.merged == 1
+    assert a.state()["tickets"][0]["status"] == "merged"
+
+
 def test_valid_model_accepts_multi_segment_ids():
     from factory.domain import valid_model
 

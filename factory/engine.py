@@ -351,46 +351,76 @@ class Engine:
             self.store.put(sync, "workflow", self.host.workflow())
             if pulls:
                 self.store.put(sync, "base", next(iter(pulls.values()))["base"]["ref"])
+            refreshed = set()
             for issue in issues:
                 n = issue["number"]
                 try:
                     self.refresh(issue, pulls.get(n), settings, importing)
                 except Exception:
                     continue
-            # GitHub can close the linked issue as part of an external merge.
-            visible = {issue["number"] for issue in issues}
-            for row in self.store.pending_reviews(sync):
-                n = row["number"]
-                pull = pulls.get(n)
-                if n in visible or not pull or pull["state"] != "closed":
-                    continue
-                try:
-                    with self.store.lock(n) as c:
-                        ticket = self.store.ticket(c, n)
-                        if (ticket.get("pr_number") == pull["number"]
-                                and ticket["status"] in ("pr_open", "waiting_ci", "merging")):
-                            project_pr(ticket, pull)
-                            ticket.pop("approval", None)
-                            self.save(c, ticket)
-                except Exception:
-                    continue
+                if pulls.get(n):
+                    refreshed.add(n)
             external = self.external
             if external and self.ticket_source != "github":
                 src = getattr(external, "source", "external")
                 initial = not self.store.get(f"external_synced:{src}")
                 try:
                     for issue in matching(external):
+                        n = issue["number"]
                         try:
-                            self.refresh(issue, pulls.get(issue["number"]), settings, initial, external=external)
+                            self.refresh(issue, pulls.get(n), settings, initial, external=external)
                         except Exception:
                             continue
+                        if pulls.get(n):
+                            refreshed.add(n)
                 except RuntimeError:
                     self.store.put(sync, f"external_delayed:{src}", True)
                 else:
                     self.store.put(sync, f"external_delayed:{src}", False)
                     self.store.put(sync, f"external_synced:{src}", started)
+            # Reconcile tracked pull requests that left the active issue query.
+            for row in self.store.pending_reviews(sync):
+                n = row["number"]
+                if n in refreshed:
+                    continue
+                try:
+                    with self.store.lock(n) as c:
+                        ticket = self.store.ticket(c, n)
+                        if (not ticket or not ticket.get("pr_number")
+                                or ticket["status"] not in ("pr_open", "waiting_ci", "merging")):
+                            continue
+                        current = self.host.pr(ticket["pr_number"])
+                        if current.get("number") != ticket["pr_number"]:
+                            continue
+                        project_pr(ticket, current)
+                        self._settle_approval(c, ticket, current)
+                        self.save(c, ticket)
+                except Exception:
+                    continue
             self.store.put(sync, "failures", 0)
             self.store.put(sync, "synced", started)
+
+    def _settle_approval(self, c, t, pull):
+        approval = t.get("approval")
+        if not approval:
+            return
+        if not pull:
+            if not t.get("pr_number"):
+                t.pop("approval")
+                t.update(status="failed", failure="The approved pull request is missing.")
+            return
+        t.pop("approval")
+        if (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
+                and now() - approval["at"] < 86400 and not t["conflict"]):
+            if t["ci"] == "passed" and view(t)["can_merge"]:
+                try:
+                    self.host.merge(t["pr_number"], t["head_sha"])
+                except (ValueError, RuntimeError) as exc:
+                    self.fail(c, t, f"Merge refused: {exc}")
+                else:
+                    t.update(status="merged", merged_by=approval["actor"])
+            elif t["status"] == "waiting_ci":
+                t.update(status="merging", approval=approval)
 
     def refresh(self, issue, pull, settings, importing, external=None):
         n = issue["number"]
@@ -439,20 +469,7 @@ class Engine:
                     if external_id:
                         replies = [dict(r, id=epoch(r["created_at"]) * 1000000) for r in replies]
                     comments += replies
-            if approval := t.pop("approval", None):
-                if not pull:
-                    t.update(status="failed", failure="The approved pull request is missing.")
-                elif (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
-                      and now() - approval["at"] < 86400 and not t["conflict"]):
-                    if t["ci"] == "passed" and view(t)["can_merge"]:
-                        try:
-                            self.host.merge(t["pr_number"], t["head_sha"])
-                        except (ValueError, RuntimeError) as exc:
-                            self.fail(c, t, f"Merge refused: {exc}")
-                        else:
-                            t.update(status="merged", merged_by=approval["actor"])
-                    elif t["status"] == "waiting_ci":
-                        t.update(status="merging", approval=approval)
+            self._settle_approval(c, t, pull)
             comments.sort(key=lambda x: x["id"])
             bot = ext.login if external_id else self.tracker.login
             t["messages"] = thread(issue, comments, bot)
