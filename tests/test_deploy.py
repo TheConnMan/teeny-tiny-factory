@@ -1,6 +1,7 @@
 """Capture the deployment contract without talking to a cluster."""
 import fnmatch
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -220,13 +221,30 @@ def test_engine_image_declares_version_build_arg_and_env():
     assert steps.index("ARG TF_VERSION=dev") < steps.index("ENV TF_VERSION=${TF_VERSION}")
 
 
+def test_docs_layout_and_local_markdown_links_resolve():
+    guides = ("ARCHITECTURE.md", "DEPLOYMENT.md", "NORTH_STAR.md", "TESTING.md", "WORKERS.md")
+    assert sorted(path.name for path in ROOT.glob("*.md")) == ["README.md"]
+    for name in guides:
+        assert (ROOT / "docs" / name).is_file()
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for name in guides:
+        assert f"docs/{name}" in readme
+    for path in (ROOT / "README.md", *(ROOT / "docs" / name for name in guides)):
+        for target in re.findall(r"\]\(([^)]+)\)", path.read_text(encoding="utf-8")):
+            if "://" in target or target.startswith("#"):
+                continue
+            assert (path.parent / target.split("#", 1)[0]).exists(), (
+                f"{path.relative_to(ROOT)} links to missing {target}"
+            )
+
+
 def test_worker_guide_documents_base_contract_and_offline_recipes():
-    guide = (ROOT / "WORKERS.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs/WORKERS.md").read_text(encoding="utf-8")
     for keyword in ("ghcr.io/curie-eng/tiny-factory-worker", "USER agent", "--network=none",
                     "Go", "Rust", "Node", "Python"):
         assert keyword in guide
-    assert "WORKERS.md" in (ROOT / "README.md").read_text(encoding="utf-8")
-    deployment = (ROOT / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "docs/WORKERS.md" in (ROOT / "README.md").read_text(encoding="utf-8")
+    deployment = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     assert "WORKERS.md" in deployment
     assert "ghcr.io/curie-eng/tiny-factory-engine" in deployment
     assert "ghcr.io/curie-eng/tiny-factory-worker" in deployment
