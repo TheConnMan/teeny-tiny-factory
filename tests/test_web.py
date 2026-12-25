@@ -130,6 +130,27 @@ def test_actions_and_audit(web):
     assert "private text" not in str(audit) and fields["csrf"] not in str(audit)
 
 
+def test_unhandled_exception_logs_scrubbed_traceback(web, tmp_path, capsys):
+    _, node, engine, _, _ = web
+    secret = "configured-log-secret-123"
+    token = "gh" + "p_" + "logtokenvalue"
+    (tmp_path / "github-client-secret").write_text(secret + "\n")
+    (tmp_path / "api-tokens").write_text("mounted:viewer:tf_mounted_log_token\n")
+    client = node()
+    login(client)
+    engine.revision.return_value = "changed"
+    engine.state.side_effect = RuntimeError(f"failed with {secret} and {token}")
+    response = client.get("/api/state")
+    assert response.status_code == 500
+    assert response.json == {"ok": False, "error": "The request could not be completed.", "fields": {}}
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err and "GET /api/state" in err
+    assert "Traceback (most recent call last)" in err and "[redacted]" in err
+    for leaked in (secret, token, "tf_mounted_log_token"):
+        assert leaked not in err
+        assert leaked not in response.get_data(as_text=True)
+
+
 def test_state_renders_safe_ticket_markdown(web):
     client, _, engine, _, _ = web
     ticket = {

@@ -5,7 +5,9 @@ import json
 import math
 import re
 import secrets
+import sys
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
@@ -221,6 +223,9 @@ def create_app(engine, db, config, providers=None):
     def unexpected(exc):
         if isinstance(exc, HTTPException):
             return exc
+        trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        message = f"Unhandled {type(exc).__name__} during {request.method} {request.path}\n{trace}"
+        print(scrub_trace(message, trace_secrets), file=sys.stderr, flush=True)
         return error(500, "The request could not be completed.")
 
     def session(sid):
