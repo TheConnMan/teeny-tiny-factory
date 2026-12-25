@@ -6,13 +6,13 @@ import socket
 import struct
 from threading import Event, Thread
 from time import sleep
-from types import SimpleNamespace
 
-import httpx
 import pgserver
 import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+from slack_sdk.errors import SlackApiError
+from slack_sdk.socket_mode.websocket_client import SocketModeClient
 
 from factory.engine import Engine
 from factory.gate import create_gate
@@ -248,6 +248,33 @@ class SlackGitHub(Repo):
         return dict(self.pull(), ci=self.pr_ci, ci_url=f"https://example.test/{self.pr_num}/checks", mergeable=True)
 
 
+class FakeSlackResponse:
+    def __init__(self, data, status_code=200, headers=None):
+        self.data = data
+        self.status_code = status_code
+        self.headers = headers or {}
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+
+class FakeWebClient:
+    def __init__(self, api):
+        self.api = api
+        self.token = "xoxb-test"
+        self.base_url = "https://slack.com/api"
+
+    def api_call(self, method, json=None, token=None, **kwargs):
+        return self.api.respond(method, json or {}, token=token)
+
+    def apps_connections_open(self, **kwargs):
+        token = kwargs.get("token") or kwargs.get("app_token")
+        return self.api.respond("apps.connections.open", {}, token=token)
+
+
 class FakeSlackAPI:
     def __init__(self, ws_url="ws://127.0.0.1:1/unused"):
         self.ws_url = ws_url
@@ -255,41 +282,37 @@ class FakeSlackAPI:
         self.updates = []
         self.fail_next = []
         self._seq = 0
+        self.web_client = FakeWebClient(self)
+        self.socket_client = SocketModeClient
 
-    def transport(self):
-        def respond(request):
-            method = request.url.path.rsplit("/", 1)[-1]
-            body = json.loads(request.content or b"{}")
-            if method == "auth.test":
-                return httpx.Response(200, json=dict(ok=True, user_id="U_BOT", bot_id="B_BOT"))
-            if method == "conversations.list":
-                return httpx.Response(200, json=dict(
-                    ok=True,
-                    channels=[
-                        dict(id="C0999999999", name="general"),
-                        dict(id="C0123456789", name="testing"),
-                    ],
-                    response_metadata=dict(next_cursor=""),
-                ))
-            if method == "apps.connections.open":
-                assert request.headers["Authorization"] == "Bearer xapp-test"
-                return httpx.Response(200, json=dict(ok=True, url=self.ws_url))
-            if self.fail_next:
-                item = self.fail_next.pop(0)
-                return item
-            if method == "chat.postMessage":
-                self._seq += 1
-                ts = f"1700000.{self._seq:03d}"
-                record = dict(body, ts=ts)
-                self.posts.append(record)
-                return httpx.Response(200, json=dict(ok=True, ts=ts, channel=body["channel"]))
-            if method == "chat.update":
-                self.updates.append(dict(body))
-                return httpx.Response(200, json=dict(ok=True, ts=body["ts"], channel=body["channel"]))
-            raise AssertionError(f"Unexpected Slack API method: {method}")
-
-        return httpx.Client(transport=httpx.MockTransport(respond))
-
+    def respond(self, method, body, token=None):
+        body = dict(body or {})
+        if method == "auth.test":
+            return FakeSlackResponse(dict(ok=True, user_id="U_BOT", bot_id="B_BOT"))
+        if method == "conversations.list":
+            return FakeSlackResponse(dict(
+                ok=True,
+                channels=[
+                    dict(id="C0999999999", name="general"),
+                    dict(id="C0123456789", name="testing"),
+                ],
+                response_metadata=dict(next_cursor=""),
+            ))
+        if method == "apps.connections.open":
+            assert token == "xapp-test"
+            return FakeSlackResponse(dict(ok=True, url=self.ws_url))
+        if self.fail_next:
+            raise SlackApiError("Slack API error", response=self.fail_next.pop(0))
+        if method == "chat.postMessage":
+            self._seq += 1
+            ts = f"1700000.{self._seq:03d}"
+            record = dict(body, ts=ts)
+            self.posts.append(record)
+            return FakeSlackResponse(dict(ok=True, ts=ts, channel=body["channel"]))
+        if method == "chat.update":
+            self.updates.append(dict(body))
+            return FakeSlackResponse(dict(ok=True, ts=body["ts"], channel=body["channel"]))
+        raise AssertionError(f"Unexpected Slack API method: {method}")
 
 def _blocks_text(blocks):
     parts = []
@@ -385,7 +408,7 @@ def test_socket_mode_mention_single_updated_card_restart_and_reply(slack_env):
             "xoxb-test", "xapp-test", "#testing",
             {"U_ALEX": "alex", "U_BOB": "bob"},
             "https://factory.test",
-            client=api.transport(),
+            web_client=api.web_client, socket_client=api.socket_client,
         )
         store_a = Store(pool)
         node_a = Engine(store_a, gh, gh, publisher, jobs, cfg, slack=True)
@@ -445,7 +468,7 @@ def test_socket_mode_mention_single_updated_card_restart_and_reply(slack_env):
             "xoxb-test", "xapp-test", "#testing",
             {"U_ALEX": "alex", "U_BOB": "bob"},
             "https://factory.test",
-            client=api.transport(),
+            web_client=api.web_client, socket_client=api.socket_client,
         )
         assert worker.post("/result", json=dict(
             status="question", summary="Need timeout value", question="Should timeout be 30s or 60s?", files={}
@@ -516,7 +539,7 @@ def test_coalescing_rate_limit_retries_and_github_parent_post(slack_env):
         "xoxb-test", "xapp-test", "C0123456789",
         {"U_ALEX": "alex"},
         "https://factory.test",
-        client=api.transport(),
+        web_client=api.web_client, socket_client=api.socket_client,
     )
     store_a, store_b = Store(pool), Store(pool)
     node_a = Engine(store_a, gh, gh, publisher, jobs, cfg, slack=True)
@@ -553,7 +576,9 @@ def test_coalescing_rate_limit_retries_and_github_parent_post(slack_env):
     with pool.connection() as c:
         c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7")
     # Simulate 429 rate limit on first attempt, then success on retry from replica B
-    api.fail_next.append(httpx.Response(429, headers={"Retry-After": "1"}))
+    api.fail_next.append(FakeSlackResponse(
+        dict(ok=False, error="ratelimited"), status_code=429, headers={"Retry-After": "1"}
+    ))
     assert store_a.deliver_slack(bot) is False
     with pool.connection() as c:
         row = c.execute("SELECT attempts FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
@@ -592,12 +617,58 @@ def test_limit_card_asks_before_retry():
         assert "retry" in text and "limits" in text and reason in text
 
 
+def test_web_client_uses_supported_kwargs(monkeypatch):
+    import factory.slack as slack_module
+
+    seen = {}
+
+    class FakeWebClient:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(slack_module, "WebClient", FakeWebClient)
+    bot = SlackBot("xoxb-test", "xapp-test", "C0123456789", {"U_ALEX": "alex"})
+    assert seen == dict(token="xoxb-test", base_url="https://slack.com/api", timeout=15, retry_handlers=[])
+    assert isinstance(bot.web_client, FakeWebClient)
+
+
+def test_listen_builds_socket_client_from_injected_factory():
+    api = FakeSlackAPI()
+    seen, clients = {}, []
+
+    class FakeSocketClient:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+            self.socket_mode_request_listeners = []
+            self.closed = False
+            clients.append(self)
+
+        def connect(self):
+            pass
+
+        def is_connected(self):
+            return False
+
+        def close(self):
+            self.closed = True
+
+    bot = SlackBot(
+        "xoxb-test", "xapp-test", "C0123456789",
+        {"U_ALEX": "alex"},
+        web_client=api.web_client, socket_client=FakeSocketClient,
+    )
+    bot.listen(lambda event: None, timeout=7)
+    assert seen == dict(app_token="xapp-test", web_client=api.web_client,
+                        auto_reconnect_enabled=False)
+    assert clients[0].closed
+
+
 def _bot_for_socket(url):
     api = FakeSlackAPI(url)
     return SlackBot(
         "xoxb-test", "xapp-test", "C0123456789",
         {"U_ALEX": "alex"},
-        client=api.transport(),
+        web_client=api.web_client, socket_client=api.socket_client,
     )
 
 
@@ -622,6 +693,30 @@ def test_socket_mode_ping_pong_and_ack_continue():
         assert pongs == [(0xA, b"keepalive")]
         assert acks == [(0x1, {"envelope_id": "env-ping"})]
         assert server.connections == 1
+    finally:
+        server.close()
+
+
+def test_socket_mode_retries_blocking_io_and_acks():
+    calls = []
+
+    def handle(event):
+        calls.append(event["text"])
+        if len(calls) < 3:
+            raise BlockingIOError
+
+    envelope = {
+        "envelope_id": "env-retry",
+        "type": "events_api",
+        "payload": {"event": {"type": "app_mention", "channel": "C0123456789",
+                              "user": "U_ALEX", "ts": "1700.010", "text": "<@U_BOT> retry me"}},
+    }
+    server = FakeSocketServer([[envelope]])
+    try:
+        bot = _bot_for_socket(server.url)
+        bot.listen(handle, timeout=2)
+        assert calls == ["retry me", "retry me", "retry me"]
+        assert server.acks == [{"envelope_id": "env-retry"}]
     finally:
         server.close()
 
