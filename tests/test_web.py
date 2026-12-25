@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import re
 import secrets
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
@@ -123,6 +124,73 @@ def test_actions_and_audit(web):
         audit = conn.execute("SELECT * FROM web_audit").fetchall()
     assert {r["outcome"] for r in audit} == {"ok", "error", "conflict"}
     assert "private text" not in str(audit) and fields["csrf"] not in str(audit)
+
+
+def test_state_renders_safe_ticket_markdown(web):
+    client, _, engine, _, _ = web
+    ticket = {
+        "number": 8,
+        "summary": "## Summary\n\nSee `code`, [docs](https://example.com/a), and [bad](javascript:alert(9)).\n\n<script>alert(1)</script>",
+        "question": "Pick **one** <img src=x onerror=alert(2)>",
+        "failure": "The conflict merge state is no longer available.\n\n- item\n\n```py\nprint('ok')\n```",
+        "messages": [
+            {"who": "ticket", "text": "## Heading\n\n- First\n- Second"},
+            {"who": "agent", "text": "The conflict merge state is no longer available.\n\nUse `x` and <a href=\"https://example.com\" onclick=\"bad()\">safe</a>."},
+            {"who": "person", "text": "> quote\n\n---\n\n```py\nprint('ok')\n```"},
+        ],
+        "tested": ["ran `pytest`: passed", "<script>alert(4)</script>"],
+    }
+    engine.state.return_value = {"tickets": [ticket]}
+    login(client)
+    state = client.get("/api/state").json["tickets"][0]
+
+    assert state["summary"] == ticket["summary"]
+    assert state["question"] == ticket["question"]
+    assert state["failure"] == ticket["failure"]
+    assert state["messages"][0]["text"] == ticket["messages"][0]["text"]
+    assert state["tested"] == ticket["tested"]
+
+    summary = state["summary_html"]
+    assert "<h2>Summary</h2>" in summary
+    assert "<code>code</code>" in summary
+    link = re.search(r'<a\b[^>]*\bhref="https://example\.com/a"[^>]*>', summary)
+    assert link and 'target="_blank"' in link.group(0) and 'rel="noopener noreferrer"' in link.group(0)
+    assert "javascript:" not in summary and "alert(1)" not in summary and "alert(9)" not in summary
+
+    question = state["question_html"]
+    assert "<strong>one</strong>" in question
+    assert "<img" not in question and "onerror" not in question
+
+    failure = state["failure_html"]
+    assert "<li>item</li>" in failure and "<pre><code" in failure and "print(" in failure
+    assert "conflict merge state" not in failure
+
+    ticket_msg = state["messages"][0]["text_html"]
+    assert "<h2>Heading</h2>" in ticket_msg and "<li>First</li>" in ticket_msg
+    agent_msg = state["messages"][1]["text_html"]
+    assert "<code>x</code>" in agent_msg and 'href="https://example.com"' in agent_msg
+    assert "conflict merge state" not in agent_msg and "onclick" not in agent_msg
+    person_msg = state["messages"][2]["text_html"]
+    assert "<blockquote>" in person_msg and "<hr" in person_msg and "<pre><code" in person_msg
+
+    assert state["tested_html"][0] == "ran <code>pytest</code>: passed"
+    assert "alert(4)" not in state["tested_html"][1]
+
+
+def test_action_response_renders_ticket_markdown(web):
+    client, _, engine, _, _ = web
+    engine.action.return_value = {"ticket": {
+        "number": 8, "status": "question", "question": "Choose **A**?",
+        "messages": [{"who": "agent", "text": "See `x`."}], "tested": ["ok `y`"],
+    }}
+    csrf = login(client)
+    response = client.post("/api/retry?t=8", headers=ORIGIN, data={"csrf": csrf})
+    assert response.status_code == 200
+    data = response.json
+    assert data["ok"] and data["ticket"]["question"] == "Choose **A**?"
+    assert "<strong>A</strong>" in data["ticket"]["question_html"]
+    assert "<code>x</code>" in data["ticket"]["messages"][0]["text_html"]
+    assert data["ticket"]["tested_html"] == ["ok <code>y</code>"]
 
 
 def test_settings_and_stream(web):

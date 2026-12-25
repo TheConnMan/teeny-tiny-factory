@@ -152,6 +152,7 @@ function h(spec, ...args) {
       if (v == null || v === false) continue;
       if (k === 'class') names.push(...(Array.isArray(v) ? v : [v]).filter(Boolean).flatMap((x) => String(x).trim().split(/\s+/)).filter(Boolean));
       else if (k === 'text') el.textContent = v;
+      else if (k === 'html') el.innerHTML = v;
       else if (k === 'dataset') Object.assign(el.dataset, v);
       else el.setAttribute(k, v === true ? '' : String(v));
     }
@@ -394,132 +395,7 @@ function stripStaleConflict(text) {
   const out = text.replace(STALE_CONFLICT_RE, '').replace(/\s+/g, ' ').trim();
   return /^(Update failed|Conflict fix failed|Conflict failed):?$/i.test(out) ? '' : out;
 }
-
-function mdInline(text, opts = {}) {
-  const depth = opts.depth || 0, allowLinks = opts.allowLinks !== false;
-  const frag = document.createDocumentFragment();
-  const src = String(text ?? '');
-  if (depth > 6) { frag.appendChild(document.createTextNode(src)); return frag; }
-  let i = 0, buf = '';
-  const flush = () => { if (buf) { frag.appendChild(document.createTextNode(buf)); buf = ''; } };
-  const nested = (s) => mdInline(s, { ...opts, depth: depth + 1 });
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === '`') {
-      const end = src.indexOf('`', i + 1);
-      if (end !== -1) { flush(); frag.appendChild(h('code.md-ic', { text: src.slice(i + 1, end) })); i = end + 1; continue; }
-    }
-    const dbl = src.startsWith('**', i) || src.startsWith('__', i);
-    if (dbl || ch === '*' || ch === '_') {
-      const delim = dbl ? src.slice(i, i + 2) : ch;
-      const wordUnder = !dbl && ch === '_' && /[A-Za-z0-9]/.test(src[i - 1] || ' ') && /[A-Za-z0-9]/.test(src[i + 1] || ' ');
-      const end = wordUnder ? -1 : src.indexOf(delim, i + delim.length);
-      if (end > i + delim.length && (dbl || src[end + 1] !== ch)) {
-        flush(); frag.appendChild(h(dbl ? 'strong' : 'em', nested(src.slice(i + delim.length, end))));
-        i = end + delim.length; continue;
-      }
-    }
-    if (ch === '[') {
-      const close = src.indexOf(']', i + 1);
-      const endP = close !== -1 && src[close + 1] === '(' ? src.indexOf(')', close + 2) : -1;
-      if (endP !== -1) {
-        const rawUrl = src.slice(close + 2, endP).trim(), href = safeUrl(rawUrl);
-        flush();
-        const inner = nested(src.slice(i + 1, close));
-        if (allowLinks && href) frag.appendChild(extLink(href, inner));
-        else frag.append(inner, document.createTextNode(` (${rawUrl})`));
-        i = endP + 1; continue;
-      }
-    }
-    buf += ch; i++;
-  }
-  flush();
-  return frag;
-}
-
-const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
-const mdHeading = (line) => line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
-const mdFence = (line) => line.match(/^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/);
-const mdFenceClose = /^\s*(`{3,}|~{3,})\s*$/;
-const mdQuote = /^\s{0,3}>\s?/;
-const mdRule = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
-function mdBlocks(text, depth = 0) {
-  const frag = document.createDocumentFragment();
-  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
-  let i = 0, para = [];
-  const flushPara = () => {
-    if (!para.length) return;
-    const p = document.createElement('p');
-    para.forEach((line, idx) => {
-      if (idx) p.appendChild(document.createElement('br'));
-      p.appendChild(mdInline(line));
-    });
-    frag.appendChild(p); para = [];
-  };
-  const push = (node) => { flushPara(); frag.appendChild(node); };
-  const readList = (start) => {
-    const raw = [];
-    for (let j = start; j < lines.length; j++) {
-      const m = lines[j].match(LIST_RE);
-      if (m) raw.push({ indent: Math.min(m[1].length, 12), ordered: /\d/.test(m[2]), text: m[3] });
-      else if (!lines[j].trim()) { i = j; break; }
-      else if (/^\s+/.test(lines[j])) raw.push({ cont: true, indent: Math.min(lines[j].match(/^\s*/)[0].length, 12), line: lines[j] });
-      else { i = j; break; }
-      i = j + 1;
-    }
-    const build = (start, base, d) => {
-      const el = document.createElement(raw[start].ordered ? 'ol' : 'ul');
-      let k = start;
-      while (k < raw.length) {
-        const it = raw[k];
-        if (it.cont) { k++; continue; }
-        if (it.indent < base) break;
-        if (it.indent > base) {
-          const sub = d < 5 && el.lastChild ? build(k, it.indent, d + 1) : null;
-          if (sub) { el.lastChild.appendChild(sub.el); k = sub.next; } else k++;
-          continue;
-        }
-        let txt = it.text;
-        for (k++; k < raw.length && raw[k].cont && raw[k].indent > base; k++) txt += ' ' + raw[k].line.trim();
-        el.appendChild(h('li', mdInline(txt)));
-      }
-      return { el, next: k };
-    };
-    return build(0, raw[0].indent, 0).el;
-  };
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) { flushPara(); i++; continue; }
-    const fence = mdFence(line);
-    if (fence) {
-      const body = [];
-      for (i++; i < lines.length; i++) {
-        const c = lines[i].match(mdFenceClose);
-        if (c && c[1][0] === fence[1][0] && c[1].length >= fence[1].length) { i++; break; }
-        body.push(lines[i]);
-      }
-      push(h('pre.md-pre', h('code', { 'data-lang': fence[2] || null, text: body.join('\n') })));
-      continue;
-    }
-    const hd = mdHeading(line);
-    if (hd) {
-      push(h('h' + Math.min(4, hd[1].length) + '.md-h', mdInline(hd[2].replace(/\s+#+\s*$/, ''))));
-      i++; continue;
-    }
-    if (mdRule.test(line)) { push(document.createElement('hr')); i++; continue; }
-    if (mdQuote.test(line)) {
-      const q = [];
-      while (i < lines.length && mdQuote.test(lines[i])) q.push(lines[i++].replace(mdQuote, ''));
-      push(h('blockquote', depth >= 4 ? h('p', mdInline(q.join(' '))) : mdBlocks(q.join('\n'), depth + 1)));
-      continue;
-    }
-    if (LIST_RE.test(line)) { push(readList(i)); continue; }
-    para.push(line.trim()); i++;
-  }
-  flushPara();
-  return frag;
-}
-const mdEl = (tag, cls, text, block) => h(tag, { class: cls || null }, block ? mdBlocks(text) : mdInline(text));
+const md = (tag, cls, html, text) => h(tag, { class: cls, ...(html != null ? { html } : { text: text || '' }) });
 
 /* ---------- domain helpers ---------- */
 
@@ -1639,28 +1515,27 @@ function buildChecksLine(t) {
 }
 
 function buildChecks(t) {
-  const tested = Array.isArray(t.tested) ? t.tested : [];
+  const tested = Array.isArray(t.tested) ? t.tested : [], html = Array.isArray(t.tested_html) ? t.tested_html : [];
   const detail = buildChecksLine(t);
   if (!tested.length && !detail) return null;
-  const col = (items, cls, tone, label, ico) => items.length && h('div.check-col',
-    h('h3.sec-label', { class: tone }, h('span', { text: label }), h('span.count', { text: String(items.length) })),
-    h('ul.check-list', { class: cls }, items.map((item) => h('li', icon(ico), h('span', mdInline(item))))));
-  return h('section.sec', { 'aria-label': 'Tests' }, detail,
-    h('div.checks', col(tested, 'tested', 'ok', 'Tested', 'check')));
+  const col = tested.length && h('div.check-col',
+    h('h3.sec-label', { class: 'ok' }, h('span', { text: 'Tested' }), h('span.count', { text: String(tested.length) })),
+    h('ul.check-list.tested', tested.map((item, i) => h('li', icon('check'), md('span', null, html[i], item)))));
+  return h('section.sec', { 'aria-label': 'Tests' }, detail, h('div.checks', col));
 }
 
 function buildOutcome(t) {
   let sp = null;
   if (t.status === 'question' && t.question) {
-    sp = ['question', 'Question', 'warn', [mdEl('div', 'q-text md', t.question, true)]];
+    sp = ['question', 'Question', 'warn', [md('div', 'q-text md', t.question_html, t.question)]];
   } else if (t.status === 'failed') {
     const body = stripStaleConflict(t.failure || t.summary) || 'The run stopped before it produced a usable result.';
-    sp = ['failure', 'What failed', 'bad', [mdEl('div', 'md', body, true)], 'Failure'];
+    sp = ['failure', 'What failed', 'bad', [md('div', 'md', stripStaleConflict(t.failure) ? t.failure_html : stripStaleConflict(t.summary) ? t.summary_html : null, body)], 'Failure'];
   } else if (t.status === 'stopped' && t.failure) {
     const f = stripStaleConflict(t.failure);
-    if (f && !sameText(f, t.summary)) sp = ['stopped', 'Stopped', 'warn', [mdEl('div', 'md', f, true)]];
+    if (f && !sameText(f, t.summary)) sp = ['stopped', 'Stopped', 'warn', [md('div', 'md', t.failure_html, f)]];
   } else if (t.status === 'no_pr') {
-    sp = ['nopr', 'Why no code changed', 'info', [mdEl('div', 'md', t.summary || 'No pull request was needed for this ticket.', true)]];
+    sp = ['nopr', 'Why no code changed', 'info', [md('div', 'md', stripStaleConflict(t.summary) ? t.summary_html : null, stripStaleConflict(t.summary) || 'No pull request was needed for this ticket.')]];
   }
   return sp && h('section.outcome', { class: sp[0], 'aria-label': sp[4] || sp[1] },
     h('div.outcome-label', { class: sp[2], text: sp[1] }), ...sp[3]);
@@ -1693,7 +1568,7 @@ function buildThreadMessage(m) {
     h('div.msg-meta',
       h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) }),
       m.pending && h('span.msg-sending', { text: 'Sending' })),
-    mdEl('div', 'msg-text md', text, true));
+    md('div', 'msg-text md', m.text_html, text));
 }
 
 function buildDetailTabs(t) {
@@ -1781,7 +1656,8 @@ function buildThread(t) {
     const parts = [];
     const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));
-    if (showSum) parts.push(mdEl('div', 'md', sumTxt, true));
+    const sumHtml = sameText(sumTxt, stripStaleConflict(t.summary || '')) ? t.summary_html : null;
+    if (showSum) parts.push(md('div', 'md', sumHtml, sumTxt));
     const out = buildOutcome(t);
     if (out) parts.push(out);
     if (parts.length) add(Number(t.ended_at || 0) || nowSec(), 3,
