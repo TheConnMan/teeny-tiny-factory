@@ -327,6 +327,58 @@ def test_mobile_merge_rejects_new_head(system, tmp_path):
             browser.close()
 
 
+def test_sse_head_change_requires_ack(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    node.sync()
+    old_sha = repo.pull()["head"]["sha"]
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+
+            save_ticket(node, 7, title="Unchanged revision")
+            expect(page.locator(".thread-title")).to_have_text("Unchanged revision", timeout=10000)
+            expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+
+            repo.git("commit", "--allow-empty", "-m", "Unreviewed change")
+            new_sha = repo.git("rev-parse", repo.branch)
+            save_ticket(node, 7, title="New revision", head_sha=new_sha)
+            expect(page.locator(".thread-title")).to_have_text("New revision", timeout=10000)
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_be_disabled()
+            expect(page.locator(".thread-head-sub")).to_contain_text(
+                "New revision pushed while viewing. Review it, then acknowledge to merge.")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            posts = []
+            page.on("request", lambda request: posts.append(request.url) if "/api/merge" in request.url else None)
+            merge.click(force=True)
+            page.wait_for_timeout(200)
+            assert not posts and repo.merged == 0
+
+            page.get_by_role("button", name="Acknowledge new revision").click()
+            expect(page.locator(".reviewed-sha")).to_contain_text(new_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+            with page.expect_response("**/api/merge?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"] is True
+            assert parse_qs(response.value.request.post_data)["sha"] == [new_sha]
+            assert repo.merged == 1
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_run_ci_button_for_member_and_hidden_for_viewer_or_ineligible(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")

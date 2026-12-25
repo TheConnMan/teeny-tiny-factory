@@ -78,7 +78,7 @@ const S = {
   mode: 'dark', themeToastTimer: null,
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
-  mergeErrors: new Map(),
+  mergeErrors: new Map(), reviewed: new Map(),
   mergePending: new Set(), mergeCancelPending: new Set(),
   closePending: new Set(), trackerPrev: {}
 };
@@ -416,8 +416,11 @@ const isWaitingCi = (t) => !!t && !isFixingCi(t)
     || (t.status === 'pr_open' && t.ci === 'running'));
 
 const hasMergeConflict = t => !!t?.conflict;
+const STALE_REVISION_NOTE = 'New revision pushed while viewing. Review it, then acknowledge to merge.';
+const reviewedSha = (t) => (t ? S.reviewed.get(t.number) || '' : '');
 const mergeChecking = t => t?.status === 'pr_open' && !t.can_merge && !t.conflict && t.ci !== 'failed';
-const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_merge || t.can_fix_conflict);
+const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) === t.head_sha
+  && (t.can_merge || t.can_fix_conflict);
 
 function ciEffective(t) {
   const raw = t?.ci ? String(t.ci) : 'none';
@@ -565,7 +568,8 @@ function quickCommandsList() {
   const t = S.selected != null ? findTicket(S.selected) : null;
   const prUrl = t && safeUrl(t.pr_url);
   const openPr = () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} };
-  const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && t.can_merge !== false && !S.mergePending.has(t.number));
+  const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && reviewedSha(t) === t.head_sha
+    && t.can_merge !== false && !S.mergePending.has(t.number));
   return [
     ['cmd-inbox', 'Inbox', 'inbox', true, navigateInbox],
     ['cmd-merging', 'Merging', 'merged', true, () => setFilter('merging')],
@@ -1739,6 +1743,11 @@ function buildThreadHeader(t) {
       const err = S.mergeErrors.get(t.number);
       if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err }));
     }
+    if (isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) !== t.head_sha) {
+      notes.push(h('span.merge-message.merge-note.stale-revision', { role: 'status', text: STALE_REVISION_NOTE }));
+      notes.push(btn('button.btn.sm.quiet.ack-revision-btn', { 'data-key': 'ack-revision',
+        'data-action': 'ack-revision', 'data-ticket': String(t.number) }, 'Acknowledge new revision'));
+    }
   }
   const rowErr = S.rowErrors.get(t.number);
   if (rowErr) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: 'Not cleared: ' + rowErr }));
@@ -1746,7 +1755,10 @@ function buildThreadHeader(t) {
     notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
   }
   const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
+  const reviewed = reviewedSha(t);
   const acts = [
+    isMergeStatus(t) && reviewed && h('span.reviewed-sha', { 'data-key': 'reviewed-sha',
+      title: 'Reviewed commit ' + reviewed, text: 'Reviewed ' + reviewed.slice(0, 7) }),
     !isViewer() && displayGroup(t) === 'needs' && buildCloseButton(t),
     viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', {
       'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
@@ -2064,6 +2076,7 @@ function renderInbox(opts = {}) {
     selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') { updateAnalytics(); return updateNav(); }
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
+  if (sel && isMergeStatus(sel) && mergeShaReady(sel) && !S.reviewed.has(sel.number)) S.reviewed.set(sel.number, sel.head_sha);
   ensureOutputState(sel);
   const view = h('div.view', { id: 'view', class: S.detailOpen ? 'view-detail' : null });
   const detPane = h('section.detail-pane', { 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
@@ -2194,6 +2207,7 @@ function resetInboxRoute(push) {
 function openTicket(n, push) {
   const t = findTicket(n);
   if (!t) return;
+  if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
   Object.assign(S, { missingTicket: null, selected: n, detailOpen: true });
   if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = n;
   if (push) { S.canGoBack = true; history.pushState({ fromInbox: true }, '', '/t/' + n); }
@@ -2315,9 +2329,14 @@ const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
 };
 async function doMerge(t) {
-  if (!t || !mergeCanArm(t) || S.mergePending.has(t.number)) return;
+  if (!t || S.mergePending.has(t.number)) return;
+  const sha = reviewedSha(t);
+  if (!sha || sha !== t.head_sha) {
+    S.mergeErrors.set(t.number, STALE_REVISION_NOTE);
+    return renderInbox({ preserve: true });
+  }
+  if (!mergeCanArm(t)) return;
   const conflict = hasMergeConflict(t);
-  const sha = t.head_sha;
   S.mergePending.add(t.number);
   S.mergeErrors.delete(t.number);
   renderInbox({ preserve: true });
@@ -2494,6 +2513,12 @@ const clearFinished = () => {
 const ACTIONS = {
   stop: doStop, retry: doRetry, 'run-ci': doRunCi, reopen: doReopen, pause: doPauseToggle,
   'send-answer': sendAnswer, merge: (_, t) => t && doMerge(t), 'merge-cancel': cancelMergeQueue,
+  'ack-revision': (n, t) => {
+    if (!t) return;
+    if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
+    S.mergeErrors.delete(n);
+    renderInbox({ preserve: true });
+  },
   close: (_, t) => t && doClose(t),
   'close-ticket': (n) => dismissRows([n], 'Closed'),
   dismiss: (n) => dismissRows([n]),

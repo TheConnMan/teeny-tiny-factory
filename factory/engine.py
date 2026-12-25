@@ -306,9 +306,9 @@ class Engine:
                 t["status"] = "closed"
             elif cmd == "merge" and view(t)["can_merge"]:
                 if current["ci"] == "running":
-                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, at=now()))
+                    t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, base=current["base"]["ref"], at=now()))
                     return
-                self.host.merge(pr, sha)
+                self.host.merge(pr, sha, base=current["base"]["ref"])
                 t.update(status="merged", merged_by=login)
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
                 self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict")
@@ -449,10 +449,11 @@ class Engine:
                 if not pull:
                     t.update(status="failed", failure="The approved pull request is missing.")
                 elif (t["head_sha"] == approval["sha"] and t["pr_number"] == approval["pr"]
+                      and approval.get("base") and t.get("base_branch") == approval.get("base")
                       and now() - approval["at"] < 86400 and not t["conflict"]):
                     if t["ci"] == "passed" and view(t)["can_merge"]:
                         try:
-                            self.host.merge(t["pr_number"], t["head_sha"])
+                            self.host.merge(t["pr_number"], t["head_sha"], base=approval["base"])
                         except (ValueError, RuntimeError) as exc:
                             self.fail(c, t, f"Merge refused: {exc}")
                         else:
