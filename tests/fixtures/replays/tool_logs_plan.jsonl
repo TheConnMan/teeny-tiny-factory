@@ -1,0 +1,5 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"tool_use","part":{"type":"tool","tool":"read","state":{"input":{"path":"README.md"}}}}
+{"type":"tool_use","part":{"type":"tool","tool":"bash","state":{"input":{"command":"ls"}}}}
+{"type":"text","part":{"type":"text","text":"{\"decision\":\"build\",\"summary\":\"Write app.txt\",\"plan\":\"Create app.txt and verify it.\",\"test_command\":\"grep -q fixed app.txt\"}"}}
+{"type":"step_finish","part":{"reason":"stop"}}

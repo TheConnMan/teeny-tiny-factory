@@ -1,0 +1,3 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"{\"decision\":\"build\",\"summary\":\"Repaired plan\",\"plan\":\"Edit README and verify.\",\"test_command\":\"grep -q Fixed README.md\"}"}}
+{"type":"step_finish","part":{"reason":"stop"}}
