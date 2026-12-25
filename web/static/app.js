@@ -49,20 +49,17 @@ const ICONS = {
 };
 
 const GROUPS = ['needs', 'review', 'merging', 'ci', 'queued', 'working', 'done'];
-const STATUS_WORD = {
-  queued: 'queued', running: 'running', question: 'question', no_pr: 'no pr',
-  pr_open: 'pr open', waiting_ci: 'waiting for CI', merged: 'merged',
-  closed: 'closed', failed: 'failed', stopped: 'stopped'
+const STATUS = {
+  queued: ['queued', 'Queued'], running: ['running', 'Working'], question: ['question', 'Question'],
+  no_pr: ['no pr', 'Declined'], pr_open: ['pr open', 'PR open'], waiting_ci: ['waiting for CI', ''],
+  merged: ['merged', 'Merged'], closed: ['closed', 'Closed'], failed: ['failed', 'Failed'], stopped: ['stopped', 'Stopped']
 };
-const ROW_FALLBACK = {
-  question: 'Question', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined',
-  merged: 'Merged', closed: 'Closed', running: 'Working', queued: 'Queued', pr_open: 'PR open'
-};
+const statusWord = (status) => STATUS[status]?.[0] || status;
+const statusRow = (status) => STATUS[status]?.[1];
 const CI_LABELS = {
   none: 'No CI in this repo', running: 'CI running', passed: 'CI passed', failed: 'CI failed'
 };
 const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
-const ROW_PITCH = 51;
 const MOBILE_MQ = '(max-width: 859px)';
 
 const S = {
@@ -78,7 +75,7 @@ const S = {
   mode: 'dark', themeToastTimer: null,
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
-  mergeErrors: new Map(),
+  mergeErrors: new Map(), reviewed: new Map(),
   mergePending: new Set(), mergeCancelPending: new Set(),
   closePending: new Set(), trackerPrev: {}
 };
@@ -140,6 +137,23 @@ function appendKids(el, kids) {
     else el.appendChild(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
 }
+function replaceKeeping(el, ...kids) {
+  const open = $$('details[open]', el).map((d) => d.dataset.fold || d.dataset.key).filter(Boolean);
+  const ae = document.activeElement;
+  const fk = el.contains(ae) ? ae.dataset?.focus : null;
+  const field = fk && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)
+    ? { value: ae.value, checked: ae.checked, sel: typeof ae.selectionStart === 'number' ? [ae.selectionStart, ae.selectionEnd] : null } : null;
+  el.replaceChildren(...kids);
+  for (const key of open) {
+    const d = $$('details', el).find((x) => (x.dataset.fold || x.dataset.key) === key);
+    if (d) d.open = true;
+  }
+  const target = fk && $(`[data-focus="${fk}"]`, el);
+  if (!target) return;
+  if (field) Object.assign(target, { value: field.value, checked: field.checked });
+  target.focus({ preventScroll: true });
+  if (field?.sel) { try { target.setSelectionRange(field.sel[0], field.sel[1]); } catch {} }
+}
 
 function h(spec, ...args) {
   const [tag, ...cls] = spec.split('.');
@@ -174,69 +188,6 @@ const extLink = (href, spec, ...args) => {
 const actionLabel = (long, short) => h('span.action-label',
   h('span.al-long', { text: long }),
   h('span.al-short', { text: short || long }));
-
-const KEY_ATTRS = ['data-key', 'data-fold', 'data-work-run', 'data-shelf', 'data-ticket'];
-const nodeKey = (n) => (n?.nodeType === 1 ? KEY_ATTRS.map((a) => n.getAttribute(a)).find(Boolean) || null : null);
-
-function patchChildren(existing, desired) {
-  const oldKids = Array.from(existing.childNodes);
-  const newKids = Array.from(desired.childNodes);
-  const keyed = new Map();
-  for (const k of oldKids) {
-    const key = nodeKey(k);
-    if (key && !keyed.has(key)) keyed.set(key, k);
-  }
-  const used = new Set();
-  const out = newKids.map((want, i) => {
-    const key = nodeKey(want);
-    let pick = (key && !used.has(keyed.get(key))) ? keyed.get(key) : null;
-    const byPos = oldKids[i];
-    if (!pick && byPos && !used.has(byPos) && !nodeKey(byPos) && !key
-      && byPos.nodeType === want.nodeType
-      && (byPos.nodeType !== 1 || byPos.tagName === want.tagName)) pick = byPos;
-    if (!pick) return want;
-    used.add(pick);
-    patchNode(pick, want);
-    return pick;
-  });
-  for (const k of oldKids) { if (!used.has(k) && !out.includes(k) && k.parentNode === existing) k.remove(); }
-  out.forEach((node, i) => {
-    if (existing.childNodes[i] !== node) existing.insertBefore(node, existing.childNodes[i] || null);
-  });
-}
-
-function patchNode(existing, desired) {
-  if (!existing || !desired) return existing || desired;
-  if (existing.nodeType !== desired.nodeType
-    || (existing.nodeType === 1 && existing.tagName !== desired.tagName)) {
-    existing.parentNode?.replaceChild(desired, existing);
-    return desired;
-  }
-  if (existing.nodeType !== 1) {
-    if (existing.nodeValue !== desired.nodeValue) existing.nodeValue = desired.nodeValue;
-    return existing;
-  }
-  const tag = existing.tagName;
-  const isDetails = tag === 'DETAILS';
-  const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-  const focused = document.activeElement === existing;
-  const skip = (name) => (isDetails && name === 'open') || (focused && isField && (name === 'value' || name === 'checked'));
-  for (const a of Array.from(existing.attributes)) {
-    if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name);
-  }
-  for (const a of Array.from(desired.attributes)) {
-    if (!skip(a.name) && existing.getAttribute(a.name) !== a.value) existing.setAttribute(a.name, a.value);
-  }
-  if (isDetails && existing.open !== desired.hasAttribute('open')) { existing.open = desired.hasAttribute('open'); }
-  if (isField && !focused) {
-    if (tag === 'INPUT' && (existing.type === 'checkbox' || existing.type === 'radio')) {
-      existing.checked = desired.checked;
-    } else if (existing.value !== desired.value) { existing.value = desired.value;
-    }
-  }
-  patchChildren(existing, desired);
-  return existing;
-}
 
 const svgEl = (tag, attrs) => {
   const el = document.createElementNS(SVG_NS, tag);
@@ -540,8 +491,11 @@ const isWaitingCi = (t) => !!t && !isFixingCi(t)
     || (t.status === 'pr_open' && t.ci === 'running'));
 
 const hasMergeConflict = t => !!t?.conflict;
+const STALE_REVISION_NOTE = 'New revision pushed while viewing. Review it, then acknowledge to merge.';
+const reviewedSha = (t) => (t ? S.reviewed.get(t.number) || '' : '');
 const mergeChecking = t => t?.status === 'pr_open' && !t.can_merge && !t.conflict && t.ci !== 'failed';
-const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && (t.can_merge || t.can_fix_conflict);
+const mergeCanArm = t => !!t && isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) === t.head_sha
+  && (t.can_merge || t.can_fix_conflict);
 
 function ciEffective(t) {
   const raw = t?.ci ? String(t.ci) : 'none';
@@ -623,7 +577,7 @@ function statusIcon(t, withHidden) {
     : st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
     : t.status === 'pr_open' ? 'PR open'
         + (showCi && st.ci.label ? ', ' + st.ci.label : '') + (t.behind === true ? ', Behind ' + st.branch : '')
-    : STATUS_WORD[t.status] || t.status || 'unknown';
+    : statusWord(t.status) || 'unknown';
   const svg = icon(st.conflict ? 'prOpen' : statusIconName(t.status), 16);
   svg.classList.add('status-svg');
   if (t.status === 'running' && !st.conflict) svg.classList.add('is-spinning');
@@ -689,7 +643,8 @@ function quickCommandsList() {
   const t = S.selected != null ? findTicket(S.selected) : null;
   const prUrl = t && safeUrl(t.pr_url);
   const openPr = () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} };
-  const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && t.can_merge !== false && !S.mergePending.has(t.number));
+  const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && reviewedSha(t) === t.head_sha
+    && t.can_merge !== false && !S.mergePending.has(t.number));
   return [
     ['cmd-inbox', 'Inbox', 'inbox', true, navigateInbox],
     ['cmd-merging', 'Merging', 'merged', true, () => setFilter('merging')],
@@ -1007,7 +962,7 @@ function announceChange(prev, next) {
   for (const t of next.tickets) {
     const p = prevMap.get(t.number);
     if (p && (p.status !== t.status || p.summary !== t.summary || p.run !== t.run || p.title !== t.title)) {
-      return setSr(`Ticket ${ticketRef(t)} updated: ${STATUS_WORD[t.status] || t.status}. ${t.summary || ''}`);
+      return setSr(`Ticket ${ticketRef(t)} updated: ${statusWord(t.status)}. ${t.summary || ''}`);
     }
   }
   if (prev.tickets.length !== next.tickets.length) {
@@ -1164,7 +1119,7 @@ function handleTicketsEvent(data) {
   refreshInbox();
   if (selChanged && selChanged.before !== selChanged.after) {
     if (selChanged.after === 'question' && selChanged.can_answer === true) { S.focusAnswerPending = selChanged.number; }
-    setSr(`Ticket #${selChanged.number} is now ${STATUS_WORD[selChanged.after] || selChanged.after}. ${selChanged.summary || ''}`);
+    setSr(`Ticket #${selChanged.number} is now ${statusWord(selChanged.after)}. ${selChanged.summary || ''}`);
   }
 }
 
@@ -1287,7 +1242,7 @@ function renderStepList(box, t, run, lines, live) {
   const items = buildStepItems(lines, live);
   if (!items.length) {
     const text = lines.length ? 'No readable steps yet. Raw output is behind the toggle.' : 'Waiting for the first step…';
-    return patchChildren(box, h('div', h('div.live-empty', { text })));
+    return replaceKeeping(box, h('div', h('div.live-empty', { text })));
   }
   const frag = document.createDocumentFragment();
   for (const it of items) {
@@ -1309,7 +1264,7 @@ function renderStepList(box, t, run, lines, live) {
         h('div.live-step-group-body', ...it.lines.map((ln) => stepActionEl(stepActionText(ln), 'step-' + ln.seq)))));
     }
   }
-  patchChildren(box, frag);
+  replaceKeeping(box, frag);
 }
 
 const buildRawRow = (ln) => h('div.raw-line', { 'data-key': 'raw-' + ln.seq },
@@ -1777,7 +1732,7 @@ function buildThread(t) {
   if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
     const reason = t.status === 'no_pr' ? (t.summary || 'No pull request was needed for this ticket.') : '';
     const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure
-      : (t.status === 'queued' ? '' : ((STATUS_WORD[t.status] || t.status) + '.'))));
+      : (t.status === 'queued' ? '' : (statusWord(t.status) + '.'))));
     const parts = [];
     const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));
@@ -1863,6 +1818,11 @@ function buildThreadHeader(t) {
       const err = S.mergeErrors.get(t.number);
       if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err }));
     }
+    if (isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) !== t.head_sha) {
+      notes.push(h('span.merge-message.merge-note.stale-revision', { role: 'status', text: STALE_REVISION_NOTE }));
+      notes.push(btn('button.btn.sm.quiet.ack-revision-btn', { 'data-key': 'ack-revision',
+        'data-action': 'ack-revision', 'data-ticket': String(t.number) }, 'Acknowledge new revision'));
+    }
   }
   const rowErr = S.rowErrors.get(t.number);
   if (rowErr) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: 'Not cleared: ' + rowErr }));
@@ -1870,7 +1830,10 @@ function buildThreadHeader(t) {
     notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
   }
   const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
+  const reviewed = reviewedSha(t);
   const acts = [
+    isMergeStatus(t) && reviewed && h('span.reviewed-sha', { 'data-key': 'reviewed-sha',
+      title: 'Reviewed commit ' + reviewed, text: 'Reviewed ' + reviewed.slice(0, 7) }),
     !isViewer() && displayGroup(t) === 'needs' && buildCloseButton(t),
     viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', {
       'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
@@ -1916,7 +1879,7 @@ function composerStatusText(t) {
         : ['running', 'passed', 'failed'].includes(st.ci.state) ? st.ci.label : 'Pull request open')
     : st.merging ? 'Merging'
     : ({ question: 'Waiting for you', running: 'Working', queued: 'Queued', failed: 'Failed', stopped: 'Stopped', no_pr: 'Declined' }[t.status]
-      || STATUS_WORD[t.status] || t.status || '');
+      || statusWord(t.status) || '');
   return (t.behind === true && out && !/behind/i.test(out)) ? `${out} · Behind ${st.branch}` : out;
 }
 
@@ -2085,7 +2048,7 @@ function buildRow(t) {
   const left = liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
     : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
     : c ? countsNode(t, 'row-counts', 'counts')
-    : ROW_FALLBACK[t.status] ? h('span.row-live-state', { 'data-key': 'state', title: ROW_FALLBACK[t.status], text: ROW_FALLBACK[t.status] })
+    : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
   const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0)
     : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
@@ -2112,27 +2075,6 @@ function buildRow(t) {
     err && h('div.row-error', { role: 'alert', text: 'Not cleared: ' + err }));
 }
 
-function needsWindow(side, rows, top) {
-  const start = Math.min(Math.floor(top / ROW_PITCH), Math.max(0, rows.length - 1));
-  const first = Math.max(0, start - 12);
-  const end = Math.min(rows.length, start + Math.ceil(innerHeight / ROW_PITCH) + 12);
-  // Replace resized spacers rather than patching style attributes blocked by CSP.
-  const spacer = (edge, count) => {
-    const el = h('div', { 'aria-hidden': 'true', 'data-key': edge + count });
-    el.style.height = count * ROW_PITCH + 'px';
-    return el;
-  };
-  const nodes = rows.slice(first, end).map(buildRow);
-  if (first) nodes.unshift(spacer('above', first));
-  if (end < rows.length) nodes.push(spacer('below', rows.length - end));
-  const height = innerHeight;
-  side.onscroll = () => {
-    if (height === innerHeight && Math.abs(Math.floor(side.scrollTop / ROW_PITCH) - start) < 6) return;
-    patchChildren(side, h('div', buildNeedsHeading(rows), ...needsWindow(side, rows, side.scrollTop)));
-  };
-  return nodes;
-}
-
 function renderInbox(opts = {}) {
   if (!S.data || (S.route !== 'inbox' && S.route !== 'admin')) return;
   const oldView = $('#view');
@@ -2140,26 +2082,19 @@ function renderInbox(opts = {}) {
   const oldList = $('#side-main'), oldDet = oldView && $('.detail-pane', oldView);
   const listTop = oldList ? oldList.scrollTop : S.listScroll, detTop = oldDet ? oldDet.scrollTop : 0;
   const oldChatBottom = oldDet ? chatAtBottom(oldDet) : true, oldTicket = S.tabTicket, winY = scrollY;
-  const ae = document.activeElement, fk = ae?.dataset?.focus || null;
-  const caret = (ae?.tagName === 'INPUT' && typeof ae.selectionStart === 'number') ? [ae.selectionStart, ae.selectionEnd] : null;
-  const inDet = !!ae?.closest?.('.main-pane'), inList = !!ae?.closest?.('#side-main, #side-shelves, .sidebar');
 
   const visible = visibleTickets(), needsRows = visible.filter((t) => displayGroup(t) === 'needs');
   if (oldList) {
-    let target = opts.preserve && !opts.resetList ? listTop : 0;
-    oldList.onscroll = null;
+    const target = opts.preserve && !opts.resetList ? listTop : 0;
     const nodes = [buildNeedsHeading(needsRows)];
     if (!visible.length) {
       nodes.push(h('div.empty', h('span.empty-k', { text: 'Inbox' }), h('p', { text: 'All clear. Nothing needs you right now.' })));
     } else if (!needsRows.length) nodes.push(h('div.side-empty', { text: 'Nothing needs you right now.' }));
-    else {
-      const idx = opts.reveal ? needsRows.findIndex((t) => t.number === opts.reveal) : -1;
-      if (idx >= 0 && Math.abs(idx - Math.floor(target / ROW_PITCH)) > 10) target = idx * ROW_PITCH;
-      nodes.push(...needsWindow(oldList, needsRows, target));
-    }
-    patchChildren(oldList, h('div', ...nodes));
+    else nodes.push(...needsRows.map(buildRow));
+    replaceKeeping(oldList, ...nodes);
     oldList.scrollTop = target;
-    if (oldList.offsetParent !== null) S.listScroll = target;
+    if (opts.reveal) $(`[data-ticket="${opts.reveal}"]`, oldList)?.scrollIntoView({ block: 'nearest' });
+    if (oldList.offsetParent !== null) S.listScroll = oldList.scrollTop;
   }
 
   const sideShelves = $('#side-shelves');
@@ -2169,7 +2104,7 @@ function renderInbox(opts = {}) {
       ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
       ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
     ];
-    patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
+    replaceKeeping(sideShelves, ...defs.map(([key, label, open]) => {
       const rows = groupRows(all, key);
       if (!rows.length) open = S.emptyOpen.has(key);
       const pinned = !open && !!cur && rows.some((t) => t.number === cur.number);
@@ -2180,7 +2115,7 @@ function renderInbox(opts = {}) {
         (open || pinned) && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) :
           h('div.shelf-list', { class: pinned && 'is-pinned', 'data-shelf-list': key },
             ...(open ? rows : [cur]).map(buildRow))));
-    })));
+    }));
   }
 
   const selectedRow = $('.shelf-list .row.is-selected');
@@ -2188,6 +2123,7 @@ function renderInbox(opts = {}) {
     selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') { updateAnalytics(); return updateNav(); }
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
+  if (sel && isMergeStatus(sel) && mergeShaReady(sel) && !S.reviewed.has(sel.number)) S.reviewed.set(sel.number, sel.head_sha);
   ensureOutputState(sel);
   const view = h('div.view', { id: 'view', class: S.detailOpen ? 'view-detail' : null });
   const detPane = h('section.detail-pane', { 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
@@ -2226,7 +2162,10 @@ function renderInbox(opts = {}) {
     view.appendChild(detPane);
   }
 
-  if (oldView.parentNode) patchNode(oldView, view);
+  if (oldView.parentNode) {
+    oldView.className = view.className;
+    replaceKeeping(oldView, ...view.childNodes);
+  }
   $('#app')?.classList.toggle('detail-open', !!S.detailOpen);
   $('#app')?.classList.remove('view-admin');
   $('.main-pane')?.classList.remove('is-admin');
@@ -2251,14 +2190,6 @@ function renderInbox(opts = {}) {
   }
   if (opts.resetWindow) scrollTo(0, 0);
   else if (opts.preserve) scrollTo(0, winY);
-  if (fk) {
-    const el = $(`[data-focus="${fk}"]`);
-    if (el) {
-      el.focus({ preventScroll: true });
-      if (caret && el.tagName === 'INPUT') { try { el.setSelectionRange(caret[0], caret[1]); } catch {} }
-    } else if (inDet) pane?.focus({ preventScroll: true });
-    else if (inList) oldList?.focus({ preventScroll: true });
-  }
   const ansBox = $('.answer-input', $('#view'));
   if (ansBox) autosizeAnswer(ansBox);
   if (sel && S.focusAnswerPending === sel.number) {
@@ -2318,6 +2249,7 @@ function resetInboxRoute(push) {
 function openTicket(n, push) {
   const t = findTicket(n);
   if (!t) return;
+  if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
   Object.assign(S, { missingTicket: null, selected: n, detailOpen: true });
   if (t.status === 'question' && t.can_answer === true) S.focusAnswerPending = n;
   if (push) { S.canGoBack = true; history.pushState({ fromInbox: true }, '', '/t/' + n); }
@@ -2427,7 +2359,7 @@ function moveSelection(delta) {
     row?.focus({ preventScroll: true });
     row?.scrollIntoView({ block: 'nearest' });
   }
-  setSr(`Ticket ${ticketRef(t)}. ${STATUS_WORD[t.status] || t.status}. ${t.title || ''}`);
+  setSr(`Ticket ${ticketRef(t)}. ${statusWord(t.status)}. ${t.title || ''}`);
 }
 
 /* ---------- actions ---------- */
@@ -2438,93 +2370,65 @@ const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, {
 const markCleared = (t, now) => {
   setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
 };
-async function doMerge(t) {
-  if (!t || !mergeCanArm(t) || S.mergePending.has(t.number)) return;
-  const conflict = hasMergeConflict(t);
-  const sha = t.head_sha;
-  S.mergePending.add(t.number);
-  S.mergeErrors.delete(t.number);
-  renderInbox({ preserve: true });
-  const res = await postAction(
-    (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha })
-  );
-  S.mergePending.delete(t.number);
-  if (!res?.ok) {
-    S.mergeErrors.set(t.number, res?.error || 'The server did not answer.');
+const applyTicket = (t, res) => Object.assign(t, res.ticket || {});
+const doMerge = (t) => {
+  if (!t || S.mergePending.has(t.number)) return;
+  const sha = reviewedSha(t);
+  if (!sha || sha !== t.head_sha) {
+    S.mergeErrors.set(t.number, STALE_REVISION_NOTE);
     return renderInbox({ preserve: true });
   }
-  if (res.ticket) Object.assign(t, res.ticket);
-  const queued = res.status === 'merging' || res.ticket?.status === 'merging';
-  if (queued) {
-    renderInbox({ preserve: true });
-    setSr(`Merge queued for ${ticketRef(t)}.`);
-  } else if (conflict) { renderInbox({ preserve: true });
-    setSr(`Fixing conflict for ${ticketRef(t)}.`);
-    loadState({ force: true });
-  } else { renderInbox({ preserve: true });
-    setSr(`Merged #${t.number}.`);
-  }
-}
+  const conflict = hasMergeConflict(t);
+  return ticketAction(t.number, {
+    can: mergeCanArm, pending: S.mergePending,
+    url: (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
+    data: (x) => ({ sha: x.head_sha }),
+    mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
+    okSr: (n, res, x) => res.status === 'merging' || res.ticket?.status === 'merging'
+      ? `Merge queued for ${ticketRef(x)}.` : conflict ? `Fixing conflict for ${ticketRef(x)}.` : `Merged #${x.number}.`,
+    reload: (res) => conflict && res.status !== 'merging' && res.ticket?.status !== 'merging',
+    onErr: (x, msg) => S.mergeErrors.set(x.number, msg)
+  });
+};
 
-async function cancelMergeQueue(n) {
-  const t = findTicket(n);
-  if (!t || S.mergeCancelPending.has(n)) return;
-  S.mergeCancelPending.add(n);
-  S.mergeErrors.delete(n);
-  renderInbox({ preserve: true });
-  const res = await postAction('/api/merge/cancel?t=' + n,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: mergeShaReady(t) ? t.head_sha : '' }));
-  S.mergeCancelPending.delete(n);
-  if (res?.ok) {
-    if (res.ticket) Object.assign(t, res.ticket);
-    setSr(`Merge cancelled for #${n}.`);
-    renderInbox({ preserve: true });
-    loadState({ force: true });
-  } else {
-    const msg = res?.error || 'The server did not answer.';
-    S.mergeErrors.set(n, msg);
-    renderInbox({ preserve: true });
-    showToast(`Could not cancel merge for #${n}. ${msg}`, 'error');
-  }
-}
+const cancelMergeQueue = (n) => ticketAction(n, {
+  can: () => true, pending: S.mergeCancelPending, url: '/api/merge/cancel?t=' + n,
+  data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }),
+  mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
+  okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
+  onErr: (x, msg) => { S.mergeErrors.set(x.number, msg);
+    showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); }
+});
 
-async function doClose(t) {
-  if (!t || !hasOpenPr(t) || t.can_close !== true || S.closePending.has(t.number)) return;
-  S.closePending.add(t.number);
-  renderInbox({ preserve: true });
-  const res = await postAction('/api/close?t=' + t.number,
-    new URLSearchParams({ csrf: S.data?.csrf || '', sha: t.head_sha || '' }));
-  S.closePending.delete(t.number);
-  if (res?.ok) {
-    Object.assign(t, res.ticket);
-    renderInbox({ preserve: true });
-    setSr(`Closed ${ticketRef(t)}.`);
-    loadState({ force: true });
-  } else { renderInbox({ preserve: true });
-    showToast(`Could not close ${ticketRef(t)}. ${res?.error || 'The server did not answer.'}`, 'error');
-  }
-}
+const doClose = (t) => t && ticketAction(t.number, {
+  can: (x) => hasOpenPr(x) && x.can_close === true, pending: S.closePending,
+  url: '/api/close?t=' + t.number, data: (x) => ({ sha: x.head_sha || '' }),
+  applyRes: applyTicket, okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
+  onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error')
+});
 
-async function ticketAction(n, { can, url, mutate, okSr, errVerb, reload, applyRes }) {
-  if (S.pending.has(n)) return;
+async function ticketAction(n, { can, url, data, pending = S.pending, mutate, okSr, errVerb, reload, applyRes, onErr }) {
+  if (pending.has(n)) return;
   const t = findTicket(n);
   if (!t || !can(t)) return;
   const snapshot = { ...t };
   const now = Math.floor(Date.now() / 1000);
-  S.pending.add(n);
+  pending.add(n);
   mutate?.(t, now);
   renderInbox({ preserve: true });
-  const res = await postAction(url, new URLSearchParams({ csrf: S.data?.csrf || '' }));
-  S.pending.delete(n);
+  const params = { csrf: S.data?.csrf || '', ...data?.(t) };
+  const res = await postAction(typeof url === 'function' ? url(t) : url, new URLSearchParams(params));
+  pending.delete(n);
   if (res?.ok) {
     applyRes?.(t, res);
-    setSr(okSr(n));
+    setSr(okSr(n, res, t));
     renderInbox({ preserve: true });
-    if (reload) loadState({ force: true });
-  } else { Object.assign(t, snapshot);
+    if (typeof reload === 'function' ? reload(res, t) : reload) loadState({ force: true });
+  } else {
+    const msg = res?.error || 'The server did not answer.';
+    Object.assign(t, snapshot);
+    if (onErr) onErr(t, msg); else showToast(`Could not ${errVerb} #${n}. ${msg}`, 'error');
     renderInbox({ preserve: true });
-    showToast(`Could not ${errVerb} #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
   }
 }
 
@@ -2551,12 +2455,12 @@ const doRunCi = (n) => ticketAction(n, {
   can: (t) => t.can_run_ci === true, url: `/tickets/${n}/run-ci`, errVerb: 'allow CI for',
   okSr: (id) => `CI requested for #${id}.`,
   mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }),
-  applyRes: (t, res) => Object.assign(t, res.ticket)
+  applyRes: applyTicket
 });
 const doReopen = (n) => ticketAction(n, {
   can: (t) => t.can_reopen === true, url: '/api/reopen?t=' + n, errVerb: 'reopen',
   okSr: (id) => `Reopened #${id}.`, reload: true,
-  applyRes: (t, res) => Object.assign(t, res.ticket)
+  applyRes: applyTicket
 });
 
 async function doPauseToggle() {
@@ -2618,6 +2522,12 @@ const clearFinished = () => {
 const ACTIONS = {
   stop: doStop, retry: doRetry, 'run-ci': doRunCi, reopen: doReopen, pause: doPauseToggle,
   'send-answer': sendAnswer, merge: (_, t) => t && doMerge(t), 'merge-cancel': cancelMergeQueue,
+  'ack-revision': (n, t) => {
+    if (!t) return;
+    if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
+    S.mergeErrors.delete(n);
+    renderInbox({ preserve: true });
+  },
   close: (_, t) => t && doClose(t),
   'close-ticket': (n) => dismissRows([n], 'Closed'),
   dismiss: (n) => dismissRows([n]),
@@ -2667,72 +2577,163 @@ const ADMIN_SECS = [
   ['Limits', 'Spending and concurrency caps.', ['spend_limit_usd', 'max_concurrent']]
 ];
 const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
+const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
+const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.field' + cls,
+  h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }),
+  hint && h('p.hint', { text: hint }));
 const adminSecHead = (title, desc) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })),
   h('p', { text: desc }));
-async function refreshStartLabels() {
-  const box = $('.label-options');
-  if (!box) return;
-  delete box.dataset.source;
-  box.textContent = 'Loading labels…';
-  try {
-    const { data } = await fetchJson('/api/labels');
-    if (!data?.labels) throw Error();
-    box.dataset.source = data.source;
-    box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
-      h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved':String(data.selected.includes(name)) }),
-      h('span', { text: name }))));
-    if (!data.labels.length) box.textContent = 'No labels available.';
-  } catch { box.textContent = 'Labels unavailable. Reload to retry.'; }
+let labelPickerApi = null;
+
+function buildLabelPicker() {
+  const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
+  const search = h('input.in.has-prefix.label-picker-search', {
+    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels',
+    autocomplete: 'off', spellcheck: 'false'
+  });
+  const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
+  const value = h('span.label-picker-value', { text: 'Loading labels…' });
+  const more = h('span.label-picker-more', { hidden: true });
+  const toggle = h('button.in.label-picker-toggle', {
+    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false',
+    'aria-controls': 'label-picker-panel'
+  },
+    h('span.sr-only', { text: 'Labels that start work' }),
+    value, more, icon('chevronRight', 12));
+  const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true },
+    h('div.input-wrap', h('span.prefix', icon('search', 13)), search), box, empty);
+  const picker = h('div.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
+  const options = () => $$('.label-option:not([hidden]) input[name="labels"]', box);
+  const summary = () => {
+    const state = picker.dataset.state || 'loading';
+    const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
+    value.textContent = state === 'loading' ? 'Loading labels…'
+      : state === 'empty' ? 'No labels available'
+      : state === 'error' ? 'Labels unavailable'
+      : !selected.length ? 'Select labels'
+      : selected.slice(0, 2).join(', ');
+    more.hidden = state !== 'ready' || selected.length <= 2;
+    more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+  };
+  const filter = () => {
+    const query = search.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of $$('.label-option', box)) {
+      const match = !query || $('input', row).value.toLowerCase().includes(query);
+      row.hidden = !match;
+      if (match) visible++;
+    }
+    const state = picker.dataset.state || 'loading';
+    const noMatch = state === 'ready' && $$('.label-option', box).length > 0 && !visible;
+    empty.hidden = !(noMatch || state === 'empty' || state === 'error');
+    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.'
+      : state === 'empty' ? 'No labels available.'
+      : noMatch ? 'No labels match your search.' : '';
+  };
+  const sync = () => {
+    filter();
+    summary();
+  };
+  const close = (restoreFocus = true) => {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    search.value = '';
+    sync();
+    if (restoreFocus) toggle.focus();
+  };
+  const open = () => {
+    panel.hidden = false;
+    toggle.setAttribute('aria-expanded', 'true');
+    search.value = '';
+    filter();
+    search.focus();
+  };
+  const refresh = async () => {
+    delete box.dataset.source;
+    picker.dataset.state = 'loading';
+    box.replaceChildren();
+    close(false);
+    sync();
+    try {
+      const { data } = await fetchJson('/api/labels');
+      if (!data?.labels) throw Error();
+      box.dataset.source = data.source;
+      box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
+        h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }),
+        h('span', { text: name }))));
+      picker.dataset.state = data.labels.length ? 'ready' : 'empty';
+    } catch { picker.dataset.state = 'error'; }
+    sync();
+  };
+  toggle.onclick = () => toggle.getAttribute('aria-expanded') === 'true' ? close(false) : open();
+  search.addEventListener('input', filter);
+  picker.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key === 'Enter' && e.target === search) { e.preventDefault(); e.stopPropagation(); return; }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    if (e.target !== search && !e.target?.matches?.('input[name="labels"]')) return;
+    const list = options();
+    if (!list.length) return;
+    if (e.target === search) {
+      e.preventDefault();
+      return list[e.key === 'ArrowUp' || e.key === 'End' ? list.length - 1 : 0].focus();
+    }
+    const index = list.indexOf(e.target);
+    if (index < 0) return;
+    e.preventDefault();
+    list[cycleIndex(list.length, index, e.key)]?.focus();
+  });
+  box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) summary(); });
+  labelPickerApi = { close, refresh };
+  return picker;
 }
+const refreshStartLabels = () => labelPickerApi?.refresh();
 
 function adminField(f, value) {
   const id = 'f-' + f.name;
-  return h('div.field', { class: f.wide ? 'wide' : null },
-    h('label', { for: id, text: f.label }),
+  return h('div.field', { class: f.wide ? 'wide' : null }, h('label', { for: id, text: f.label }),
     h('div.input-wrap', f.prefix && h('span.prefix', { text: f.prefix }),
-      h('input.in', {
-        class: f.prefix ? 'has-prefix' : null, id, name: f.name, type: 'text',
+      fieldInput({
+        class: f.prefix ? 'has-prefix' : null, id, name: f.name,
         value: value == null ? '' : String(value), inputmode: f.inputmode || null,
-        autocomplete: 'off', spellcheck: 'false',
         'aria-describedby': `${f.hint ? id + '-hint ' : ''}err-${f.name}`
-      })),
-    f.hint && h('p.hint', { id: id + '-hint', text: f.hint }),
+      })), f.hint && h('p.hint', { id: id + '-hint', text: f.hint }),
     h('p.field-error', { id: 'err-' + f.name, 'data-err': f.name, hidden: true }));
 }
 
 const personRow = (p, i) => h('div.person',
-  h('input.in', {
-    type: 'text', value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
-    'aria-label': `GitHub login for person ${i + 1}`, autocomplete: 'off',
-    spellcheck: 'false', 'aria-describedby': 'err-people'
+  fieldInput({
+    value: p.github || '', placeholder: 'github-login', 'data-person': 'github',
+    'aria-label': `GitHub login for person ${i + 1}`, 'aria-describedby': 'err-people'
   }),
   h('input', { type: 'hidden', value: p.chat || '', 'data-person': 'chat' }),
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
 const WF_MAX = 8;
 const wfReadStep = (st = {}) => ({
-  name: String(st.name ?? st.key ?? '').trim(),
-  do: String(st.do ?? '').trim(),
-  read_only: st.read_only === true,
-  model: typeof st.model === 'string' ? st.model.trim() : ''
+  name: String(st.name ?? st.key ?? '').trim(), do: String(st.do ?? '').trim(),
+  read_only: st.read_only === true, model: typeof st.model === 'string' ? st.model.trim() : ''
 });
 const wfReadSteps = (set) => (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
   .filter((s) => s && typeof s === 'object').map(wfReadStep);
 const wfReadRow = (row) => ({
-  name: $('[data-wf="name"]', row).value.trim(),
-  do: $('[data-wf="do"]', row).value.trim(),
-  read_only: $('[data-wf="read_only"]', row).checked,
-  model: $('[data-wf="model"]', row).value.trim()
+  name: $('[data-wf="name"]', row).value.trim(), do: $('[data-wf="do"]', row).value.trim(),
+  read_only: $('[data-wf="read_only"]', row).checked, model: $('[data-wf="model"]', row).value.trim()
 });
 
 function wfRow(st, i, total) {
   const n = i + 1;
-  return h('li.wf-row', { 'data-wf-row': '' },
-    h('div.wf-row-head',
+  return h('li.wf-row', { 'data-wf-row': '' }, h('div.wf-row-head',
       h('span.wf-step-num', { text: n + '.' }),
-      h('input.in.wf-name', { type: 'text', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
-        'aria-label': `Step ${n} name`, autocomplete: 'off' }),
+      fieldInput({ class: 'wf-name', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
+        'aria-label': `Step ${n} name`, spellcheck: null }),
       h('div.wf-row-tools',
         btn('button.icon-btn', { 'data-wf-up': '', 'aria-label': `Move step ${n} up`, disabled: i === 0 }, icon('arrowUp', 14)),
         btn('button.icon-btn.is-down', { 'data-wf-down': '', 'aria-label': `Move step ${n} down`, disabled: i === total - 1 }, icon('arrowUp', 14)),
@@ -2744,8 +2745,8 @@ function wfRow(st, i, total) {
       h('label.wf-check', h('input', { type: 'checkbox', 'data-wf': 'read_only', checked: st.read_only }),
         h('span', { text: 'Read only' })),
       h('label.wf-model-label', h('span', { text: 'Model (optional)' }),
-        h('input.in.wf-model', { type: 'text', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
-          'aria-label': `Step ${n} model (optional)`, autocomplete: 'off', spellcheck: 'false' }))));
+        fieldInput({ class: 'wf-model', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
+          'aria-label': `Step ${n} model (optional)` }))));
 }
 
 function buildWorkflowSection(set) {
@@ -2763,11 +2764,9 @@ function buildWorkflowSection(set) {
         icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
-  const defaultModel = h('div.field.wf-default',
-    h('label', { for: 'f-default_model', text: 'Default model' }),
-    h('div.input-wrap', h('input.in', { id: 'f-default_model', name: 'default_model', type: 'text',
-      value: set.default_model, placeholder: 'provider/model', autocomplete: 'off', spellcheck: 'false',
-      'aria-describedby': 'f-default_model-hint' })),
+  const defaultModel = h('div.field.wf-default', h('label', { for: 'f-default_model', text: 'Default model' }),
+    h('div.input-wrap', fieldInput({ id: 'f-default_model', name: 'default_model', value: set.default_model,
+      placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' })),
     h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
@@ -2835,8 +2834,7 @@ function buildWorkflowSection(set) {
   editor.append(defaultModel,
     h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
     list, checkRow, resetNote, h('div.wf-editor-actions', addBtn, resetBtn));
-  section.append(editor,
-    wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
+  section.append(editor, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
       h('div.code-box', h('pre', { text: wfText }))));
   sync();
   return section;
@@ -2844,8 +2842,7 @@ function buildWorkflowSection(set) {
 
 function providerSetup() {
   const repo = S.settings.repo;
-  const manifest = JSON.stringify({
-    display_information: { name: 'Tiny Factory' },
+  const manifest = JSON.stringify({ display_information: { name: 'Tiny Factory' },
     features: { bot_user: { display_name: 'Factory', always_online: true } },
     oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
       'channels:history', 'groups:history'] } },
@@ -2860,8 +2857,8 @@ function providerSetup() {
   const rows = h('div', 'Loading connections…');
   const notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false) => {
-    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), title);
+  const button = (title, run, primary = false, attrs = {}) => {
+    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title);
     b.onclick = run;
     return b;
   };
@@ -2870,44 +2867,38 @@ function providerSetup() {
     try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
     catch { window.prompt('Copy this value', value); }
   });
-  const providerSpecs = () => ({
+  const actionBar = (...kids) => h('div.provider-actions', ...kids);
+  const statusLine = (text) => h('span', { 'data-provider-status': '' }, text);
+  const formShell = (...kids) => Object.assign(
+    h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
+  const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
+  const providerRow = (head, middle, status, toggle) => h('div.provider-row', head, middle, status, toggle);
+  const providerCard = (kind, ...kids) => h('div.provider-card', { 'data-provider-row': kind }, ...kids);
+  const specs = {
     github: ['Code · GitHub', [
-      h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
-      h('div.provider-actions', link('Create GitHub App', github),
-        link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
-      h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
-      h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
+      h('p', 'Create a private GitHub App (webhooks off) installed on ' + repo + ' only. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
+      actionBar(link('Create GitHub App', github), link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo))
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
     bitbucket: ['Code · Bitbucket', [
-      h('p', 'Use a Bitbucket service account email and API token with account read, repository write and pull request write scopes for ' + repo + '.')
+      h('p', 'Use a service account email and API token with account read, repository write and pull request write access to ' + repo + '.')
     ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
     linear: ['Tickets · Linear', [
-      h('p', '1. Create a personal API key with read and comment access.'),
-      h('div.provider-actions', link('Create API key', 'https://linear.app/settings/api'),
-        link('Workspace members', 'https://linear.app/settings/members')),
-      h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
-      h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
-    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'],
-      ['key', 'API key', 'lin_api_…', true]]],
+      h('p', 'Create a personal API key with read and comment access. Team key is the prefix in ENG-123. Add members as member_id=github_login, one per line.'),
+      actionBar(link('Create API key', 'https://linear.app/settings/api'), link('Workspace members', 'https://linear.app/settings/members'))
+    ], [['team', 'Team key', 'ENG'], ['users', 'Team members'], ['key', 'API key', 'lin_api_…', true]]],
     jira: ['Tickets · Jira', [
-      h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
+      h('p', 'Enter your Jira Cloud site URL, project key, service account email and API token. Add members as member_id=github_login, one per line.')
     ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
       ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
     slack: ['Chat · Slack', [
-      h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
-      h('div.provider-actions', copy('Copy manifest', manifest),
-        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
-        link('Manage Slack apps', 'https://api.slack.com/apps')),
-      h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
-      copy('Copy scope', 'connections:write'),
-      h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
-    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
-      ['app_token', 'App token', 'xapp-…', true]]],
+      h('p', 'Create a Slack app from this manifest, install it, invite the bot to your channel, and enter the tokens and channel ID. Add members as member_id=github_login, one per line.'),
+      actionBar(copy('Copy manifest', manifest), link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
+        link('Manage Slack apps', 'https://api.slack.com/apps'), copy('Copy scope', 'connections:write'))
+    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true], ['app_token', 'App token', 'xapp-…', true]]],
     model: ['Model', [
-      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
-      h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
+      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint for new runs. Leave the base URL free of credentials, query and fragment; leave the key blank to keep it for the same URL.')
     ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
-  });
+  };
   const rowDefs = [
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
@@ -2916,7 +2907,7 @@ function providerSetup() {
     async function submit(provider, action, fields, status) {
       if (provider === 'signin' && action === 'disable' &&
           !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
-      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
+      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
       const selection = $('select[aria-label="Ticket source"]', rows)?.value;
@@ -2932,22 +2923,19 @@ function providerSetup() {
         const next = await res.json();
         if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
         if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
+        render(next, { tickets: selection, code: codeSel });
         if (provider === 'signin') {
-          render(next, { tickets: selection, code: codeSel });
           notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
           showToast(notice.textContent);
           return;
         }
-        render(next, { tickets: selection, code: codeSel });
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
-          const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
-          if (rowStatus) rowStatus.textContent = 'Saved';
+          setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
           await loadSettings();
-          const field = $('#f-default_model');
-          if (field && S.settings) field.value = S.settings.default_model || '';
+          setIf(S.settings && $('#f-default_model'), 'value', S.settings.default_model || '');
         }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
         showToast(notice.textContent);
@@ -2955,7 +2943,6 @@ function providerSetup() {
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
-      const specs = providerSpecs();
       const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
         : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
@@ -2964,33 +2951,18 @@ function providerSetup() {
           kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specs[name][0].split(' · ').pop())));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
       const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label }));
-      const rowStatus = h('span', { 'data-provider-status': '' });
+      const rowStatus = statusLine();
       const forms = {};
       let open = null, apply = null;
-      const toggle = button('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
-      const row = h('div.provider-row', headIcon, picker, rowStatus, toggle);
+      const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
+      const row = providerRow(headIcon, picker, rowStatus, toggle);
       for (const name of options) {
         const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
-        const form = h('form.provider-form.field', ...(!shared ? specs[name][1] : [
-          h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
-          h('p', '2. Select the labels that start work under Repository and save changes.'),
-          h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
+        const form = formShell(...(!shared ? specs[name][1] : [
+          h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')
         ]));
-        form.onsubmit = (e) => e.preventDefault();
-        const inputs = {}, members = h('div.provider-members');
-        const addMember = (id = '', login = '') => {
-          const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
-          const loginLabel = name === 'jira' ? 'Factory login' : 'GitHub login';
-          const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
-          const select = h('select.in', { 'aria-label': loginLabel },
-            h('option', { value: '' }, loginLabel),
-            ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = h('div.provider-actions',
-            h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
-            select, button('Remove', () => memberRow.remove()));
-          members.append(memberRow);
-        };
+        const inputs = {};
         let pem = '';
         if (!shared) for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
           if (key === 'pem') {
@@ -3003,25 +2975,25 @@ function providerSetup() {
             form.append(h('label', fieldLabel, file));
             continue;
           }
-          const input = inputs[key] = h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
-            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-            value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
-          if (key === 'users') {
-            const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
-            if (!saved.length) addMember();
-            for (const [id, login] of saved) addMember(id, login);
-            form.append(members, button('Add member', () => addMember()));
-          } else form.append(h('label', fieldLabel, input));
+          const input = inputs[key] = key === 'users'
+            ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off',
+                spellcheck: 'false', autocapitalize: 'none' })
+            : h('input.in', { type: secret ? 'password' : 'text', autocomplete: 'off',
+                placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
+                value: state.fields[key] || '', spellcheck: 'false', autocapitalize: 'none' });
+          if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}'))
+            .map(([id, login]) => `${id}=${login}`).join('\n');
+          form.append(h('label', fieldLabel, input));
         }
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
           if (name === 'github') fields.pem = pem;
           if (inputs.users) {
-            const pairs = [...members.children].map((memberRow) => [$('input', memberRow).value.trim(), $('select', memberRow).value]);
-            if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
-              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
-              return;
-            }
+            const pairs = inputs.users.value.split('\n').map((line) => line.trim()).filter(Boolean)
+              .map((line) => line.split('=').map((part) => part.trim()));
+            const valid = pairs.length && pairs.every((p) => p.length === 2 && p[0] && p[1])
+              && new Set(pairs.map(([id]) => id)).size === pairs.length;
+            if (!valid) { status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.'; return; }
             fields.users = JSON.stringify(Object.fromEntries(pairs));
           }
           submit(name, action, fields, status);
@@ -3030,8 +3002,7 @@ function providerSetup() {
         if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
           () => send('connect'), true));
         if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
-        form.append(h('div.provider-actions', ...actions), status);
-        form.hidden = true;
+        form.append(actionBar(...actions), status);
         forms[name] = form;
       }
       if (kind === 'tickets' || kind === 'code') {
@@ -3042,8 +3013,7 @@ function providerSetup() {
         const choice = options.includes(picker.value) ? picker.value : active;
         const state = data[choice] || { configured: false, mounted: false, fields: {} };
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
-        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.'
-          : state.mounted ? 'Configured when the factory was installed.' : '';
+        rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.' : state.mounted ? 'Configured when the factory was installed.' : '';
         rowStatus.textContent = state.env
           ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
           : state.configured ? 'Configured' : 'Not set up';
@@ -3058,46 +3028,39 @@ function providerSetup() {
       };
       picker.addEventListener('change', () => { open = null; sync(); });
       sync();
-      return h('div.provider-card', { 'data-provider-row': kind }, row, ...Object.values(forms));
+      return providerCard(kind, row, ...Object.values(forms));
     });
     const signin = data.signin;
     const signinCard = signin && (() => {
       const configured = signin.configured;
       const stateLabel = signin.state || (signin.disabled ? 'Disabled'
         : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
-      const rowStatus = h('span', { 'data-provider-status': '' }, stateLabel);
-      const form = h('form.provider-form.field');
-      form.onsubmit = (e) => e.preventDefault();
-      const callback = h('input.in', { value: signin.callback || '', readOnly: true,
-        'aria-label': 'Callback URL', spellcheck: 'false' });
-      const clientId = h('input.in', { value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID',
-        autocomplete: 'off', spellcheck: 'false' });
-      const secret = h('input.in', { type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
-        autocomplete: 'new-password', spellcheck: 'false' });
+      const rowStatus = statusLine(stateLabel);
+      const form = formShell();
+      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true,
+        'aria-label': 'Callback URL', autocomplete: null });
+      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '',
+        placeholder: 'GitHub OAuth Client ID' });
+      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
+        autocomplete: 'new-password' });
       const status = h('p.hint', { role: 'status' });
       const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
-      const save = button('Save', () => submit('signin', 'save',
-        { client_id: clientId.value, client_secret: secret.value }, status), true);
+      const save = button('Save', () => submit('signin', 'save', { client_id: clientId.value, client_secret: secret.value }, status), true);
       form.append(
-        h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
-        h('div.provider-actions', link('GitHub OAuth settings', 'https://github.com/settings/developers'),
-          copy('Copy callback', signin.callback || '')),
+        h('p', 'Create a GitHub OAuth App under Developer settings and register the callback URL exactly. Client ID and secret here are for user sign-in, not the repository App ID or .pem key used by Code. Allowed logins sign in as members; TF_GITHUB_ADMIN maps one to admin. Keep a local admin for recovery.'),
+        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', signin.callback || '')),
         h('label', 'Callback URL', callback),
-        h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
         h('label', 'Client ID', clientId),
         h('label', 'Client secret', secret),
-        h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
-        h('div.provider-actions', save, disable),
+        actionBar(save, disable),
         status);
-      form.hidden = true;
-      const toggle = button(configured || signin.disabled ? 'Configure' : 'Set up', () => {
+      const toggle = toggleButton(configured || signin.disabled ? 'Configure' : 'Set up', () => {
         form.hidden = !form.hidden;
         toggle.setAttribute('aria-expanded', String(!form.hidden));
       });
-      toggle.setAttribute('aria-expanded', 'false');
       const headIcon = h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' }));
-      const row = h('div.provider-row', headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
-      return h('div.provider-card', { 'data-provider-row': 'signin' }, row, form);
+      const row = providerRow(headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
+      return providerCard('signin', row, form);
     })();
     rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
     const code = data.code || 'github';
@@ -3169,9 +3132,7 @@ function analyticsMetrics() {
 }
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
-  const cell = (key, label, title) => h('div.field',
-    h('span.col-label', { text: label }),
-    h('div.fixed-value', { 'data-metric': key, title, text: m[key] }));
+  const cell = (key, label, title) => fixedField(label, m[key], { 'data-metric': key, title });
   return h('section.form-sec.analytics', { 'data-analytics-panel': '' },
     adminSecHead('Analytics', 'Current tickets · spend covers the latest recorded run per ticket, excluding active runs.'),
     h('div.form-grid.analytics-grid',
@@ -3200,7 +3161,6 @@ function updateAnalytics() {
 }
 
 const rules = [
-  ['watch_alerts', 'Triage Dependabot alerts', 'Show open alerts and suggested upgrades here after sync. Requires Dependabot alerts read access.'],
   ['auto_ci', 'Request CI on publication', 'Leave off if CI can access secrets. Workflow changes skip CI.'],
   ['repair_ci', 'Repair failed checks', 'Try to reproduce and fix a failure locally.'],
   ['repair_conflicts', 'Resolve merge conflicts', 'Update the PR and run checks. Merging still needs approval.']
@@ -3213,11 +3173,9 @@ function buildAdminView() {
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
-      showRepo && h('div.field.wide',
-        h('span.col-label', { text: 'Repo' }), h('div.fixed-value', { 'data-admin-repo': '', text: set.repo }),
-        h('p.hint', { text: 'Set at install.' })),
+      showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.', '.wide'),
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
-        h('div.label-options', {role:'group', 'aria-label':'Labels that start work'}),
+        buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
     sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
@@ -3226,22 +3184,14 @@ function buildAdminView() {
           h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
             h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
           h('p.hint', hint))))),
-    set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
-      !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
-        : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
-        : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
-          extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
-            severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
     sec('People', 'Only these people can start or answer work.', [
-      h('div.people',
-        h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
+      h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
       h('div.people-foot',
         btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
-    buildWorkflowSection(set),
-    h('div.form-foot',
+    buildWorkflowSection(set), h('div.form-foot',
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
@@ -3262,8 +3212,7 @@ function renderAdmin() {
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
       h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
-        icon('arrowLeft'), h('span', { text: 'Back' })),
-      h('div.thread-head-main',
+        icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
         h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
         h('div.det-meta', 'admin / ', h('span', { 'data-repo': '', text: S.data?.repo || S.settings.repo }),
           h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
@@ -3276,8 +3225,7 @@ function renderAdmin() {
       h('span.discard-text', { text: 'Discard changes?' }),
       btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
-    h('div.admin-wrap',
-      panel('settings', providerSetup(), buildAdminView()),
+    h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()),
       panel('analytics', buildAnalyticsSection())))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view');
@@ -3461,7 +3409,12 @@ function bindEvents() {
     S.foldState[d.dataset.fold] = !!d.open;
     storeSetJson(KEYS.folds, S.foldState);
   }, true);
+  document.addEventListener('click', (e) => {
+    const picker = $('.label-picker');
+    if (picker && !picker.contains(e.target)) labelPickerApi?.close(false);
+  });
   document.addEventListener('input', (e) => {
+    if (e.target.matches?.('.label-picker-search')) return;
     const form = e.target.closest?.('#settings-form');
     if (!form) return;
     setAdminDirty(true);
@@ -3502,7 +3455,7 @@ function bindEvents() {
     }
   });
   addEventListener('popstate', onPopState);
-  addEventListener('resize', () => { $('#side-main')?.onscroll?.(); $$('[data-tracker]').forEach(layoutTracker); });
+  addEventListener('resize', () => { $$('[data-tracker]').forEach(layoutTracker); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
     $$('[data-tracker]').forEach(layoutTracker);
     if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });

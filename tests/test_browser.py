@@ -327,6 +327,58 @@ def test_mobile_merge_rejects_new_head(system, tmp_path):
             browser.close()
 
 
+def test_sse_head_change_requires_ack(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    repo.branch = "teeny-tiny/7-1"
+    repo.git("checkout", "-b", repo.branch)
+    repo.created = True
+    node.sync()
+    old_sha = repo.pull()["head"]["sha"]
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/7")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+
+            save_ticket(node, 7, title="Unchanged revision")
+            expect(page.locator(".thread-title")).to_have_text("Unchanged revision", timeout=10000)
+            expect(page.locator('[data-focus="merge-7"]')).to_have_attribute("data-action", "merge")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+
+            repo.git("commit", "--allow-empty", "-m", "Unreviewed change")
+            new_sha = repo.git("rev-parse", repo.branch)
+            save_ticket(node, 7, title="New revision", head_sha=new_sha)
+            expect(page.locator(".thread-title")).to_have_text("New revision", timeout=10000)
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_be_disabled()
+            expect(page.locator(".thread-head-sub")).to_contain_text(
+                "New revision pushed while viewing. Review it, then acknowledge to merge.")
+            expect(page.locator(".reviewed-sha")).to_contain_text(old_sha[:7])
+            posts = []
+            page.on("request", lambda request: posts.append(request.url) if "/api/merge" in request.url else None)
+            merge.click(force=True)
+            page.wait_for_timeout(200)
+            assert not posts and repo.merged == 0
+
+            page.get_by_role("button", name="Acknowledge new revision").click()
+            expect(page.locator(".reviewed-sha")).to_contain_text(new_sha[:7])
+            merge = page.locator('[data-focus="merge-7"]')
+            expect(merge).to_have_attribute("data-action", "merge")
+            with page.expect_response("**/api/merge?t=7") as response:
+                merge.click()
+            assert response.value.json()["ok"] is True
+            assert parse_qs(response.value.request.post_data)["sha"] == [new_sha]
+            assert repo.merged == 1
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_run_ci_button_for_member_and_hidden_for_viewer_or_ineligible(system, tmp_path):
     (node, _), repo, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -795,14 +847,21 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         card.get_by_text("Set up", exact=True).click()
         fits(page)
         card.get_by_label("Team key").fill("ENG")
-        card.get_by_label("Linear member ID").fill("one")
-        card.get_by_label("GitHub login").select_option("alex")
+        members = card.locator(".provider-form:visible").get_by_label("Team members")
+        members.fill("one=")
+        card.get_by_role("button", name="Test connection", exact=True).click()
+        expect(card).to_contain_text("Pair each unique member ID with a GitHub login")
+        members.fill("one=alex\none=alex")
+        card.get_by_role("button", name="Test connection", exact=True).click()
+        expect(card).to_contain_text("Pair each unique member ID with a GitHub login")
+        members.fill("one=alex")
         card.get_by_label("API key", exact=True).fill("synthetic-key")
         card.get_by_role("button", name="Test connection", exact=True).click()
         expect(card).to_contain_text("Nothing saved")
         assert not providers.status()["linear"]["configured"]
         card.get_by_role("button", name="Connect", exact=True).click()
         expect(card).to_contain_text("Configured")
+        assert json.loads(providers.status()["linear"]["fields"]["users"]) == {"one": "alex"}
         page.get_by_label("Ticket source").select_option("linear")
         page.locator(".providers").get_by_text("Use Linear for tickets", exact=True).click()
         expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
@@ -810,6 +869,7 @@ def test_mobile_provider_setup(system, tmp_path, monkeypatch):
         expect(page.get_by_label("Ticket source")).to_have_value("linear")
         card.get_by_text("Configure", exact=True).click()
         expect(card.get_by_label("API key", exact=True)).to_have_value("")
+        expect(card.locator(".provider-form:visible").get_by_label("Team members")).to_have_value("one=alex")
         page.on("dialog", lambda dialog: dialog.accept())
         card.get_by_role("button", name="Disconnect", exact=True).click()
         expect(card).to_contain_text("Not set up")
@@ -937,10 +997,12 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             page = login(browser, origin, "alex", 960, errors)
             page.goto(origin + "/admin")
             pane = page.locator(".admin-wrap")
+            expect(pane).not_to_contain_text("Dependabot alerts")
             pane.hover()
             page.mouse.wheel(0, 3000)
             expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
             workflow = pane.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
+            page.locator(".label-picker-toggle").click()
             page.get_by_label("bug", exact=True).check()
             workflow.locator("#f-default_model").fill("cpa/base")
             workflow.locator("[data-wf-add]").click()
@@ -969,6 +1031,224 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
                 page.mouse.wheel(0, 3000)
                 expect(page.locator(".form-foot")).to_be_in_viewport()
                 fits(page)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_label_multiselect_and_drafts(system, tmp_path):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    labels = [f"label-{i:03d}" for i in range(98)] + [
+        "long-label-that-must-truncate-on-a-phone-width-0123456789",
+        "another-long-label-that-must-truncate-on-a-phone-width-9876543210",
+    ]
+    repo.labels = lambda: labels
+    first, second = labels[-2], labels[-1]
+    node.action("settings", None, dict(label_source="github", labels=[first, second]), "alex")
+    warning = "Any selected label can start work, including on existing tickets."
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/admin")
+            ppicker = phone.locator(".label-picker")
+            ptoggle = ppicker.locator(".label-picker-toggle")
+            ppanel = ppicker.locator(".label-picker-panel")
+            expect(phone.get_by_text(warning)).to_be_visible()
+            expect(ptoggle).to_be_visible()
+            expect(ppanel).to_be_hidden()
+            expect(ppicker.locator("button:visible")).to_have_count(1)
+            expect(ppicker.locator(".label-picker-value")).to_contain_text(first)
+            expect(ppicker.locator(".label-picker-more")).to_be_hidden()
+            assert ptoggle.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            fits(phone)
+            ptoggle.click()
+            psearch = ppicker.locator(".label-picker-search")
+            expect(psearch).to_be_focused()
+            expect(ppicker.locator(".label-option:visible")).to_have_count(100)
+            assert ppicker.locator(".label-options").evaluate(
+                "el => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto'")
+            expect(phone.locator(".save-state")).to_have_text("No unsaved changes")
+            psearch.fill("label-002")
+            expect(ppicker.locator(".label-option:visible")).to_have_count(1)
+            expect(phone.locator(".save-state")).to_have_text("No unsaved changes")
+            fits(phone)
+            phone.keyboard.press("Escape")
+            expect(ppanel).to_be_hidden()
+            expect(ptoggle).to_be_focused()
+
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/admin")
+            expect(page.get_by_text(warning)).to_be_visible()
+            picker = page.locator(".label-picker")
+            toggle = picker.locator(".label-picker-toggle")
+            panel = picker.locator(".label-picker-panel")
+            expect(toggle).to_be_visible()
+            expect(panel).to_be_hidden()
+            expect(picker.locator("button:visible")).to_have_count(1)
+            expect(picker.locator(".label-picker-value")).to_contain_text(first)
+            expect(picker.locator(".label-picker-value")).to_contain_text(second)
+            expect(picker.locator(".label-picker-more")).to_be_hidden()
+            assert toggle.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            fits(page)
+
+            posts = []
+            page.on("request", lambda req: posts.append((req.url, req.post_data)) if req.method == "POST" else None)
+            reject_once = {"fail": True}
+
+            def settings_route(route):
+                if route.request.method == "POST" and reject_once["fail"]:
+                    reject_once["fail"] = False
+                    route.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps({"ok": False, "error": "Choose labels from the current ticket source."}))
+                else:
+                    route.continue_()
+
+            page.route("**/api/settings", settings_route)
+            draft = page.locator("#f-max_concurrent")
+            draft.fill("2")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            toggle.click()
+            search = picker.locator(".label-picker-search")
+            expect(panel).to_be_visible()
+            expect(search).to_be_focused()
+            expect(picker.locator(".label-option:visible")).to_have_count(100)
+            fits(page)
+            search.fill("label-002")
+            expect(picker.locator(".label-option:visible")).to_have_count(1)
+            expect(picker.locator(".label-option:visible")).to_contain_text("label-002")
+            search.fill("missing-label")
+            expect(picker.locator(".label-picker-empty")).to_be_visible()
+            expect(picker.locator(".label-picker-empty")).to_have_text("No labels match your search.")
+            expect(picker.locator(".label-option:visible")).to_have_count(0)
+            search.fill("label-002")
+            search.press("ArrowDown")
+            option = picker.locator('.label-option:not([hidden]) input[name="labels"]')
+            expect(option).to_be_focused()
+            page.keyboard.press("Space")
+            expect(option).to_be_checked()
+            expect(picker.locator(".label-picker-more")).to_be_visible()
+            expect(picker.locator(".label-picker-more")).to_have_text("+1")
+            search.focus()
+            search.press("Enter")
+            expect(panel).to_be_visible()
+            assert posts == []
+            assert node.settings()["labels"] == [first, second]
+            assert node.state()["tickets"] == []
+            page.keyboard.press("Escape")
+            expect(panel).to_be_hidden()
+            expect(toggle).to_be_focused()
+
+            toggle.click()
+            expect(search).to_be_focused()
+            draft.click()
+            expect(panel).to_be_hidden()
+            expect(draft).to_be_focused()
+
+            toggle.click()
+            search.fill("label-003")
+            hidden = picker.locator('input[name="labels"][value="label-002"]')
+            expect(hidden).to_be_checked()
+            expect(hidden).to_be_hidden()
+            page.locator(".admin-save").click()
+            expect(page.locator("#form-summary")).to_be_visible()
+            expect(page.locator("#form-summary")).to_contain_text("Choose labels from the current ticket source.")
+            expect(draft).to_have_value("2")
+            expect(hidden).to_be_checked()
+            expect(picker.locator('input[name="labels"][value="' + first + '"]')).to_be_checked()
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            expect(page.locator(".admin-save")).to_be_enabled()
+            page.locator(".admin-save").click()
+            expect(page.locator(".save-state")).to_contain_text("Saved")
+            expect(page.locator("#form-summary")).to_be_hidden()
+            assert set(node.settings()["labels"]) == {first, second, "label-002"}
+            settings_posts = [body for url, body in posts if url.endswith("/api/settings")]
+            assert len(settings_posts) == 2
+            assert "label_source=github" in settings_posts[-1]
+            assert "label-002" in settings_posts[-1]
+            assert node.state()["tickets"] == []
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_label_source_refresh_and_messages(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    state = {"tickets": "github"}
+    payload = {
+        "version": 0, "tickets": "github", "writable": True,
+        "github": {"configured": True, "mounted": False, "fields": {"app_id": "", "pem": ""}},
+        "linear": {"configured": True, "mounted": False, "fields": {"team": "", "users": "", "key": ""}},
+        "slack": {"configured": False, "mounted": False,
+                  "fields": {"channel": "", "users": "", "bot_token": "", "app_token": ""}},
+        "model": {"configured": False, "mounted": False, "key_present": False,
+                  "fields": {"base_url": "", "model": ""}},
+    }
+
+    def providers_route(route):
+        if route.request.method == "POST":
+            state["tickets"] = "linear"
+            payload["tickets"] = "linear"
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    def labels_route(route):
+        data = ({"source": "linear", "labels": ["linear-bug", "linear-ship"], "selected": ["linear-bug"]}
+                if state["tickets"] == "linear"
+                else {"source": "github", "labels": ["gh-bug", "gh-feature"], "selected": ["gh-bug"]})
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            posts = []
+            page.on("request", lambda req: posts.append((req.url, req.post_data)) if req.method == "POST" else None)
+            page.route("**/api/providers", providers_route)
+            page.route("**/api/labels", labels_route)
+            page.goto(origin + "/admin")
+            picker = page.locator(".label-picker")
+            expect(picker.locator(".label-picker-value")).to_have_text("gh-bug")
+            draft = page.locator("#f-max_concurrent")
+            draft.fill("2")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            card = page.locator("[data-provider-row=tickets]")
+            card.get_by_label("Ticket source").select_option("linear")
+            card.get_by_role("button", name="Use Linear for tickets").click()
+            expect(picker.locator(".label-picker-value")).to_have_text("linear-bug")
+            expect(draft).to_have_value("2")
+            expect(page.locator(".save-state")).to_have_text("Unsaved changes")
+            picker.locator(".label-picker-toggle").click()
+            expect(picker.locator(".label-option")).to_have_count(2)
+            expect(picker.locator('input[value="linear-bug"]')).to_be_checked()
+            expect(picker.locator('input[value="gh-bug"]')).to_have_count(0)
+            assert not [body for url, body in posts if url.endswith("/api/settings")]
+            assert node.state()["tickets"] == []
+            fits(page)
+
+            failed = login(browser, origin, "alex", 1280, errors)
+            failed.route("**/api/labels", lambda route: route.fulfill(
+                status=503, content_type="application/json", body=json.dumps({"error": "down"})))
+            failed.goto(origin + "/admin")
+            fpick = failed.locator(".label-picker")
+            expect(fpick.locator(".label-picker-value")).to_have_text("Labels unavailable")
+            fpick.locator(".label-picker-toggle").click()
+            expect(fpick.locator(".label-picker-empty")).to_be_visible()
+            expect(fpick.locator(".label-picker-empty")).to_have_text("Labels unavailable. Reload to retry.")
+
+            empty = login(browser, origin, "alex", 1280, errors)
+            empty.route("**/api/labels", lambda route: route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"source": "github", "labels": [], "selected": []})))
+            empty.goto(origin + "/admin")
+            epick = empty.locator(".label-picker")
+            expect(epick.locator(".label-picker-value")).to_have_text("No labels available")
+            epick.locator(".label-picker-toggle").click()
+            expect(epick.locator(".label-picker-empty")).to_be_visible()
+            expect(epick.locator(".label-picker-empty")).to_have_text("No labels available.")
             assert not errors
         finally:
             browser.close()
@@ -1137,6 +1417,7 @@ def test_provider_form_switch_preserves_draft(system, tmp_path):
             picker.select_option("linear")
             card.get_by_text("Set up", exact=True).click()
             card.get_by_label("Team key", exact=True).fill("ENG")
+            card.locator(".provider-form:visible").get_by_label("Team members").fill("one=alex")
             picker.select_option("github")
             card.get_by_text("Set up", exact=True).click()
             expect(card.get_by_label("App ID", exact=True)).to_have_value("12345")
@@ -1144,6 +1425,7 @@ def test_provider_form_switch_preserves_draft(system, tmp_path):
             picker.select_option("linear")
             card.get_by_text("Set up", exact=True).click()
             expect(card.get_by_label("Team key", exact=True)).to_have_value("ENG")
+            expect(card.locator(".provider-form:visible").get_by_label("Team members")).to_have_value("one=alex")
             expect(card.get_by_label("App ID", exact=True)).to_be_hidden()
             fits(page)
             assert not errors
@@ -1189,6 +1471,13 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
     seed_tickets(node, [
         {"number": 70, "title": "Scroll ticket", "status": "stopped", "updated_at": now},
     ])
+    save_ticket(node, 70, run=1, started_at=now - 120, ended_at=now - 5,
+                steps=[dict(key="s0", name="Plan", state="done"),
+                       dict(key="s1", name="Implement", state="done")])
+    with pool.connection() as conn:
+        for offset, body in ((0, "Ran pytest"), (1, "Ran npm test")):
+            conn.execute("INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                         (70, 1, now - 20 + offset, "run", body))
     messages = [{"at": now - 100, "who": "ticket", "name": "Ticket",
                  "text": "Please review the long conversation below."}]
     for i in range(24):
@@ -1203,17 +1492,28 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path):
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/t/70")
             pane = page.locator(".detail-pane")
+            line = page.locator('.work-line[data-ticket="70"]')
+            expect(line.locator(".live-step-group")).to_have_count(1)
+            line.locator(".work-toggle").click()
+            group = line.locator(".live-step-group").first
+            group.locator("summary").click()
+            expect(group).to_have_js_property("open", True)
             pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
             expect(page.locator(".chat-latest")).to_be_visible()
             box = page.locator("textarea.composer-input")
             box.fill("Keep this reply")
+            box.evaluate("el => el.setSelectionRange(2, 5)")
             expect(box).to_be_focused()
             save_ticket(node, 70, title="Live refreshed title")
             expect(page.locator(".thread-title")).to_have_text("Live refreshed title", timeout=10000)
             expect(box).to_be_focused()
             expect(box).to_have_value("Keep this reply")
+            assert box.evaluate("el => [el.selectionStart, el.selectionEnd]") == [2, 5]
             assert abs(pane.evaluate("el => el.scrollTop") - 120) <= 2
             expect(page.locator(".chat-latest")).to_be_visible()
+            expect(page.locator('.work-line[data-ticket="70"] .work-toggle')).to_have_attribute("aria-expanded", "true")
+            expect(group).to_have_js_property("open", True)
+            expect(group.locator(".live-step-group-body")).to_be_visible()
             assert not errors
         finally:
             browser.close()
@@ -1463,6 +1763,34 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             expect(fresh).to_contain_text("Working")
             expect(fresh.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
             expect(fresh.locator(".work-body")).to_be_hidden()
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": i, "title": f"Needs ticket {i}", "status": "failed", "updated_at": now - i}
+        for i in range(1, 31)
+    ])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 960, errors)
+            expect(page.locator("#side-main .row")).to_have_count(30)
+            for _ in range(29):
+                page.keyboard.press("j")
+            last = page.locator('#side-main .row[data-ticket="1"]')
+            expect(last.locator(".row-link")).to_be_focused()
+            clip = page.locator("#side-main").bounding_box()
+            row = last.bounding_box()
+            assert row["y"] >= clip["y"] - 1
+            assert row["y"] + row["height"] <= clip["y"] + clip["height"] + 1
+            assert page.locator("#side-main").evaluate("el => el.scrollTop") > 0
             assert not errors
         finally:
             browser.close()

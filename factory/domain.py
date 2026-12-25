@@ -74,15 +74,36 @@ def restore(comments, bot):
     return {}
 
 
+def member_user(users, member_id, fallback, bot=False, bot_login="", extra=None):
+    if member_id in users:
+        return dict(login=users[member_id], type="User", **(extra or {}))
+    login, kind = (bot_login, "Bot") if bot else (fallback, "Unmapped")
+    return dict(login=login, type=kind, **(extra or {}))
+
+
+def dedupe_comment(comments, body, marker, author, bot_only=False):
+    if not marker or not marker.strip():
+        raise ValueError("Missing comment marker.")
+    author = author() if callable(author) else author
+    comments = comments() if callable(comments) else comments
+    for comment in comments:
+        user = comment.get("user") or {}
+        if (user.get("login", "").casefold() == author.casefold()
+                and (not bot_only or user.get("type") == "Bot")
+                and marker in (comment.get("body") or "")):
+            return comment, body
+    return None, body if marker in body else body + "\n\n" + marker
+
+
 def project_pr(t, pr):
     state = "merged" if pr.get("merged_at") or pr.get("merged") else pr["state"]
     ci = pr.get("ci", "none")
     dirty = pr.get("mergeable_state") in ("dirty", "conflict")
     status = ("waiting_ci" if ci == "running" else "pr_open") if state == "open" else state
     t.update(pr_number=pr["number"], pr_url=pr["html_url"], branch=pr["head"]["ref"],
-             head_sha=pr["head"]["sha"], conflict=dirty, ci=ci, ci_url=pr.get("ci_url", ""),
-             merged_by=(pr.get("merged_by") or {}).get("login", ""), additions=pr.get("additions"),
-             deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
+             base_branch=pr["base"]["ref"], head_sha=pr["head"]["sha"], conflict=dirty, ci=ci,
+             ci_url=pr.get("ci_url", ""), merged_by=(pr.get("merged_by") or {}).get("login", ""),
+             additions=pr.get("additions"), deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
              mergeable=pr.get("mergeable") is True and pr.get("mergeable_state") != "blocked", status=status)
 
 
@@ -93,7 +114,7 @@ def view(t, waiting=False, can_reopen=True):
     done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
     group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
-    public = {k: v for k, v in t.items() if k not in ("task", "approval", "sent", "last_comment", "external_id", "external_source")}
+    public = {k: v for k, v in t.items() if k not in ("task", "resume", "approval", "sent", "last_comment", "external_id", "external_source")}
     if waiting:
         public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
     return dict(public, group=group, status="running" if status == "publishing" else status,

@@ -9,6 +9,8 @@ from threading import Lock
 import httpx
 import jwt
 
+from .domain import dedupe_comment
+
 
 def _id(value):
     if type(value) is not int or value < 1:
@@ -171,14 +173,6 @@ class GitHub:
                 return items
             page += 1
 
-    def alerts(self):
-        rows = []
-        for alert in self._pages("/dependabot/alerts", state="open"):
-            patched = (alert.get("security_vulnerability") or {}).get("first_patched_version") or {}
-            rows.append((alert["number"], alert["security_advisory"]["severity"],
-                         alert["dependency"]["package"]["name"], patched.get("identifier")))
-        return sorted(rows, key=lambda row: ("critical", "high", "medium", "low").index(row[1]))[:20]
-
     def labels(self):
         return [row["name"] for row in self._pages("/labels")]
 
@@ -240,25 +234,15 @@ class GitHub:
         return self._pages(f"/issues/{_id(number)}/comments")
 
     def comment(self, number, body, marker, token=None):
-        if not marker.strip():
-            raise ValueError("Missing comment marker.")
-        if token is None:
-            author = self.login
-        else:
-            author = _field(_json(self._request("GET", "/user", token=token)), "login")
         with self._comment_lock:
-            for comment in self.comments(number):
-                user = comment.get("user") or {}
-                if user.get("login", "").casefold() != author.casefold():
-                    continue
-                if token is None and user.get("type") != "Bot":
-                    continue
-                if marker in (comment.get("body") or ""):
-                    return comment
-            if marker not in body:
-                body += "\n\n" + marker
+            existing, full = dedupe_comment(
+                lambda: self.comments(number), body, marker,
+                lambda: self.login if token is None else _field(_json(self._request("GET", "/user", token=token)), "login"),
+                token is None)
+            if existing:
+                return existing
             path = f"{self._root}/issues/{number}/comments"
-            return _json(self._request("POST", path, token=token, json={"body": body}))
+            return _json(self._request("POST", path, token=token, json={"body": full}))
 
     def create_issue(self, title, body, labels, marker):
         if not title.strip() or not marker.strip():
@@ -286,10 +270,12 @@ class GitHub:
         _field(pull["head"], "sha")
         return pull
 
-    def _current(self, number, sha):
+    def _current(self, number, sha, base=None):
         pull = self.pull(number)
         if not sha or pull["head"]["sha"] != sha:
             raise ValueError("The pull request changed. Refresh before continuing.")
+        if base is not None and (pull.get("base") or {}).get("ref") != base:
+            raise ValueError("The pull request base branch changed. Refresh before continuing.")
         return pull
 
     def _runs(self, head):
@@ -301,6 +287,11 @@ class GitHub:
         pull = self.pull(number)
         head = pull["head"]
         checks = self._pages(f"/commits/{head['sha']}/check-runs", "check_runs") + self._runs(head)
+        combined = _json(self._request("GET", f"{self._root}/commits/{head['sha']}/status"))
+        if isinstance(combined, dict) and combined.get("statuses"):
+            state = {"success": ("completed", "success"), "pending": ("in_progress", None)}
+            check_status, conclusion = state.get(combined.get("state"), ("completed", "failure"))
+            checks.append(dict(name="Commit status", status=check_status, conclusion=conclusion))
         ci = ("none" if not checks else "running" if any(c.get("status") != "completed" for c in checks)
               else "passed" if all(c.get("conclusion") in ("success", "neutral", "skipped") for c in checks) else "failed")
         failed = [c["name"] for c in checks if c.get("name") and c.get("conclusion") in ("failure", "timed_out")]
@@ -309,8 +300,8 @@ class GitHub:
         pull.update(ci=ci, ci_url=pull["html_url"].rstrip("/") + "/checks")
         return pull
 
-    def merge(self, number, sha):
-        self._current(number, sha)
+    def merge(self, number, sha, base=None):
+        self._current(number, sha, base=base)
         result = _json(self._request("PUT", f"{self._root}/pulls/{number}/merge", json={"sha": sha}))
         if result.get("merged") is not True:
             raise ValueError("GitHub did not merge the pull request.")
