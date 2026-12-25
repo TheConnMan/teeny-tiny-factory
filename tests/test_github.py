@@ -62,7 +62,7 @@ def github(monkeypatch, key):
     pending = []
     tokens = []
 
-    class FakeInstallationAuth(Auth):
+    class FakeInstallationAuth:
         def __init__(self, app_auth, installation_id):
             self._token = f"installation-{len(tokens)}"
             tokens.append(self._token)
