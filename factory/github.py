@@ -205,7 +205,10 @@ class GitHub:
                 )
             if key[2] and event.get("id"):
                 current[key] = event
-            row["label_actor"] = (event.get("actor") or {}).get("login", "")
+            actor = event.get("actor") or {}
+            row["label_actor"] = actor.get("login", "")
+            if type(actor.get("id")) is int and actor["id"] > 0:
+                row["label_actor_id"] = actor["id"]
             row["label_id"] = event.get("id", 0)
             issues.append(row)
         self._labels = current
@@ -309,6 +312,11 @@ class GitHub:
             raise ValueError("GitHub did not merge the pull request.")
         return result
 
+    def update_branch(self, number, sha):
+        self._current(number, sha)
+        return _json(self._request("PUT", f"{self._root}/pulls/{number}/update-branch",
+                                   json={"expected_head_sha": sha}))
+
     def close(self, number, sha):
         self._current(number, sha)
         return _json(self._request("PATCH", f"{self._root}/pulls/{number}", json={"state": "closed"}))
@@ -332,5 +340,5 @@ class GitHub:
         return "" if response.status_code == 404 else response.text
 
     def commits(self, branch=None):
-        return [dict(sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
+        return [dict(row, sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
                 for row in self._pages("/commits", **({"sha": branch} if branch else {}))]

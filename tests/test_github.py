@@ -124,7 +124,7 @@ def test_issue_event_identity_and_cache(github):
             [issue],
             more([old]),
             [
-                dict(old, id=5, actor={"login": "last"}),
+                dict(old, id=5, actor={"login": "last", "id": 501}),
                 dict(old, id=6, label="other"),
                 dict(old, id=9, event="assigned"),
             ],
@@ -133,7 +133,8 @@ def test_issue_event_identity_and_cache(github):
             [],
         ]
     )
-    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5)]
+    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5,
+                                         label_actor_id=501)]
     assert gh.issues("ship it")[0]["label_id"] == 5
     assert gh.issues("ship it")[0]["label_id"] == 0
     assert calls[1].url.params["labels"] == "Ship it"
@@ -302,6 +303,19 @@ def test_merge_close_reopen(github):
         assert request.method == "PATCH"
         assert request.url.path == ROOT + "/pulls/4"
         assert json.loads(request.content) == {"state": state}
+
+
+def test_update_branch_checks_head_and_sends_expected_sha(github):
+    gh, pending, calls = github
+    updated = {"message": "Updating", "url": "https://api.github.com/repos/owner/project/pulls/4"}
+    pending.extend([PULL, updated, PULL])
+    assert gh.update_branch(4, HEAD["sha"]) == updated
+    assert calls[1].method == "PUT"
+    assert calls[1].url.path == ROOT + "/pulls/4/update-branch"
+    assert json.loads(calls[1].content) == {"expected_head_sha": HEAD["sha"]}
+    with pytest.raises(ValueError, match="changed"):
+        gh.update_branch(4, "b" * 40)
+    assert [r.method for r in calls[2:]] == ["GET"]
 
 
 def test_rerun_exact_revision(github):
