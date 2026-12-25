@@ -10,42 +10,6 @@ DEFAULT_STEPS = [
     {"name": "Implement", "do": "Implement the approved request, test and report the change."},
 ]
 DEFAULT_REVIEW = {"name": "PR Review", "do": "Review the ticket and final diff read-only and return strict JSON.", "read_only": True, "review": True}
-PROTECTED_PATHS = (".github/", "deploy/", "Dockerfile", "auth", "secret", "migration", "schema")
-TEST_CI_PATH = re.compile(
-    r"(?i)(^|[/_.-])(tests?|specs?|__tests__)([/_.-]|$)|Test\.[^.]+$|(^|/)(\.github|\.circleci|\.buildkite|\.gitlab|\.woodpecker)/|"
-    r"(^|/)(\.gitlab-ci\.yml|\.travis\.yml|azure-pipelines\.yml|appveyor\.yml|Jenkinsfile|bitbucket-pipelines\.yml|\.drone\.yml|cloudbuild\.ya?ml)$")
-IMPACT_ORDER = {"low": 0, "medium": 1, "high": 2}
-REVIEW_VERDICTS = {"approve", "revise", "escalate"}
-
-
-def classify_impact(diff_paths, added, deleted, executed_checks_passed, kind="", extra_protected=()):
-    paths = [str(path) for path in (diff_paths or [])]
-    protected = tuple(PROTECTED_PATHS) + tuple(extra_protected or ())
-    hits = sorted({path for path in paths if any(t.lower() in path.lower() for t in protected)})
-    files, total = len(set(paths)), int(added or 0) + int(deleted or 0)
-    passed = len(executed_checks_passed) if isinstance(executed_checks_passed, (list, tuple, set)) else int(executed_checks_passed or 0)
-    reasons = []
-    if hits: reasons.append("Protected path changed: " + ", ".join(hits[:5]))
-    tests = sorted({path for path in paths if TEST_CI_PATH.search(path)}) if kind == "ci" else []
-    if tests: reasons.append("Test or CI files changed during ci repair: " + ", ".join(tests[:5]))
-    if files > 5: reasons.append(f"{files} changed files exceeds 5.")
-    if total > 150: reasons.append(f"{total} changed lines exceeds 150.")
-    if passed < 1: reasons.append("No executed check passed.")
-    if reasons: return "high", reasons
-    if files <= 5 and total <= 150 and passed >= 1: return "low", [f"{files} changed files and {total} changed lines within limits; {passed} check(s) passed."]
-    return "medium", ["Changes fall between low and high risk thresholds."]
-
-
-def effective_impact(deterministic, reviewer):
-    if deterministic not in IMPACT_ORDER or reviewer not in IMPACT_ORDER: raise ValueError("Invalid impact level.")
-    return max(deterministic, reviewer, key=IMPACT_ORDER.get)
-
-
-def validate_review(data):
-    if (not isinstance(data, dict) or data.get("verdict") not in REVIEW_VERDICTS or data.get("impact") not in IMPACT_ORDER
-            or not isinstance(data.get("findings"), list) or not all(isinstance(item, str) for item in data["findings"])):
-        raise ValueError("Review needs valid verdict, impact and findings.")
-    return dict(verdict=data["verdict"], impact=data["impact"], findings=[" ".join(x.split())[:300] for x in data["findings"][:20]])
 
 
 def valid_model(value):
