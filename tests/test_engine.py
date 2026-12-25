@@ -1196,6 +1196,11 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_cold_start_default_model(system):
+    (a, _), _, _, _ = system
+    assert a.settings()["default_model"] == "deepseek/deepseek-v4.1-flash"
+
+
 def test_settings_concurrency_requires_at_least_one(system):
     (a, _), _, _, _ = system
     assert a.settings()["max_concurrent"] == 3
@@ -1858,7 +1863,7 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     def fake_stream(method, url, **kwargs):
         if method == "GET":
             return nullcontext(httpx.Response(200, json={"data": [{
-                "id": "openai/gpt-4.1-mini",
+                "id": "deepseek/deepseek-v4.1-flash",
                 "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
 
@@ -1867,7 +1872,7 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
                               "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant
     reply = gate.post("/v1/chat/completions", json={
-        "model": "openai/gpt-4.1-mini",
+        "model": "deepseek/deepseek-v4.1-flash",
         "messages": [{"role": "user", "content": "settle"}],
         "max_tokens": 1000,
     })

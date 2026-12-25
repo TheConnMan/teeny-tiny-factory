@@ -41,7 +41,7 @@ class Engine:
         self.publisher, self.cluster = publisher, cluster
         self.repo = config["TF_REPO"]
         self.allowed = {s.strip().lower() for s in config.get("TF_ALLOWED_LOGINS", "").split(",") if s.strip()}
-        model = config.get("TF_MODEL", "openai/gpt-4.1-mini")
+        model = config.get("TF_MODEL", "deepseek/deepseek-v4.1-flash")
         self.defaults = dict(repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
                              repair_ci=False, repair_conflicts=False,
                              max_concurrent=3, spend_limit_usd=5, auto_ci=True, auto_merge_level="off",

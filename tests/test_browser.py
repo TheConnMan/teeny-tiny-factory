@@ -1996,7 +1996,7 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
     def fake_stream(method, url, **kwargs):
         if method == "GET":
             return nullcontext(httpx.Response(200, json={"data": [{
-                "id": "openai/gpt-4.1-mini",
+                "id": "deepseek/deepseek-v4.1-flash",
                 "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
 
@@ -2012,7 +2012,7 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
             page.goto(origin + "/t/7")
             expect(page.locator(".det-meta-cost")).to_contain_text("$0.18")
             assert gate.post("/v1/chat/completions", json={
-                "model": "openai/gpt-4.1-mini",
+                "model": "deepseek/deepseek-v4.1-flash",
                 "messages": [{"role": "user", "content": "settle"}],
                 "max_tokens": 1000,
             }).status_code == 200
