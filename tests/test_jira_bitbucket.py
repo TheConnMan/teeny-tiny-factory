@@ -379,7 +379,7 @@ def test_bitbucket_adapter_identity_unmapped_rate_limit_and_sha_guards():
     remote, auth, default = bb.git_remote()
     assert remote == "https://bitbucket.org/org/project.git" and default == "main"
     assert base64.b64decode(auth.removeprefix("Basic ")).decode() == "x-token-auth:bb-secret-token"
-    assert bb.workflow() == "check: pytest\n" and bb.alerts() == []
+    assert bb.workflow() == "check: pytest\n" and not hasattr(bb, "alerts")
 
     full_sha = "b" * 40
     cloud.commits["teeny-tiny/7-1"] = full_sha[:12]
