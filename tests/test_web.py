@@ -217,8 +217,12 @@ def test_settings_and_stream(web):
     with client.get("/api/stream?ticket=8", headers={"Last-Event-ID": "3"}) as response:
         assert b"event: output\nid: 4" in next(response.response)
         engine.output.assert_called_with(8, 3)
-        assert b"event: tickets" in next(response.response)
-        assert b"event: online" in next(response.response)
+        tickets_event = next(response.response)
+        assert tickets_event.startswith(b"event: tickets\n")
+        assert b"\"number\":8" not in tickets_event
+        online_event = next(response.response)
+        assert online_event.startswith(b"event: online\n")
+        assert b'"root"' in online_event
         assert other.get("/api/state").json["online"] == ["root"]
     assert other.get("/api/state").json["online"] == []
 

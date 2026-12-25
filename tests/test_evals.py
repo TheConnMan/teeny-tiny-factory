@@ -25,7 +25,7 @@ from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
-from support import EvalCluster, EvalGitHub, b64, issue
+from support import EvalCluster, EvalGitHub, b64, issue, write_scripted_opencode
 
 WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
 
@@ -85,6 +85,7 @@ class Workspace:
         thread.start()
         home = self.path / "worker-home"
         home.mkdir(parents=True, exist_ok=True)
+        fake = write_scripted_opencode(self.path.parent / "fake-opencode")
         try:
             env = dict(
                 PATH="/usr/bin:/bin",
@@ -92,6 +93,7 @@ class Workspace:
                 TF_GRANT=self.jobs.token(*key),
                 TF_INTERNAL=f"http://127.0.0.1:{server.server_port}",
                 TF_WORK_DIR=str(self.path / "worker-work"),
+                OPENCODE_BIN=str(fake),
             )
             return subprocess.run(
                 [sys.executable, str(WORKER_PATH)],
@@ -131,7 +133,7 @@ def workspace(pg_server, tmp_path, *, issues=None, files=None, workflow="check: 
     gh.main(**(files or {"README.md": "original\n"}))
     publisher = Publisher(gh)
     jobs = EvalCluster()
-    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true", **(config or {}))
+    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", **(config or {}))
     with ConnectionPool(uri, kwargs={"row_factory": dict_row}, min_size=1, max_size=4) as pool:
         engine = Engine(Store(pool), gh, gh, publisher, jobs, cfg)
         yield Workspace(repo_path, pool, engine, gh, jobs)

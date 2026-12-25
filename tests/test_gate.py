@@ -222,6 +222,34 @@ def test_httpx_upstream_status_and_body_limit(gate, pool, monkeypatch):
     assert gate.post(CHAT, json=PROMPT).status_code == 502
 
 
+def test_gate_http_rejection_reasons_are_fixed_and_non_secret(gate, pool, monkeypatch):
+    cases = []
+    unauth = gate.application.test_client()
+    cases.append((unauth.post("/log", json={"text": "x"}), 401, "unauthorized or expired grant"))
+    cases.append((gate.post("/log", json={"text": ""}), 400, "invalid request"))
+    cases.append((gate.post(CHAT, json=dict(PROMPT, model="forbidden-model")), 403, "model not allowed"))
+    cases.append((gate.post("/log", json={"text": "x" * (4 * 1024 * 1024)}), 413, "payload exceeds size limit"))
+    for status, expected, reason in (
+        (429, 429, "upstream rate limited"),
+        (503, 502, "upstream model error"),
+    ):
+        monkeypatch.setattr(
+            httpx, "stream",
+            lambda *a, **kw: nullcontext(httpx.Response(status, text=GRANT + " " + KEY + " upstream-body-secret")),
+        )
+        cases.append((gate.post(CHAT, json=PROMPT), expected, reason))
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET reserved=0, spent=0")
+    unconfigured = create_gate(pool, {"TF_MODEL_KEY": "", "TF_MODEL_UPSTREAM": "https://mock.invalid/v1/"}).test_client()
+    unconfigured.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
+    cases.append((unconfigured.post(CHAT, json=PROMPT), 503, "model provider not configured"))
+    for reply, code, reason in cases:
+        assert reply.status_code == code
+        assert reply.json == {"error": f"Request rejected (HTTP {code}: {reason})"}
+        for secret in (GRANT, KEY, "upstream-body-secret"):
+            assert secret not in reply.get_data(as_text=True)
+
+
 def _model_provider(pool, monkeypatch, ip="93.184.216.34"):
     import socket
 

@@ -45,11 +45,8 @@ CREATE TABLE IF NOT EXISTS web_audit (
 class Snapshot:
     revision: tuple
     shared: dict
-    rows: list
     tickets: str
     checksum: str
-    base: tuple | None
-    delta: str | None
 
 
 MD_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "a", "code", "pre", "em", "strong", "blockquote", "hr", "br"}
@@ -377,11 +374,7 @@ def create_app(engine, db, config, providers=None):
                 data.pop("now", None)
                 tickets = [render_ticket(t) for t in data.pop("tickets")]
                 encoded = app.json.dumps(tickets, separators=(",", ":"))
-                old = {t["number"]: t for t in cached.rows} if cached else {}
-                changed = [t for t in tickets if old.get(t["number"]) != t]
-                delta = app.json.dumps(changed, separators=(",", ":")) if changed else None
-                cached = Snapshot(revision, data, tickets, encoded, digest(encoded),
-                                  cached.revision if cached else None, delta)
+                cached = Snapshot(revision, data, encoded, digest(encoded))
             return cached
 
     @app.get("/api/state")
@@ -438,18 +431,14 @@ def create_app(engine, db, config, providers=None):
         if cmd != "settings":
             fields = {k: v for k, v in fields.items() if k in {"number", "sha", "text", "id", "t"}}
         if cmd == "settings":
-            if "labels" in fields:
-                try:
-                    fields["labels"] = json.loads(fields["labels"])
-                except (ValueError, RecursionError):
-                    return error(400, "Invalid labels.")
-            if "workflow_edit" in fields and fields["workflow_edit"] != "reset":
-                try:
-                    fields["workflow_edit"] = json.loads(fields["workflow_edit"])
-                    if not isinstance(fields["workflow_edit"], list):
-                        raise ValueError
-                except (ValueError, RecursionError):
-                    return error(400, "Invalid workflow steps.")
+            for key, message in (("labels", "Invalid labels."), ("workflow_edit", "Invalid workflow steps.")):
+                if key in fields and not (key == "workflow_edit" and fields[key] == "reset"):
+                    try:
+                        fields[key] = json.loads(fields[key])
+                        if key == "workflow_edit" and not isinstance(fields[key], list):
+                            raise ValueError
+                    except (ValueError, RecursionError):
+                        return error(400, message)
             problem = validate_settings(fields, config["TF_REPO"])
             if problem:
                 key, message = problem
@@ -498,8 +487,7 @@ def create_app(engine, db, config, providers=None):
         cmd = {"merge/cancel": "cancel_merge", "undismiss": "undo"}.get(route, route.replace("-", "_"))
         app.add_url_rule("/api/" + route, view_func=action, defaults={"cmd": cmd}, methods=["POST"])
     for cmd in ("dismiss", "run_ci"):
-        app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action,
-                         defaults={"cmd": cmd}, methods=["POST"])
+        app.add_url_rule("/tickets/<n>/" + cmd.replace("_", "-"), view_func=action, defaults={"cmd": cmd}, methods=["POST"])
 
     # Leave request threads available for actions and readiness during reconnect storms.
     stream_slots = BoundedSemaphore(112)
@@ -534,13 +522,10 @@ def create_app(engine, db, config, providers=None):
                             yield f"event: output\nid: {after}\ndata: {app.json.dumps(line)}\n\n"
                 current = snapshot()
                 if current.revision != previous:
-                    payload = current.delta if previous is not None and previous == current.base else current.tickets
-                    if payload:
-                        yield f"event: tickets\ndata: {payload}\n\n"
+                    yield "event: tickets\ndata: {}\n\n"
                     if current.shared != shared and current.shared:
                         yield f"event: factory\ndata: {app.json.dumps(current.shared)}\n\n"
                     previous, shared = current.revision, current.shared
-                    del payload
                 del current
                 names = online()
                 if names != presence:

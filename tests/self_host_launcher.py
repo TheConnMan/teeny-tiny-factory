@@ -258,13 +258,16 @@ def run_factory(config_path: str, ready_path: str) -> int:
     gate_thread.start()
     gate_url = f"http://127.0.0.1:{gate_server.server_port}"
 
+    from support import write_scripted_opencode
+
+    opencode_bin = write_scripted_opencode(Path(config["worker_root"]) / "fake-opencode")
     cluster = LocalCluster(
         gate_url=gate_url,
         worker_script=config["worker_script"],
         work_root=config["worker_root"],
         state_path=config["cluster_state_path"],
         timeout_ms=config["worker_test_timeout_ms"],
-        guard_env=config.get("worker_guard_env"),
+        guard_env={**(config.get("worker_guard_env") or {}), "OPENCODE_BIN": str(opencode_bin)},
         marker=config["run_marker"],
     )
     github = local_github(config["repo_path"], config["github_state_path"], config["issues"])
@@ -272,7 +275,6 @@ def run_factory(config_path: str, ready_path: str) -> int:
     engine_config = dict(
         TF_REPO=github.repo,
         TF_ALLOWED_LOGINS=config["allowed_logins"],
-        TF_SCRIPTED="true",
         TF_MODEL="synthetic/scripted",
     )
     engine = Engine(Store(pool), github, github, publisher, cluster, engine_config)
