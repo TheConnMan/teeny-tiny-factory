@@ -26,6 +26,7 @@ from test_publish import Fake, encode
 class Repo(Fake):
     merged = 0
     branch = None
+    base = "main"
     entries = []
     pr_num = 9
 
@@ -46,7 +47,7 @@ class Repo(Fake):
     def _make_pull(self):
         return dict(number=self.pr_num, state="closed" if self.merged else "open", merged=bool(self.merged),
                     head=dict(ref=self.branch, sha=self.git("rev-parse", self.branch)),
-                    html_url=f"https://example.test/{self.pr_num}", base=dict(ref="main"))
+                    html_url=f"https://example.test/{self.pr_num}", base=dict(ref=self.base))
 
     def pull(self, number=None, timeout=None):
         return self._make_pull()
@@ -66,8 +67,11 @@ class Repo(Fake):
     def comments(self, number):
         return self.entries.copy() if number == 7 else []
 
-    def merge(self, number, sha):
-        assert self.pr(number)["head"]["sha"] == sha
+    def merge(self, number, sha, base=None):
+        pull = self.pr(number)
+        assert pull["head"]["sha"] == sha
+        if base is not None:
+            assert base == pull["base"]["ref"]
         self.merged += 1
 
 
@@ -476,6 +480,32 @@ def test_merge_waits_for_matching_checks_and_can_cancel(system):
     assert gh.merged == 1
 
 
+def test_deferred_merge_rejects_base_change(system):
+    (a, b), gh, _, _ = system
+    gh.branch = "teeny-tiny/7-1"
+    gh.git("branch", gh.branch)
+    gh.created = True
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    a.sync()
+    sha = gh.pull()["head"]["sha"]
+    assert a.action("merge", 7, {"sha": sha}, "alex")["ticket"]["status"] == "merging"
+    gh.base = "release"
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True)
+    b.sync()
+    assert not gh.merged
+    assert b.state()["tickets"][0]["status"] == "pr_open"
+    with b.store.lock(7) as c:
+        stored = b.store.ticket(c, 7)
+    assert "approval" not in stored and stored["base_branch"] == "release"
+    gh.base = "main"
+    gh.pr = lambda n: dict(gh.pull(), ci="running", mergeable=True)
+    a.sync()
+    assert a.action("merge", 7, {"sha": sha}, "alex")["ticket"]["status"] == "merging"
+    gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True)
+    b.sync()
+    assert gh.merged == 1
+
+
 def test_refused_deferred_merge_is_isolated_and_next_ticket_imports(system):
     (a, _), gh, _, _ = system
     gh.branch = "teeny-tiny/7-1"
@@ -486,7 +516,7 @@ def test_refused_deferred_merge_is_isolated_and_next_ticket_imports(system):
     fields = {"sha": gh.pull()["head"]["sha"]}
     a.action("merge", 7, fields, "alex")
 
-    def refuse(number, sha):
+    def refuse(number, sha, base=None):
         raise ValueError("Branch protection blocked the merge.")
 
     gh.merge = refuse
@@ -522,7 +552,7 @@ def test_blocked_pull_request_is_not_merged(system):
     checks = "passed"
     gh.pr = lambda n: dict(gh.pull(), ci="passed", mergeable=True, mergeable_state="blocked")
     calls = []
-    gh.merge = lambda number, sha: calls.append((number, sha))
+    gh.merge = lambda number, sha, base=None: calls.append((number, sha))
     b.sync()
     assert not calls
     ticket = a.state()["tickets"][0]

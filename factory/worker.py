@@ -538,7 +538,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
                 ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", deadline=deadline)
                 if isinstance(ans.get("tested"), list):
-                    tested.extend(str(x) for x in ans["tested"])
+                    tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
                 if early := _check_early(ans, "outcome", outcome, "implementer"):
                     return finish_early(early)
                 summary = str(ans.get("summary") or summary)

@@ -285,10 +285,12 @@ class GitHub:
         _field(pull["head"], "sha")
         return pull
 
-    def _current(self, number, sha):
+    def _current(self, number, sha, base=None):
         pull = self.pull(number)
         if not sha or pull["head"]["sha"] != sha:
             raise ValueError("The pull request changed. Refresh before continuing.")
+        if base is not None and (pull.get("base") or {}).get("ref") != base:
+            raise ValueError("The pull request base branch changed. Refresh before continuing.")
         return pull
 
     def _runs(self, head):
@@ -300,6 +302,11 @@ class GitHub:
         pull = self.pull(number)
         head = pull["head"]
         checks = self._pages(f"/commits/{head['sha']}/check-runs", "check_runs") + self._runs(head)
+        combined = _json(self._request("GET", f"{self._root}/commits/{head['sha']}/status"))
+        if isinstance(combined, dict) and combined.get("statuses"):
+            state = {"success": ("completed", "success"), "pending": ("in_progress", None)}
+            check_status, conclusion = state.get(combined.get("state"), ("completed", "failure"))
+            checks.append(dict(name="Commit status", status=check_status, conclusion=conclusion))
         ci = ("none" if not checks else "running" if any(c.get("status") != "completed" for c in checks)
               else "passed" if all(c.get("conclusion") in ("success", "neutral", "skipped") for c in checks) else "failed")
         failed = [c["name"] for c in checks if c.get("name") and c.get("conclusion") in ("failure", "timed_out")]
@@ -308,8 +315,8 @@ class GitHub:
         pull.update(ci=ci, ci_url=pull["html_url"].rstrip("/") + "/checks")
         return pull
 
-    def merge(self, number, sha):
-        self._current(number, sha)
+    def merge(self, number, sha, base=None):
+        self._current(number, sha, base=base)
         result = _json(self._request("PUT", f"{self._root}/pulls/{number}/merge", json={"sha": sha}))
         if result.get("merged") is not True:
             raise ValueError("GitHub did not merge the pull request.")
