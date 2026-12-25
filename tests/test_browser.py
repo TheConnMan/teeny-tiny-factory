@@ -997,6 +997,7 @@ def test_admin_scroll_and_workflow_controls(system, tmp_path):
             page = login(browser, origin, "alex", 960, errors)
             page.goto(origin + "/admin")
             pane = page.locator(".admin-wrap")
+            expect(pane).not_to_contain_text("Dependabot alerts")
             pane.hover()
             page.mouse.wheel(0, 3000)
             expect(page.locator(".form-foot")).to_be_in_viewport(timeout=2000)
