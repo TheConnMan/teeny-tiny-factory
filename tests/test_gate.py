@@ -68,7 +68,7 @@ def test_boundary(gate, pool):
     assert gate.post("/result", json=REPORT).status_code == 401
     assert gate.get("/task").status_code == 401
     with pool.connection() as c:
-        row = c.execute("SELECT * FROM jobs JOIN logs ON run=id AND logs.ticket=jobs.ticket").fetchone()
+        row = c.execute("SELECT * FROM jobs JOIN logs ON run=id AND logs.ticket=jobs.ticket WHERE logs.kind='test'").fetchone()
         assert row["ticket"] == 7 and row["body"] == "[redacted]" * 2
         assert row["result"]["summary"] == "[redacted]"
 
@@ -243,9 +243,9 @@ def test_gate_http_rejection_reasons_are_fixed_and_non_secret(gate, pool, monkey
     unconfigured = create_gate(pool, {"TF_MODEL_KEY": "", "TF_MODEL_UPSTREAM": "https://mock.invalid/v1/"}).test_client()
     unconfigured.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
     cases.append((unconfigured.post(CHAT, json=PROMPT), 503, "model provider not configured"))
-    for reply, code, reason in cases:
+    for reply, code, _ in cases:
         assert reply.status_code == code
-        assert reply.json == {"error": f"Request rejected (HTTP {code}: {reason})"}
+        assert reply.json == {"error": "Request rejected"}
         for secret in (GRANT, KEY, "upstream-body-secret"):
             assert secret not in reply.get_data(as_text=True)
 
@@ -338,7 +338,7 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     assert gate.post("/checkpoint", json={"index": 0, "summary": "saved-provider-key",
                                           "files": {"a": encoded}}).status_code == 400
     with pool.connection() as c:
-        assert c.execute("SELECT body FROM logs ORDER BY seq DESC LIMIT 1").fetchone()["body"] == "[redacted]"
+        assert c.execute("SELECT body FROM logs WHERE kind='test' ORDER BY seq DESC LIMIT 1").fetchone()["body"] == "[redacted]"
 
     Connection.status = 302
     assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 502
@@ -949,3 +949,13 @@ def test_openrouter_refreshes_catalog_on_missing_model(pool, monkeypatch):
     assert client.post(CHAT, json=plan).status_code == 200
     assert client.post(CHAT, json=plan).status_code == 200
     assert len([call for call in calls if call[0] == "GET"]) == 2
+
+
+def test_gate_rejection_logs_status(gate, pool, monkeypatch):
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(503, text=KEY + " upstream-private-body")))
+    reply = gate.post(CHAT, json=PROMPT)
+    assert reply.status_code == 502 and reply.json == {"error": "Request rejected"}
+    with pool.connection() as c:
+        rows = c.execute("SELECT kind,body FROM logs WHERE kind='gate' ORDER BY seq").fetchall()
+    assert len(rows) == 1 and rows[0]["body"] == "Gate rejected request (HTTP 502)"
+    assert KEY not in rows[0]["body"] and "upstream-private-body" not in rows[0]["body"]

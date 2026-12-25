@@ -2766,13 +2766,54 @@ function buildAdminView() {
         btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
-    buildWorkflowSection(set), h('div.form-foot',
+    buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
       h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
   return form;
 }
-
+function buildTokensSection() {
+  const name = fieldInput({ id: 'token-name', name: 'name', placeholder: 'ci-agent', autocomplete: 'off', 'data-token-name': '' });
+  const role = h('select.in', { id: 'token-role', name: 'role', 'data-token-role': '' }, ...['viewer', 'member', 'admin'].map((value) => h('option', { value, selected: value === 'member', text: value })));
+  const create = btn('button.btn.sm.primary', { 'data-token-create': '' }, h('span', { text: 'Create token' }));
+  const secret = h('div.field.wide', { 'data-token-secret': '', hidden: true });
+  const list = h('div.tokens-list', { 'data-token-list': '' }, 'Loading tokens…');
+  const load = async () => {
+    try {
+      const rows = (await fetchJson('/api/tokens')).data?.tokens || [];
+      list.replaceChildren(...rows.map((t) => h('div.provider-row', { 'data-token-row': t.id },
+        h('strong.provider-name', h('span', { text: t.name })), h('span', { text: t.role }), btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
+    } catch { list.textContent = 'Tokens unavailable. Reload to retry.'; }
+  };
+  const show = (token) => {
+    const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
+    copy.onclick = () => navigator.clipboard.writeText(token).then(() => showToast('Copied.'), () => window.prompt('Copy this token', token));
+    secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions',
+      fieldInput({ id: 'new-token', value: token, readOnly: true, 'aria-label': 'New API token' }), copy));
+    secret.hidden = false;
+  };
+  create.onclick = async () => {
+    const res = await postAction('/api/tokens', new URLSearchParams({ name: name.value.trim(), role: role.value }));
+    if (!res?.ok) return showToast(res?.error || 'Could not create token.', 'error');
+    name.value = '';
+    show(res.token);
+    showToast('Token created.');
+    await load();
+  };
+  list.addEventListener('click', async (e) => {
+    const button = e.target.closest('[data-token-revoke]');
+    if (!button) return;
+    const res = await postAction('/api/tokens/revoke', new URLSearchParams({ id: button.dataset.tokenRevoke }));
+    if (!res?.ok) return showToast(res?.error || 'Could not revoke token.', 'error');
+    showToast('Token revoked.');
+    await load();
+  });
+  const section = h('section.form-sec.tokens-sec', { 'data-tokens-section': '' }, adminSecHead('API tokens', 'Create a [redacted] for scripts and the MCP endpoint. Copy it when shown; it is never shown again.'),
+    h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name), h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)),
+    h('div.provider-actions', create), secret, list);
+  load();
+  return section;
+}
 function renderAdmin() {
   S.route = 'admin';
   syncLive();
@@ -3055,8 +3096,10 @@ async function init() {
   const ok = await loadState({ initial: true });
   if (ok && S.data?.role === 'admin') await loadSettings();
   if (ok && S.data) {
-    S.detailOpen = !!r.detail;
-    selectRouteTicket(r.ticket);
+    const cur = parsePath();
+    if (cur.route === 'admin') return renderAdmin();
+    S.detailOpen = !!cur.detail;
+    selectRouteTicket(cur.ticket);
     const initTicket = S.selected != null ? findTicket(S.selected) : null;
     if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
     renderInbox();

@@ -560,12 +560,15 @@ def test_running_conflict_row_shows_live_indicator(system, tmp_path):
             expect(indicator).to_be_visible()
             expect(indicator).to_have_text("Fixing conflict")
             assert conflict_row.locator(".row-ico .is-spinning").count() == 0
-            icon_style = conflict_row.locator(".row-ico svg").evaluate(
-                "el => { const s = getComputedStyle(el); return [s.animationName, s.transform]; }")
-            assert icon_style == ["none", "none"], icon_style
-            dot = indicator.evaluate(
-                "el => { const s = getComputedStyle(el, '::before'); return [s.content, s.width, s.animationName]; }")
-            assert dot[0] not in ("none", "normal") and dot[1] == "6px" and dot[2] == "pulse", dot
+            icon_svg = conflict_row.locator(".row-ico svg")
+            expect(icon_svg).to_have_css("animation-name", "none")
+            expect(icon_svg).to_have_css("transform", "none")
+            page.wait_for_function("""() => {
+              const el = document.querySelector('.shelf[data-shelf="working"] .row[data-ticket="81"] .row-live-state.is-live');
+              if (!el) return false;
+              const s = getComputedStyle(el, '::before');
+              return s.content !== 'none' && s.content !== 'normal' && s.width === '6px' && s.animationName === 'pulse';
+            }""")
             assert_row_fits(conflict_row)
 
             for number in (82, 83, 84):
@@ -581,7 +584,10 @@ def test_running_conflict_row_shows_live_indicator(system, tmp_path):
 
             page.emulate_media(reduced_motion="reduce")
             expect(indicator).to_be_visible()
-            assert indicator.evaluate("el => getComputedStyle(el, '::before').animationName") == "none"
+            page.wait_for_function("""() => {
+              const el = document.querySelector('.shelf[data-shelf="working"] .row[data-ticket="81"] .row-live-state.is-live');
+              return Boolean(el) && getComputedStyle(el, '::before').animationName === 'none';
+            }""")
             assert_row_fits(conflict_row)
 
             phone = login(browser, origin, "alex", 360, errors)
@@ -2176,6 +2182,46 @@ def test_needs_rows_render_directly_and_keyboard_reveal(system, tmp_path):
             assert row["y"] >= clip["y"] - 1
             assert row["y"] + row["height"] <= clip["y"] + clip["height"] + 1
             assert page.locator("#side-main").evaluate("el => el.scrollTop") > 0
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_admin_api_tokens_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (1280, 360):
+                page = login(browser, origin, "alex", width, errors)
+                page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+                page.on("dialog", lambda dialog: dialog.accept())
+                page.goto(origin + "/admin")
+                fits(page)
+                section = page.locator(".tokens-sec")
+                expect(section).to_be_visible()
+                section.get_by_label("Token name").fill(f"agent-{width}")
+                section.get_by_label("Role").select_option("member")
+                section.get_by_role("button", name="Create token", exact=True).click()
+                expect(section.locator("[data-token-secret]")).to_be_visible()
+                token = section.get_by_label("New API token").input_value()
+                assert token.startswith("tf_")
+                expect(section).to_contain_text(f"agent-{width}")
+                section.get_by_role("button", name="Copy", exact=True).click()
+                expect(page.locator(".toast")).to_contain_text("Copied")
+                assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 200
+                page.reload()
+                expect(section.locator("[data-token-secret]")).to_be_hidden()
+                assert token not in page.content()
+                row = section.locator("[data-token-row]").filter(has_text=f"agent-{width}")
+                row.get_by_role("button", name="Revoke").click()
+                expect(section.locator("[data-token-row]").filter(has_text=f"agent-{width}")).to_have_count(0)
+                expect(page.locator(".toast")).to_contain_text("revoked")
+                assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 401
+                fits(page)
+                page.close()
             assert not errors
         finally:
             browser.close()
