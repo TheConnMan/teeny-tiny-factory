@@ -847,6 +847,17 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_settings_concurrency_requires_at_least_one(system):
+    (a, _), _, _, _ = system
+    assert a.settings()["max_concurrent"] == 3
+    for value in ("4", "10", "20"):
+        a.action("settings", None, {"max_concurrent": value}, "alex")
+        assert a.settings()["max_concurrent"] == int(value)
+    for value in ("0", "-1"):
+        with pytest.raises(ValueError, match="Enter a whole number of at least one."):
+            a.action("settings", None, {"max_concurrent": value}, "alex")
+
+
 def test_valid_model_accepts_multi_segment_ids():
     from factory.domain import valid_model
 
