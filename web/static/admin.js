@@ -509,7 +509,6 @@ const rules = [
 
 function buildAdminView() {
   const set = S.settings;
-  const sec = (title, desc, body) => h('section.form-sec' + (title === 'Limits' ? '.limits-sec' : ''), adminSecHead(title, desc), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
@@ -518,7 +517,7 @@ function buildAdminView() {
       showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
         buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
-      ...names.map((n) => adminField(byName[n], set[n]))))),
+      ...names.map((n) => adminField(byName[n], set[n]))), title === 'Limits' ? 'limits-sec' : '')),
     adminSection('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
       h('div.form-grid',
         h('div.field.wide', h('label', { for: 'f-auto_merge_level', text: 'Auto-merge impact level' }),
