@@ -1,0 +1,191 @@
+# Custom worker images
+
+Worker Jobs run without network access. Every language toolchain and dependency a
+repository needs must be baked into the worker image before deployment. Extend
+the published base image `ghcr.io/curie-eng/tiny-factory-worker:<tag>` (built by
+`deploy/agent/Dockerfile`) instead of rebuilding the worker from scratch.
+
+## Base image contract
+
+The base image provides:
+
+- Debian Bookworm with `bash`, `curl`, `git`, `nodejs`, `npm`, `python3`,
+  `python3-pytest` and `ripgrep` at `/usr/bin/rg`.
+- `opencode` at `/usr/local/bin/opencode`.
+- User `agent` with UID 1000 and home `/home/agent`.
+- `ENTRYPOINT ["python3", "/app/factory/worker.py"]`.
+
+Every custom image must:
+
+- Never bake repository source or secrets into the image. Copy only dependency
+  manifests and lockfiles from a trusted build context.
+- Install build-time packages as `USER root`, then switch back to `USER agent`
+  before the final `ENTRYPOINT`.
+- Preserve the base `ENTRYPOINT ["python3", "/app/factory/worker.py"]`.
+- Keep caches, toolchains and installed dependencies readable (and where needed
+  writable) by UID 1000.
+- Verify offline readiness with the smoke test below before updating
+  `AGENT_IMAGE`.
+
+## Go
+
+```dockerfile
+FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>
+USER root
+ENV GOPATH=/home/agent/go \
+    GOMODCACHE=/home/agent/go/pkg/mod \
+    GOCACHE=/home/agent/.cache/go-build
+COPY go.mod go.sum /tmp/go-deps/
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends golang-go \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p "$GOMODCACHE" "$GOCACHE" \
+ && cd /tmp/go-deps && go mod download \
+ && chown -R agent:agent /home/agent/go /home/agent/.cache \
+ && rm -rf /tmp/go-deps
+USER agent
+ENTRYPOINT ["python3", "/app/factory/worker.py"]
+```
+
+Offline check example: `GOFLAGS=-mod=readonly go test ./...`.
+
+## Rust
+
+```dockerfile
+FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>
+USER root
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal
+COPY Cargo.toml Cargo.lock /tmp/cargo-deps/
+RUN cd /tmp/cargo-deps && cargo fetch --locked \
+ && chown -R agent:agent "$RUSTUP_HOME" "$CARGO_HOME" \
+ && rm -rf /tmp/cargo-deps
+USER agent
+ENTRYPOINT ["python3", "/app/factory/worker.py"]
+```
+
+Offline check example: `cargo check --offline --locked`.
+
+## Node / TypeScript
+
+The base image includes `nodejs` and `npm`. Pre-populate the npm cache so an
+offline `npm ci` can recreate `node_modules` in the job workspace.
+
+```dockerfile
+FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>
+USER root
+ENV npm_config_cache=/home/agent/.npm
+COPY package.json package-lock.json /tmp/node-deps/
+RUN mkdir -p "$npm_config_cache" \
+ && cd /tmp/node-deps && npm ci --ignore-scripts \
+ && chown -R agent:agent "$npm_config_cache" \
+ && rm -rf /tmp/node-deps
+USER agent
+ENTRYPOINT ["python3", "/app/factory/worker.py"]
+```
+
+Offline check example: `npm ci --offline --ignore-scripts && npm test`.
+
+## Python
+
+The base image includes `python3` and `pytest`. Install project dependencies
+into a shared virtual environment readable by UID 1000, following the
+`deploy/agent/Dockerfile.self-test` pattern of installing pinned dependencies at
+build time.
+
+```dockerfile
+FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>
+USER root
+COPY requirements.txt /tmp/requirements.txt
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3-pip python3-venv \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
+ && chmod -R a+rX /opt/venv \
+ && rm -rf /tmp/requirements.txt
+ENV PATH=/opt/venv/bin:$PATH
+USER agent
+ENTRYPOINT ["python3", "/app/factory/worker.py"]
+```
+
+For `pyproject.toml`, copy it (and the lockfile) instead of
+`requirements.txt` and install with `pip install --no-cache-dir .` from a
+dependency-only build directory, or install the exported pinned requirements.
+Offline check example: `python3 -m pytest -q`.
+
+## Verify offline readiness
+
+Build the custom image from a directory containing only the Dockerfile and
+dependency manifests/lockfiles, then run a smoke test with no network:
+
+```sh
+docker build -t my-worker:test .
+docker run --rm --network=none my-worker:test \
+  python3 -c "import os; assert os.getuid() == 1000; print('offline ok')"
+docker run --rm --network=none my-worker:test \
+  sh -c 'test -x /usr/local/bin/opencode && test -x /usr/bin/rg'
+```
+
+Confirm your language toolchain and dependency check also pass with
+`--network=none`, for example `go test ./...`, `cargo check --offline --locked`,
+`npm ci --offline --ignore-scripts && npm test`, or `python3 -m pytest -q`.
+
+## Update `AGENT_IMAGE`
+
+Push the verified image with an immutable tag or digest, then set `AGENT_IMAGE`
+to that reference and rerun `deploy/ship.sh`. `AGENT_IMAGE` selects the worker
+image deployment-wide for every new job. Keep the previous image pullable until
+in-flight jobs and replacement attempts finish.
+
+## Rebuild on lockfile changes
+
+Keep this workflow in the repository that owns the custom image (for example
+`.github/workflows/worker-image.yml`). It rebuilds and publishes to GHCR when
+the worker Dockerfile or dependency lockfiles change.
+
+```yaml
+name: Worker image
+on:
+  push:
+    branches: [main]
+    paths:
+      - worker/Dockerfile
+      - go.mod
+      - go.sum
+      - Cargo.toml
+      - Cargo.lock
+      - package.json
+      - package-lock.json
+      - requirements.txt
+      - pyproject.toml
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: worker/Dockerfile
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/my-worker:${{ github.sha }}
+```
+
+Use the published `ghcr.io/curie-eng/tiny-factory-worker:<tag>` as the
+`FROM` base in `worker/Dockerfile`.

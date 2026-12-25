@@ -438,37 +438,6 @@ const quickHintText = () => (/Mac|iPhone|iPad|iPod/i.test((navigator.platform ||
   ? '⌘K' : 'Ctrl K');
 const quickInputEl = () => $('#quick-input');
 const quickDialog = $('#quick');
-const allIndices = (str) => Array.from({ length: String(str).length }, (_, i) => i);
-
-function quickFuzzy(query, text) {
-  const q = String(query || '').toLowerCase();
-  const s = String(text || '').toLowerCase();
-  if (!q) return { score: 0, indices: [] };
-  let qi = 0, score = 0, last = -1;
-  const indices = [];
-  for (let i = 0; i < s.length && qi < q.length; i++) {
-    if (s[i] !== q[qi]) continue;
-    indices.push(i);
-    score += 1 + (i === last + 1 ? 2 : 0) + (i === 0 ? 3 : 0) + (i > 0 && /[\s#\-_/]/.test(s[i - 1]) ? 2 : 0);
-    last = i;
-    qi++;
-  }
-  return qi < q.length ? null : { score: score - (s.length - q.length) * 0.01 - indices[0] * 0.05, indices };
-}
-
-function quickHighlight(text, indices) {
-  const frag = document.createDocumentFragment();
-  const set = new Set(indices || []);
-  let buf = '';
-  const flush = () => { if (buf) { frag.appendChild(document.createTextNode(buf)); buf = ''; } };
-  for (let i = 0; i < text.length; i++) {
-    if (set.has(i)) { flush(); frag.appendChild(h('span.quick-hl', { text: text[i] })); }
-    else buf += text[i];
-  }
-  flush();
-  return frag;
-}
-
 function parseGithubRef(input) {
   const raw = String(input || '').trim();
   const looksGh = /github\.com\//i.test(raw)
@@ -505,36 +474,11 @@ function quickCommandsList() {
 const ticketRef = t => t.identifier || '#' + t.number;
 const trackerName = (t) => (!t.identifier ? 'GitHub' : /atlassian\.net|\/browse\//i.test(t.ticket_url || '') ? 'Jira' : 'Linear');
 
-function quickMatchTicket(q, t) {
-  const cands = [
-    [t.title || '(untitled)', 0, 'title'],
-    [ticketRef(t), 0.5, 'num'], ...(Number(t.pr_number) > 0 ? [['#' + t.pr_number, 0.4, 'pr']] : [])
-  ];
-  let best = null;
-  for (const [str, bonus, kind] of cands) {
-    const m = quickFuzzy(q, str);
-    if (m && (!best || m.score + bonus > best.score)) {
-      best = {
-        score: m.score + bonus,
-        titleIndices: kind === 'title' ? m.indices : [],
-        numIndices: kind === 'num' ? m.indices : [],
-        prMatch: kind === 'pr',
-        prIndices: kind === 'pr' ? m.indices : []
-      };
-    }
-  }
-  return best;
-}
-
-const exactMatch = (t, isPr) => (isPr
-  ? { titleIndices: [], numIndices: [], prMatch: true, prIndices: allIndices('#' + t.pr_number) }
-  : { titleIndices: [], numIndices: allIndices(ticketRef(t)), prMatch: false });
-
 function computeQuickItems() {
   const q = S.quick.query.trim();
   const all = S.data ? S.data.tickets : [];
-  const tItem = (ticket, match, exact) => ({
-    kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, match, exact
+  const tItem = (ticket, exact, prMatch = false) => ({
+    kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, exact, prMatch
   });
   if (!q) {
     const seen = new Set(), list = [];
@@ -549,7 +493,7 @@ function computeQuickItems() {
     if (!repo || ref.repo.toLowerCase() !== repo.toLowerCase()) return [{ kind: 'notice', id: 'notice-other-repo', label: 'Not this repo' }];
     const find = (k) => all.find((t) => Number(t[k]) === ref.number);
     const ticket = ref.kind === 'pull' ? (find('pr_number') || find('number')) : (find('number') || find('pr_number'));
-    if (ticket) return [tItem(ticket, exactMatch(ticket, Number(ticket.number) !== ref.number && Number(ticket.pr_number) === ref.number), true)];
+    if (ticket) return [tItem(ticket, true, Number(ticket.number) !== ref.number && Number(ticket.pr_number) === ref.number)];
     const url = `https://github.com/${repo}/${ref.kind === 'pull' ? 'pull' : 'issues'}/${ref.number}`;
     return [{ kind: 'missing', id: 'missing-' + ref.number, label: `#${ref.number} isn't in the factory. Open on GitHub`, url }];
   }
@@ -557,37 +501,36 @@ function computeQuickItems() {
   if (numMatch) {
     const num = Number(numMatch[1]);
     const exact = [
-      ...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, exactMatch(t, false), true)),
-      ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, exactMatch(t, true), true))
+      ...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, true)),
+      ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, true, true))
     ];
     if (exact.length) return exact;
   }
-  const fuzzySort = (arr, fn) => arr.map(fn).filter(Boolean).sort((a, b) => b.match.score - a.match.score);
-  return [
-    ...fuzzySort(all, (t) => { const m = quickMatchTicket(q, t); return m && tItem(t, m); }),
-    ...fuzzySort(quickCommandsList(), (c) => { const m = quickFuzzy(q, c.label); return m && { ...c, match: m }; })
-  ];
+  const needle = q.toLowerCase();
+  const tickets = all.map((t) => {
+    const pr = Number(t.pr_number) > 0 ? '#' + t.pr_number : '';
+    const titleHit = (t.title || '').toLowerCase().includes(needle);
+    const refHit = ticketRef(t).toLowerCase().includes(needle);
+    const prHit = !!pr && pr.includes(needle);
+    return (titleHit || refHit || prHit) && tItem(t, false, prHit && !titleHit && !refHit);
+  }).filter(Boolean);
+  const commands = quickCommandsList().filter((c) => c.label.toLowerCase().includes(needle));
+  return [...tickets, ...commands];
 }
 
 function quickItemContent(it) {
   if (it.kind === 'ticket') {
     const numBase = ticketRef(it.ticket);
-    let numText = numBase;
-    let numIdx = it.match?.numIndices || [];
-    if (it.match?.prMatch && Number(it.ticket.pr_number) > 0) {
-      const prStr = '#' + it.ticket.pr_number;
-      numText = `${numBase} · PR ${prStr}`;
-      numIdx = (it.match.prIndices || []).map((i) => i + numText.indexOf(prStr, numBase.length));
-    }
+    const pr = Number(it.ticket.pr_number);
+    const numText = it.prMatch && pr > 0 ? `${numBase} · PR #${pr}` : numBase;
     return [
       statusIcon(it.ticket, false),
-      h('span.quick-item-title', quickHighlight(it.ticket.title || '(untitled)', it.match?.titleIndices)),
-      h('span.quick-item-num', quickHighlight(numText, numIdx))
+      h('span.quick-item-title', { text: it.ticket.title || '(untitled)' }),
+      h('span.quick-item-num', { text: numText })
     ];
   }
   const ico = it.kind === 'missing' ? 'external' : it.kind === 'notice' ? 'x' : (it.icon || 'arrowRight');
-  const title = it.kind === 'command' ? quickHighlight(it.label, it.match?.indices) : it.label;
-  return [h('span.quick-item-ico', icon(ico, 16)), h('span.quick-item-title', title)];
+  return [h('span.quick-item-ico', icon(ico, 16)), h('span.quick-item-title', { text: it.label })];
 }
 
 function setQuickActive(idx) {
@@ -627,7 +570,13 @@ function renderQuick() {
   setQuickActive(S.quick.active);
 }
 
-function chooseQuick(idx) {
+async function chooseQuick(idx) {
+  if (!S.data) {
+    if (!await loadState({ initial: true }) || !S.data) return;
+    if (!quickDialog.open) return;
+    renderQuick();
+    idx = S.quick.active;
+  }
   const it = S.quick.items[idx];
   if (!it || it.kind === 'notice') return;
   quickDialog.close();
@@ -749,7 +698,7 @@ const updateDocTitle = () => {
   const t = S.selected != null ? findTicket(S.selected) : null;
   setIf(document, 'title', S.route === 'admin' ? 'Admin · Tiny Factory'
     : (S.detailOpen && t) ? `${ticketRef(t)} ${t.title || ''} · Tiny Factory`
-    : 'Decision inbox · Tiny Factory');
+    : 'Tiny Factory');
 };
 
 function announceChange(prev, next) {
@@ -789,7 +738,19 @@ async function loadState(opts = {}) {
     if (etag) S.etag = etag;
     const prev = S.data;
     const prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
+    const prevCleared = new Map((prev?.tickets || [])
+      .filter((t) => t.summary === 'Cleared by you.')
+      .map((t) => [t.number, t]));
+    for (const t of json.tickets) {
+      const p = prevCleared.get(t.number);
+      if (!p || (!t.dismissed && Number(t.updated_at) > Number(p.updated_at))) continue;
+      Object.assign(t, {
+        summary: p.summary, summary_html: p.summary_html, group: p.group,
+        can_dismiss: p.can_dismiss, updated_at: p.updated_at
+      });
+    }
     S.data = json;
+    if (quickDialog.open) renderQuick();
     const nowSel = S.selected != null ? findTicket(S.selected) : null;
     if (nowSel?.status === 'question' && nowSel.can_answer === true && prevSel?.status !== 'question') {
       S.focusAnswerPending = nowSel.number;
@@ -888,37 +849,6 @@ function handleOutputEvent(data) {
   if ((Number(ln.seq) || 0) > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true, true);
   if (mergeOutputLines([ln])) scheduleLiveFlush();
 }
-function handleTicketsEvent(data) {
-  let parsed;
-  try { parsed = JSON.parse(data); } catch { return; }
-  const changed = Array.isArray(parsed) ? parsed : [];
-  if (!changed.length || !S.data) return;
-  let selChanged = null;
-  const pos = new Map(S.data.tickets.map((t, i) => [t.number, i]));
-  for (const nt of changed) {
-    if (!nt || nt.number === undefined) continue;
-    const idx = pos.get(nt.number);
-    if (idx !== undefined) {
-      if (nt.number === S.selected) {
-        selChanged = {
-          before: S.data.tickets[idx].status, after: nt.status,
-          number: nt.number, summary: nt.summary, can_answer: nt.can_answer
-        };
-      }
-      S.data.tickets[idx] = nt;
-    } else { pos.set(nt.number, S.data.tickets.length);
-      S.data.tickets.push(nt);
-    }
-  }
-  S.data.now = Math.floor(nowSec());
-  updateChrome();
-  refreshInbox();
-  if (selChanged && selChanged.before !== selChanged.after) {
-    if (selChanged.after === 'question' && selChanged.can_answer === true) { S.focusAnswerPending = selChanged.number; }
-    setSr(`Ticket #${selChanged.number} is now ${statusWord(selChanged.after)}. ${selChanged.summary || ''}`);
-  }
-}
-
 function openStream(n, reconnect = false) {
   stopLive();
   const notice = $('.connection');
@@ -941,7 +871,7 @@ function openStream(n, reconnect = false) {
   es.addEventListener('online', (ev) => {
     if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); }
   });
-  es.addEventListener('tickets', (ev) => { if (S.stream.es === es) handleTicketsEvent(ev.data); });
+  es.addEventListener('tickets', () => { if (S.stream.es === es) loadState(); });
   es.onerror = () => {
     if (S.stream.es !== es || S.stream.fallbackTimer) return;
     S.stream.disconnected = true;
@@ -1765,10 +1695,12 @@ function buildRow(t) {
   const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
   S.rowSections.set(t.number, group);
   const st = liveStatus(t);
-  const liveState = st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
+  const live = t.status === 'running' && (st.conflict || st.fixing);
+  const liveState = (t.status === 'running' && st.conflict) ? 'Fixing conflict'
+    : st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
     : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
   const c = changeCounts(t);
-  const left = liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
+  const left = liveState ? h('span.row-live-state', { class: live ? 'is-live' : null, 'data-key': 'live', title: liveState, text: liveState })
     : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
     : c ? countsNode(t, 'row-counts', 'counts')
     : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
@@ -1877,8 +1809,9 @@ function renderInbox(opts = {}) {
     view.appendChild(detPane);
   } else {
     const empty = !S.data.tickets.length || !visible.length;
-    detPane.appendChild(h('div.detail-empty',
-      !empty && h('span.empty-k', { text: 'Detail' }), h('h2', { text: empty ? 'All clear.' : 'No ticket selected.' }),
+    detPane.appendChild(h('div.detail-empty.home',
+      h('img.horizon', { src: '/static/horizon.svg', alt: '', 'aria-hidden': 'true' }),
+      h('h2', { text: 'Tiny Factory' }),
       h('p', { text: empty
         ? 'Nothing needs you right now. New work will show up here when it needs a decision.'
         : 'Pick a ticket from the list to see what happened.' })));
@@ -1956,17 +1889,21 @@ function parsePath() {
 }
 
 function selectRouteTicket(ticket) {
-  if (ticket !== null && findTicket(ticket)) {
+  if (ticket === null) {
+    S.missingTicket = null;
+    S.selected = null;
+  } else if (findTicket(ticket)) {
     S.missingTicket = null;
     S.selected = ticket;
-  } else { S.missingTicket = ticket;
-    if (S.selected === null || (ticket === null && !findTicket(S.selected))) S.selected = pickDefault();
+  } else {
+    S.missingTicket = ticket;
+    if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
   }
 }
 
 function resetInboxRoute(push) {
   if (push && (S.route !== 'inbox' || location.pathname !== '/')) history.pushState({}, '', '/');
-  Object.assign(S, { route: 'inbox', detailOpen: false, canGoBack: false, missingTicket: null });
+  Object.assign(S, { route: 'inbox', detailOpen: false, canGoBack: false, selected: null, missingTicket: null });
 }
 
 function openTicket(n, push) {
@@ -2005,7 +1942,6 @@ function setFilter(f) {
 
 function navigateInbox() {
   resetInboxRoute(true);
-  if (S.selected === null || !findTicket(S.selected)) S.selected = pickDefault();
   if (S.data) renderInbox({ preserve: true, resetWindow: isMobile() });
   updateNav();
   updateDocTitle();
@@ -2064,7 +2000,8 @@ function onPopState() {
 function moveSelection(delta) {
   const vis = S.route === 'inbox' && S.data ? visibleTickets() : [];
   if (!vis.length) return;
-  const cur = Math.max(0, vis.findIndex((x) => x.number === S.selected));
+  const idx = vis.findIndex((x) => x.number === S.selected);
+  const cur = idx < 0 ? (delta > 0 ? -1 : vis.length) : idx;
   const t = vis[Math.max(0, Math.min(vis.length - 1, cur + delta))];
   if (!t) return;
   S.selected = t.number;

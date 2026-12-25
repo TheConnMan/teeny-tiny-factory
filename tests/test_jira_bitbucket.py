@@ -484,7 +484,7 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path):
 
     with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
         with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
-            cfg = dict(TF_REPO="org/project", TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true")
+            cfg = dict(TF_REPO="org/project", TF_ALLOWED_LOGINS="alex")
             jobs = Jobs()
             engine = Engine(Store(pool), None, bb, Publisher(bb), jobs, cfg, external=jira)
             engine.ticket_source = "jira"
