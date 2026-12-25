@@ -1,6 +1,6 @@
 import { $, $$, GROUPS, S, SHELF_KEYS, TICKET_TABS, btn, changeCounts, chatAtBottom, clearFinished,
   counts, currentSidebarTicket, displayGroup, doMerge, doPauseToggle, doRetry, doStop,
-  ensureOutputState, errorView, findTicket, fmtAge, fmtClock, fmtFull, groupRows, h, hasStartedBy, icon,
+  ensureOutputState, errorView, findTicket, fmtAge, fmtFull, fmtLiveDuration, groupRows, h, hasStartedBy, icon,
   isMergeStatus, isMobile, isViewer, liveStatus, loadState, matchesMine, mergeShaReady, mineActive,
   navigateAdmin, navigateInbox, nowSec, openTicket, replaceKeeping, requestLeaveAdmin, reviewedSha,
   safeUrl, setFilter, setMineOnly, sidebarTicket, statusIcon, statusRow, storeGet, storeSet,
@@ -279,7 +279,7 @@ function buildRow(t) {
       'aria-label': 'Started by ' + login }, login.slice(0, 2).toUpperCase(), avatarId ? avatarNode(avatarId) : null)
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
   const age = since > 0
-    ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
+    ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtLiveDuration(Math.max(0, nowSec() - since)) })
     : h('span.row-age', { 'data-key': 'age', text: fmtAge(t.updated_at), title: fmtFull(t.updated_at), 'data-age-at': String(t.updated_at) });
   return h('div.row', { class: cls.trim() || null, 'data-ticket': String(t.number), 'data-key': 'row-' + t.number, 'data-group': group },
     h('a.row-link', { href: '/t/' + t.number, 'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null, title },

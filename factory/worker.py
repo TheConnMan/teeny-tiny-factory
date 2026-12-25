@@ -327,6 +327,16 @@ def extract_json(text: str, key: str | None = None) -> dict | None:
             idx = pos + 1
     return preferred or last
 
+def _clean_repo_path(text: object) -> str:
+    s = re.sub(r"^cd\s+(?:/tmp/tf-worker-[^/\s]+/repo|/work/repo)\s*&&\s*", "", str(text or ""))
+    return re.sub(r"(?:/tmp/tf-worker-[^/\s]+/repo|/work/repo)/?", "", s)
+
+def _step_prose(text: str) -> str:
+    data = next((d for k in ("decision", "outcome", "verdict")
+                 if isinstance(d := extract_json(text, k), dict) and k in d), {})
+    return next((v.strip() for f in ("question", "reason", "summary", "verdict", "outcome", "decision")
+                 if isinstance(v := data.get(f), str) and v.strip()), "")
+
 def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | None:
     typ, part = str(ev.get("type") or ""), ev.get("part") if isinstance(ev.get("part"), dict) else ev
     if typ == "step_finish" and part.get("reason") == "stop":
@@ -341,7 +351,7 @@ def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | Non
     if (typ in ("text", "assistant") or part.get("type") == "text") and isinstance(text, str) and text.strip():
         texts.append(text[:262_144])
         del texts[:-32]
-        return ("say", text)
+        return ("say", _step_prose(text) or text)
     if typ in ("tool_use", "tool", "tool_call") or part.get("type") == "tool":
         tool = str(part.get("tool") or part.get("name") or ev.get("tool") or "tool").lower()
         st = part.get("state") if isinstance(part.get("state"), dict) else {}
@@ -349,6 +359,7 @@ def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | Non
         inp = inp if isinstance(inp, dict) else {}
         target = inp.get("filePath") or inp.get("file_path") or inp.get("path") or inp.get("file") or inp.get("pattern") or ""
         cmd = inp.get("command") or inp.get("cmd") or ""
+        target, cmd = _clean_repo_path(target), _clean_repo_path(cmd)
         kind = TOOL_KINDS.get(tool, "raw")
         return ("run", f"Ran {cut(str(cmd or 'command'), 90)}") if kind == "run" else (kind, f"{'Read' if kind == 'read' else 'Edited' if kind == 'edit' else tool} {target or cmd or 'files'}".strip())
     return ("say", text) if typ in ("reasoning", "thinking") and isinstance(text, str) and text.strip() else None

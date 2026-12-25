@@ -302,6 +302,8 @@ export const fmtDuration = (sec) => {
   const [hh, mm, ss] = secParts(sec);
   return hh ? `${hh}h${pad2(mm)}m` : mm ? `${mm}m${pad2(ss)}s` : `${ss}s`;
 };
+export const fmtLiveDuration = (sec, s = Math.max(0, Math.floor(sec))) =>
+  s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
 
 export function stripStaleConflict(text) {
   if (typeof text !== 'string') return '';
