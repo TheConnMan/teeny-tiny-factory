@@ -437,7 +437,7 @@ def create_app(engine, db, config, providers=None):
                 key = base64.urlsafe_b64encode(bytes.fromhex(request.cookies[COOKIE]))
                 token = Fernet(key).decrypt(user["github"]).decode()
             try:
-                result = engine.action(cmd, ticket, fields, user["login"], token=token)
+                result = engine.action(cmd, ticket, fields, user["author"], token=token)
             except ValueError as exc:
                 return error(200, str(exc))
             except BlockingIOError:
