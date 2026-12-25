@@ -36,7 +36,6 @@ class Engine:
                              default_model=model,
                              people=[dict(github=name, chat="") for name in sorted(self.allowed)])
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
-        self.scripted = config.get("TF_SCRIPTED") == "true"
         self.output = store.output
         self.revision = store.revision
 
@@ -781,7 +780,7 @@ class Engine:
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             task = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
-                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}, "scripted": self.scripted}
+                    **{k: t[k] for k in ("number", "title", "body", "kind", "request")}}
             for key in ("prior_question", "prior_summary", "recent_messages"):
                 if t.get(key):
                     task[key] = t[key]

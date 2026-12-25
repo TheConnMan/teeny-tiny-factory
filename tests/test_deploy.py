@@ -9,9 +9,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def instructions(path: Path) -> list[str]:
+def parse_instructions(text: str) -> list[str]:
     result, current = [], ""
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -24,6 +24,10 @@ def instructions(path: Path) -> list[str]:
     if current:
         result.append(current)
     return result
+
+
+def instructions(path: Path) -> list[str]:
+    return parse_instructions(path.read_text(encoding="utf-8"))
 
 
 def dockerignore_patterns():
@@ -214,6 +218,46 @@ def test_engine_image_declares_version_build_arg_and_env():
     assert "ARG TF_VERSION=dev" in steps
     assert "ENV TF_VERSION=${TF_VERSION}" in steps
     assert steps.index("ARG TF_VERSION=dev") < steps.index("ENV TF_VERSION=${TF_VERSION}")
+
+
+def test_worker_guide_documents_base_contract_and_offline_recipes():
+    guide = (ROOT / "WORKERS.md").read_text(encoding="utf-8")
+    for keyword in ("ghcr.io/curie-eng/tiny-factory-worker", "USER agent", "--network=none",
+                    "Go", "Rust", "Node", "Python"):
+        assert keyword in guide
+    assert "WORKERS.md" in (ROOT / "README.md").read_text(encoding="utf-8")
+    deployment = (ROOT / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "WORKERS.md" in deployment
+    assert "ghcr.io/curie-eng/tiny-factory-engine" in deployment
+    assert "ghcr.io/curie-eng/tiny-factory-worker" in deployment
+    blocks = [part.split("```", 1)[0] for part in guide.split("```dockerfile\n")[1:]]
+    recipes = [block for block in blocks if block.startswith("FROM ghcr.io/curie-eng/tiny-factory-worker:<tag>")]
+    assert len(recipes) == 4
+    allowed_copies = {
+        "COPY go.mod go.sum /tmp/go-deps/",
+        "COPY Cargo.toml Cargo.lock /tmp/cargo-deps/",
+        "COPY package.json package-lock.json /tmp/node-deps/",
+        "COPY requirements.txt /tmp/requirements.txt",
+    }
+    for recipe in recipes:
+        steps = parse_instructions(recipe)
+        assert steps[-1] == 'ENTRYPOINT ["python3", "/app/factory/worker.py"]'
+        users = [step.split()[1] for step in steps if step.startswith("USER ")]
+        assert users[0] == "root" and users[-1] == "agent"
+        copies = [step for step in steps if step.startswith("COPY ")]
+        assert copies and all(step in allowed_copies for step in copies)
+    assert "docker run --rm --network=none" in guide
+    assert "paths:" in guide and "worker/Dockerfile" in guide
+    assert "go.sum" in guide and "Cargo.lock" in guide
+    assert "package-lock.json" in guide and "requirements.txt" in guide
+    assert "AGENT_IMAGE" in guide
+
+
+def test_ci_runs_size_boundaries_and_full_suite():
+    workflow = (ROOT / ".github/workflows/check.yml").read_text(encoding="utf-8")
+    for command in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
+                    "python3 -m pytest -q"):
+        assert command in workflow
 
 
 def test_size_budget_exempts_self_test_dockerfile_only(tmp_path, monkeypatch):
