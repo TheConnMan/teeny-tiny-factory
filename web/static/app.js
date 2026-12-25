@@ -940,8 +940,7 @@ function initShellUI() {
   }, { passive: true });
 }
 
-const getWorkOpen = (t, run, isCur) => (typeof S.workOpen[workKey(t.number, run)] === 'boolean'
-  ? S.workOpen[workKey(t.number, run)] : (!!isCur && t.status === 'running'));
+const getWorkOpen = (t, run) => S.workOpen[workKey(t.number, run)] === true;
 const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
   $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
