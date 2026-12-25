@@ -630,35 +630,25 @@ dialog.quick-overlay{
 .tracker-pizza .tracker-step[data-state="live"] .tracker-seg{background:var(--accent)}
 .tracker-pizza .tracker-step[data-state="live"] .tracker-seg::before{content:"";position:absolute;top:0;bottom:0;left:0;width:38%;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--fg) 65%,transparent),transparent);animation:tracker-sweep 1.5s linear infinite;z-index:1}
 @keyframes tracker-sweep{from{transform:translateX(-110%)}to{transform:translateX(280%)}}
-.tracker-pizza .tracker-step.is-newly-live .tracker-seg{animation:tracker-light .4s ease}
-@keyframes tracker-light{0%{opacity:.45;filter:brightness(.7)}100%{opacity:1;filter:none}}
-.tracker-pizza .tracker-step[data-step="ending"][data-end="ok"] .tracker-seg::after{background:var(--ok)}
-.tracker-pizza .tracker-step[data-step="ending"][data-end="question"] .tracker-seg::after{background:var(--note)}
-.tracker-pizza .tracker-step[data-step="ending"]:is([data-end="conflict"], [data-end="warn"]) .tracker-seg::after{background:var(--warn)}
-.tracker-pizza .tracker-step[data-step="ending"][data-end="bad"] .tracker-seg::after{background:var(--bad)}
 .tracker-pizza .tracker-step[data-step="ending"]:is([data-state="conflict"], [data-state="failed"], [data-state="stopped"]) .tracker-seg::after{transform:scaleX(1)}
-.tracker-pizza .tracker-step[data-step="ending"]:is([data-state="conflict"], [data-state="stopped"]) .tracker-seg::after{background:var(--warn)}
-.tracker-pizza .tracker-step[data-step="ending"][data-state="failed"] .tracker-seg::after{background:var(--bad)}
 .tracker-pizza .tracker-label-line{margin-top:6px;font-size:12.5px;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
 .tracker-pizza .tracker-label{font-weight:500;color:var(--fg-2)}
-.tracker-pizza .tracker-time, .tracker-pizza .tracker-focus-time{margin-left:4px;color:var(--muted);font-variant-numeric:tabular-nums}
+.tracker-pizza .tracker-time{margin-left:4px;color:var(--muted);font-variant-numeric:tabular-nums}
 .tracker-pizza .tracker-step[data-state="live"] .tracker-label{color:var(--accent)}
-.tracker-pizza .tracker-step[data-step="ending"][data-end="ok"] .tracker-label{color:var(--ok)}
-.tracker-pizza .tracker-step[data-step="ending"][data-end="question"] .tracker-label{color:var(--note)}
-.tracker-pizza .tracker-step[data-step="ending"][data-end="conflict"] .tracker-label,
-.tracker-pizza .tracker-step[data-step="ending"][data-end="warn"] .tracker-label{color:var(--warn)}
-.tracker-pizza .tracker-step[data-step="ending"][data-end="bad"] .tracker-label{color:var(--bad)}
-.tracker-pizza .tracker-compact-line{display:none;align-items:baseline;gap:12px;min-width:0;margin-top:6px;font-size:12.5px;line-height:1.1}
-.tracker-pizza.is-compact .tracker-label-line{display:none}
-.tracker-pizza.is-compact .tracker-compact-line{display:flex}
-.tracker-pizza .tracker-focus{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2)}
-.tracker-pizza .tracker-focus-label{font-weight:500}
-.tracker-pizza .tracker-count{flex:none;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
-.tracker-pizza .tracker-compact-line[data-state="live"] .tracker-focus{color:var(--accent)}
-.tracker-pizza .tracker-compact-line[data-end="ok"] .tracker-focus{color:var(--ok)}
-.tracker-pizza .tracker-compact-line[data-end="question"] .tracker-focus{color:var(--note)}
-.tracker-pizza .tracker-compact-line[data-end="conflict"] .tracker-focus,.tracker-pizza .tracker-compact-line[data-end="warn"] .tracker-focus{color:var(--warn)}
-.tracker-pizza .tracker-compact-line[data-end="bad"] .tracker-focus{color:var(--bad)}
+.tracker-tracks-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 20px;width:100%;min-width:0}
+.tracker-track{min-width:0;width:100%;display:flex;flex-direction:column;gap:4px}
+.tracker-track-head{display:flex;align-items:center;gap:6px;min-width:0}
+.tracker-track-label,.tracker-checks-label{font:500 10px/1.2 var(--font-data);text-transform:var(--label-case);letter-spacing:var(--label-tracking);color:var(--muted)}
+.tracker-next,.tracker-no-checks{font:11px/1.3 var(--font-data);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracker-pr-line{display:flex;align-items:center;gap:8px;min-width:0;font:12px/1.3 var(--font-data);color:var(--fg-2)}
+.tracker-pr-num{color:var(--fg);text-decoration:none;font-weight:500;white-space:nowrap}
+.tracker-sha,.tracker-check-sha{font-family:var(--font-data);color:var(--muted);white-space:nowrap}
+.tracker-checks{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px;min-width:0}
+.tracker-check{display:flex;align-items:center;gap:8px;min-width:0;font:11px/1.3 var(--font-data);color:var(--muted)}
+.tracker-check-state{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tracker-check[data-ci="passed"] .tracker-check-state{color:var(--ok)}
+.tracker-check[data-ci="failed"] .tracker-check-state{color:var(--bad)}
+@media (max-width:600px){.tracker-tracks-grid{grid-template-columns:minmax(0,1fr)}}
 
 /* ---------- CI status marks, waiting_ci ---------- */
 :root .status-ico[data-state="waiting_ci"]{color:var(--ok)}
@@ -672,8 +662,6 @@ dialog.quick-overlay{
 .ci-mark.is-failed::after{transform:rotate(-45deg)}
 .checks-item .ci-mark{width:10px;height:10px;margin-right:1px;background:transparent}
 .checks-item .ci-mark.is-running{background:transparent}
-.tracker-pizza .tracker-step[data-state="failed"] .tracker-seg::after{transform:scaleX(1);background:var(--bad)}
-.tracker-pizza .tracker-step[data-state="stopped"] .tracker-seg::after{transform:scaleX(1);background:var(--warn)}
 .row.is-gliding{animation:row-glide .36s cubic-bezier(.2,.7,.3,1)}
 @keyframes row-glide{0%{opacity:.35;transform:translateY(7px)}100%{opacity:1;transform:none}}
 
@@ -756,7 +744,7 @@ dialog.quick-overlay{
 .row-num{flex:none;color:var(--muted);font-variant-numeric:tabular-nums}
 .row-right .row-badge{margin-left:0}
 .row-right .row-age{width:4.5ch;min-width:4.5ch;flex:none;margin-left:0;text-align:right;font-variant-numeric:tabular-nums}
-.main-pane .view > .tracker.tracker-pizza{padding:12px 10px 4px;position:static;flex:none;width:100%;max-width:760px;margin:0 auto;border:0;background:var(--bg);overflow:visible}
+.main-pane .view > .tracker{padding:12px 10px 4px;position:static;flex:none;width:100%;max-width:760px;margin:0 auto;border:0;background:var(--bg);overflow:visible}
 .thread-tabbar-wrap{padding:0 10px;flex:none;width:100%;max-width:760px;margin:0 auto;background:var(--bg)}
 .thread-tabbar-wrap .tab-bar{margin:0}
 .tab-panel-body{padding:16px 10px 28px;max-width:760px;margin:0 auto;width:100%}
@@ -782,10 +770,6 @@ dialog.quick-overlay{
   border-color:var(--accent);
 }
 
-.tracker-pizza .tracker-step:is([data-state="off"], [data-state="not_reached"]) .tracker-seg{background:transparent;border:1px dashed var(--line-strong);box-sizing:border-box;opacity:.6}
-.tracker-pizza .tracker-step:is([data-state="off"], [data-state="not_reached"]) .tracker-seg::after{transform:scaleX(0);background:transparent}
-.tracker-pizza .tracker-step:is([data-state="off"], [data-state="not_reached"]) .tracker-seg::before{display:none}
-.tracker-pizza .tracker-step:is([data-state="off"], [data-state="not_reached"]) .tracker-label{color:var(--muted);opacity:.7;font-weight:400}
 .tracker-pizza.is-work-done .tracker-step[data-state="done"] .tracker-seg::after{background:var(--ok)}
 .tracker-pizza.is-work-done .tracker-step[data-state="done"] .tracker-label{color:var(--ok)}
 .thread-head-sub{
@@ -809,7 +793,7 @@ dialog.quick-overlay{
   .tab-btn{padding:10px 0 11px}
   .close-btn{width:36px;min-width:36px;max-width:36px;padding:0}
   .close-btn .action-label,.view-pr-btn .action-label{display:none}
-  .main-pane .view > .tracker.tracker-pizza{padding:10px 22px 2px}
+  .main-pane .view > .tracker{padding:10px 22px 2px}
   .thread-tabbar-wrap{padding:0 22px}
   .tab-panel-body{padding:12px 22px 24px}
   .thread{padding:16px 22px 24px}
@@ -872,7 +856,6 @@ dialog.quick-overlay{
   .status-ico .is-spinning, .ci-mark.is-running, .row.is-gliding{animation:none}
   .main-pane{transition:none}
   .tracker-pizza .tracker-step[data-state="live"] .tracker-seg::before{display:none}
-  .tracker-pizza .tracker-step.is-newly-live .tracker-seg,
   .work-line .live-step.is-newest .step-text,
   .work-line .live-step-group.is-newest > summary .step-text{animation:none}
 }

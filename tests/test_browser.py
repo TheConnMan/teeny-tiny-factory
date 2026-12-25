@@ -1466,3 +1466,115 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             assert not errors
         finally:
             browser.close()
+
+
+def test_two_tracks_costs_checks_and_no_placeholder_on_desktop_and_phone(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    old, new = "a" * 40, "b" * 40
+    seed_tickets(node, [
+        {"number": 90, "title": "Two tracks", "status": "pr_open", "updated_at": now},
+        {"number": 91, "title": "Legacy history", "status": "stopped", "updated_at": now - 1},
+    ])
+    save_ticket(node, 90, run=2, pr_number=9, pr_url="https://example.test/pr/9", head_sha=new,
+                published_sha=new, ci="passed", ci_url="https://example.test/checks", cost_usd=0.03,
+                summary="", ledger={
+                    "1": dict(revision=old, ci="failed", ci_url="old", ended_at=now - 60, cost_usd=0.19, pending_usd=0.01),
+                    "2": dict(revision=new, ci="passed", ci_url="new", ended_at=now, cost_usd=0.03, pending_usd=0),
+                },
+                messages=[{"at": now - 90, "who": "ticket", "name": "Ticket", "text": "Please update this."},
+                          {"at": now - 30, "who": "person", "name": "alex", "text": "Keep the real reply."}],
+                steps=[dict(key="s0", name="Plan", state="done"), dict(key="s1", name="Implement", state="done")])
+    save_ticket(node, 91, run=1, cost_usd=0.19, summary="")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/90")
+            expect(page.locator(".det-meta-cost")).to_contain_text("$0.22")
+            expect(page.locator(".det-meta-run-cost")).to_contain_text("$0.03")
+            expect(page.locator(".cost-unresolved")).to_contain_text("Unresolved")
+            expect(page.locator(".thread-msg.is-agent")).to_have_count(0)
+            expect(page.locator(".thread-msg.is-person")).to_contain_text("Keep the real reply.")
+            expect(page.locator(".tracker-pr-num")).to_contain_text("#9")
+            expect(page.locator(".tracker-sha")).to_have_text(new[:7])
+            expect(page.locator(".tracker-sha")).to_have_attribute("title", new)
+            expect(page.locator(f'.tracker-check[data-revision="{old}"]')).to_have_attribute("data-ci", "failed")
+            expect(page.locator(f'.tracker-check[data-revision="{new}"]')).to_have_attribute("data-ci", "passed")
+            cur = page.locator('.tracker-track[data-track="current"]').bounding_box()
+            pr = page.locator('.tracker-track[data-track="pr"]').bounding_box()
+            assert abs(cur["y"] - pr["y"]) < 8 and pr["x"] > cur["x"] + cur["width"] - 5
+            save_ticket(node, 90, cost_usd=0.05, ledger={
+                "1": dict(revision=old, ci="failed", ci_url="old", ended_at=now - 60, cost_usd=0.19, pending_usd=0),
+                "2": dict(revision=new, ci="passed", ci_url="new", ended_at=now, cost_usd=0.05, pending_usd=0),
+            })
+            expect(page.locator(".det-meta-cost")).to_contain_text("$0.24", timeout=10000)
+            expect(page.locator(".det-meta-run-cost")).to_contain_text("$0.05")
+            page.reload()
+            expect(page.locator(".det-meta-cost")).to_contain_text("$0.24")
+            expect(page.locator(".tracker-tracks-grid")).to_be_visible()
+
+            page.goto(origin + "/t/91")
+            expect(page.locator(".det-meta-cost")).to_contain_text("$0.19")
+            expect(page.locator(".cost-incomplete")).to_contain_text("Incomplete")
+            expect(page.locator(".thread-msg.is-agent")).to_have_count(0)
+
+            phone = login(browser, origin, "alex", 360, errors)
+            phone.goto(origin + "/t/90")
+            fits(phone)
+            pc = phone.locator('.tracker-track[data-track="current"]').bounding_box()
+            pp = phone.locator('.tracker-track[data-track="pr"]').bounding_box()
+            assert pp["y"] > pc["y"]
+            fits(phone)
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_single_active_stage_and_ticket_spend_tracks(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    old, new = "c" * 40, "d" * 40
+    seed_tickets(node, [{"number": 92, "title": "Repair", "status": "running", "updated_at": now}])
+    save_ticket(node, 92, run=2, queued_at=now - 100, started_at=now - 20, contacted_at=now - 10,
+                pr_number=9, pr_url="https://example.test/pr/9", head_sha=old, published_sha=old,
+                ci="running", cost_usd=0.01, ledger={
+                    "1": dict(revision=old, ci="running", ci_url="old", ended_at=now - 200, cost_usd=0.19, pending_usd=0)
+                }, steps=[dict(key="s0", name="Plan", state="live"),
+                          dict(key="s1", name="Implement", state="pending"),
+                          dict(key="check", name="Check", state="pending")])
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/92")
+            expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(1)
+            expect(page.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "live")
+            expect(page.locator('.tracker-step[data-step="wf_s1"]')).to_have_attribute("data-state", "pending")
+            expect(page.locator('.tracker-step[data-step="ci"]')).to_have_count(0)
+            expect(page.locator(".tracker-next")).to_contain_text("Implement")
+            expect(page.locator('.tracker-step[data-step="queued"] .tracker-time')).to_contain_text("1m20s")
+            expect(page.locator(".tracker-sha")).to_have_text(old[:7])
+            expect(page.locator(f'.tracker-check[data-revision="{old}"]')).to_have_attribute("data-current", "true")
+            save_ticket(node, 92, status="pr_open", head_sha=new, published_sha=new, ci="passed",
+                        cost_usd=0.03, steps=[dict(key="s0", name="Plan", state="done"),
+                                              dict(key="s1", name="Implement", state="done"),
+                                              dict(key="check", name="Check", state="done")],
+                        ledger={
+                            "1": dict(revision=old, ci="running", ci_url="old", ended_at=now - 200, cost_usd=0.19, pending_usd=0),
+                            "2": dict(revision=new, ci="passed", ci_url="new", ended_at=now, cost_usd=0.03, pending_usd=0),
+                        })
+            expect(page.locator(".tracker-sha")).to_have_text(new[:7], timeout=10000)
+            expect(page.locator('.tracker-step[data-state="live"]')).to_have_count(0)
+            expect(page.locator(f'.tracker-check[data-revision="{old}"]')).to_have_attribute("data-ci", "running")
+            expect(page.locator(f'.tracker-check[data-revision="{new}"]')).to_have_attribute("data-ci", "passed")
+            expect(page.locator(f'.tracker-check[data-revision="{new}"]')).to_have_attribute("data-current", "true")
+            expect(page.locator(f'.tracker-check[data-revision="{old}"]')).to_have_attribute("data-current", "false")
+            expect(page.locator(".det-meta-cost")).to_contain_text("$0.22")
+            assert not errors
+        finally:
+            browser.close()

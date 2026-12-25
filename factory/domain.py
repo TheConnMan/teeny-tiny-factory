@@ -75,15 +75,45 @@ def restore(comments, bot):
 
 
 def project_pr(t, pr):
+    sha = pr["head"]["sha"]
+    ledger = t.get("ledger") if isinstance(t.get("ledger"), dict) else {}
+    published = t.get("published_sha")
+    if (published and sha != published and t.get("head_sha") != sha
+            and any(isinstance(e, dict) and e.get("revision") == sha for e in ledger.values())):
+        return
     state = "merged" if pr.get("merged_at") or pr.get("merged") else pr["state"]
     ci = pr.get("ci", "none")
     dirty = pr.get("mergeable_state") in ("dirty", "conflict")
     status = ("waiting_ci" if ci == "running" else "pr_open") if state == "open" else state
+    for entry in ledger.values():
+        if isinstance(entry, dict) and entry.get("revision") == sha:
+            entry.update(ci=ci, ci_url=pr.get("ci_url", ""))
     t.update(pr_number=pr["number"], pr_url=pr["html_url"], branch=pr["head"]["ref"],
-             head_sha=pr["head"]["sha"], conflict=dirty, ci=ci, ci_url=pr.get("ci_url", ""),
+             head_sha=sha, conflict=dirty, ci=ci, ci_url=pr.get("ci_url", ""),
              merged_by=(pr.get("merged_by") or {}).get("login", ""), additions=pr.get("additions"),
              deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
              mergeable=pr.get("mergeable") is True and pr.get("mergeable_state") != "blocked", status=status)
+
+
+def ticket_costs(t):
+    def amount(value):
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else None
+    ledger = t.get("ledger") if isinstance(t.get("ledger"), dict) else {}
+    entries = [e for e in ledger.values() if isinstance(e, dict)]
+    total = sum(max(0.0, amount(e.get("cost_usd")) or 0.0) for e in entries)
+    pending = sum(max(0.0, amount(e.get("pending_usd")) or 0.0) for e in entries)
+    current, legacy = amount(t.get("cost_usd")), amount(t.get("legacy_cost_usd"))
+    run, incomplete = str(t.get("run") or ""), bool(t.get("cost_incomplete"))
+    if ledger:
+        total += max(0.0, current) if current is not None and run not in ledger else 0.0
+        total += max(0.0, legacy) if legacy is not None else 0.0
+    elif current is not None or legacy is not None:
+        total += max(0.0, current if current is not None else legacy)
+        if current is None or t.get("status") not in ACTIVE:
+            incomplete = True
+    active = amount(t.get("pending_usd"))
+    pending = max(pending, active) if active and active > 0 else pending
+    return round(total, 6), round(pending, 6), incomplete
 
 
 def view(t, waiting=False, can_reopen=True):
@@ -96,7 +126,9 @@ def view(t, waiting=False, can_reopen=True):
     public = {k: v for k, v in t.items() if k not in ("task", "approval", "sent", "last_comment", "external_id", "external_source")}
     if waiting:
         public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
-    return dict(public, group=group, status="running" if status == "publishing" else status,
+    total, pending, incomplete = ticket_costs(t)
+    return dict(public, total_cost_usd=total, pending_cost_usd=pending, cost_incomplete=incomplete,
+                group=group, status="running" if status == "publishing" else status,
                 can_answer=status == "question", can_stop=active, can_close=opened,
                 can_reopen=can_reopen and status == "closed", can_dismiss=group == "needs",
                 can_message=not active and status not in ("merged", "closed", "merging"),

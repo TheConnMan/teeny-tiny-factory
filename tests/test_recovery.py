@@ -90,3 +90,31 @@ def test_restore_inflight_job(system, tmp_path):
                 assert job["prepared"] and job["progress"] == 1
                 assert c.execute("SELECT checkpoint FROM jobs").fetchone()["checkpoint"] == checkpoint
                 assert store.claim(c, 8, 3, int(time.time())) > job["id"]
+
+
+def test_run_ledger_and_totals_survive_restore(system, tmp_path):
+    from factory.domain import ticket_costs
+
+    (a, _), _, _, pool = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(run=2, cost_usd=0.03, ledger={
+            "1": dict(revision="a" * 40, ci="failed", ci_url="old", ended_at=10, cost_usd=0.19, pending_usd=0.01),
+            "2": dict(revision="b" * 40, ci="passed", ci_url="new", ended_at=20, cost_usd=0.03, pending_usd=0),
+        })
+        a.save(c, ticket)
+    tools = Path(pgserver.__file__).parent / "pginstall/bin"
+    dump = tmp_path / "ledger.dump"
+    subprocess.run([tools / "pg_dump", "-Fc", "-f", dump, pool.conninfo], timeout=20, check=True)
+    with pgserver.get_server(tmp_path / "ledger-restore", cleanup_mode="delete") as target:
+        subprocess.run([tools / "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
+                        "-d", target.get_uri(), dump], timeout=20, check=True)
+        with ConnectionPool(target.get_uri(), kwargs={"row_factory": dict_row}) as restored:
+            store = Store(restored)
+            with restored.connection() as c:
+                ticket = store.ticket(c, 7)
+            assert ticket["ledger"]["1"]["cost_usd"] == pytest.approx(0.19)
+            assert ticket["ledger"]["1"]["pending_usd"] == pytest.approx(0.01)
+            total, pending, incomplete = ticket_costs(ticket)
+            assert total == pytest.approx(0.22) and pending == pytest.approx(0.01) and not incomplete

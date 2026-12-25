@@ -280,8 +280,11 @@ class Engine:
             job = self.store.job(c, n)
             if job:
                 self.cluster.delete(job["id"], job["attempt"])
-            self.store.cancel(c, n)
             t.update(status="stopped", ended_at=now())
+            if job:
+                t.update(cost_usd=job["spent"], pending_usd=job["reserved"] or 0)
+                self._record_run(c, t, job)
+            self.store.cancel(c, n)
         elif cmd == "retry" and view(t)["can_retry"]:
             self.queue(c, t, login, t.get("request", ""), t.get("kind", "work"))
         elif cmd == "cancel_merge" and t["status"] == "merging" and sha == t["head_sha"]:
@@ -318,8 +321,13 @@ class Engine:
     def queue(self, c, t, actor, request="", kind="work"):
         self.store.model_lock(c)
         t.pop("unconfirmed", None)
+        ts = now()
+        if not t.get("ledger") and isinstance(t.get("cost_usd"), (int, float)) and not t.get("legacy_cost_usd"):
+            t["legacy_cost_usd"] = t["cost_usd"]
+            t["cost_incomplete"] = True
         t.update(status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
-                 summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
+                 summary="", question="", failure="", queued_at=ts, started_at=None, contacted_at=None,
+                 cost_usd=None, pending_usd=0, ended_at=0, updated_at=ts)
 
     def sync(self):
         started = time.time()
@@ -510,12 +518,25 @@ class Engine:
             except Exception:
                 continue
 
+    def _record_run(self, c, t, job):
+        run = t.get("run", 0)
+        if not job or not run:
+            return
+        t.setdefault("ledger", {})[str(run)] = dict(
+            revision=t.get("published_sha") or t.get("head_sha") or "", ci=t.get("ci", "none"),
+            ci_url=t.get("ci_url", ""), ended_at=t.get("ended_at") or now(),
+            cost_usd=round(float(job["spent"] or 0), 6), pending_usd=round(float(job["reserved"] or 0), 6))
+
     def fail(self, c, t, reason):
-        self.store.cancel(c, t["number"])
+        job = self.store.job(c, t["number"])
         for step in t.get("steps", []):
             if step["state"] == "live":
                 step["state"] = "done"
         t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
+        if job:
+            t.update(cost_usd=job["spent"], pending_usd=job["reserved"] or 0)
+            self._record_run(c, t, job)
+        self.store.cancel(c, t["number"])
 
     def advance(self, c, t):
         n = t["number"]
@@ -531,10 +552,15 @@ class Engine:
             plan = workflow(s["workflow"])
             plan["steps"][:-1] = s["workflow_steps"]
             models = [step.get("model") or s["default_model"] for step in s["workflow_steps"]]
-            job_id = self.store.claim(c, n, s["max_concurrent"], now())
+            ts = now()
+            job_id = self.store.claim(c, n, s["max_concurrent"], ts)
             if not job_id:
                 return
-            t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0)+1, updated_at=now(),
+            if not t.get("ledger") and isinstance(t.get("cost_usd"), (int, float)):
+                t["legacy_cost_usd"] = t["cost_usd"]
+                t["cost_incomplete"] = True
+            t.update(status="running", cost_usd=None, pending_usd=0, started_at=ts, contacted_at=None,
+                     queued_at=t.get("queued_at") or ts, run=t.get("run", 0)+1, updated_at=ts,
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             t["task"] = {**plan, "worker_image": self.cluster.image, **{k: s[k] for k in ("default_model", "spend_limit_usd", "auto_ci")},
@@ -543,6 +569,8 @@ class Engine:
         job = self.store.job(c, n)
         if not job:
             return self.fail(c, t, "The job record is missing.")
+        if job["contacted"] and not t.get("contacted_at"):
+            t["contacted_at"] = job["contacted"]
         deadline = job["deadline"]
         if deadline is None:
             task = job["task"] or t.get("task") or {}
@@ -568,6 +596,7 @@ class Engine:
             self.store.prepare(c, n, source, meta, task, deadline)
             return
         t["cost_usd"] = job["spent"]
+        t["pending_usd"] = job["reserved"] or 0
         contacted = job["contacted"]
         if contacted and now() - max(job["touched"], contacted) > 1800:
             self.cluster.delete(job["id"], job["attempt"])
@@ -625,4 +654,6 @@ class Engine:
                 self.tracker.comment(n, marker + "\n" + text, marker)
             t.update(status=status, question=text if status == "question" else "",
                      failure=text if status == "failed" else "")
+        t["pending_usd"] = job["reserved"] or 0
+        self._record_run(c, t, job)
         self.store.cancel(c, n)

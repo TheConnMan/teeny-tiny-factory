@@ -1250,3 +1250,119 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     ticket = node.state()["tickets"][0]
     assert ticket["cost_usd"] == pytest.approx(0.1841)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
+
+
+def test_run_spend_ledger_counts_once(system):
+    (a, b), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.19")
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["ledger"]["1"]["cost_usd"] == pytest.approx(0.19)
+    assert ticket["total_cost_usd"] == pytest.approx(0.19)
+    assert not ticket["cost_incomplete"]
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        a.queue(c, t, "alex", "Update", "work")
+        a.save(c, t)
+    ticket = a.state()["tickets"][0]
+    assert ticket["total_cost_usd"] == pytest.approx(0.19) and ticket["cost_usd"] is None
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.03")
+    finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["total_cost_usd"] == pytest.approx(0.22)
+    assert set(ticket["ledger"]) == {"1", "2"}
+    assert ticket["ledger"]["2"]["cost_usd"] == pytest.approx(0.03)
+    for _ in range(2):
+        b.sync()
+        a.tick()
+    assert a.state()["tickets"][0]["total_cost_usd"] == pytest.approx(0.22)
+
+    with a.store.lock(8) as c:
+        a.store.save(c, dict(number=8, title="Legacy", body="Old", created_at=100, updated_at=100,
+                             status="stopped", started_by="alex", run=1, cost_usd=0.19,
+                             request="", kind="work", steps=[], messages=[]))
+    legacy = next(t for t in a.state()["tickets"] if t["number"] == 8)
+    assert legacy["total_cost_usd"] == pytest.approx(0.19) and legacy["cost_incomplete"]
+    a.action("retry", 8, {}, "alex")
+    assert next(t for t in a.state()["tickets"] if t["number"] == 8)["cost_incomplete"]
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.03 WHERE ticket=8")
+    finish_pr(a, jobs, pool, {"README.md": encode("legacy\n")})
+    legacy = next(t for t in a.state()["tickets"] if t["number"] == 8)
+    assert legacy["total_cost_usd"] == pytest.approx(0.22) and legacy["cost_incomplete"]
+
+
+def test_stop_and_fail_snapshot_settled_and_pending_once(system):
+    (a, b), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.05, reserved=0.02")
+    b.tick()
+    a.action("stop", 7, {}, "alex")
+    ticket = a.state()["tickets"][0]
+    entry = ticket["ledger"]["1"]
+    assert entry["cost_usd"] == pytest.approx(0.05) and entry["pending_usd"] == pytest.approx(0.02)
+    assert ticket["total_cost_usd"] == pytest.approx(0.05)
+    assert ticket["pending_cost_usd"] == pytest.approx(0.02)
+    b.sync()
+    b.tick()
+    assert a.state()["tickets"][0]["total_cost_usd"] == pytest.approx(0.05)
+    assert a.state()["tickets"][0]["pending_cost_usd"] == pytest.approx(0.02)
+
+    a.action("retry", 7, {}, "alex")
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.04, deadline=0")
+    b.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "failed"
+    assert ticket["ledger"]["2"]["cost_usd"] == pytest.approx(0.04)
+    assert ticket["total_cost_usd"] == pytest.approx(0.09)
+    b.sync()
+    assert a.state()["tickets"][0]["total_cost_usd"] == pytest.approx(0.09)
+
+
+def test_queue_claim_and_contact_times_are_separate(system, monkeypatch):
+    (a, b), _, jobs, pool = system
+    clock = [1000]
+    monkeypatch.setattr("factory.engine.now", lambda: clock[0])
+    a.sync()
+    with a.store.lock(7) as c:
+        assert a.store.ticket(c, 7)["queued_at"] == 1000
+    clock[0] = 1060
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["queued_at"] == 1000 and ticket["started_at"] == 1060
+    assert ticket["contacted_at"] is None
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET contacted=1075 WHERE ticket=7")
+    clock[0] = 1080
+    b.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["contacted_at"] == 1075
+    assert ticket["queued_at"] == 1000 and ticket["started_at"] == 1060
+
+
+def test_checks_are_revision_scoped_and_stale_events_ignored():
+    from factory.domain import project_pr
+    old, new = "a" * 40, "b" * 40
+    t = dict(pr_number=9, pr_url="https://example.test/9", published_sha=new, head_sha=new,
+             status="waiting_ci", ci="running", ci_url="https://example.test/checks",
+             ledger={"1": dict(revision=old, ci="failed", ci_url="old", ended_at=1, cost_usd=0.1, pending_usd=0),
+                     "2": dict(revision=new, ci="running", ci_url="https://example.test/checks", ended_at=2,
+                               cost_usd=0.2, pending_usd=0)})
+    pr = dict(number=9, state="open", html_url="https://example.test/9", head=dict(ref="teeny-factory/7-1", sha=old),
+              base=dict(ref="main"), ci="failed", ci_url="old")
+    project_pr(t, pr)
+    assert t["head_sha"] == new and t["ci"] == "running"
+    pr.update(head=dict(ref="teeny-factory/7-1", sha=new), ci="passed", ci_url="new")
+    project_pr(t, pr)
+    assert t["head_sha"] == new and t["ci"] == "passed"
+    assert t["ledger"]["2"]["ci"] == "passed" and t["ledger"]["1"]["ci"] == "failed"

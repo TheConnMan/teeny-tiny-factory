@@ -1490,37 +1490,27 @@ const TRACKER_ENDS = {
 
 function computeTracker(t) {
   const status = t.status, running = status === 'running', queued = status === 'queued';
-  const hasPr = Number(t.pr_number || 0) > 0;
-  const created = Number(t.created_at || 0), startedAt = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
+  const active = ['queued', 'running', 'publishing'].includes(status), hasPr = Number(t.pr_number || 0) > 0;
+  const created = Number(t.created_at || 0), queuedAt = Number(t.queued_at || created || 0);
+  const startedAt = Number(t.started_at || 0), contactedAt = Number(t.contacted_at || 0), ended = Number(t.ended_at || 0);
   const step = (key, label, state, tone, extra = {}) => ({ key, label, state, tone, sub: '', liveSince: null, end: '', ...extra });
-  const steps = [step('queued', 'Queued', queued ? 'live' : created ? 'done' : 'pending', queued ? 'accent' : created ? 'ok' : 'muted', {
-    liveSince: queued ? (created || null) : null,
-    sub: !queued && created && startedAt > created ? fmtDuration(startedAt - created) : ''
+  const qEnd = startedAt || (!active ? ended || nowSec() : 0);
+  const steps = [step('queued', 'Queued', queued ? 'live' : queuedAt ? 'done' : 'pending', queued ? 'accent' : queuedAt ? 'ok' : 'muted', {
+    liveSince: queued ? (queuedAt || null) : null, sub: !queued && queuedAt && qEnd >= queuedAt ? fmtDuration(qEnd - queuedAt) : ''
   })];
-  const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
-  const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
-  if (wfSteps.length) {
-    wfSteps.forEach((wf, i) => {
-      const state = String(wf.state || 'pending'), rs = state === 'live' && !running ? 'done' : state;
-      const valid = ['live', 'done', 'failed'].includes(rs) ? rs : 'pending';
-      steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), valid,
-        { live: 'accent', done: 'ok', failed: 'bad' }[valid] || 'muted',
-        { sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
-    });
-  }
-  const noPrEnd = status === 'question' || status === 'no_pr' || ((status === 'failed' || status === 'stopped') && !hasPr);
-  const prDone = hasPr || ['pr_open', 'waiting_ci', 'merged', 'closed'].includes(status) || fixingCi;
-  if (!noPrEnd) steps.push(status === 'pr_open' && hasMergeConflict(t)
-    ? step('pr', 'Conflicts', 'conflict', 'warn', { end: 'conflict' })
-    : step('pr', 'PR open', prDone ? 'done' : 'pending', prDone ? 'ok' : 'muted', {
-      title: prDone && ended ? 'PR open ' + fmtTime(ended) : null, end: prDone ? 'ok' : ''
-    }));
-  const ciSpec = noCi ? ['No CI', 'off', 'muted'] : noPrEnd ? ['CI', 'not_reached', 'muted']
-    : fixingCi ? ['Fixing CI', 'live', 'accent', { liveSince: startedAt || null }]
-    : (status === 'waiting_ci' || status === 'merging' || ci.state === 'running') ? ['Waiting on CI', 'live', 'accent']
-    : ci.state === 'passed' ? ['CI passed', 'done', 'ok'] : ci.state === 'failed' ? ['CI failed', 'failed', 'bad']
-    : ['CI', 'pending', 'muted'];
-  if (!noPrEnd && !noCi) steps.push(step('ci', ...ciSpec));
+  let liveSeen = false;
+  (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key)).forEach((wf, i) => {
+    let state = String(wf.state || 'pending');
+    if (state === 'live' && !running) state = active ? 'pending' : 'done';
+    if (state === 'live' && liveSeen) state = 'pending';
+    if (state === 'live') liveSeen = true;
+    const valid = ['live', 'done', 'failed'].includes(state) ? state : 'pending';
+    steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), valid,
+      { live: 'accent', done: 'ok', failed: 'bad' }[valid] || 'muted',
+      { liveSince: valid === 'live' ? (contactedAt || startedAt || null) : null,
+        sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
+  });
+  const noPrEnd = ['question', 'no_pr'].includes(status) || (['failed', 'stopped'].includes(status) && !hasPr);
   if (noPrEnd) {
     const [lab, st, tone, end] = TRACKER_ENDS[status] || ['Result', 'done', 'muted', ''];
     steps.push(step('ending', lab, st, tone, { sub: ended ? fmtTime(ended) : '', end }));
@@ -1530,70 +1520,68 @@ function computeTracker(t) {
       sub: (closed || merged) && ended ? fmtTime(ended) : '', end: closed ? 'closed' : merged ? 'ok' : ''
     }));
   }
-  const workDone = !noPrEnd && !fixingCi
-    && (status === 'pr_open' || status === 'merged') && !hasMergeConflict(t)
+  const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
+  const workDone = !noPrEnd && !fixingCi && (status === 'pr_open' || status === 'merged') && !hasMergeConflict(t)
     && !(Array.isArray(t.steps) && t.steps.some((s) => s?.state === 'failed'))
     && ci.state !== 'failed' && (noCi || ci.state === 'passed');
   return { steps, workDone };
 }
 
-function layoutTracker(el) {
-  if (!el?._info || !el.isConnected) return;
-  const { steps } = el._info;
-  if (!steps.length) return;
-  const col = ((el.clientWidth || 700) - 3 * (steps.length - 1)) / steps.length;
-  const ctx = (layoutTracker._ctx ||= document.createElement('canvas').getContext('2d'));
-  const labelEl = $('.tracker-label', el);
-  let fits = true;
-  for (const st of steps) {
-    const tStr = st.state === 'live' && st.liveSince ? '59s' : st.sub;
-    const txt = st.label + (tStr ? ' ' + tStr : '');
-    let w = txt.length * 7.5;
-    if (ctx) {
-      const cs = labelEl && getComputedStyle(labelEl);
-      ctx.font = cs?.fontSize && cs?.fontFamily
-        ? `${cs.fontWeight || '500'} ${cs.fontSize} ${cs.fontFamily}` : '500 12.5px monospace';
-      w = ctx.measureText(txt).width;
-    }
-    if (w > Math.max(24, col - 2)) { fits = false; break; }
+function buildPrTrack(t) {
+  const ledger = t.ledger && typeof t.ledger === 'object' ? t.ledger : {}, checks = new Map();
+  for (const key of Object.keys(ledger).sort((a, b) => Number(a) - Number(b))) {
+    const e = ledger[key];
+    if (e?.revision) checks.set(e.revision, { revision: e.revision, ci: e.ci || 'none' });
   }
-  el.classList.toggle('is-compact', isMobile() || !fits);
+  const head = String(t.head_sha || t.published_sha || '');
+  if (head && !checks.has(head) && (t.ci || t.pr_number)) checks.set(head, { revision: head, ci: t.ci || 'none' });
+  const entries = Array.from(checks.values()), prUrl = safeUrl(t.pr_url), prLabel = t.pr_number ? 'PR #' + t.pr_number : 'No PR';
+  const prNode = t.pr_number && prUrl
+    ? extLink(prUrl, 'a.tracker-pr-num', { title: `Open PR #${t.pr_number} on GitHub` }, h('span', { text: prLabel }))
+    : h('span.tracker-pr-num', { text: prLabel });
+  const shaNode = h('span.tracker-sha', head ? { title: head, 'data-sha': head, text: head.slice(0, 7) } : { text: 'No revision' });
+  const labels = { running: 'running', passed: 'passed', failed: 'failed', none: 'no checks' };
+  const checksNode = entries.length
+    ? h('ul.tracker-checks', { 'aria-label': 'Checks by revision' }, ...entries.map((e) => {
+      const state = ['running', 'passed', 'failed'].includes(e.ci) ? e.ci : 'none', current = e.revision === head, label = labels[state];
+      return h('li.tracker-check', {
+        class: current ? 'is-current' : null, 'data-revision': e.revision, 'data-ci': e.ci || 'none',
+        'data-current': String(current), title: `${e.revision} · ${label}`
+      }, h('span.tracker-check-sha', { title: e.revision, text: e.revision.slice(0, 7) }),
+      h('span.tracker-check-state', { text: label }));
+    }))
+    : h('span.tracker-no-checks', { text: 'No checks yet' });
+  return h('div.tracker-track.tracker-pr', { 'data-track': 'pr' },
+    h('div.tracker-track-head', h('span.tracker-track-label', { text: 'Pull request' })),
+    h('div.tracker-pr-line', prNode, shaNode),
+    h('div.tracker-checks-label', { text: entries.length > 1 ? 'Previous checks' : 'Checks' }), checksNode);
 }
 
 function buildTracker(t) {
-  const info = computeTracker(t), prev = S.trackerPrev[t.number] || {};
+  const info = computeTracker(t);
   const liveIdx = info.steps.findIndex((s) => s.state === 'live'), focusIdx = liveIdx >= 0 ? liveIdx : info.steps.length - 1;
   const timeOf = (st) => (st.state === 'live' && st.liveSince ? fmtDuration(Math.max(0, nowSec() - st.liveSince)) : st.sub || '');
-  const titleOf = (st, tm = timeOf(st)) => st.title || (st.label + (tm ? ' ' + tm : ''));
   const list = h('ol.tracker-steps', { 'data-count': String(info.steps.length) },
     info.steps.map((st, idx) => {
-      const tm = timeOf(st), full = titleOf(st, tm);
-      const newly = prev[st.key] && prev[st.key] !== 'live' && st.state === 'live';
+      const tm = timeOf(st), full = st.title || (st.label + (tm ? ' ' + tm : ''));
       return h('li.tracker-step', {
-        class: [idx === focusIdx && 'is-focus-label', newly && 'is-newly-live'],
+        class: idx === focusIdx ? 'is-focus-label' : null,
         'data-key': 'tracker-' + st.key, 'data-step': st.key, 'data-state': st.state,
         'data-tone': st.tone, 'data-end': st.end || null, 'aria-current': st.state === 'live' ? 'step' : null
-      },
-        h('span.tracker-seg', { 'aria-hidden': 'true' }),
+      }, h('span.tracker-seg', { 'aria-hidden': 'true' }),
         h('div.tracker-label-line', { title: full, 'aria-label': full },
           h('span.tracker-label', { text: st.label }),
           h('span.tracker-time', { hidden: !tm, 'data-live-since': st.state === 'live' && st.liveSince ? String(st.liveSince) : null, text: tm || null })));
     }));
-  S.trackerPrev[t.number] = Object.fromEntries(info.steps.map((s) => [s.key, s.state]));
-  const f = info.steps[focusIdx], ft = f ? timeOf(f) : '', ff = f ? titleOf(f, ft) : '';
-  const el = h('section.tracker.tracker-pizza', {
+  const nextIdx = info.steps.findIndex((s, i) => i > (liveIdx >= 0 ? liveIdx : focusIdx) && s.state === 'pending');
+  const next = nextIdx >= 0 ? info.steps[nextIdx].label : '';
+  const el = h('section.tracker.tracker-tracks.tracker-pizza', {
     class: info.workDone ? 'is-work-done' : null, 'data-tracker': '', 'data-key': 'tracker', 'aria-label': 'Progress'
-  },
-    list,
-    h('div.tracker-compact-line', { title: f ? `${ff}, ${focusIdx + 1} of ${info.steps.length}` : null,
-      'data-state': f?.state || null, 'data-end': f?.end || null },
-      h('span.tracker-focus', { title: ff, 'aria-label': ff },
-        h('span.tracker-focus-label', { text: f?.label || '' }),
-        h('span.tracker-focus-time', { hidden: !ft, 'data-live-since': f?.state === 'live' && f.liveSince ? String(f.liveSince) : null, text: ft || null })),
-      h('span.tracker-count', { text: f ? `${focusIdx + 1} of ${info.steps.length}` : '' })));
-  el._info = info;
-  layoutTracker(el);
-  requestAnimationFrame(() => layoutTracker(el));
+  }, h('div.tracker-tracks-grid',
+    h('div.tracker-track.tracker-current', { 'data-track': 'current' },
+      h('div.tracker-track-head', h('span.tracker-track-label', { text: 'Current step' })), list,
+      h('div.tracker-next', { 'data-next-step': next, hidden: !next, text: next ? `Next: ${next}` : '' })),
+    buildPrTrack(t)));
   return el;
 }
 
@@ -1675,12 +1663,18 @@ function buildMetaLine(t) {
   const models = Array.isArray(t.models) ? t.models : [];
   const costTitle = models.length
     ? `${models.length === 1 ? 'Model' : 'Models'}: ${models.join(', ')}` : 'Model: none recorded';
+  const total = Number.isFinite(t.total_cost_usd) ? t.total_cost_usd : t.cost_usd;
+  const runCost = Number.isFinite(t.cost_usd) ? t.cost_usd : (Number(t.run) > 0 ? 0 : null), pending = Number.isFinite(t.pending_cost_usd) ? t.pending_cost_usd : 0;
   return h('div.det-meta', { 'aria-label': 'Ticket summary' },
     link(tUrl, 'ticket', ticketRef(t), tUrl ? `Open ticket ${ticketRef(t)} on ${trackerName(t)}` : `Ticket ${ticketRef(t)}`),
     prUrl && link(prUrl, 'prOpen', t.pr_number ? '#' + t.pr_number : 'PR', `Open PR${t.pr_number ? ' #' + t.pr_number : ''} on GitHub`),
     prUrl && countsNode(t, 'det-meta-item det-meta-counts'),
-    t.cost_usd != null && h('span.det-meta-item.det-meta-cost', { title: costTitle },
-      icon('cost', 12), h('span', { text: fmtCost(t.cost_usd) })));
+    total != null && h('span.det-meta-item.det-meta-cost', { title: `Ticket total · ${costTitle}` },
+      icon('cost', 12), h('span', { text: fmtCost(total) })),
+    runCost != null && h('span.det-meta-item.det-meta-run-cost', { title: 'Settled cost for this run' },
+      h('span', { text: `This run ${fmtCost(runCost)}` })),
+    t.cost_incomplete && h('span.det-meta-item.cost-incomplete', { title: 'Earlier run costs were not retained.' }, h('span', { text: 'Incomplete history' })),
+    pending > 0 && h('span.det-meta-item.cost-unresolved', { title: 'Pending charges are not included in settled spend.' }, h('span', { text: `Unresolved ${fmtCost(pending)}` })));
 }
 
 function buildThreadMessage(m) {
@@ -1776,16 +1770,14 @@ function buildThread(t) {
   for (const r of Array.from(stats.keys()).sort((a, b) => a - b)) add(stats.get(r).start, 1, buildWorkLine(t, r));
   if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
     const reason = t.status === 'no_pr' ? (t.summary || 'No pull request was needed for this ticket.') : '';
-    const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure
-      : (t.status === 'queued' ? '' : ((STATUS_WORD[t.status] || t.status) + '.'))));
-    const parts = [];
+    const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure : ''));
     const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));
-    if (showSum) parts.push(mdEl('div', 'md', sumTxt, true));
     const out = buildOutcome(t);
-    if (out) parts.push(out);
-    if (parts.length) add(Number(t.ended_at || 0) || nowSec(), 3,
-      h('div.thread-msg.is-agent', h('div.msg-meta', h('span.msg-who', { text: 'Agent' })), h('div.thread-reply', ...parts)));
+    if (showSum) add(Number(t.ended_at || 0) || nowSec(), 3,
+      h('div.thread-msg.is-agent', h('div.msg-meta', h('span.msg-who', { text: 'Agent' })),
+        h('div.thread-reply', mdEl('div', 'md', sumTxt, true), out)));
+    else if (out) add(Number(t.ended_at || 0) || nowSec(), 3, out);
   }
   entries.sort((a, b) => (a.at - b.at) || (a.prio - b.prio)).forEach((e) => wrap.appendChild(e.node));
   return wrap;
@@ -3502,9 +3494,8 @@ function bindEvents() {
     }
   });
   addEventListener('popstate', onPopState);
-  addEventListener('resize', () => { $('#side-main')?.onscroll?.(); $$('[data-tracker]').forEach(layoutTracker); });
+  addEventListener('resize', () => { $('#side-main')?.onscroll?.(); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
-    $$('[data-tracker]').forEach(layoutTracker);
     if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
   });
 }
