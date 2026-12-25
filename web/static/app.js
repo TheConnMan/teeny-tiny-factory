@@ -1,9 +1,7 @@
 /* Tiny Factory app · plain module, no library, no outside requests */
 
 const KEYS = {
-  mode: 'ttf.mode.v1',
   shelfQ: 'ttf.shelf.queued', shelfW: 'ttf.shelf.working', shelfM: 'ttf.shelf.merging', shelfC: 'ttf.shelf.ci',
-  sidebarW: 'ttf.sidebar.w', sidebarH: 'ttf.sidebar.hidden',
   folds: 'ttf.folds.v1', tab: 'ttf.tab.v2', mine: 'ttf.mine.v1', workOpen: 'ttf.workopen.v1'
 };
 const SHELF_KEYS = [['review', 'ttf.shelf.review'], ['queued', KEYS.shelfQ], ['working', KEYS.shelfW], ['merging', KEYS.shelfM], ['ci', KEYS.shelfC]];
@@ -20,8 +18,6 @@ const ICONS = {
   x: 'M3.5 3.5l9 9M12.5 3.5l-9 9',
   plus: 'M8 3.5v9M3.5 8h9',
   sliders: 'M2.5 4.5h5.5M10.5 4.5h3M2.5 8h2M7 8h6.5M2.5 11.5h7M12 11.5h1.5M8 3.2v2.6M5 6.7v2.6M9.5 10.2v2.6',
-  sun: ['M8 5.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z', 'M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1'],
-  moon: 'M12.8 9.7A5.2 5.2 0 0 1 6.3 3.2a5.6 5.6 0 1 0 6.5 6.5z',
   closedPr: ['M4 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', 'M4 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', 'M4 5.5v5', 'M12 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', 'M12 5.5c0 1.7-1.4 2.6-2.8 3.4', 'M9.5 9.5l4.5 4.5M14 9.5l-4.5 4.5'],
   play: 'M5 3.6v8.8L12 8z',
   pause: 'M5.2 3.8v8.4M10.8 3.8v8.4',
@@ -71,8 +67,7 @@ const S = {
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
-  liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {}, workRawOpen: {},
-  mode: 'dark', themeToastTimer: null,
+  liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {},
   quick: { query: '', active: 0, items: [] },
   answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(), reviewed: new Map(),
@@ -253,42 +248,6 @@ const errorView = (eyebrow, heading, text, action) =>
       h('span.empty-k', { text: eyebrow }), h('h1', { text: heading }),
       h('p', { text }),
       btn('button.btn.primary', { 'data-action': action }, icon('retry'), h('span', { text: 'Try again' }))));
-
-/* ---------- theme (Dusk light / dark only) ---------- */
-
-function syncThemeUI() {
-  const modeBtn = $('[data-theme-mode-toggle]');
-  if (!modeBtn) return;
-  const dark = S.mode !== 'light';
-  const label = dark ? 'Switch to light' : 'Switch to dark';
-  modeBtn.title = label;
-  modeBtn.setAttribute('aria-label', label);
-  modeBtn.replaceChildren(icon(dark ? 'moon' : 'sun', 16));
-}
-
-function setThemeMode(mode, save = true) {
-  if (mode !== 'light' && mode !== 'dark') return;
-  S.mode = mode;
-  document.documentElement.setAttribute('data-look', 'dusk');
-  document.documentElement.setAttribute('data-mode', mode);
-  if (save) storeSet(KEYS.mode, mode);
-  syncThemeUI();
-}
-
-function toggleThemeMode() {
-  const next = S.mode === 'light' ? 'dark' : 'light';
-  setThemeMode(next, true);
-  flashShow($('#theme-toast'), next === 'light' ? 'Light' : 'Dark', 1000, 'themeToastTimer');
-}
-
-function initThemeUI() {
-  S.mode = document.documentElement.getAttribute('data-mode') === 'light' ? 'light' : 'dark';
-  $('[data-theme-mode-toggle]')?.addEventListener('click', (e) => { e.preventDefault(); toggleThemeMode(); });
-  syncThemeUI();
-  matchMedia('(prefers-color-scheme: light)')?.addEventListener?.('change', (e) => {
-    if (!storeGet(KEYS.mode)) setThemeMode(e.matches ? 'light' : 'dark', false);
-  });
-}
 
 /* ---------- formatting and markdown ---------- */
 
@@ -655,7 +614,6 @@ function quickCommandsList() {
     ['cmd-clear-finished', 'Clear finished', 'checkAll', !isViewer(), clearFinished],
     ['cmd-pause', S.data?.paused ? 'Resume' : 'Pause', S.data?.paused ? 'play' : 'pause', admin, doPauseToggle],
     ['cmd-mine', S.mineOnly ? 'Show all' : 'Show mine', 'ticket', hasStartedBy(), () => setMineOnly(!S.mineOnly)],
-    ['cmd-theme-mode', S.mode === 'light' ? 'Switch to dark' : 'Switch to light', S.mode === 'light' ? 'moon' : 'sun', true, toggleThemeMode],
     ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl), openPr],
     ['cmd-merge', 'Merge PR', 'prOpen', canMerge, () => doMerge(t)],
     ['cmd-retry', 'Retry', 'retry', !!t?.can_retry, () => doRetry(t.number)],
@@ -839,55 +797,9 @@ function initQuickUI() {
 const loadShelfState = () => SHELF_KEYS.forEach(([p, k]) => { S.shelves[p] = storeGet(k) !== '0'; });
 const saveShelfState = () => SHELF_KEYS.forEach(([p, k]) => storeSet(k, S.shelves[p] ? '1' : '0'));
 
-function toggleSidebar() {
-  const shell = $('#app');
-  if (!shell) return;
-  const hidden = shell.classList.toggle('sidebar-hidden');
-  storeSet(KEYS.sidebarH, hidden ? '1' : '0');
-  const b = $('[data-sidebar-toggle]');
-  if (b) b.hidden = !hidden;
-}
-
 function initShellUI() {
   for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']]) {
     $(sel)?.replaceChildren(icon(name, 16));
-  }
-  const shell = $('#app');
-  if (!shell) return;
-  const w = Number(storeGet(KEYS.sidebarW));
-  if (Number.isFinite(w) && w >= 220 && w <= 440) shell.style.setProperty('--sidebar-w', w + 'px');
-  if (storeGet(KEYS.sidebarH) === '1') shell.classList.add('sidebar-hidden');
-  const showBtn = $('[data-sidebar-toggle]');
-  if (showBtn) {
-    showBtn.replaceChildren(icon('arrowRight', 16));
-    showBtn.hidden = !shell.classList.contains('sidebar-hidden');
-    showBtn.addEventListener('click', toggleSidebar);
-  }
-  const resizer = $('[data-side-resizer]');
-  if (resizer) {
-    const getW = () => parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-w')) || 280;
-    const setW = (n) => shell.style.setProperty('--sidebar-w', Math.max(220, Math.min(440, n)) + 'px');
-    resizer.addEventListener('pointerdown', (e) => {
-      if (isMobile()) return;
-      e.preventDefault();
-      const sx = e.clientX, sw = getW(), ac = new AbortController(), { signal } = ac;
-      try { resizer.setPointerCapture(e.pointerId); } catch {}
-      const up = () => {
-        ac.abort();
-        try { resizer.releasePointerCapture(e.pointerId); } catch {}
-        storeSet(KEYS.sidebarW, String(Math.round(getW())));
-      };
-      resizer.addEventListener('pointermove', (ev) => setW(sw + ev.clientX - sx), { signal });
-      resizer.addEventListener('pointerup', up, { signal });
-      resizer.addEventListener('pointercancel', up, { signal });
-    });
-    resizer.addEventListener('keydown', (e) => {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault();
-      const n = Math.max(220, Math.min(440, getW() + (e.key === 'ArrowRight' ? 16 : -16)));
-      setW(n);
-      storeSet(KEYS.sidebarW, String(n));
-    });
   }
   const sideMain = $('#side-main');
   sideMain?.addEventListener('scroll', () => {
@@ -899,7 +811,7 @@ const getWorkOpen = (t, run) => S.workOpen[workKey(t.number, run)] === true;
 const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
   $('.work-toggle', line)?.setAttribute('aria-expanded', String(open));
-  for (const sel of ['.work-body', '.work-raw-toggle']) setIf($(sel, line), 'hidden', !open);
+  setIf($('.work-body', line), 'hidden', !open);
 });
 
 /* ---------- chrome, API and SSE ---------- */
@@ -1241,7 +1153,7 @@ function renderStepList(box, t, run, lines, live) {
   if (!box) return;
   const items = buildStepItems(lines, live);
   if (!items.length) {
-    const text = lines.length ? 'No readable steps yet. Raw output is behind the toggle.' : 'Waiting for the first step…';
+    const text = lines.length ? 'No readable steps yet.' : 'Waiting for the first step…';
     return replaceKeeping(box, h('div', h('div.live-empty', { text })));
   }
   const frag = document.createDocumentFragment();
@@ -1267,52 +1179,15 @@ function renderStepList(box, t, run, lines, live) {
   replaceKeeping(box, frag);
 }
 
-const buildRawRow = (ln) => h('div.raw-line', { 'data-key': 'raw-' + ln.seq },
-  h('span.raw-at', { text: fmtTime(ln.at) }), h('span.raw-kind', { text: String(ln.kind || 'raw') }),
-  h('span.raw-text', { text: stripAnsi(ln.text) }));
-
-function fillRawBox(box, items, emptyText) {
-  if (!box) return;
-  const seen = box._seenSeqs;
-  if (!seen || !box._seeded || items.length < seen.size) {
-    box._seenSeqs = new Set(items.map((ln) => ln.seq));
-    box._seeded = true;
-    return box.replaceChildren(...(items.length ? items.map(buildRawRow) : [h('p.live-empty', { text: emptyText })]));
-  }
-  const fresh = items.filter((ln) => !seen.has(ln.seq));
-  if (!fresh.length) return;
-  $('.live-empty', box)?.remove();
-  const stepMs = fresh.length > 1 ? Math.min(45, 300 / (fresh.length - 1)) : 0;
-  fresh.forEach((ln, i) => {
-    const row = buildRawRow(ln);
-    seen.add(ln.seq);
-    box.appendChild(row);
-    animateEl(row,
-      [{ opacity: 0, transform: 'translateY(5px)' }, { opacity: 1, transform: 'translateY(0)' }],
-      { duration: 160, delay: i * stepMs, easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'backwards' });
-  });
-}
-
 function syncLivePanel(panel, t, run, lines, initial) {
   const out = S.output;
   const r = Number(run);
   const isCur = r === Number(t.run);
-  const rawOpen = !!S.workRawOpen[workKey(t.number, r)];
   const stepsBox = $('.live-steps', panel);
-  const rawBox = $('.live-raw', panel);
   const vp = $('.live-viewport', panel);
   const oldTop = vp ? vp.scrollTop : 0;
   const wasBottom = out.autoFollow;
   renderStepList(stepsBox, t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
-  fillRawBox(rawBox, lines, lines.length ? 'No raw output.' : 'No output yet.');
-  if (stepsBox) stepsBox.hidden = rawOpen;
-  if (rawBox) rawBox.hidden = !rawOpen;
-  const toggle = $('.work-raw-toggle', panel.closest('.work-line') || panel);
-  if (toggle) {
-    toggle.setAttribute('aria-pressed', String(rawOpen));
-    setIf($('span', toggle), 'textContent', rawOpen ? 'Show steps' : 'Show raw log');
-    if (!initial) toggle.hidden = false;
-  }
   const cap = $('.live-cap', panel);
   const newest = $('.live-new', panel);
   if (cap) cap.hidden = !(out.capped && isCur);
@@ -1337,10 +1212,7 @@ function buildLivePanel(t, run, lines) {
       h('span.mark', { 'data-state': 'stopped' }, h('span.mark-g'), h('span.mark-w', { text: 'cap' })),
       h('span', { text: 'Output cap reached. The rest was left out.' })),
     h('div.live-viewport', { 'data-live-viewport': '' },
-      h('div.live-steps'), h('div.live-raw', { hidden: true }),
-      btn('button.work-raw-toggle.live-raw-link', {
-        'data-action': 'toggle-raw', 'aria-pressed': 'false', 'data-focus': 'raw-toggle'
-      }, h('span', { text: 'Show raw log' }))),
+      h('div.live-steps')),
     btn('button.btn.quiet.sm.live-new', { 'data-action': 'live-newest', hidden: true }, h('span', { text: 'New lines' })));
   syncLivePanel(panel, t, r, runLines, true);
   return panel;
@@ -1492,29 +1364,6 @@ function computeTracker(t) {
   return { steps, workDone };
 }
 
-function layoutTracker(el) {
-  if (!el?._info || !el.isConnected) return;
-  const { steps } = el._info;
-  if (!steps.length) return;
-  const col = ((el.clientWidth || 700) - 3 * (steps.length - 1)) / steps.length;
-  const ctx = (layoutTracker._ctx ||= document.createElement('canvas').getContext('2d'));
-  const labelEl = $('.tracker-label', el);
-  let fits = true;
-  for (const st of steps) {
-    const tStr = st.state === 'live' && st.liveSince ? '59s' : st.sub;
-    const txt = st.label + (tStr ? ' ' + tStr : '');
-    let w = txt.length * 7.5;
-    if (ctx) {
-      const cs = labelEl && getComputedStyle(labelEl);
-      ctx.font = cs?.fontSize && cs?.fontFamily
-        ? `${cs.fontWeight || '500'} ${cs.fontSize} ${cs.fontFamily}` : '500 12.5px monospace';
-      w = ctx.measureText(txt).width;
-    }
-    if (w > Math.max(24, col - 2)) { fits = false; break; }
-  }
-  el.classList.toggle('is-compact', isMobile() || !fits);
-}
-
 function buildTracker(t) {
   const info = computeTracker(t), prev = S.trackerPrev[t.number] || {};
   const liveIdx = info.steps.findIndex((s) => s.state === 'live'), focusIdx = liveIdx >= 0 ? liveIdx : info.steps.length - 1;
@@ -1535,21 +1384,9 @@ function buildTracker(t) {
           h('span.tracker-time', { hidden: !tm, 'data-live-since': st.state === 'live' && st.liveSince ? String(st.liveSince) : null, text: tm || null })));
     }));
   S.trackerPrev[t.number] = Object.fromEntries(info.steps.map((s) => [s.key, s.state]));
-  const f = info.steps[focusIdx], ft = f ? timeOf(f) : '', ff = f ? titleOf(f, ft) : '';
-  const el = h('section.tracker.tracker-pizza', {
+  return h('section.tracker.tracker-pizza', {
     class: info.workDone ? 'is-work-done' : null, 'data-tracker': '', 'data-key': 'tracker', 'aria-label': 'Progress'
-  },
-    list,
-    h('div.tracker-compact-line', { title: f ? `${ff}, ${focusIdx + 1} of ${info.steps.length}` : null,
-      'data-state': f?.state || null, 'data-end': f?.end || null },
-      h('span.tracker-focus', { title: ff, 'aria-label': ff },
-        h('span.tracker-focus-label', { text: f?.label || '' }),
-        h('span.tracker-focus-time', { hidden: !ft, 'data-live-since': f?.state === 'live' && f.liveSince ? String(f.liveSince) : null, text: ft || null })),
-      h('span.tracker-count', { text: f ? `${focusIdx + 1} of ${info.steps.length}` : '' })));
-  el._info = info;
-  layoutTracker(el);
-  requestAnimationFrame(() => layoutTracker(el));
-  return el;
+  }, list);
 }
 
 const tickLive = () => {
@@ -1999,38 +1836,12 @@ async function sendAnswer(n) {
 
 /* ---------- inbox rendering ---------- */
 
-const duskDigits = {
-    '0': [12, 'M6 1.5a4.4 7.5 0 1 0 0 15 4.4 7.5 0 1 0 0-15z'],
-    '1': [12, 'M3.8 4.6C5 3.8 6 2.8 6.6 1.5v15'],
-    '2': [12, 'M2.2 5.2C2.5 3.1 4 1.5 6 1.5c2.3 0 4 1.4 4 3.5 0 1.5-.8 2.7-2.1 4L2.3 16.5h8.2'],
-    '3': [12, 'M2.5 3.6A3.6 3.2 0 0 1 6 1.5a3 3 0 0 1 0 6M6 7.5a4.5 4.5 0 0 1 0 9 4.5 4.5 0 0 1-3.9-2.3'],
-    '4': [12, 'M8.2 16.5v-15L1.6 11.8h9.2'],
-    '5': [12, 'M9.5 1.5H3.6L2.9 8.3C3.7 7.6 4.8 7.2 6 7.2c2.6 0 4.4 1.9 4.4 4.6 0 2.8-1.9 4.7-4.5 4.7-1.8 0-3.3-.8-4-2.2'],
-    '6': [12, 'M8.6 1.7C4.4 2.4 1.8 6 1.8 12M6 7.5a4.2 4.5 0 1 0 0 9 4.2 4.5 0 1 0 0-9z'],
-    '7': [12, 'M1.8 1.5h8.3C7.8 6 6.2 10.5 5.2 16.5'],
-    '8': [12, 'M6 1.5a3.2 3.1 0 1 0 0 6.2 3.2 3.1 0 1 0 0-6.2zM6 7.7a4.4 4.4 0 1 0 0 8.8 4.4 4.4 0 1 0 0-8.8z'],
-    '9': [12, 'M8.6 1.7C4.4 2.4 1.8 6 1.8 12M6 7.5a4.2 4.5 0 1 0 0 9 4.2 4.5 0 1 0 0-9z', 'rotate(180 6 9)'],
-};
-function duskCount(number) {
-  const digits = String(number);
-  const width = 12 * digits.length;
-  const svg = svgEl('svg', { viewBox: '0 0 ' + width + ' 28', width: width * .85, height: 23,
-    'aria-hidden': true, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round' });
-  Array.from(digits).forEach((digit, i) => {
-    const [, d, turn = ''] = duskDigits[digit];
-    svg.append(svgEl('path', { d, transform: 'translate(' + i * 12 + ' 0) ' + turn }));
-  });
-  svg.append(svgEl('path', { d: 'M0 26H' + width + ' M' + (width / 2 - 3) + ' 26a3 3 0 0 1 6 0',
-    stroke: 'var(--accent)', 'stroke-width': 1.4 }));
-  return h('span.grp-count', {}, h('span.sr-only', { text: digits }), svg);
-}
-
 function buildNeedsHeading(rows) {
   const started = hasStartedBy();
   const others = started
     ? S.data.tickets.filter((t) => displayGroup(t) === 'needs' && !matchesMine(t)).length : 0;
   return h('div.grp.grp-needs',
-    h('span.grp-label', { text: 'Needs you' }), duskCount(rows.length),
+    h('span.grp-label', { text: 'Needs you' }), h('span.grp-count', { text: String(rows.length) }),
     started && mineActive() && others > 0 && h('span.grp-others', { text: `${others} from others` }),
     started && h('span.mine-switch', { role: 'group', 'aria-label': 'Filter' },
       btn('button.mine-btn', { class: !S.mineOnly ? 'is-on' : null, 'data-mine': 'all', 'aria-pressed': String(!S.mineOnly) }, h('span', { text: 'All' })),
@@ -2535,14 +2346,7 @@ const ACTIONS = {
     const det = $('.detail-pane');
     if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; syncChatLatest(det); }
   },
-  'toggle-raw': (_, __, el) => {
-    const line = el.closest('.work-line');
-    if (line) {
-      const k = workKey(Number(line.dataset.ticket || 0), Number(line.dataset.workRun || 0));
-      S.workRawOpen[k] = !S.workRawOpen[k];
-    }
-    updateLivePanelDom();
-  }, 'live-newest': () => { Object.assign(S.output, { autoFollow: true, newSincePause: false });
+  'live-newest': () => { Object.assign(S.output, { autoFollow: true, newSincePause: false });
     const vp = $('.live-viewport');
     if (vp) { vp.scrollTop = vp.scrollHeight; S.output.scrollTop = vp.scrollTop; }
     updateLivePanelDom();
@@ -3428,10 +3232,8 @@ function bindEvents() {
       e.preventDefault();
       return S.route === 'admin' ? requestLeaveAdmin() : quickDialog.open ? quickDialog.close() : openQuick();
     }
-    if (mod && !e.altKey && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); return toggleSidebar(); }
     if (quickDialog.open) return handleQuickKey(e);
     if (e.key === '/' && !inField && !mod && !e.altKey) { e.preventDefault(); return openQuick(); }
-    if ((e.key === '[' || e.key === ']') && !inField && !mod && !e.altKey) { e.preventDefault(); return toggleThemeMode(); }
     if (S.route === 'admin' && e.key === 'Escape') {
       const bar = $('.discard-bar');
       if (bar && !bar.hidden) { e.preventDefault(); bar.hidden = true; S.discardTarget = null; return; }
@@ -3455,15 +3257,12 @@ function bindEvents() {
     }
   });
   addEventListener('popstate', onPopState);
-  addEventListener('resize', () => { $$('[data-tracker]').forEach(layoutTracker); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
-    $$('[data-tracker]').forEach(layoutTracker);
     if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
   });
 }
 
 async function init() {
-  initThemeUI();
   initQuickUI();
   initShellUI();
   loadShelfState();
