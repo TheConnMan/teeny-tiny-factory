@@ -56,6 +56,9 @@ def test_pages_sessions_and_logout(web):
     assert client.get("/api/state").status_code == 401
     assert client.get("/auth/github").status_code == 404
     assert b"{{" not in client.get("/login").data
+    policy = client.get("/login").headers["Content-Security-Policy"]
+    assert "img-src 'self' data: https://avatars.githubusercontent.com/u/;" in policy
+    assert "avatars.githubusercontent.com " not in policy
     assert client.get("/static/app.html").status_code == 404
     for path in STATIC.iterdir():
         if path.suffix != ".html":
@@ -241,7 +244,7 @@ def test_oauth(web, tmp_path, monkeypatch, admin, role):
         return {"access_token": fixture_token}
     monkeypatch.setattr(OAuth2Client, "fetch_token", exchange)
     monkeypatch.setattr(httpx, "get", lambda url, headers: httpx.Response(
-        200, json={"login": "Alice"}, request=httpx.Request("GET", url)))
+        200, json={"login": "Alice", "id": 4242}, request=httpx.Request("GET", url)))
     assert other.get(path).status_code == 303
     assert client.get(path).status_code == 400
     state = other.get("/api/state")
@@ -249,9 +252,38 @@ def test_oauth(web, tmp_path, monkeypatch, admin, role):
     assert other.get("/api/settings").status_code == (200 if role == "admin" else 403)
     assert fixture_token.encode() not in state.data
     with pool.connection() as conn:
-        assert fixture_token.encode() not in conn.execute("SELECT github FROM web_sessions").fetchone()["github"]
+        row = conn.execute("SELECT github,github_id FROM web_sessions").fetchone()
+        assert fixture_token.encode() not in row["github"] and row["github_id"] == 4242
     assert other.post("/api/message", headers=ORIGIN, data=dict(csrf=state.json["csrf"], number=8)).json["ok"]
     assert engine.action.call_args.kwargs["token"] == fixture_token
+    assert engine.action.call_args.kwargs["github_id"] == 4242
+
+
+@pytest.mark.parametrize("account", [None, 0, -1, "42", True])
+def test_oauth_discards_invalid_github_account_id(web, tmp_path, monkeypatch, account):
+    _, node, engine, pool, config = web
+    config.update(TF_GITHUB_CLIENT_ID="client", TF_PUBLIC_URL=ORIGIN["Origin"], TF_ALLOWED_LOGINS="alice")
+    (tmp_path / "github-client-secret").write_text("synthetic")
+    client = node()
+    query = parse_qs(urlsplit(client.get("/auth/github").location).query)
+    path = "/auth/github/callback?code=c&state=" + query["state"][0]
+    fixture_token = secrets.token_hex(16)
+    profile = {"login": "Alice"}
+    if account is not None:
+        profile["id"] = account
+
+    def exchange(url, data, headers):
+        return httpx.Response(200, json={"access_token": fixture_token}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", exchange)
+    monkeypatch.setattr(httpx, "get", lambda url, headers: httpx.Response(
+        200, json=profile, request=httpx.Request("GET", url)))
+    assert client.get(path).status_code == 303
+    csrf = client.get("/api/state").json["csrf"]
+    assert client.post("/api/message", headers=ORIGIN, data=dict(csrf=csrf, number=8)).json["ok"]
+    assert "github_id" not in engine.action.call_args.kwargs
+    with pool.connection() as conn:
+        assert conn.execute("SELECT github_id FROM web_sessions").fetchone()["github_id"] is None
 
 
 def test_providers_admin_only_and_encrypted(web, monkeypatch):

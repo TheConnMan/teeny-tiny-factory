@@ -189,7 +189,10 @@ class GitHub:
                             key=lambda e: (e.get("created_at", ""), e["id"]), default={})
             if key[2] and event.get("id"):
                 current[key] = event
-            row["label_actor"] = (event.get("actor") or {}).get("login", "")
+            actor = event.get("actor") or {}
+            row["label_actor"] = actor.get("login", "")
+            if type(actor.get("id")) is int and actor["id"] > 0:
+                row["label_actor_id"] = actor["id"]
             row["label_id"] = event.get("id", 0)
             issues.append(row)
         self._labels = current

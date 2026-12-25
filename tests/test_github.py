@@ -129,7 +129,7 @@ def test_issue_event_identity_and_cache(github):
             [issue],
             more([old], ROOT + "/issues/3/events", "per_page=100&page=2"),
             [
-                dict(old, id=5, actor={"login": "last"}),
+                dict(old, id=5, actor={"login": "last", "id": 501}),
                 dict(old, id=6, label="other"),
                 dict(old, id=9, event="assigned"),
             ],
@@ -138,7 +138,8 @@ def test_issue_event_identity_and_cache(github):
             [],
         ]
     )
-    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5)]
+    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5,
+                                         label_actor_id=501)]
     assert gh.issues("ship it")[0]["label_id"] == 5
     assert gh.issues("ship it")[0]["label_id"] == 0
     assert calls[1].url.params["labels"] == "Ship it"

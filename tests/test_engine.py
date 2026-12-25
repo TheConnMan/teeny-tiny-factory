@@ -1710,6 +1710,60 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
 
 
+def test_starter_github_identity_tracks_verified_sources(system):
+    (a, _), repo, _, _ = system
+    issue = repo.issues("teeny-tiny")[0]
+    repo.issues = lambda label: [dict(issue, label_actor_id=101, comments=0)]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 101
+
+    a.action("stop", 7, {}, "alex")
+    a.action("retry", 7, {}, "alex")
+    ticket = a.state()["tickets"][0]
+    assert ticket["started_by"] == "alex" and "started_by_id" not in ticket
+
+    a.action("stop", 7, {}, "alex")
+    a.action("retry", 7, {}, "alex", github_id=202)
+    assert a.state()["tickets"][0]["started_by_id"] == 202
+
+    a.action("stop", 7, {}, "alex")
+    repo.issues = lambda label: [dict(issue, label_actor_id=101, comments=1)]
+    comments = [dict(id=500, body="@demo pick this up", user=dict(login="alex", type="User", id=303),
+                     created_at="2026-01-01T00:01:00Z")]
+    repo.comments = lambda number: comments if number == 7 else []
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["started_by"] == "alex"
+    assert ticket["started_by_id"] == 303
+
+    a.action("stop", 7, {}, "alex")
+    comments[:] = [dict(comments[0], id=501, user=dict(login="alex", type="User"))]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["started_by"] == "alex"
+    assert "started_by_id" not in ticket
+
+
+def test_auto_repair_preserves_verified_starter_identity(system):
+    (a, b), repo, _, _ = system
+    issue = repo.issues("teeny-tiny")[0]
+    repo.issues = lambda label: [dict(issue, label_actor_id=404, comments=0)]
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 404
+        ticket.update(status="pr_open", run=1, pr_number=9, head_sha="abc", published_sha="abc")
+        a.save(c, ticket)
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+                base=dict(ref="main"), html_url="https://example.test/9", ci="failed")
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda number: pull
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "ci"
+    assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 404
 def test_classify_impact_boundaries_protected_ci_and_zero_checks():
     from factory.domain import classify_impact, effective_impact, validate_review
 
