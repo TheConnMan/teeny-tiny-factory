@@ -19,7 +19,7 @@ from .jira import JiraTracker
 from .linear import Linear
 from .notifications import Slack
 from .publish import Publisher
-from .providers import Providers
+from .providers import Providers, model_url
 from .slack import SlackBot
 from .store import Store
 from .web import accounts, create_app
@@ -73,6 +73,14 @@ def provider_store(pool, config, secret):
     def jira(v):
         return JiraTracker(v["base_url"], v["email"], v["token"], v["project"], json.loads(v["users"]))
 
+    env_model = None
+    if config.get("TF_MODEL_UPSTREAM") and (config.get("TF_MODEL_KEY") or secret("model-key")):
+        try:
+            _, host, _ = model_url(config["TF_MODEL_UPSTREAM"])
+        except Providers.invalid:
+            pass
+        else:
+            env_model = dict(host=host, name="OpenRouter" if host == "openrouter.ai" else host)
     key = config.get("TF_PROVIDER_KEY") or secret("provider-key") or config["TF_WORKER_SECRET"]
     config["TF_PROVIDER_KEY"] = key
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
@@ -83,7 +91,7 @@ def provider_store(pool, config, secret):
         except (OSError, ValueError):
             return False
 
-    return Providers(pool, key, defaults, github, linear, local_admin, jira, bitbucket)
+    return Providers(pool, key, defaults, github, linear, local_admin, jira, bitbucket, env_model=env_model)
 
 
 class Disconnected:
