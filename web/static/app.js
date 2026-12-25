@@ -207,8 +207,7 @@ function patchChildren(existing, desired) {
 
 function patchNode(existing, desired) {
   if (!existing || !desired) return existing || desired;
-  if (existing.nodeType !== desired.nodeType
-    || (existing.nodeType === 1 && existing.tagName !== desired.tagName)) {
+  if (existing.nodeType !== desired.nodeType || (existing.nodeType === 1 && existing.tagName !== desired.tagName)) {
     existing.parentNode?.replaceChild(desired, existing);
     return desired;
   }
@@ -216,28 +215,19 @@ function patchNode(existing, desired) {
     if (existing.nodeValue !== desired.nodeValue) existing.nodeValue = desired.nodeValue;
     return existing;
   }
-  const tag = existing.tagName;
-  const isDetails = tag === 'DETAILS';
-  const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const tag = existing.tagName, isDetails = tag === 'DETAILS', isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   const focused = document.activeElement === existing;
   const skip = (name) => (isDetails && name === 'open') || (focused && isField && (name === 'value' || name === 'checked'));
-  for (const a of Array.from(existing.attributes)) {
-    if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name);
-  }
-  for (const a of Array.from(desired.attributes)) {
-    if (!skip(a.name) && existing.getAttribute(a.name) !== a.value) existing.setAttribute(a.name, a.value);
-  }
-  if (isDetails && existing.open !== desired.hasAttribute('open')) { existing.open = desired.hasAttribute('open'); }
+  for (const a of Array.from(existing.attributes)) if (!skip(a.name) && !desired.hasAttribute(a.name)) existing.removeAttribute(a.name);
+  for (const a of Array.from(desired.attributes)) if (!skip(a.name) && existing.getAttribute(a.name) !== a.value) existing.setAttribute(a.name, a.value);
+  if (isDetails && existing.open !== desired.hasAttribute('open')) existing.open = desired.hasAttribute('open');
   if (isField && !focused) {
-    if (tag === 'INPUT' && (existing.type === 'checkbox' || existing.type === 'radio')) {
-      existing.checked = desired.checked;
-    } else if (existing.value !== desired.value) { existing.value = desired.value;
-    }
+    if (tag === 'INPUT' && (existing.type === 'checkbox' || existing.type === 'radio')) existing.checked = desired.checked;
+    else if (existing.value !== desired.value) existing.value = desired.value;
   }
   patchChildren(existing, desired);
   return existing;
 }
-
 const svgEl = (tag, attrs) => {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
@@ -444,16 +434,12 @@ const mdFenceClose = /^\s*(`{3,}|~{3,})\s*$/;
 const mdQuote = /^\s{0,3}>\s?/;
 const mdRule = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 function mdBlocks(text, depth = 0) {
-  const frag = document.createDocumentFragment();
-  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const frag = document.createDocumentFragment(), lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
   let i = 0, para = [];
   const flushPara = () => {
     if (!para.length) return;
     const p = document.createElement('p');
-    para.forEach((line, idx) => {
-      if (idx) p.appendChild(document.createElement('br'));
-      p.appendChild(mdInline(line));
-    });
+    para.forEach((line, idx) => { if (idx) p.appendChild(document.createElement('br')); p.appendChild(mdInline(line)); });
     frag.appendChild(p); para = [];
   };
   const push = (node) => { flushPara(); frag.appendChild(node); };
@@ -502,10 +488,7 @@ function mdBlocks(text, depth = 0) {
       continue;
     }
     const hd = mdHeading(line);
-    if (hd) {
-      push(h('h' + Math.min(4, hd[1].length) + '.md-h', mdInline(hd[2].replace(/\s+#+\s*$/, ''))));
-      i++; continue;
-    }
+    if (hd) { push(h('h' + Math.min(4, hd[1].length) + '.md-h', mdInline(hd[2].replace(/\s+#+\s*$/, '')))); i++; continue; }
     if (mdRule.test(line)) { push(document.createElement('hr')); i++; continue; }
     if (mdQuote.test(line)) {
       const q = [];
@@ -679,11 +662,9 @@ function quickHighlight(text, indices) {
 
 function parseGithubRef(input) {
   const raw = String(input || '').trim();
-  const looksGh = /github\.com\//i.test(raw)
-    || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls)\/\d+/i.test(raw);
+  const looksGh = /github\.com\//i.test(raw) || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls)\/\d+/i.test(raw);
   if (!raw || !looksGh) return null;
-  const m = raw.replace(/^https?:\/\//i, '').replace(/^www\./i, '')
-    .match(/^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull|pulls)\/(\d+)(?:[/?#].*)?$/i);
+  const m = raw.replace(/^https?:\/\//i, '').replace(/^www\./i, '').match(/^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull|pulls)\/(\d+)(?:[/?#].*)?$/i);
   return m ? { repo: m[1], kind: m[2].toLowerCase() === 'issues' ? 'issue' : 'pull', number: Number(m[3]) } : null;
 }
 
@@ -716,21 +697,13 @@ const ticketRef = t => t.identifier || '#' + t.number;
 const trackerName = (t) => (!t.identifier ? 'GitHub' : /atlassian\.net|\/browse\//i.test(t.ticket_url || '') ? 'Jira' : 'Linear');
 
 function quickMatchTicket(q, t) {
-  const cands = [
-    [t.title || '(untitled)', 0, 'title'],
-    [ticketRef(t), 0.5, 'num'], ...(Number(t.pr_number) > 0 ? [['#' + t.pr_number, 0.4, 'pr']] : [])
-  ];
+  const cands = [[t.title || '(untitled)', 0, 'title'], [ticketRef(t), 0.5, 'num'], ...(Number(t.pr_number) > 0 ? [['#' + t.pr_number, 0.4, 'pr']] : [])];
   let best = null;
   for (const [str, bonus, kind] of cands) {
     const m = quickFuzzy(q, str);
     if (m && (!best || m.score + bonus > best.score)) {
-      best = {
-        score: m.score + bonus,
-        titleIndices: kind === 'title' ? m.indices : [],
-        numIndices: kind === 'num' ? m.indices : [],
-        prMatch: kind === 'pr',
-        prIndices: kind === 'pr' ? m.indices : []
-      };
+      best = { score: m.score + bonus, titleIndices: kind === 'title' ? m.indices : [], numIndices: kind === 'num' ? m.indices : [],
+        prMatch: kind === 'pr', prIndices: kind === 'pr' ? m.indices : [] };
     }
   }
   return best;
@@ -741,11 +714,8 @@ const exactMatch = (t, isPr) => (isPr
   : { titleIndices: [], numIndices: allIndices(ticketRef(t)), prMatch: false });
 
 function computeQuickItems() {
-  const q = S.quick.query.trim();
-  const all = S.data ? S.data.tickets : [];
-  const tItem = (ticket, match, exact) => ({
-    kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, match, exact
-  });
+  const q = S.quick.query.trim(), all = S.data ? S.data.tickets : [];
+  const tItem = (ticket, match, exact) => ({ kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, match, exact });
   if (!q) {
     const seen = new Set(), list = [];
     for (const g of GROUPS) for (const t of (g === 'done' ? groupRows(all, g).slice(0, 10) : groupRows(all, g))) {
@@ -766,40 +736,31 @@ function computeQuickItems() {
   const numMatch = q.match(/^#?(\d+)$/);
   if (numMatch) {
     const num = Number(numMatch[1]);
-    const exact = [
-      ...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, exactMatch(t, false), true)),
-      ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, exactMatch(t, true), true))
-    ];
+    const exact = [...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, exactMatch(t, false), true)),
+      ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, exactMatch(t, true), true))];
     if (exact.length) return exact;
   }
   const fuzzySort = (arr, fn) => arr.map(fn).filter(Boolean).sort((a, b) => b.match.score - a.match.score);
-  return [
-    ...fuzzySort(all, (t) => { const m = quickMatchTicket(q, t); return m && tItem(t, m); }),
-    ...fuzzySort(quickCommandsList(), (c) => { const m = quickFuzzy(q, c.label); return m && { ...c, match: m }; })
-  ];
+  return [...fuzzySort(all, (t) => { const m = quickMatchTicket(q, t); return m && tItem(t, m); }),
+    ...fuzzySort(quickCommandsList(), (c) => { const m = quickFuzzy(q, c.label); return m && { ...c, match: m }; })];
 }
-
+const QUICK_ITEM_ICONS = { missing: 'external', notice: 'x' };
 function quickItemContent(it) {
   if (it.kind === 'ticket') {
     const numBase = ticketRef(it.ticket);
-    let numText = numBase;
-    let numIdx = it.match?.numIndices || [];
+    let numText = numBase, numIdx = it.match?.numIndices || [];
     if (it.match?.prMatch && Number(it.ticket.pr_number) > 0) {
       const prStr = '#' + it.ticket.pr_number;
       numText = `${numBase} · PR ${prStr}`;
       numIdx = (it.match.prIndices || []).map((i) => i + numText.indexOf(prStr, numBase.length));
     }
-    return [
-      statusIcon(it.ticket, false),
-      h('span.quick-item-title', quickHighlight(it.ticket.title || '(untitled)', it.match?.titleIndices)),
-      h('span.quick-item-num', quickHighlight(numText, numIdx))
-    ];
+    return [statusIcon(it.ticket, false), h('span.quick-item-title', quickHighlight(it.ticket.title || '(untitled)', it.match?.titleIndices)),
+      h('span.quick-item-num', quickHighlight(numText, numIdx))];
   }
-  const ico = it.kind === 'missing' ? 'external' : it.kind === 'notice' ? 'x' : (it.icon || 'arrowRight');
+  const ico = QUICK_ITEM_ICONS[it.kind] || it.icon || 'arrowRight';
   const title = it.kind === 'command' ? quickHighlight(it.label, it.match?.indices) : it.label;
   return [h('span.quick-item-ico', icon(ico, 16)), h('span.quick-item-title', title)];
 }
-
 function setQuickActive(idx) {
   const list = $('#quick-list');
   if (!list) return;
@@ -898,9 +859,7 @@ function toggleSidebar() {
 }
 
 function initShellUI() {
-  for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']]) {
-    $(sel)?.replaceChildren(icon(name, 16));
-  }
+  for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']]) $(sel)?.replaceChildren(icon(name, 16));
   const shell = $('#app');
   if (!shell) return;
   const w = Number(storeGet(KEYS.sidebarW));
@@ -908,8 +867,7 @@ function initShellUI() {
   if (storeGet(KEYS.sidebarH) === '1') shell.classList.add('sidebar-hidden');
   const showBtn = $('[data-sidebar-toggle]');
   if (showBtn) {
-    showBtn.replaceChildren(icon('arrowRight', 16));
-    showBtn.hidden = !shell.classList.contains('sidebar-hidden');
+    showBtn.replaceChildren(icon('arrowRight', 16)); showBtn.hidden = !shell.classList.contains('sidebar-hidden');
     showBtn.addEventListener('click', toggleSidebar);
   }
   const resizer = $('[data-side-resizer]');
@@ -934,16 +892,12 @@ function initShellUI() {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       e.preventDefault();
       const n = Math.max(220, Math.min(440, getW() + (e.key === 'ArrowRight' ? 16 : -16)));
-      setW(n);
-      storeSet(KEYS.sidebarW, String(n));
+      setW(n); storeSet(KEYS.sidebarW, String(n));
     });
   }
   const sideMain = $('#side-main');
-  sideMain?.addEventListener('scroll', () => {
-    if (sideMain.offsetParent !== null) S.listScroll = sideMain.scrollTop;
-  }, { passive: true });
+  sideMain?.addEventListener('scroll', () => { if (sideMain.offsetParent !== null) S.listScroll = sideMain.scrollTop; }, { passive: true });
 }
-
 const getWorkOpen = (t, run) => S.workOpen[workKey(t.number, run)] === true;
 const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
@@ -963,35 +917,24 @@ function updateChrome() {
   updateNav();
   const pill = $('.pill');
   if (pill) {
-    const cts = counts(d.tickets);
-    const live = cts.running + cts.waiting + cts.merging;
-    const disc = !!S.stream.disconnected;
+    const cts = counts(d.tickets), live = cts.running + cts.waiting + cts.merging, disc = !!S.stream.disconnected;
     const text = d.paused ? 'Paused' : disc ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
     const others = (d.online || []).filter((name) => name !== d.me);
-    const title = (d.paused ? 'New work waits until you resume' : text)
-      + (others.length ? ' · Online: ' + others.join(', ') : '');
-    setIf(pill, 'textContent', text);
-    setIf(pill, 'title', title);
-    setAttrIf(pill, 'aria-label', title);
+    const title = (d.paused ? 'New work waits until you resume' : text) + (others.length ? ' · Online: ' + others.join(', ') : '');
+    setIf(pill, 'textContent', text); setIf(pill, 'title', title); setAttrIf(pill, 'aria-label', title);
     setIf(pill, 'className', 'pill' + (d.paused ? ' hold' : disc || d.sync_delayed ? ' bad' : live ? ' live' : ''));
   }
   $$('[data-go="admin"], [data-action="pause"]').forEach((el) => { el.hidden = d.role !== 'admin'; });
   const pause = $('[data-action="pause"]');
   if (pause) {
     setIf(pause, 'disabled', S.pausePending);
-    const label = d.paused ? 'Resume' : 'Pause';
-    const state = d.paused ? 'resume' : 'pause';
-    setIf(pause, 'title', label);
-    setAttrIf(pause, 'aria-label', label);
-    if (pause.dataset.state !== state) {
-      pause.dataset.state = state;
-      pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16));
-    }
+    const label = d.paused ? 'Resume' : 'Pause', state = d.paused ? 'resume' : 'pause';
+    setIf(pause, 'title', label); setAttrIf(pause, 'aria-label', label);
+    if (pause.dataset.state !== state) { pause.dataset.state = state; pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16)); }
   }
   const lf = $('.logout-form');
   if (lf && !lf.hidden) lf.hidden = true;
 }
-
 const updateNav = () => $$('[data-go="admin"]').forEach((a) => {
   const on = S.route !== 'inbox';
   a.classList.toggle('is-on', on);
@@ -1152,26 +1095,17 @@ function handleTicketsEvent(data) {
     if (!nt || nt.number === undefined) continue;
     const idx = pos.get(nt.number);
     if (idx !== undefined) {
-      if (nt.number === S.selected) {
-        selChanged = {
-          before: S.data.tickets[idx].status, after: nt.status,
-          number: nt.number, summary: nt.summary, can_answer: nt.can_answer
-        };
-      }
+      if (nt.number === S.selected) selChanged = { before: S.data.tickets[idx].status, after: nt.status, number: nt.number, summary: nt.summary, can_answer: nt.can_answer };
       S.data.tickets[idx] = nt;
-    } else { pos.set(nt.number, S.data.tickets.length);
-      S.data.tickets.push(nt);
-    }
+    } else { pos.set(nt.number, S.data.tickets.length); S.data.tickets.push(nt); }
   }
   S.data.now = Math.floor(nowSec());
-  updateChrome();
-  refreshInbox();
+  updateChrome(); refreshInbox();
   if (selChanged && selChanged.before !== selChanged.after) {
-    if (selChanged.after === 'question' && selChanged.can_answer === true) { S.focusAnswerPending = selChanged.number; }
+    if (selChanged.after === 'question' && selChanged.can_answer === true) S.focusAnswerPending = selChanged.number;
     setSr(`Ticket #${selChanged.number} is now ${STATUS_WORD[selChanged.after] || selChanged.after}. ${selChanged.summary || ''}`);
   }
 }
-
 function openStream(n, reconnect = false) {
   stopLive();
   const notice = $('.connection');
@@ -1184,16 +1118,11 @@ function openStream(n, reconnect = false) {
     if (notice) notice.hidden = true;
     if (n) S.output.streamState = 'live';
     if (S.stream.disconnected || !S.data) loadState();
-    S.stream.disconnected = false;
-    updateLivePanelDom();
+    S.stream.disconnected = false; updateLivePanelDom();
   };
   es.addEventListener('output', (ev) => { if (n && S.stream.es === es) handleOutputEvent(ev.data); });
-  es.addEventListener('factory', (ev) => {
-    if (S.stream.es === es && S.data) { Object.assign(S.data, JSON.parse(ev.data)); updateChrome(); }
-  });
-  es.addEventListener('online', (ev) => {
-    if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); }
-  });
+  es.addEventListener('factory', (ev) => { if (S.stream.es === es && S.data) { Object.assign(S.data, JSON.parse(ev.data)); updateChrome(); } });
+  es.addEventListener('online', (ev) => { if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); } });
   es.addEventListener('tickets', (ev) => { if (S.stream.es === es) handleTicketsEvent(ev.data); });
   es.onerror = () => {
     if (S.stream.es !== es || S.stream.fallbackTimer) return;
@@ -1202,13 +1131,11 @@ function openStream(n, reconnect = false) {
     if (n) S.output.streamState = 'fallback';
     updateLivePanelDom();
     S.stream.fallbackTimer = setInterval(() => {
-      loadState();
-      if (n) fetchOutput(n, true);
+      loadState(); if (n) fetchOutput(n, true);
       if (es.readyState === EventSource.CLOSED) openStream(n, true);
     }, 5000);
   };
 }
-
 async function fetchOutput(n, isFallback, full) {
   try {
     const output = S.output;
@@ -1232,38 +1159,36 @@ function sayStepText(raw) {
   return out && !/[.!?…]$/.test(out) ? out + '.' : out;
 }
 
-function stepActionText(ln) {
-  const kind = String(ln?.kind || '');
-  const raw = stripAnsi(ln?.text).trim();
-  if (kind === 'run') {
-    if (/^Running\s+/i.test(raw)) {
-      const s = stripRepoPrefix(raw);
-      return { kind, label: s, full: s, icon: 'run' };
-    }
+const STEP_ACTION_KINDS = {
+  run: (raw) => {
+    if (/^Running\s+/i.test(raw)) return stripRepoPrefix(raw);
     const noPrefix = raw.replace(/^Ran\s+/i, '');
     const cut = noPrefix.indexOf(': ');
-    const s = 'Ran ' + stripRepoPrefix(cut > 0 ? noPrefix.slice(0, cut) : noPrefix).trim();
-    return { kind, label: s, full: s, icon: 'run' };
-  }
-  const meta = { read: [/^Read\s+/i, 'Read ', 'repo'], edit: [/^Edit(?:ed)?\s+/i, 'Edited ', ''] }[kind];
-  const s = meta ? meta[1] + (stripRepoPrefix(raw.replace(meta[0], '')).trim() || meta[2]) : stripRepoPrefix(raw);
-  return { kind, label: s, full: s, icon: meta ? kind : 'steps' };
+    return 'Ran ' + stripRepoPrefix(cut > 0 ? noPrefix.slice(0, cut) : noPrefix).trim();
+  },
+  read: (raw) => 'Read ' + (stripRepoPrefix(raw.replace(/^Read\s+/i, '')).trim() || 'repo'),
+  edit: (raw) => 'Edited ' + stripRepoPrefix(raw.replace(/^Edit(?:ed)?\s+/i, '')).trim()
+};
+const STEP_GROUP_LABELS = { read: (n) => `Read ${n} files`, run: (n) => `Ran ${n} commands` };
+
+function stepActionText(ln) {
+  const kind = String(ln?.kind || ''), raw = stripAnsi(ln?.text).trim();
+  const format = STEP_ACTION_KINDS[kind];
+  const s = format ? format(raw) : stripRepoPrefix(raw);
+  return { kind, label: s, full: s, icon: format ? kind : 'steps' };
 }
 
 function buildStepItems(lines, live) {
-  const out = [];
-  const nonraw = (Array.isArray(lines) ? lines : []).filter((l) => l && l.kind !== 'raw');
+  const out = [], nonraw = (Array.isArray(lines) ? lines : []).filter((l) => l && l.kind !== 'raw');
   let group = null;
   const flush = () => {
     if (!group) return;
     const g = group;
     group = null;
-    if (g.lines.length === 1) {
-      out.push({ type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) });
-    } else {
-      const label = g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`;
-      out.push({ type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind, label, lines: g.lines });
-    }
+    out.push(g.lines.length === 1
+      ? { type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) }
+      : { type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind,
+          label: STEP_GROUP_LABELS[g.kind](g.lines.length), lines: g.lines });
   };
   for (const ln of nonraw) {
     const kind = String(ln.kind || '');
@@ -1273,7 +1198,8 @@ function buildStepItems(lines, live) {
     } else if (kind === 'read' || kind === 'run') {
       if (group?.kind === kind) group.lines.push(ln);
       else { flush(); group = { kind, lines: [ln] }; }
-    } else { flush();
+    } else {
+      flush();
       out.push({ type: 'action', key: 'step-' + ln.seq, ...stepActionText(ln) });
     }
   }
@@ -1300,22 +1226,17 @@ function renderStepList(box, t, run, lines, live) {
       const paras = String(it.text || '').split(/\n{2,}/).map((x) => x.trim()).filter(Boolean);
       frag.appendChild(h('div.live-step.live-say', { class: newest || null, 'data-key': it.key, 'data-kind': it.kind },
         h('div.step-text', ...(paras.length ? paras : ['']).map((p) => h('p.step-p', { text: p })))));
-    } else if (it.type === 'action') { frag.appendChild(stepActionEl(it, it.key, newest));
-    } else {
+    } else if (it.type === 'action') frag.appendChild(stepActionEl(it, it.key, newest));
+    else {
       const fold = `${workKey(t.number, run)}:${it.key}`;
-      frag.appendChild(h('details.live-step-group', {
-        class: newest || null, 'data-key': it.key, 'data-kind': it.kind, 'data-fold': fold, open: !!S.foldState[fold]
-      },
-        h('summary',
-          h('span.step-ico', { 'aria-hidden': 'true' }, icon(it.kind === 'read' ? 'read' : 'run', 12)),
-          h('span.step-text', { text: it.label }),
-          h('span.step-group-chevron', { 'aria-hidden': 'true' }, icon('chevronRight', 10))),
+      frag.appendChild(h('details.live-step-group', { class: newest || null, 'data-key': it.key, 'data-kind': it.kind, 'data-fold': fold, open: !!S.foldState[fold] },
+        h('summary', h('span.step-ico', { 'aria-hidden': 'true' }, icon(it.kind === 'read' ? 'read' : 'run', 12)),
+          h('span.step-text', { text: it.label }), h('span.step-group-chevron', { 'aria-hidden': 'true' }, icon('chevronRight', 10))),
         h('div.live-step-group-body', ...it.lines.map((ln) => stepActionEl(stepActionText(ln), 'step-' + ln.seq)))));
     }
   }
   patchChildren(box, frag);
 }
-
 const buildRawRow = (ln) => h('div.raw-line', { 'data-key': 'raw-' + ln.seq },
   h('span.raw-at', { text: fmtTime(ln.at) }), h('span.raw-kind', { text: String(ln.kind || 'raw') }),
   h('span.raw-text', { text: stripAnsi(ln.text) }));
@@ -1343,15 +1264,9 @@ function fillRawBox(box, items, emptyText) {
 }
 
 function syncLivePanel(panel, t, run, lines, initial) {
-  const out = S.output;
-  const r = Number(run);
-  const isCur = r === Number(t.run);
-  const rawOpen = !!S.workRawOpen[workKey(t.number, r)];
-  const stepsBox = $('.live-steps', panel);
-  const rawBox = $('.live-raw', panel);
-  const vp = $('.live-viewport', panel);
-  const oldTop = vp ? vp.scrollTop : 0;
-  const wasBottom = out.autoFollow;
+  const out = S.output, r = Number(run), isCur = r === Number(t.run), rawOpen = !!S.workRawOpen[workKey(t.number, r)];
+  const stepsBox = $('.live-steps', panel), rawBox = $('.live-raw', panel), vp = $('.live-viewport', panel);
+  const oldTop = vp ? vp.scrollTop : 0, wasBottom = out.autoFollow;
   renderStepList(stepsBox, t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
   fillRawBox(rawBox, lines, lines.length ? 'No raw output.' : 'No output yet.');
   if (stepsBox) stepsBox.hidden = rawOpen;
@@ -1362,8 +1277,7 @@ function syncLivePanel(panel, t, run, lines, initial) {
     setIf($('span', toggle), 'textContent', rawOpen ? 'Show steps' : 'Show raw log');
     if (!initial) toggle.hidden = false;
   }
-  const cap = $('.live-cap', panel);
-  const newest = $('.live-new', panel);
+  const cap = $('.live-cap', panel), newest = $('.live-new', panel);
   if (cap) cap.hidden = !(out.capped && isCur);
   if (newest) newest.hidden = !(isCur && out.newSincePause && !out.autoFollow);
   setAttrIf(panel, 'data-stream-state', out.streamState);
@@ -1372,7 +1286,6 @@ function syncLivePanel(panel, t, run, lines, initial) {
     if (isCur) out.scrollTop = vp.scrollTop;
   }
 }
-
 function buildLivePanel(t, run, lines) {
   if (S.output.ticket !== t.number) return null;
   const r = run == null ? Number(t.run) : Number(run);
@@ -1421,13 +1334,11 @@ function updateLivePanelDom() {
 /* ---------- runs and progress tracker ---------- */
 
 function runStats(t) {
-  const stats = new Map();
-  const curRun = Number(t.run) || 0;
+  const stats = new Map(), curRun = Number(t.run) || 0;
   if (S.output?.ticket === t.number && Array.isArray(S.output.lines)) {
     for (const l of S.output.lines) {
       if (!l || l.kind === 'raw') continue;
-      const r = Number(l.run) || 0;
-      const at = Number(l.at) || 0;
+      const r = Number(l.run) || 0, at = Number(l.at) || 0;
       if (r < 1) continue;
       const c = stats.get(r) || { start: at, end: at, steps: 0 };
       c.steps++;
@@ -1438,8 +1349,7 @@ function runStats(t) {
   }
   if (curRun > 0) {
     const c = stats.get(curRun) || { start: 0, end: 0, steps: 0 };
-    const started = Number(t.started_at || 0);
-    const ended = Number(t.ended_at || 0);
+    const started = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
     if (started && (!c.start || started < c.start)) c.start = started;
     if (ended && ended > c.end) c.end = ended;
     if (!c.start && c.end) c.start = c.end;
@@ -1447,7 +1357,6 @@ function runStats(t) {
   }
   return stats;
 }
-
 function runOutputLines(t, run) {
   const r = Number(run) || 0;
   if (S.output?.ticket !== t.number || !Array.isArray(S.output.lines) || !r) return [];
@@ -1492,55 +1401,44 @@ const TRACKER_ENDS = {
   stopped: ['Stopped', 'stopped', 'warn', 'warn']
 };
 
+const TRACKER_TONES = { live: 'accent', done: 'ok', failed: 'bad' };
 function computeTracker(t) {
-  const status = t.status, running = status === 'running', queued = status === 'queued';
-  const hasPr = Number(t.pr_number || 0) > 0;
-  const created = Number(t.created_at || 0), startedAt = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
+  const { status } = t, running = status === 'running', queued = status === 'queued';
+  const hasPr = Number(t.pr_number || 0) > 0, created = Number(t.created_at || 0);
+  const startedAt = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
   const step = (key, label, state, tone, extra = {}) => ({ key, label, state, tone, sub: '', liveSince: null, end: '', ...extra });
   const steps = [step('queued', 'Queued', queued ? 'live' : created ? 'done' : 'pending', queued ? 'accent' : created ? 'ok' : 'muted', {
-    liveSince: queued ? (created || null) : null,
-    sub: !queued && created && startedAt > created ? fmtDuration(startedAt - created) : ''
-  })];
+    liveSince: queued ? (created || null) : null, sub: !queued && created && startedAt > created ? fmtDuration(startedAt - created) : '' })];
   const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
-  const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
-  if (wfSteps.length) {
-    wfSteps.forEach((wf, i) => {
-      const state = String(wf.state || 'pending'), rs = state === 'live' && !running ? 'done' : state;
-      const valid = ['live', 'done', 'failed'].includes(rs) ? rs : 'pending';
-      steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), valid,
-        { live: 'accent', done: 'ok', failed: 'bad' }[valid] || 'muted',
-        { sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
-    });
-  }
+  (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key)).forEach((wf, i) => {
+    const raw = String(wf.state || 'pending'), state = raw === 'live' && !running ? 'done' : raw, valid = TRACKER_TONES[state] ? state : 'pending';
+    steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), valid, TRACKER_TONES[valid] || 'muted',
+      { sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
+  });
   const noPrEnd = status === 'question' || status === 'no_pr' || ((status === 'failed' || status === 'stopped') && !hasPr);
   const prDone = hasPr || ['pr_open', 'waiting_ci', 'merged', 'closed'].includes(status) || fixingCi;
   if (!noPrEnd) steps.push(status === 'pr_open' && hasMergeConflict(t)
     ? step('pr', 'Conflicts', 'conflict', 'warn', { end: 'conflict' })
-    : step('pr', 'PR open', prDone ? 'done' : 'pending', prDone ? 'ok' : 'muted', {
-      title: prDone && ended ? 'PR open ' + fmtTime(ended) : null, end: prDone ? 'ok' : ''
-    }));
-  const ciSpec = noCi ? ['No CI', 'off', 'muted'] : noPrEnd ? ['CI', 'not_reached', 'muted']
-    : fixingCi ? ['Fixing CI', 'live', 'accent', { liveSince: startedAt || null }]
-    : (status === 'waiting_ci' || status === 'merging' || ci.state === 'running') ? ['Waiting on CI', 'live', 'accent']
-    : ci.state === 'passed' ? ['CI passed', 'done', 'ok'] : ci.state === 'failed' ? ['CI failed', 'failed', 'bad']
-    : ['CI', 'pending', 'muted'];
+    : step('pr', 'PR open', prDone ? 'done' : 'pending', prDone ? 'ok' : 'muted', { title: prDone && ended ? 'PR open ' + fmtTime(ended) : null, end: prDone ? 'ok' : '' }));
+  const ciSpec = [[noCi, ['No CI', 'off', 'muted']], [noPrEnd, ['CI', 'not_reached', 'muted']],
+    [fixingCi, ['Fixing CI', 'live', 'accent', { liveSince: startedAt || null }]],
+    [status === 'waiting_ci' || status === 'merging' || ci.state === 'running', ['Waiting on CI', 'live', 'accent']],
+    [ci.state === 'passed', ['CI passed', 'done', 'ok']], [ci.state === 'failed', ['CI failed', 'failed', 'bad']]
+  ].find(([ok]) => ok)?.[1] || ['CI', 'pending', 'muted'];
   if (!noPrEnd && !noCi) steps.push(step('ci', ...ciSpec));
   if (noPrEnd) {
     const [lab, st, tone, end] = TRACKER_ENDS[status] || ['Result', 'done', 'muted', ''];
     steps.push(step('ending', lab, st, tone, { sub: ended ? fmtTime(ended) : '', end }));
   } else {
     const closed = status === 'closed', merged = status === 'merged';
-    steps.push(step('ending', closed ? 'Closed' : 'Merged', closed || merged ? 'done' : 'pending', merged ? 'ok' : 'muted', {
-      sub: (closed || merged) && ended ? fmtTime(ended) : '', end: closed ? 'closed' : merged ? 'ok' : ''
-    }));
+    const spec = closed ? ['Closed', 'done', 'muted', 'closed'] : merged ? ['Merged', 'done', 'ok', 'ok'] : ['Merged', 'pending', 'muted', ''];
+    steps.push(step('ending', spec[0], spec[1], spec[2], { sub: (closed || merged) && ended ? fmtTime(ended) : '', end: spec[3] }));
   }
-  const workDone = !noPrEnd && !fixingCi
-    && (status === 'pr_open' || status === 'merged') && !hasMergeConflict(t)
+  const workDone = !noPrEnd && !fixingCi && (status === 'pr_open' || status === 'merged') && !hasMergeConflict(t)
     && !(Array.isArray(t.steps) && t.steps.some((s) => s?.state === 'failed'))
     && ci.state !== 'failed' && (noCi || ci.state === 'passed');
   return { steps, workDone };
 }
-
 function layoutTracker(el) {
   if (!el?._info || !el.isConnected) return;
   const { steps } = el._info;
@@ -1569,30 +1467,20 @@ function buildTracker(t) {
   const liveIdx = info.steps.findIndex((s) => s.state === 'live'), focusIdx = liveIdx >= 0 ? liveIdx : info.steps.length - 1;
   const timeOf = (st) => (st.state === 'live' && st.liveSince ? fmtDuration(Math.max(0, nowSec() - st.liveSince)) : st.sub || '');
   const titleOf = (st, tm = timeOf(st)) => st.title || (st.label + (tm ? ' ' + tm : ''));
-  const list = h('ol.tracker-steps', { 'data-count': String(info.steps.length) },
-    info.steps.map((st, idx) => {
-      const tm = timeOf(st), full = titleOf(st, tm);
-      const newly = prev[st.key] && prev[st.key] !== 'live' && st.state === 'live';
-      return h('li.tracker-step', {
-        class: [idx === focusIdx && 'is-focus-label', newly && 'is-newly-live'],
-        'data-key': 'tracker-' + st.key, 'data-step': st.key, 'data-state': st.state,
-        'data-tone': st.tone, 'data-end': st.end || null, 'aria-current': st.state === 'live' ? 'step' : null
-      },
-        h('span.tracker-seg', { 'aria-hidden': 'true' }),
-        h('div.tracker-label-line', { title: full, 'aria-label': full },
-          h('span.tracker-label', { text: st.label }),
-          h('span.tracker-time', { hidden: !tm, 'data-live-since': st.state === 'live' && st.liveSince ? String(st.liveSince) : null, text: tm || null })));
-    }));
+  const list = h('ol.tracker-steps', { 'data-count': String(info.steps.length) }, info.steps.map((st, idx) => {
+    const tm = timeOf(st), full = titleOf(st, tm), newly = prev[st.key] && prev[st.key] !== 'live' && st.state === 'live';
+    return h('li.tracker-step', { class: [idx === focusIdx && 'is-focus-label', newly && 'is-newly-live'],
+      'data-key': 'tracker-' + st.key, 'data-step': st.key, 'data-state': st.state, 'data-tone': st.tone,
+      'data-end': st.end || null, 'aria-current': st.state === 'live' ? 'step' : null },
+      h('span.tracker-seg', { 'aria-hidden': 'true' }),
+      h('div.tracker-label-line', { title: full, 'aria-label': full }, h('span.tracker-label', { text: st.label }),
+        h('span.tracker-time', { hidden: !tm, 'data-live-since': st.state === 'live' && st.liveSince ? String(st.liveSince) : null, text: tm || null })));
+  }));
   S.trackerPrev[t.number] = Object.fromEntries(info.steps.map((s) => [s.key, s.state]));
   const f = info.steps[focusIdx], ft = f ? timeOf(f) : '', ff = f ? titleOf(f, ft) : '';
-  const el = h('section.tracker.tracker-pizza', {
-    class: info.workDone ? 'is-work-done' : null, 'data-tracker': '', 'data-key': 'tracker', 'aria-label': 'Progress'
-  },
-    list,
-    h('div.tracker-compact-line', { title: f ? `${ff}, ${focusIdx + 1} of ${info.steps.length}` : null,
-      'data-state': f?.state || null, 'data-end': f?.end || null },
-      h('span.tracker-focus', { title: ff, 'aria-label': ff },
-        h('span.tracker-focus-label', { text: f?.label || '' }),
+  const el = h('section.tracker.tracker-pizza', { class: info.workDone ? 'is-work-done' : null, 'data-tracker': '', 'data-key': 'tracker', 'aria-label': 'Progress' },
+    list, h('div.tracker-compact-line', { title: f ? `${ff}, ${focusIdx + 1} of ${info.steps.length}` : null, 'data-state': f?.state || null, 'data-end': f?.end || null },
+      h('span.tracker-focus', { title: ff, 'aria-label': ff }, h('span.tracker-focus-label', { text: f?.label || '' }),
         h('span.tracker-focus-time', { hidden: !ft, 'data-live-since': f?.state === 'live' && f.liveSince ? String(f.liveSince) : null, text: ft || null })),
       h('span.tracker-count', { text: f ? `${focusIdx + 1} of ${info.steps.length}` : '' })));
   el._info = info;
@@ -1600,7 +1488,6 @@ function buildTracker(t) {
   requestAnimationFrame(() => layoutTracker(el));
   return el;
 }
-
 const tickLive = () => {
   const now = nowSec();
   $$('[data-live-since]').forEach((el) => {
@@ -1770,12 +1657,8 @@ function buildThread(t) {
   const msgs = (Array.isArray(t.messages) ? t.messages : []).slice().sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
   const first = msgs[0]?.who === 'ticket' ? msgs[0] : null;
   if (first) { const node = buildThreadMessage(first); if (node) wrap.appendChild(node); }
-  const rest = first ? msgs.slice(1) : msgs, entries = [];
-  const add = (at, prio, node) => entries.push({ at: Number(at) || 0, prio, node });
-  for (const m of rest) {
-    const node = buildThreadMessage(m);
-    if (node) add(m.at, m.who === 'person' ? 0 : 3, node);
-  }
+  const rest = first ? msgs.slice(1) : msgs, entries = [], add = (at, prio, node) => entries.push({ at: Number(at) || 0, prio, node });
+  for (const m of rest) { const node = buildThreadMessage(m); if (node) add(m.at, m.who === 'person' ? 0 : 3, node); }
   const stats = runStats(t);
   for (const r of Array.from(stats.keys()).sort((a, b) => a - b)) add(stats.get(r).start, 1, buildWorkLine(t, r));
   if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
@@ -1794,7 +1677,6 @@ function buildThread(t) {
   entries.sort((a, b) => (a.at - b.at) || (a.prio - b.prio)).forEach((e) => wrap.appendChild(e.node));
   return wrap;
 }
-
 function mergeButtonState(t, pending) {
   const n = t.number;
   const branch = baseBranch();
@@ -1856,55 +1738,36 @@ function buildCloseButton(t) {
 }
 
 function buildThreadHeader(t) {
-  const pending = S.pending.has(t.number);
-  const viewPr = safeUrl(t.pr_url);
-  const branch = baseBranch();
-  const notes = [];
+  const pending = S.pending.has(t.number), viewPr = safeUrl(t.pr_url), branch = baseBranch(), notes = [];
   if (isMergeStatus(t)) {
-    if (hasMergeConflict(t)) {
-      notes.push(h('span.merge-message.merge-note.conflict-line', { text: `Conflicts with ${branch}. Fix it to merge.` }));
-    } else {
-      const err = S.mergeErrors.get(t.number);
-      if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err }));
-    }
-    if (isMergeStatus(t) && mergeShaReady(t) && reviewedSha(t) !== t.head_sha) {
+    if (hasMergeConflict(t)) notes.push(h('span.merge-message.merge-note.conflict-line', { text: `Conflicts with ${branch}. Fix it to merge.` }));
+    else { const err = S.mergeErrors.get(t.number); if (err) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: err })); }
+    if (mergeShaReady(t) && reviewedSha(t) !== t.head_sha) {
       notes.push(h('span.merge-message.merge-note.stale-revision', { role: 'status', text: STALE_REVISION_NOTE }));
-      notes.push(btn('button.btn.sm.quiet.ack-revision-btn', { 'data-key': 'ack-revision',
-        'data-action': 'ack-revision', 'data-ticket': String(t.number) }, 'Acknowledge new revision'));
+      notes.push(btn('button.btn.sm.quiet.ack-revision-btn', { 'data-key': 'ack-revision', 'data-action': 'ack-revision', 'data-ticket': String(t.number) }, 'Acknowledge new revision'));
     }
   }
   const rowErr = S.rowErrors.get(t.number);
   if (rowErr) notes.push(h('span.merge-message.merge-error', { role: 'alert', text: 'Not cleared: ' + rowErr }));
-  if (t.status === 'question' && t.can_answer !== true && !safeUrl(t.ticket_url)) {
-    notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
-  }
-  const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
-  const reviewed = reviewedSha(t);
+  if (t.status === 'question' && t.can_answer !== true && !safeUrl(t.ticket_url)) notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
+  const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : ''), reviewed = reviewedSha(t);
   const acts = [
-    isMergeStatus(t) && reviewed && h('span.reviewed-sha', { 'data-key': 'reviewed-sha',
-      title: 'Reviewed commit ' + reviewed, text: 'Reviewed ' + reviewed.slice(0, 7) }),
+    isMergeStatus(t) && reviewed && h('span.reviewed-sha', { 'data-key': 'reviewed-sha', title: 'Reviewed commit ' + reviewed, text: 'Reviewed ' + reviewed.slice(0, 7) }),
     !isViewer() && displayGroup(t) === 'needs' && buildCloseButton(t),
-    viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', {
-      'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
-    }, icon('external', 14), actionLabel('View PR', 'View PR')),
+    viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', { 'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review' },
+      icon('external', 14), actionLabel('View PR', 'View PR')),
     !isViewer() && t.status === 'closed' && t.can_reopen === true && btn('button.btn.sm.quiet.reopen-btn', {
-      'data-key': 'reopen-btn', 'data-action': 'reopen', 'data-ticket': String(t.number),
-      'data-focus': 'reopen-' + t.number, disabled: pending, title: 'Reopen pull request'
-    }, actionLabel('Reopen', 'Reopen')),
+      'data-key': 'reopen-btn', 'data-action': 'reopen', 'data-ticket': String(t.number), 'data-focus': 'reopen-' + t.number,
+      disabled: pending, title: 'Reopen pull request' }, actionLabel('Reopen', 'Reopen')),
     !isViewer() && (isMergeStatus(t) || isMergingQueue(t)) && buildMergeButton(t, pending)
   ].filter(Boolean);
   return h('div.thread-head-wrap', { 'data-key': 'header' },
-    h('header.thread-head',
-      h('a.back', { href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
-      h('div.thread-head-main',
-        h('div.thread-head-top',
-          statusIcon(t, true),
-          h('h1.thread-title', { 'data-key': 'thread-title', text: t.title || '(untitled)', title: t.title || '' })),
-        buildMetaLine(t)),
+    h('header.thread-head', h('a.back', { href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
+      h('div.thread-head-main', h('div.thread-head-top', statusIcon(t, true),
+        h('h1.thread-title', { 'data-key': 'thread-title', text: t.title || '(untitled)', title: t.title || '' })), buildMetaLine(t)),
       acts.length > 0 && h('div.thread-actions', ...acts)),
     notes.length > 0 && h('div.thread-head-sub', h('p.thread-head-line', ...notes)));
 }
-
 function answerPlaceholder(t) {
   const n = t?.number !== undefined ? ticketRef(t) : 'this ticket';
   if (t.status === 'question') return 'Answer ' + n;
@@ -1948,34 +1811,26 @@ function updateComposerPrimary(el, t, text) {
 function buildComposer(t) {
   if (isViewer() || !t || t.status === 'merged' || t.status === 'closed') return null;
   const canSend = t.can_answer === true || t.can_message === true, ph = answerPlaceholder(t);
-  const ta = h('textarea.answer-input.composer-input', {
-    rows: '1', placeholder: ph, 'aria-label': ph, 'data-focus': 'answer-' + t.number,
-    disabled: !canSend, title: canSend ? null : 'Coming soon'
-  });
+  const ta = h('textarea.answer-input.composer-input', { rows: '1', placeholder: ph, 'aria-label': ph, 'data-focus': 'answer-' + t.number,
+    disabled: !canSend, title: canSend ? null : 'Coming soon' });
   let draft = getDraft(t.number);
-  const lastMine = (Array.isArray(t.messages) ? t.messages : []).slice().reverse()
-    .find((m) => m?.who === 'person' && (!m.name || m.name === S.data?.comment_author));
+  const lastMine = (Array.isArray(t.messages) ? t.messages : []).slice().reverse().find((m) => m?.who === 'person' && (!m.name || m.name === S.data?.comment_author));
   if (draft && lastMine && draft.trim() === String(lastMine.text || '').trim()) { setDraft(t.number, ''); draft = ''; }
   ta.value = draft;
   const primary = btn('button.composer-send');
   updateComposerPrimary(primary, t, ta.value);
-  const gh = safeUrl(t.ticket_url);
+  const gh = safeUrl(t.ticket_url), tracker = trackerName(t);
   const acts = [
     t.status === 'question' && t.can_answer === true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action.answer-gh-link', {
-      title: 'Answer on ' + trackerName(t), 'aria-label': 'Answer on ' + trackerName(t)
-    }, icon('external', 14), actionLabel('Answer on ' + trackerName(t), trackerName(t))),
-    t.status === 'question' && t.can_answer !== true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action', {
-      'data-focus': 'answer-link'
-    }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
-    t.can_retry && btn('button.btn.sm.quiet.composer-action', {
-      'data-action': 'retry', 'data-ticket': String(t.number), title: 'Retry',
-      'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number)
-    }, icon('retry', 14), actionLabel('Retry', 'Retry'))
+      title: 'Answer on ' + tracker, 'aria-label': 'Answer on ' + tracker }, icon('external', 14), actionLabel('Answer on ' + tracker, tracker)),
+    t.status === 'question' && t.can_answer !== true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action', { 'data-focus': 'answer-link' },
+      h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
+    t.can_retry && btn('button.btn.sm.quiet.composer-action', { 'data-action': 'retry', 'data-ticket': String(t.number), title: 'Retry',
+      'data-focus': 'retry-' + t.number, disabled: S.pending.has(t.number) }, icon('retry', 14), actionLabel('Retry', 'Retry'))
   ].filter(Boolean);
   ta.addEventListener('input', () => {
     if (S.selected !== t.number) return;
-    setDraft(t.number, ta.value);
-    autosizeAnswer(ta);
+    setDraft(t.number, ta.value); autosizeAnswer(ta);
     if (S.answerErrors.delete(t.number)) removeAnswerErrorNode();
     updateComposerPrimary(primary, findTicket(t.number) || t, ta.value);
   });
@@ -1986,18 +1841,14 @@ function buildComposer(t) {
   return h('div.thread-composer', { 'data-key': 'composer-' + t.number, 'data-composer-ticket': String(t.number) },
     err && h('p.answer-error.composer-error', { role: 'alert', text: err }),
     h('div.composer-bar.composer-surface', { 'data-composer': String(t.number) }, ta,
-      h('div.composer-row',
-        h('div.composer-status',
-          statusIcon(t, false), h('span.composer-status-text', { text: composerStatusText(t) })),
+      h('div.composer-row', h('div.composer-status', statusIcon(t, false), h('span.composer-status-text', { text: composerStatusText(t) })),
         h('div.composer-actions', ...acts), primary)));
 }
-
 async function sendAnswer(n) {
   if (!S.data || S.answerSending.has(n) || S.selected !== n) return;
   const t = findTicket(n);
   if (!t || (t.can_answer !== true && t.can_message !== true)) return;
-  const isAnswer = t.can_answer === true;
-  const ta = $(`.answer-input[data-focus="answer-${n}"]`);
+  const isAnswer = t.can_answer === true, ta = $(`.answer-input[data-focus="answer-${n}"]`);
   if (ta && Number(ta.closest('[data-composer]')?.dataset.composer) !== Number(n)) return;
   const text = (ta ? ta.value : getDraft(n)).trim();
   if (!text) return ta?.focus();
@@ -2008,11 +1859,9 @@ async function sendAnswer(n) {
     .concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
   if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false });
   t.updated_at = now;
-  S.answerSending.add(n);
-  S.answerErrors.delete(n);
+  S.answerSending.add(n); S.answerErrors.delete(n);
   Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
-  storeSet(KEYS.tab, 'chat');
-  setDraft(n, '');
+  storeSet(KEYS.tab, 'chat'); setDraft(n, '');
   if (ta) { ta.value = ''; ta.style.height = 'auto'; }
   renderInbox({ preserve: true });
   $(`.answer-input[data-focus="answer-${n}"]`)?.focus({ preventScroll: true });
@@ -2030,9 +1879,7 @@ async function sendAnswer(n) {
       const box = $(`.answer-input[data-focus="answer-${n}"]`);
       if (box?.value === text) box.value = '';
     }
-    setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`);
-    refreshInbox();
-    return;
+    setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`); refreshInbox(); return;
   }
   if (cur) Object.assign(cur, snapshot);
   const restore = !getDraft(n);
@@ -2045,7 +1892,6 @@ async function sendAnswer(n) {
   }
   showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
 }
-
 /* ---------- inbox rendering ---------- */
 
 const duskDigits = {
@@ -2087,43 +1933,34 @@ function buildNeedsHeading(rows) {
 }
 
 function buildRow(t) {
-  const title = t.title || '(untitled)', selected = S.selected === t.number;
-  const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
+  const title = t.title || '(untitled)', selected = S.selected === t.number, group = displayGroup(t);
+  const gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
   S.rowSections.set(t.number, group);
   const st = liveStatus(t), merging = group === 'merging';
-  const liveState = st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI'
-    : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
+  const liveState = st.fixing ? 'Fixing CI' : t.status === 'waiting_ci' ? 'Waiting for CI' : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
   const c = changeCounts(t);
   const left = liveState ? h('span.row-live-state', { 'data-key': 'live', title: liveState, text: liveState })
     : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
     : c ? countsNode(t, 'row-counts', 'counts')
     : ROW_FALLBACK[t.status] ? h('span.row-live-state', { 'data-key': 'state', title: ROW_FALLBACK[t.status], text: ROW_FALLBACK[t.status] })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
-  const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0)
-    : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
+  const since = t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0) : st.fixing ? Number(t.started_at || t.updated_at || 0) : 0;
   const login = String(t.started_by || ''), err = S.rowErrors.get(t.number);
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-  const cls = (!merging && group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
-    + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
-  const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
-      'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
+  const cls = (!merging && group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '') + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
+  const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login, 'aria-label': 'Started by ' + login, text: login.slice(0, 2).toUpperCase() })
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
-  const age = since > 0
-    ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
+  const age = since > 0 ? h('span.row-age', { 'data-key': 'age', 'data-live-since': String(since), 'data-live-clock': '1', title: fmtFull(t.updated_at), text: fmtClock(Math.max(0, nowSec() - since)) })
     : h('span.row-age', { 'data-key': 'age', text: fmtAge(t.updated_at), title: fmtFull(t.updated_at), 'data-age-at': String(t.updated_at) });
   return h('div.row', { class: cls.trim() || null, 'data-ticket': String(t.number), 'data-key': 'row-' + t.number, 'data-group': group },
-    h('a.row-link', { href: '/t/' + t.number,
-      'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null, title },
+    h('a.row-link', { href: '/t/' + t.number, 'data-focus': 'row-' + t.number, 'aria-current': selected ? 'true' : null, title },
       h('span.row-ico', { 'data-key': 'ico' }, statusIcon(t, true)),
-      h('span.row-main', { 'data-key': 'main' },
-        h('span.row-t', { 'data-key': 'title', text: title, title }),
-        h('span.row-subline', { 'data-key': 'subline' }, left,
-          h('span.row-right', { 'data-key': 'right' },
-            h('span.row-num', { 'data-key': 'num', text: ticketRef(t) }), badge, age)))),
+      h('span.row-main', { 'data-key': 'main' }, h('span.row-t', { 'data-key': 'title', text: title, title }),
+        h('span.row-subline', { 'data-key': 'subline' }, left, h('span.row-right', { 'data-key': 'right' },
+          h('span.row-num', { 'data-key': 'num', text: ticketRef(t) }), badge, age)))),
     err && h('div.row-error', { role: 'alert', text: 'Not cleared: ' + err }));
 }
-
 function needsWindow(side, rows, top) {
   const start = Math.min(Math.floor(top / ROW_PITCH), Math.max(0, rows.length - 1));
   const first = Math.max(0, start - 12);
@@ -2145,56 +1982,88 @@ function needsWindow(side, rows, top) {
   return nodes;
 }
 
+function renderSidebar(oldList, opts, visible, needsRows) {
+  if (!oldList) return;
+  let target = opts.preserve && !opts.resetList ? oldList.scrollTop : 0;
+  oldList.onscroll = null;
+  const nodes = [buildNeedsHeading(needsRows)];
+  if (!visible.length) nodes.push(h('div.empty', h('span.empty-k', { text: 'Inbox' }), h('p', { text: 'All clear. Nothing needs you right now.' })));
+  else if (!needsRows.length) nodes.push(h('div.side-empty', { text: 'Nothing needs you right now.' }));
+  else {
+    const idx = opts.reveal ? needsRows.findIndex((t) => t.number === opts.reveal) : -1;
+    if (idx >= 0 && Math.abs(idx - Math.floor(target / ROW_PITCH)) > 10) target = idx * ROW_PITCH;
+    nodes.push(...needsWindow(oldList, needsRows, target));
+  }
+  patchChildren(oldList, h('div', ...nodes));
+  oldList.scrollTop = target;
+  if (oldList.offsetParent !== null) S.listScroll = target;
+}
+
+function renderShelves() {
+  const sideShelves = $('#side-shelves');
+  if (!sideShelves) return;
+  const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
+  const defs = [
+    ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
+    ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
+  ];
+  patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
+    const rows = groupRows(all, key);
+    if (!rows.length) open = S.emptyOpen.has(key);
+    const pinned = !open && !!cur && rows.some((t) => t.number === cur.number);
+    const head = btn('button.shelf-head', { 'data-shelf-toggle': key, 'aria-expanded': String(open), 'data-focus': 'shelf-' + key },
+      h('span.shelf-caret', icon('chevronRight', 12)), h('span.shelf-label', { text: label }),
+      h('span.shelf-count', { text: String(rows.length) }));
+    const body = !(open || pinned) ? null : !rows.length ? h('div.shelf-empty', { text: 'Nothing running' })
+      : h('div.shelf-list', { class: pinned && 'is-pinned', 'data-shelf-list': key }, ...(open ? rows : [cur]).map(buildRow));
+    return h('section.shelf', { class: [open && 'is-open', pinned && 'is-pinned'], 'data-shelf': key }, head, body);
+  })));
+}
+
+function buildDetailView(sel, visible) {
+  const view = h('div.view', { id: 'view', class: S.detailOpen ? 'view-detail' : null });
+  const detPane = h('section.detail-pane', { 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
+  if (sel) {
+    const tabs = buildDetailTabs(sel), keys = tabs.map((x) => x.key);
+    if (S.tabTicket !== sel.number) {
+      S.tabTicket = sel.number;
+      S.currentTab = ['question', 'running'].includes(sel.status) ? 'chat' : (keys.includes(S.tabSelected) ? S.tabSelected : 'chat');
+    } else if (!keys.includes(S.currentTab)) S.currentTab = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
+    const activeKey = S.currentTab || 'chat';
+    const tabbar = h('div.thread-tabbar-wrap', { 'data-key': 'tabbar' },
+      h('div.tab-bar', { role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' }, ...tabs.map((tab) => tabButton(tab, activeKey, TICKET_TABS))));
+    detPane.append(...tabs.map((tab) => tabPanel(tab.key, activeKey, TICKET_TABS, tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body', tab.body())));
+    view.append(buildThreadHeader(sel), buildTracker(sel), tabbar, detPane);
+    const comp = buildComposer(sel);
+    if (comp) view.appendChild(comp);
+  } else if (S.missingTicket !== null) {
+    detPane.appendChild(h('div.detail', h('a.back', { href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
+      h('div.det-eyebrow', h('span', { text: 'Not found' })), h('h2', { text: `Ticket #${S.missingTicket} is not in this inbox.` }),
+      h('p.det-summary', { text: 'The link may be old, or the ticket was removed from the list.' }),
+      h('div.det-actions', h('a.btn.primary', { href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back to inbox' })))));
+    view.appendChild(detPane);
+  } else {
+    const empty = !S.data.tickets.length || !visible.length;
+    detPane.appendChild(h('div.detail-empty', !empty && h('span.empty-k', { text: 'Detail' }),
+      h('h2', { text: empty ? 'All clear.' : 'No ticket selected.' }),
+      h('p', { text: empty ? 'Nothing needs you right now. New work will show up here when it needs a decision.' : 'Pick a ticket from the list to see what happened.' })));
+    view.appendChild(detPane);
+  }
+  return view;
+}
 function renderInbox(opts = {}) {
   if (!S.data || (S.route !== 'inbox' && S.route !== 'admin')) return;
   const oldView = $('#view');
   if (S.route === 'inbox' && !oldView) return;
   const oldList = $('#side-main'), oldDet = oldView && $('.detail-pane', oldView);
-  const listTop = oldList ? oldList.scrollTop : S.listScroll, detTop = oldDet ? oldDet.scrollTop : 0;
-  const oldChatBottom = oldDet ? chatAtBottom(oldDet) : true, oldTicket = S.tabTicket, winY = scrollY;
+  const detTop = oldDet ? oldDet.scrollTop : 0, oldTicket = S.tabTicket, winY = scrollY;
+  const oldChatBottom = oldDet ? chatAtBottom(oldDet) : true;
   const ae = document.activeElement, fk = ae?.dataset?.focus || null;
   const caret = (ae?.tagName === 'INPUT' && typeof ae.selectionStart === 'number') ? [ae.selectionStart, ae.selectionEnd] : null;
   const inDet = !!ae?.closest?.('.main-pane'), inList = !!ae?.closest?.('#side-main, #side-shelves, .sidebar');
-
   const visible = visibleTickets(), needsRows = visible.filter((t) => displayGroup(t) === 'needs');
-  if (oldList) {
-    let target = opts.preserve && !opts.resetList ? listTop : 0;
-    oldList.onscroll = null;
-    const nodes = [buildNeedsHeading(needsRows)];
-    if (!visible.length) {
-      nodes.push(h('div.empty', h('span.empty-k', { text: 'Inbox' }), h('p', { text: 'All clear. Nothing needs you right now.' })));
-    } else if (!needsRows.length) nodes.push(h('div.side-empty', { text: 'Nothing needs you right now.' }));
-    else {
-      const idx = opts.reveal ? needsRows.findIndex((t) => t.number === opts.reveal) : -1;
-      if (idx >= 0 && Math.abs(idx - Math.floor(target / ROW_PITCH)) > 10) target = idx * ROW_PITCH;
-      nodes.push(...needsWindow(oldList, needsRows, target));
-    }
-    patchChildren(oldList, h('div', ...nodes));
-    oldList.scrollTop = target;
-    if (oldList.offsetParent !== null) S.listScroll = target;
-  }
-
-  const sideShelves = $('#side-shelves');
-  if (sideShelves) {
-    const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
-    const defs = [
-      ['review', 'Ready for Review', S.shelves.review], ['merging', 'Merging', S.shelves.merging], ['ci', 'Waiting on CI', S.shelves.ci],
-      ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]
-    ];
-    patchChildren(sideShelves, h('div', ...defs.map(([key, label, open]) => {
-      const rows = groupRows(all, key);
-      if (!rows.length) open = S.emptyOpen.has(key);
-      const pinned = !open && !!cur && rows.some((t) => t.number === cur.number);
-      return h('section.shelf', { class: [open && 'is-open', pinned && 'is-pinned'], 'data-shelf': key },
-        btn('button.shelf-head', { 'data-shelf-toggle': key, 'aria-expanded': String(open), 'data-focus': 'shelf-' + key },
-          h('span.shelf-caret', icon('chevronRight', 12)), h('span.shelf-label', { text: label }),
-          h('span.shelf-count', { text: String(rows.length) })),
-        (open || pinned) && (!rows.length ? h('div.shelf-empty', { text: 'Nothing running' }) :
-          h('div.shelf-list', { class: pinned && 'is-pinned', 'data-shelf-list': key },
-            ...(open ? rows : [cur]).map(buildRow))));
-    })));
-  }
-
+  renderSidebar(oldList, opts, visible, needsRows);
+  renderShelves();
   const selectedRow = $('.shelf-list .row.is-selected');
   if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding')))
     selectedRow.scrollIntoView({ block: 'nearest' });
@@ -2202,43 +2071,7 @@ function renderInbox(opts = {}) {
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
   if (sel && isMergeStatus(sel) && mergeShaReady(sel) && !S.reviewed.has(sel.number)) S.reviewed.set(sel.number, sel.head_sha);
   ensureOutputState(sel);
-  const view = h('div.view', { id: 'view', class: S.detailOpen ? 'view-detail' : null });
-  const detPane = h('section.detail-pane', { 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
-  if (sel) {
-    const tabs = buildDetailTabs(sel), keys = tabs.map((x) => x.key);
-    if (S.tabTicket !== sel.number) {
-      S.tabTicket = sel.number;
-      S.currentTab = (sel.status === 'question' || sel.status === 'running') ? 'chat' : (keys.includes(S.tabSelected) ? S.tabSelected : 'chat');
-    } else if (!keys.includes(S.currentTab)) S.currentTab = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
-    const activeKey = S.currentTab || 'chat';
-    view.append(buildThreadHeader(sel), buildTracker(sel),
-      h('div.thread-tabbar-wrap', { 'data-key': 'tabbar' },
-        h('div.tab-bar', { role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' },
-          ...tabs.map((tab) => tabButton(tab, activeKey, TICKET_TABS)))));
-    detPane.append(...tabs.map((tab) => tabPanel(tab.key, activeKey, TICKET_TABS,
-      tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body', tab.body())));
-    view.appendChild(detPane);
-    const comp = buildComposer(sel);
-    if (comp) view.appendChild(comp);
-  } else if (S.missingTicket !== null) {
-    detPane.appendChild(h('div.detail',
-      h('a.back', { href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),
-      h('div.det-eyebrow', h('span', { text: 'Not found' })),
-      h('h2', { text: `Ticket #${S.missingTicket} is not in this inbox.` }),
-      h('p.det-summary', { text: 'The link may be old, or the ticket was removed from the list.' }),
-      h('div.det-actions',
-        h('a.btn.primary', { href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back to inbox' })))));
-    view.appendChild(detPane);
-  } else {
-    const empty = !S.data.tickets.length || !visible.length;
-    detPane.appendChild(h('div.detail-empty',
-      !empty && h('span.empty-k', { text: 'Detail' }), h('h2', { text: empty ? 'All clear.' : 'No ticket selected.' }),
-      h('p', { text: empty
-        ? 'Nothing needs you right now. New work will show up here when it needs a decision.'
-        : 'Pick a ticket from the list to see what happened.' })));
-    view.appendChild(detPane);
-  }
-
+  const view = buildDetailView(sel, visible);
   if (oldView.parentNode) patchNode(oldView, view);
   $('#app')?.classList.toggle('detail-open', !!S.detailOpen);
   $('#app')?.classList.remove('view-admin');
@@ -2299,7 +2132,6 @@ function renderInbox(opts = {}) {
   syncLive();
   updateLivePanelDom();
 }
-
 function renderLoadError() {
   $('#view')?.replaceWith(errorView('Connection', 'Could not load the inbox.', 'The server did not answer. Try again.', 'reload'));
   updateDocTitle();
@@ -2598,34 +2430,25 @@ async function doPauseToggle() {
 
 async function dismissRows(nums, verb = 'Cleared') {
   if (isViewer() || !S.data) return;
-  const ids = [...new Set(nums.map(Number))].filter((n) => {
-    const t = findTicket(n);
-    return t && t.can_dismiss !== false && !S.pending.has(n);
-  });
+  const ids = [...new Set(nums.map(Number))].filter((n) => { const t = findTicket(n); return t && t.can_dismiss !== false && !S.pending.has(n); });
   if (!ids.length) return;
   ids.forEach((n) => { S.pending.add(n); S.rowErrors.delete(n); });
   renderInbox({ preserve: true });
   const now = Math.floor(Date.now() / 1000);
   let failed = 0, error = '';
   for (let i = 0; i < ids.length; i += 500) {
-    const chunk = ids.slice(i, i + 500);
-    const res = await postAction('/api/dismiss', new URLSearchParams({ t: chunk.join(',') }));
+    const chunk = ids.slice(i, i + 500), res = await postAction('/api/dismiss', new URLSearchParams({ t: chunk.join(',') }));
     for (const n of chunk) {
       const t = findTicket(n);
       if (res?.ok && t) markCleared(t, now);
-      else if (!res?.ok) {
-        failed++;
-        error = res?.error || 'The server did not answer.';
-        S.rowErrors.set(n, error);
-      }
+      else if (!res?.ok) { failed++; error = res?.error || 'The server did not answer.'; S.rowErrors.set(n, error); }
       S.pending.delete(n);
     }
   }
   if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
   if (failed) {
     const msg = `Could not clear ${failed} ${failed === 1 ? 'ticket' : 'tickets'}. ${error}`;
-    setAlert(msg);
-    showToast(msg, 'error');
+    setAlert(msg); showToast(msg, 'error');
   } else setSr(`${verb} ${ids.length}.`);
 }
 const clearFinished = () => {
@@ -2640,31 +2463,22 @@ const ACTIONS = {
   'ack-revision': (n, t) => {
     if (!t) return;
     if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
-    S.mergeErrors.delete(n);
-    renderInbox({ preserve: true });
+    S.mergeErrors.delete(n); renderInbox({ preserve: true });
   },
-  close: (_, t) => t && doClose(t),
-  'close-ticket': (n) => dismissRows([n], 'Closed'),
-  dismiss: (n) => dismissRows([n]),
-  'chat-latest': () => {
-    const det = $('.detail-pane');
-    if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; syncChatLatest(det); }
-  },
+  close: (_, t) => t && doClose(t), 'close-ticket': (n) => dismissRows([n], 'Closed'), dismiss: (n) => dismissRows([n]),
+  'chat-latest': () => { const det = $('.detail-pane'); if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; syncChatLatest(det); } },
   'toggle-raw': (_, __, el) => {
     const line = el.closest('.work-line');
-    if (line) {
-      const k = workKey(Number(line.dataset.ticket || 0), Number(line.dataset.workRun || 0));
-      S.workRawOpen[k] = !S.workRawOpen[k];
-    }
+    if (line) { const k = workKey(Number(line.dataset.ticket || 0), Number(line.dataset.workRun || 0)); S.workRawOpen[k] = !S.workRawOpen[k]; }
     updateLivePanelDom();
-  }, 'live-newest': () => { Object.assign(S.output, { autoFollow: true, newSincePause: false });
+  },
+  'live-newest': () => {
+    Object.assign(S.output, { autoFollow: true, newSincePause: false });
     const vp = $('.live-viewport');
     if (vp) { vp.scrollTop = vp.scrollHeight; S.output.scrollTop = vp.scrollTop; }
     updateLivePanelDom();
   },
-  reload: async () => {
-    if (await loadState({ initial: true, force: true })) { S.detailOpen = parsePath().detail; renderInbox(); updateNav(); }
-  },
+  reload: async () => { if (await loadState({ initial: true, force: true })) { S.detailOpen = parsePath().detail; renderInbox(); updateNav(); } },
   'reload-settings': async () => { await loadSettings(); renderAdmin(); }
 };
 const handleAction = (el) => {
@@ -2703,81 +2517,54 @@ let labelPickerApi = null;
 
 function buildLabelPicker() {
   const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
-  const search = h('input.in.has-prefix.label-picker-search', {
-    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels',
-    autocomplete: 'off', spellcheck: 'false'
-  });
+  const search = h('input.in.has-prefix.label-picker-search', { type: 'search', placeholder: 'Search labels',
+    'aria-label': 'Search labels', autocomplete: 'off', spellcheck: 'false' });
   const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
-  const value = h('span.label-picker-value', { text: 'Loading labels…' });
-  const more = h('span.label-picker-more', { hidden: true });
-  const toggle = h('button.in.label-picker-toggle', {
-    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false',
-    'aria-controls': 'label-picker-panel'
-  },
-    h('span.sr-only', { text: 'Labels that start work' }),
-    value, more, icon('chevronRight', 12));
+  const value = h('span.label-picker-value', { text: 'Loading labels…' }), more = h('span.label-picker-more', { hidden: true });
+  const toggle = h('button.in.label-picker-toggle', { type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false',
+    'aria-controls': 'label-picker-panel' }, h('span.sr-only', { text: 'Labels that start work' }), value, more, icon('chevronRight', 12));
   const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true },
     h('div.input-wrap', h('span.prefix', icon('search', 13)), search), box, empty);
   const picker = h('div.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
   const options = () => $$('.label-option:not([hidden]) input[name="labels"]', box);
+  const stateText = { loading: 'Loading labels…', empty: 'No labels available', error: 'Labels unavailable' };
   const summary = () => {
     const state = picker.dataset.state || 'loading';
     const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
-    value.textContent = state === 'loading' ? 'Loading labels…'
-      : state === 'empty' ? 'No labels available'
-      : state === 'error' ? 'Labels unavailable'
-      : !selected.length ? 'Select labels'
-      : selected.slice(0, 2).join(', ');
+    value.textContent = stateText[state] || (!selected.length ? 'Select labels' : selected.slice(0, 2).join(', '));
     more.hidden = state !== 'ready' || selected.length <= 2;
     more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
     toggle.setAttribute('aria-expanded', String(!panel.hidden));
   };
   const filter = () => {
-    const query = search.value.trim().toLowerCase();
+    const query = search.value.trim().toLowerCase(), rows = $$('.label-option', box);
     let visible = 0;
-    for (const row of $$('.label-option', box)) {
-      const match = !query || $('input', row).value.toLowerCase().includes(query);
-      row.hidden = !match;
-      if (match) visible++;
-    }
-    const state = picker.dataset.state || 'loading';
-    const noMatch = state === 'ready' && $$('.label-option', box).length > 0 && !visible;
+    for (const row of rows) { row.hidden = !!query && !$('input', row).value.toLowerCase().includes(query); if (!row.hidden) visible++; }
+    const state = picker.dataset.state || 'loading', noMatch = state === 'ready' && rows.length > 0 && !visible;
     empty.hidden = !(noMatch || state === 'empty' || state === 'error');
     empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.'
-      : state === 'empty' ? 'No labels available.'
-      : noMatch ? 'No labels match your search.' : '';
+      : state === 'empty' ? 'No labels available.' : noMatch ? 'No labels match your search.' : '';
   };
-  const sync = () => {
-    filter();
-    summary();
-  };
+  const sync = () => { filter(); summary(); };
   const close = (restoreFocus = true) => {
     if (panel.hidden) return;
-    panel.hidden = true;
-    search.value = '';
-    sync();
+    panel.hidden = true; search.value = ''; sync();
     if (restoreFocus) toggle.focus();
   };
   const open = () => {
-    panel.hidden = false;
-    toggle.setAttribute('aria-expanded', 'true');
-    search.value = '';
-    filter();
-    search.focus();
+    panel.hidden = false; toggle.setAttribute('aria-expanded', 'true'); search.value = ''; filter(); search.focus();
   };
   const refresh = async () => {
-    delete box.dataset.source;
-    picker.dataset.state = 'loading';
-    box.replaceChildren();
-    close(false);
-    sync();
+    delete box.dataset.source; picker.dataset.state = 'loading'; box.replaceChildren(); close(false); sync();
     try {
       const { data } = await fetchJson('/api/labels');
       if (!data?.labels) throw Error();
       box.dataset.source = data.source;
-      box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
-        h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }),
-        h('span', { text: name }))));
+      box.replaceChildren(...data.labels.map((name) => {
+        const saved = data.selected.includes(name);
+        return h('label.wf-check.label-option',
+          h('input', { type: 'checkbox', name: 'labels', value: name, checked: saved, 'data-saved': String(saved) }), h('span', { text: name }));
+      }));
       picker.dataset.state = data.labels.length ? 'ready' : 'empty';
     } catch { picker.dataset.state = 'error'; }
     sync();
@@ -2786,9 +2573,7 @@ function buildLabelPicker() {
   search.addEventListener('input', filter);
   picker.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
-      e.preventDefault();
-      e.stopPropagation();
-      close();
+      e.preventDefault(); e.stopPropagation(); close();
       return;
     }
     if (e.key === 'Enter' && e.target === search) { e.preventDefault(); e.stopPropagation(); return; }
@@ -2796,14 +2581,10 @@ function buildLabelPicker() {
     if (e.target !== search && !e.target?.matches?.('input[name="labels"]')) return;
     const list = options();
     if (!list.length) return;
-    if (e.target === search) {
-      e.preventDefault();
-      return list[e.key === 'ArrowUp' || e.key === 'End' ? list.length - 1 : 0].focus();
-    }
+    if (e.target === search) { e.preventDefault(); return list[e.key === 'ArrowUp' || e.key === 'End' ? list.length - 1 : 0].focus(); }
     const index = list.indexOf(e.target);
     if (index < 0) return;
-    e.preventDefault();
-    list[cycleIndex(list.length, index, e.key)]?.focus();
+    e.preventDefault(); list[cycleIndex(list.length, index, e.key)]?.focus();
   });
   box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) summary(); });
   labelPickerApi = { close, refresh };
@@ -2845,14 +2626,17 @@ const wfReadRow = (row) => ({
 
 function wfRow(st, i, total) {
   const n = i + 1;
-  return h('li.wf-row', { 'data-wf-row': '' }, h('div.wf-row-head',
+  const tool = (key, cls, label, disabled, ico) => btn('button.icon-btn' + cls,
+    { [`data-wf-${key}`]: '', 'aria-label': label, disabled }, icon(ico, 14));
+  return h('li.wf-row', { 'data-wf-row': '' },
+    h('div.wf-row-head',
       h('span.wf-step-num', { text: n + '.' }),
       fieldInput({ class: 'wf-name', value: st.name, placeholder: 'Step name', 'data-wf': 'name',
         'aria-label': `Step ${n} name`, spellcheck: null }),
       h('div.wf-row-tools',
-        btn('button.icon-btn', { 'data-wf-up': '', 'aria-label': `Move step ${n} up`, disabled: i === 0 }, icon('arrowUp', 14)),
-        btn('button.icon-btn.is-down', { 'data-wf-down': '', 'aria-label': `Move step ${n} down`, disabled: i === total - 1 }, icon('arrowUp', 14)),
-        btn('button.icon-btn.danger', { 'data-wf-del': '', 'aria-label': `Delete step ${n}`, disabled: total <= 1 }, icon('x', 14)))),
+        tool('up', '', `Move step ${n} up`, i === 0, 'arrowUp'),
+        tool('down', '.is-down', `Move step ${n} down`, i === total - 1, 'arrowUp'),
+        tool('del', '.danger', `Delete step ${n}`, total <= 1, 'x'))),
     h('label.wf-field', h('span', { text: 'Instructions' }),
       h('textarea.in.wf-do', { rows: '8', 'data-wf': 'do', 'aria-label': `Step ${n} instructions`,
         placeholder: 'What this step should do', text: st.do })),
@@ -2863,20 +2647,15 @@ function wfRow(st, i, total) {
         fieldInput({ class: 'wf-model', value: st.model, placeholder: 'Default model', 'data-wf': 'model',
           'aria-label': `Step ${n} model (optional)` }))));
 }
-
 function buildWorkflowSection(set) {
-  const steps = wfReadSteps(set);
-  const wfText = typeof set.workflow === 'string' ? set.workflow : '';
+  const steps = wfReadSteps(set), wfText = typeof set.workflow === 'string' ? set.workflow : '';
   const wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
-  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
-  const base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
-  const checkRow = h('div.wf-check-row',
-    h('span.wf-step-num', { 'data-wf-check-num': '', text: `${steps.length + 1}.` }),
+  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, ''), base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
+  const checkRow = h('div.wf-check-row', h('span.wf-step-num', { 'data-wf-check-num': '', text: `${steps.length + 1}.` }),
     h('span.wf-step-name', { text: 'Check' }), h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }));
   const section = h('section.form-sec.wf-sec',
     h('div.form-sec-head', h('h2.sec-label', icon('steps', 15), h('span', { text: 'Workflow' })),
-      repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn',
-        icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
+      repo && extLink(`https://github.com/${repo}/edit/${base}/tiny-factory.yaml`, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: 'Edit on GitHub' }))),
     h('p.hint.wf-help', { text: 'New runs use these steps as saved. Setup, Check and timeout stay in tiny-factory.yaml.' }),
     wfErr && h('p.wf-error', { role: 'alert', text: wfErr }));
   const defaultModel = h('div.field.wf-default', h('label', { for: 'f-default_model', text: 'Default model' }),
@@ -2886,11 +2665,9 @@ function buildWorkflowSection(set) {
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' });
   const addBtn = btn('button.btn.sm', { 'data-wf-add': '' }, icon('plus', 14), h('span', { text: 'Add step' }));
   const resetBtn = btn('button.btn.sm', { 'data-wf-reset': '' }, h('span', { text: 'Reset to repository steps' }));
-  const resetNote = h('div.wf-reset-note', { role: 'status', hidden: true },
-    h('span', { text: 'Repository steps will be restored when you save.' }),
+  const resetNote = h('div.wf-reset-note', { role: 'status', hidden: true }, h('span', { text: 'Repository steps will be restored when you save.' }),
     btn('button.btn.sm', { 'data-wf-cancel-reset': '' }, h('span', { text: 'Keep editing' })));
-  const editor = h('div.wf-editor', { 'data-wf-editor': '' });
-  const rows = () => $$('[data-wf-row]', list);
+  const editor = h('div.wf-editor', { 'data-wf-editor': '' }), rows = () => $$('[data-wf-row]', list);
   const sync = () => {
     const all = rows();
     all.forEach((row, i) => {
@@ -2904,8 +2681,7 @@ function buildWorkflowSection(set) {
         b.disabled = key === 'up' ? i === 0 : key === 'down' ? i === all.length - 1 : all.length <= 1;
       }
     });
-    addBtn.disabled = all.length >= WF_MAX;
-    resetBtn.hidden = !set.workflow_custom;
+    addBtn.disabled = all.length >= WF_MAX; resetBtn.hidden = !set.workflow_custom;
     const count = $('[data-wf-count]', editor);
     if (count) count.textContent = `${all.length} of ${WF_MAX}`;
     $('[data-wf-check-num]', section).textContent = `${all.length + 1}.`;
@@ -2919,8 +2695,7 @@ function buildWorkflowSection(set) {
     if (b.hasAttribute('data-wf-del')) {
       if (rows().length <= 1) return;
       const next = row.nextElementSibling || row.previousElementSibling;
-      row.remove();
-      focus = next || rows()[0];
+      row.remove(); focus = next || rows()[0];
     } else if (b.hasAttribute('data-wf-up') && row.previousElementSibling) list.insertBefore(row, row.previousElementSibling);
     else if (b.hasAttribute('data-wf-down') && row.nextElementSibling) list.insertBefore(row.nextElementSibling, row);
     else return;
@@ -2931,69 +2706,49 @@ function buildWorkflowSection(set) {
     const all = rows();
     if (all.length >= WF_MAX) return;
     const row = wfRow(wfReadStep(), all.length, all.length + 1);
-    list.append(row);
-    changed();
-    $('[data-wf="name"]', row)?.focus();
+    list.append(row); changed(); $('[data-wf="name"]', row)?.focus();
   };
   const setReset = (on) => {
     if (on) editor.dataset.wfReset = 'true'; else delete editor.dataset.wfReset;
-    list.hidden = on; addBtn.hidden = on; resetNote.hidden = !on;
-    resetBtn.hidden = on || !set.workflow_custom;
+    list.hidden = on; addBtn.hidden = on; resetNote.hidden = !on; resetBtn.hidden = on || !set.workflow_custom;
     if (on) setAdminDirty(true); else changed();
   };
-  resetBtn.onclick = () => {
-    if (!confirm('Reset workflow steps to the repository version? Save changes to apply.')) return;
-    setReset(true);
-  };
+  resetBtn.onclick = () => { if (confirm('Reset workflow steps to the repository version? Save changes to apply.')) setReset(true); };
   $('[data-wf-cancel-reset]', resetNote).onclick = () => setReset(false);
-  editor.append(defaultModel,
-    h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
+  editor.append(defaultModel, h('div.wf-steps-head', h('h3.wf-subtitle', { text: 'Steps' }), h('span.hint', { 'data-wf-count': '' })),
     list, checkRow, resetNote, h('div.wf-editor-actions', addBtn, resetBtn));
-  section.append(editor, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
-      h('div.code-box', h('pre', { text: wfText }))));
+  section.append(editor, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }), h('div.code-box', h('pre', { text: wfText }))));
   sync();
   return section;
 }
-
 function providerSetup() {
   const repo = S.settings.repo;
   const manifest = JSON.stringify({ display_information: { name: 'Tiny Factory' },
     features: { bot_user: { display_name: 'Factory', always_online: true } },
-    oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read',
-      'channels:history', 'groups:history'] } },
-    settings: { socket_mode_enabled: true, event_subscriptions: {
-      bot_events: ['app_mention', 'message.channels', 'message.groups'] } }
+    oauth_config: { scopes: { bot: ['chat:write', 'channels:read', 'groups:read', 'app_mentions:read', 'channels:history', 'groups:history'] } },
+    settings: { socket_mode_enabled: true, event_subscriptions: { bot_events: ['app_mention', 'message.channels', 'message.groups'] } }
   }, null, 2);
   const github = 'https://github.com/settings/apps/new?' + new URLSearchParams({
     name: 'Tiny Factory ' + repo.split('/').pop(), url: location.origin, webhook_active: 'false',
-    contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read'
-  });
+    contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read' });
   const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.'));
-  const rows = h('div', 'Loading connections…');
-  const notice = h('p.hint', { role: 'status' });
+  const rows = h('div', 'Loading connections…'), notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false, attrs = {}) => {
-    const b = btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title);
-    b.onclick = run;
-    return b;
-  };
+  const button = (title, run, primary = false, attrs = {}) => Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title), { onclick: run });
   const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
   const copy = (title, value) => button(title, async () => {
-    try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
-    catch { window.prompt('Copy this value', value); }
+    try { await navigator.clipboard.writeText(value); showToast('Copied.'); } catch { window.prompt('Copy this value', value); }
   });
   const actionBar = (...kids) => h('div.provider-actions', ...kids);
   const statusLine = (text) => h('span', { 'data-provider-status': '' }, text);
-  const formShell = (...kids) => Object.assign(
-    h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
+  const formShell = (...kids) => Object.assign(h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
   const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
   const providerRow = (head, middle, status, toggle) => h('div.provider-row', head, middle, status, toggle);
   const providerCard = (kind, ...kids) => h('div.provider-card', { 'data-provider-row': kind }, ...kids);
-  const providerSpecs = () => ({
+  const specs = {
     github: ['Code · GitHub', [
       h('p', '1. Create a private GitHub App with the suggested permissions and webhooks off.'),
-      actionBar(link('Create GitHub App', github),
-        link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
+      actionBar(link('Create GitHub App', github), link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo)),
       h('p', '2. Install it on ' + repo + ' only. In General, copy the App ID and generate a private key.'),
       h('p', '3. Enter the App ID and choose the .pem file. Already configured: leave the key blank to reuse the saved key.')
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
@@ -3002,46 +2757,44 @@ function providerSetup() {
     ], [['username', 'Account email', 'bot@example.com'], ['token', 'API token', 'ATBB…', true]]],
     linear: ['Tickets · Linear', [
       h('p', '1. Create a personal API key with read and comment access.'),
-      actionBar(link('Create API key', 'https://linear.app/settings/api'),
-        link('Workspace members', 'https://linear.app/settings/members')),
+      actionBar(link('Create API key', 'https://linear.app/settings/api'), link('Workspace members', 'https://linear.app/settings/members')),
       h('p', '2. The team key is the prefix in ENG-123. Copy each member ID from Workspace members and pair it with an approved GitHub login from People.'),
       h('p', '3. Enter the team key, API key and members, then Test connection and Connect. Select Use Linear for tickets.')
     ], [['team', 'Team key', 'ENG'], ['users', 'Team members'], ['key', 'API key', 'lin_api_…', true]]],
     jira: ['Tickets · Jira', [
       h('p', 'Enter your Jira Cloud site URL, project key, service account email, API token, and Jira account IDs paired with approved logins.')
-    ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'],
-      ['email', 'Account email', 'bot@example.com'], ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
+    ], [['base_url', 'Site URL', 'https://org.atlassian.net'], ['project', 'Project key', 'ENG'], ['email', 'Account email', 'bot@example.com'],
+      ['users', 'Team members'], ['token', 'API token', 'ATATT…', true]]],
     slack: ['Chat · Slack', [
       h('p', '1. Create a Slack app from this manifest, install it and invite the bot to your channel.'),
-      actionBar(copy('Copy manifest', manifest),
-        link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
+      actionBar(copy('Copy manifest', manifest), link('Create Slack app', 'https://api.slack.com/apps?new_app=1&manifest_json=' + encodeURIComponent(manifest)),
         link('Manage Slack apps', 'https://api.slack.com/apps')),
       h('p', '2. Under Basic Information, generate an app token with connections:write. Under OAuth & Permissions, copy the Bot User OAuth Token. Copy the Channel ID from channel details.'),
       copy('Copy scope', 'connections:write'),
       h('p', '3. In Slack, open your profile, choose More, then Copy member ID. Pair each member ID with an approved GitHub login from People.')
-    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true],
-      ['app_token', 'App token', 'xapp-…', true]]],
+    ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true], ['app_token', 'App token', 'xapp-…', true]]],
     model: ['Model', [
       h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint. Changes apply to new runs.'),
       h('p', 'Use a base URL without credentials, query or fragment. Leave the key blank to keep it for the same URL.')
     ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
-  });
+  };
   const rowDefs = [
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider']
   ];
+  const specName = (name) => specs[name][0].split(' · ').pop();
+  const optionLabel = (kind, name) => (kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specName(name));
   function render(data, picked = {}) {
+    const providerState = (name) => data[name] || { configured: false, mounted: false, fields: {} };
     async function submit(provider, action, fields, status) {
       if (provider === 'signin' && action === 'disable' &&
           !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
-      if (action === 'disconnect' && !confirm('Disconnect ' + providerSpecs()[provider][0] +
+      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] +
           '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
       const controls = $$('button', rows), previous = data.tickets;
-      const selection = $('select[aria-label="Ticket source"]', rows)?.value;
-      const codeSel = $('select[aria-label="Code provider"]', rows)?.value;
+      const selection = $('select[aria-label="Ticket source"]', rows)?.value, codeSel = $('select[aria-label="Code provider"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
-      status.textContent = action === 'disconnect' ? 'Disconnecting…'
-        : action === 'disable' ? 'Disabling…'
+      status.textContent = action === 'disconnect' ? 'Disconnecting…' : action === 'disable' ? 'Disabling…'
         : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
       try {
         const version = provider === 'signin' ? data.signin.version : data.version;
@@ -3053,17 +2806,15 @@ function providerSetup() {
         render(next, { tickets: selection, code: codeSel });
         if (provider === 'signin') {
           notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
-          showToast(notice.textContent);
-          return;
+          showToast(notice.textContent); return;
         }
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') {
-          const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows);
+          const rowStatus = $('[data-provider-row="model"] [data-provider-status]', rows), field = $('#f-default_model');
           if (rowStatus) rowStatus.textContent = 'Saved';
           await loadSettings();
-          const field = $('#f-default_model');
           if (field && S.settings) field.value = S.settings.default_model || '';
         }
         if (next.tickets !== previous || provider === next.tickets) refreshStartLabels();
@@ -3072,28 +2823,20 @@ function providerSetup() {
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.map(([kind, label, options, aria]) => {
-      const specs = providerSpecs();
-      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github')
-        : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
+      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github') : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
-      const picker = h('select.in', { 'aria-label': aria },
-        ...options.map((name) => h('option', { value: name, selected: name === initial },
-          kind === 'tickets' && name === 'github' ? 'GitHub Issues' : specs[name][0].split(' · ').pop())));
+      const picker = h('select.in', { 'aria-label': aria }, ...options.map((name) => h('option', { value: name, selected: name === initial }, optionLabel(kind, name))));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
       const headIcon = h('strong.provider-name', brandIcon(initial), h('span', { text: label }));
-      const rowStatus = statusLine();
-      const forms = {};
+      const rowStatus = statusLine(), forms = {};
       let open = null, apply = null;
-      const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
-      const row = providerRow(headIcon, picker, rowStatus, toggle);
+      const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); }), row = providerRow(headIcon, picker, rowStatus, toggle);
       for (const name of options) {
-        const state = data[name] || { configured: false, mounted: false, fields: {} }, status = h('p.hint', { role: 'status' });
+        const state = providerState(name), status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
         const form = formShell(...(!shared ? specs[name][1] : [
           h('p', '1. GitHub Issues uses the GitHub App under Code below. Test the connection here or change the key under Code.'),
-          h('p', '2. Select the labels that start work under Repository and save changes.'),
-          h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')
-        ]));
+          h('p', '2. Select the labels that start work under Repository and save changes.'), h('p', '3. To switch, choose Linear or Jira in Tickets, connect it, then apply.')]));
         const inputs = {}, members = h('div.provider-members');
         const addMember = (id = '', login = '') => {
           const memberLabel = name === 'slack' ? 'Slack member ID' : name === 'jira' ? 'Jira account ID' : 'Linear member ID';
@@ -3101,9 +2844,7 @@ function providerSetup() {
           const logins = [...new Set([...(S.settings.people || []).map((p) => p.github), login].filter(Boolean))];
           const select = h('select.in', { 'aria-label': loginLabel }, h('option', { value: '' }, loginLabel),
             ...logins.map((loginName) => h('option', { value: loginName, selected: loginName === login }, loginName)));
-          const memberRow = actionBar(
-            h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }),
-            select, button('Remove', () => memberRow.remove()));
+          const memberRow = actionBar(h('input.in', { value: id, placeholder: memberLabel, 'aria-label': memberLabel }), select, button('Remove', () => memberRow.remove()));
           members.append(memberRow);
         };
         let pem = '';
@@ -3115,12 +2856,10 @@ function providerSetup() {
               try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
               catch { status.textContent = 'Could not read the key file.'; }
             };
-            form.append(h('label', fieldLabel, file));
-            continue;
+            form.append(h('label', fieldLabel, file)); continue;
           }
           const input = inputs[key] = fieldInput({ type: secret ? 'password' : 'text', autocapitalize: 'none',
-            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-            value: state.fields[key] || '' });
+            placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder, value: state.fields[key] || '' });
           if (key === 'users') {
             const saved = Object.entries(JSON.parse(state.fields.users || '{}'));
             if (!saved.length) addMember();
@@ -3134,40 +2873,33 @@ function providerSetup() {
           if (inputs.users) {
             const pairs = [...members.children].map((memberRow) => [$('input', memberRow).value.trim(), $('select', memberRow).value]);
             if (!pairs.length || pairs.some(([id, login]) => !id || !login) || new Set(pairs.map(([id]) => id)).size !== pairs.length) {
-              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.';
-              return;
+              status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.'; return;
             }
             fields.users = JSON.stringify(Object.fromEntries(pairs));
           }
           submit(name, action, fields, status);
         };
         const actions = name === 'model' ? [] : [button('Test connection', () => send('test'))];
-        if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect',
-          () => send('connect'), true));
+        if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect', () => send('connect'), true));
         if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
-        form.append(actionBar(...actions), status);
-        forms[name] = form;
+        form.append(actionBar(...actions), status); forms[name] = form;
       }
       if (kind === 'tickets' || kind === 'code') {
-        apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice));
-        row.append(apply);
+        apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice)); row.append(apply);
       }
       const sync = () => {
-        const choice = options.includes(picker.value) ? picker.value : active;
-        const state = data[choice] || { configured: false, mounted: false, fields: {} };
+        const choice = options.includes(picker.value) ? picker.value : active, state = providerState(choice);
         headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }));
         rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.'
           : state.mounted ? 'Configured when the factory was installed.' : '';
-        rowStatus.textContent = state.env
-          ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
+        rowStatus.textContent = state.env ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
           : state.configured ? 'Configured' : 'Not set up';
         toggle.textContent = state.configured ? 'Configure' : 'Set up';
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
         if (apply) {
           const cur = kind === 'code' ? (data.code || 'github') : data.tickets;
-          apply.hidden = choice === cur || !state.configured;
-          apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : specs[choice][0].split(' · ').pop()) + ' for ' + kind;
+          apply.hidden = choice === cur || !state.configured; apply.textContent = 'Use ' + optionLabel(kind, choice) + ' for ' + kind;
         }
       };
       picker.addEventListener('change', () => { open = null; sync(); });
@@ -3177,35 +2909,26 @@ function providerSetup() {
     const signin = data.signin;
     const signinCard = signin && (() => {
       const configured = signin.configured;
-      const stateLabel = signin.state || (signin.disabled ? 'Disabled'
-        : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
-      const rowStatus = statusLine(stateLabel);
-      const form = formShell();
-      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true,
-        'aria-label': 'Callback URL', autocomplete: null });
-      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '',
-        placeholder: 'GitHub OAuth Client ID' });
-      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret',
-        autocomplete: 'new-password' });
-      const status = h('p.hint', { role: 'status' });
+      const stateLabel = signin.state || (signin.disabled ? 'Disabled' : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
+      const rowStatus = statusLine(stateLabel), form = formShell(), status = h('p.hint', { role: 'status' });
+      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true, 'aria-label': 'Callback URL', autocomplete: null });
+      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID' });
+      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret', autocomplete: 'new-password' });
       const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
-      const save = button('Save', () => submit('signin', 'save',
-        { client_id: clientId.value, client_secret: secret.value }, status), true);
+      const save = button('Save', () => submit('signin', 'save', { client_id: clientId.value, client_secret: secret.value }, status), true);
       form.append(
         h('p', '1. In GitHub, open Developer settings → OAuth Apps and create or select an app. Register the callback URL below exactly.'),
-        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'),
-          copy('Copy callback', signin.callback || '')), h('label', 'Callback URL', callback),
+        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', signin.callback || '')),
+        h('label', 'Callback URL', callback),
         h('p', '2. Client ID and client secret here are for user sign-in. They are not the repository App ID and private key (.pem) used by Code.'),
         h('label', 'Client ID', clientId), h('label', 'Client secret', secret),
         h('p', '3. Allowed logins sign in as members; TF_GITHUB_ADMIN can map one to admin. Keep a local admin account for recovery.'),
         actionBar(save, disable), status);
       const toggle = toggleButton(configured || signin.disabled ? 'Configure' : 'Set up', () => {
-        form.hidden = !form.hidden;
-        toggle.setAttribute('aria-expanded', String(!form.hidden));
+        form.hidden = !form.hidden; toggle.setAttribute('aria-expanded', String(!form.hidden));
       });
       const headIcon = h('strong.provider-name', brandIcon('github'), h('span', { text: 'GitHub sign-in' }));
-      const row = providerRow(headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle);
-      return providerCard('signin', row, form);
+      return providerCard('signin', providerRow(headIcon, h('span', { text: 'OAuth login' }), rowStatus, toggle), form);
     })();
     rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
     const code = data.code || 'github';
@@ -3219,47 +2942,38 @@ function providerSetup() {
   });
   return root;
 }
-
 const preciseCost = (v) => v === 0 ? '$0' : '$' + v.toFixed(v < 0.01 ? 4 : 3);
 const settledCost = (t) => Number.isFinite(t.cost_usd) && !['running','queued'].includes(t.status);
 function analyticsCharts() {
-  const tickets = S.data?.tickets || [];
-  const runs = tickets.filter((t) => t.run > 0);
-  const steps = new Map();
+  const tickets = S.data?.tickets || [], runs = tickets.filter((t) => t.run > 0), steps = new Map();
   for (const t of runs.filter(settledCost)) for (const step of t.steps || []) {
     if (!Number.isFinite(step.cost_usd)) continue;
     const row = steps.get(step.name) || { sum: 0, count: 0 };
-    row.sum += step.cost_usd;
-    row.count++;
-    steps.set(step.name, row);
+    row.sum += step.cost_usd; row.count++; steps.set(step.name, row);
   }
   function chart(title, pairs, format = String) {
     const max = Math.max(0.000001, ...pairs.map(([, v]) => v));
     return h('section.chart', h('h3', title), !pairs.length && h('p.hint', 'No samples yet'),
-      ...pairs.map(([label, value]) => h('div.bar', h('span', { text: label, title: label }),
-        h('progress', { max, value, 'aria-label': label }), h('span', format(value)))));
+      ...pairs.map(([label, value]) => h('div.bar', h('span', { text: label, title: label }), h('progress', { max, value, 'aria-label': label }), h('span', format(value)))));
   }
   function counts(rows, key, labels = []) {
     const bins = new Map(labels.map((k) => [k, 0]));
-    for (const row of rows) {
-      const k = key(row);
-      if (!labels.length || bins.has(k)) bins.set(k, (bins.get(k) || 0) + 1);
-    }
+    for (const row of rows) { const k = key(row); if (!labels.length || bins.has(k)) bins.set(k, (bins.get(k) || 0) + 1); }
     return [...bins];
   }
   const day = (seconds) => new Date(seconds * 1000).toISOString().slice(5, 10);
-  const days = Array.from({length: 7}, (_, i) => day(nowSec() - (6 - i) * 86400));
+  const days = Array.from({ length: 7 }, (_, i) => day(nowSec() - (6 - i) * 86400));
   const duration = (t) => t.ended_at - t.started_at;
   const bucket = (n, limits, labels) => labels[limits.filter((v) => n >= v).length];
   const times = ['< 1m', '1–5m', '5–15m', '15m+'], prices = ['< $0.05', '$0.05–0.25', '$0.25–1', '$1+'];
   return [
     chart('Avg spend per step · samples', [...steps].map(([name, r]) => [name + ' · ' + r.count, r.sum / r.count]), preciseCost),
-    chart('Latest starts · UTC', counts(runs.filter((t) => t.started_at >= (Math.floor(nowSec()/86400)-6)*86400), (t) => day(t.started_at), days)),
+    chart('Latest starts · UTC', counts(runs.filter((t) => t.started_at >= (Math.floor(nowSec() / 86400) - 6) * 86400), (t) => day(t.started_at), days)),
     chart('Ticket status', counts(tickets, (t) => t.status.replaceAll('_', ' '))),
     chart('PR checks', counts(tickets.filter((t) => t.pr_number), (t) => t.ci || 'none')),
-    chart('Runs per ticket', counts(runs, (t) => t.run >= 3 ? '3+' : String(t.run), ['1','2','3+'])),
-    chart('Run duration', counts(runs.filter((t) => t.started_at && duration(t) >= 0), (t) => bucket(duration(t), [60,300,900], times), times)),
-    chart('Estimated task spend', counts(tickets.filter(settledCost), (t) => bucket(t.cost_usd, [0.05,0.25,1], prices), prices))
+    chart('Runs per ticket', counts(runs, (t) => t.run >= 3 ? '3+' : String(t.run), ['1', '2', '3+'])),
+    chart('Run duration', counts(runs.filter((t) => t.started_at && duration(t) >= 0), (t) => bucket(duration(t), [60, 300, 900], times), times)),
+    chart('Estimated task spend', counts(tickets.filter(settledCost), (t) => bucket(t.cost_usd, [0.05, 0.25, 1], prices), prices))
   ];
 }
 function analyticsMetrics() {
@@ -3313,48 +3027,36 @@ const rules = [
 ];
 
 function buildAdminView() {
-  const set = S.settings;
-  const sec = (title, desc, body) => h('section.form-sec', adminSecHead(title, desc), body);
+  const set = S.settings, sec = (title, desc, body) => h('section.form-sec', adminSecHead(title, desc), body);
   const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
-  const form = h('form', { id: 'settings-form', novalidate: true },
-    h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
+  const form = h('form', { id: 'settings-form', novalidate: true }, h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => sec(title, desc, h('div.form-grid',
       showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.', '.wide'),
-      showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'),
-        buildLabelPicker(),
+      showRepo && h('div.field.wide', h('span.col-label', 'Labels that start work'), buildLabelPicker(),
         h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))))),
     sec('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
       h('div.form-grid', ...rules.filter(([key]) => key in set).map(([key, text, hint]) =>
-        h('div.field.wide.switch-field',
-          h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
-            h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
-          h('p.hint', hint))))), set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
-      !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.'
-        : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
-        : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
-          extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a',
-            severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
+        h('div.field.wide.switch-field', h('label.switch-row', h('input.switch-input', { type: 'checkbox', role: 'switch', name: key, checked: set[key] }),
+          h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)), h('p.hint', hint))))),
+    set.watch_alerts && h('div.field', h('strong', 'Dependabot alerts'),
+      !set.alerts ? 'Check GitHub App permissions for Dependabot alerts.' : set.alerts === 'pending' ? 'Waiting for sync. Reopen Admin to see results.'
+      : !set.alerts.length ? 'No open alerts.' : set.alerts.map(([id, severity, pkg, fix]) =>
+        extLink('https://github.com/' + set.repo + '/security/dependabot/' + id, 'a', severity + ' · ' + pkg + (fix ? ' · Upgrade to ' + fix : ' · Review mitigations')))),
     sec('People', 'Only these people can start or answer work.', [
       h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
-      h('div.people-foot',
-        btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
+      h('div.people-foot', btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
-    buildWorkflowSection(set), h('div.form-foot',
-      h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
+    buildWorkflowSection(set), h('div.form-foot', h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
       h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
   form.addEventListener('submit', onSaveSettings);
   return form;
 }
-
 function renderAdmin() {
   S.route = 'admin';
-  syncLive();
-  updateChrome();
-  updateNav();
-  renderInbox({ preserve: true });
+  syncLive(); updateChrome(); updateNav(); renderInbox({ preserve: true });
   $('.main-pane')?.classList.add('is-admin');
   $('#app')?.classList.remove('detail-open');
   $('#app')?.classList.add('view-admin');
@@ -3362,32 +3064,26 @@ function renderAdmin() {
   const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
-      h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' },
-        icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
-        h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
+      h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' }, icon('arrowLeft'), h('span', { text: 'Back' })),
+      h('div.thread-head-main', h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
         h('div.det-meta', 'admin / ', h('span', { 'data-repo': '', text: S.data?.repo || S.settings.repo }),
           h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
-      h('div.thread-actions.admin-actions',
-        h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
-          icon('check'), h('span.js-save-label', { text: 'Save changes' }))))),
+      h('div.thread-actions.admin-actions', h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
+        icon('check'), h('span.js-save-label', { text: 'Save changes' }))))),
     h('div.admin-tabs-wrap', h('div.tab-bar.admin-tabbar', { role: 'tablist', 'aria-label': 'Admin sections' },
       ...tabDefs.map(([key, label]) => tabButton({ key, label }, S.adminTab, ADMIN_TABS)))),
     h('div.discard-bar', { role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
       h('span.discard-text', { text: 'Discard changes?' }),
       btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
-    h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()),
-      panel('analytics', buildAnalyticsSection())))
+    h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()), panel('analytics', buildAnalyticsSection())))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
-  const old = $('#view');
-  const scroll = $('.admin-wrap', old)?.scrollTop || 0;
+  const old = $('#view'), scroll = $('.admin-wrap', old)?.scrollTop || 0;
   if (old?.parentNode) old.replaceWith(view);
   if (scroll && S.settings) $('.admin-wrap', view).scrollTop = scroll;
   if (S.settings) { setAdminDirty(false); refreshStartLabels(); }
-  updateDocTitle();
-  updateChrome();
+  updateDocTitle(); updateChrome();
 }
-
 function setAdminDirty(dirty, text) {
   if (dirty && S.route !== 'admin') return;
   S.adminDirty = dirty;
@@ -3423,51 +3119,37 @@ async function onSaveSettings(e) {
   e.preventDefault();
   const form = e.currentTarget;
   if (S.saving) return;
-  clearSettingsErrors(form);
-  S.saving = true;
+  clearSettingsErrors(form); S.saving = true;
   const saveBtn = $('[data-focus="save-btn"]'), label = saveBtn && $('.js-save-label', saveBtn);
   if (saveBtn) saveBtn.disabled = true;
   if (label) label.textContent = 'Saving…';
   const fd = new FormData(form), val = (name) => String(fd.get(name) ?? '').trim();
-  const people = $$('.person', form)
-    .map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() }))
+  const people = $$('.person', form).map((row) => ({ github: $('[data-person="github"]', row).value.trim(), chat: $('[data-person="chat"]', row).value.trim() }))
     .filter((p) => p.github || p.chat);
-  const set = S.settings || {};
-  const params = new URLSearchParams({
-    csrf: S.data?.csrf || '', repo: set.repo || '', channel: form.elements.channel ? val('channel') : (set.channel || ''),
-    people: people.map((p) => `${p.github}, ${p.chat}`).join('\n')
-  });
+  const set = S.settings || {}, params = new URLSearchParams({ csrf: S.data?.csrf || '', repo: set.repo || '',
+    channel: form.elements.channel ? val('channel') : (set.channel || ''), people: people.map((p) => `${p.github}, ${p.chat}`).join('\n') });
   for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name));
   const box = $('.label-options', form);
   if (box?.dataset.source && box.querySelector('input:checked[data-saved=false], input[data-saved=true]:not(:checked)')) {
-    params.set('labels', JSON.stringify(fd.getAll('labels')));
-    params.set('label_source', box.dataset.source);
+    params.set('labels', JSON.stringify(fd.getAll('labels'))); params.set('label_source', box.dataset.source);
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
-  params.set('workflow_revision', set.workflow_revision);
-  params.set('default_model', val('default_model'));
+  params.set('workflow_revision', set.workflow_revision); params.set('default_model', val('default_model'));
   const editor = $('[data-wf-editor]', form), reset = editor?.dataset.wfReset === 'true';
   const steps = editor ? $$('[data-wf-row]', editor).map(wfReadRow) : [];
-  if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) {
-    params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
-  }
+  if (reset || JSON.stringify(steps) !== JSON.stringify(wfReadSteps(set))) params.set('workflow_edit', reset ? 'reset' : JSON.stringify(steps));
   const res = await postAction('/api/settings', params);
   S.saving = false;
   if (saveBtn) saveBtn.disabled = false;
   if (label) label.textContent = 'Save changes';
   if (res?.ok) {
-    await loadSettings();
-    renderAdmin();
-    setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
-    setSr('Settings saved.');
-    showToast('Settings saved.');
-    return;
+    await loadSettings(); renderAdmin(); setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
+    setSr('Settings saved.'); showToast('Settings saved.'); return;
   }
   const entries = Object.entries(res?.fields || {});
   for (const [name, msg] of entries) {
     showFieldError($(`[data-err="${name}"]`, form), msg);
-    $$(name === 'people' ? '[data-person]' : `[name="${name}"]`, form)
-      .forEach((el) => el.setAttribute('aria-invalid', 'true'));
+    $$(name === 'people' ? '[data-person]' : `[name="${name}"]`, form).forEach((el) => el.setAttribute('aria-invalid', 'true'));
   }
   const summary = $('#form-summary', form);
   showFieldError(summary, res?.error || 'Check the fields marked below.');
@@ -3476,9 +3158,13 @@ async function onSaveSettings(e) {
   setAlert(res?.error || 'Could not save settings.');
   if (!entries.length) showToast(`Could not save settings. ${res?.error || 'The server did not answer.'}`, 'error');
 }
-
 /* ---------- events and boot ---------- */
 const isModifiedClick = (e) => e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0);
+const closeDiscard = () => {
+  const b = $('.discard-bar');
+  if (b) b.hidden = true;
+  S.discardTarget = null;
+};
 const CLICK_ROUTES = [
   ['.pill', (e) => { if (!S.data?.paused) return false; e.preventDefault(); doPauseToggle(); }],
   ['[data-go]', (e, el) => {
@@ -3486,29 +3172,22 @@ const CLICK_ROUTES = [
     e.preventDefault();
     if (el.dataset.go === 'admin') return S.route === 'admin' ? requestLeaveAdmin() : navigateAdmin();
     return S.route === 'admin' ? requestLeaveAdmin({ ticket: S.returnTicket }) : navigateInbox();
-  }], ['[data-discard-cancel]', (e) => { e.preventDefault();
-    const b = $('.discard-bar');
-    if (b) b.hidden = true;
-    S.discardTarget = null;
   }],
+  ['[data-discard-cancel]', (e) => { e.preventDefault(); closeDiscard(); }],
   ['[data-discard-confirm]', (e) => { e.preventDefault(); performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }],
   ['[data-logout]', (e) => { e.preventDefault(); $('.logout-form')?.submit(); }],
   ['[data-shelf-toggle]', (e, el) => {
     e.preventDefault();
     const key = el.dataset.shelfToggle;
     if (!(key in S.shelves)) return;
-    if (el.querySelector('.shelf-count').textContent === '0') {
-      if (S.emptyOpen.has(key)) S.emptyOpen.delete(key);
-      else S.emptyOpen.add(key);
-    } else S.shelves[key] = !S.shelves[key];
-    saveShelfState();
-    renderInbox({ preserve: true });
+    if (el.querySelector('.shelf-count').textContent === '0') S.emptyOpen.has(key) ? S.emptyOpen.delete(key) : S.emptyOpen.add(key);
+    else S.shelves[key] = !S.shelves[key];
+    saveShelfState(); renderInbox({ preserve: true });
   }],
   ['.row', (e, el) => {
     if (isModifiedClick(e)) return false;
     e.preventDefault();
-    return S.route === 'admin' ? requestLeaveAdmin({ ticket: Number(el.dataset.ticket) })
-      : openTicket(Number(el.dataset.ticket), true);
+    return S.route === 'admin' ? requestLeaveAdmin({ ticket: Number(el.dataset.ticket) }) : openTicket(Number(el.dataset.ticket), true);
   }],
   ['.back', (e) => { if (isModifiedClick(e)) return false; e.preventDefault(); goBackToList(); }],
   ['[data-toast-close]', () => hideToast()],
@@ -3516,25 +3195,22 @@ const CLICK_ROUTES = [
     const p = $('.people');
     if (!p) return;
     const r = personRow({ github: '', chat: '' }, $$('.person', p).length);
-    p.appendChild(r);
-    $('input', r)?.focus();
-    setAdminDirty(true);
+    p.appendChild(r); $('input', r)?.focus(); setAdminDirty(true);
   }],
   ['[data-remove-person]', (_, el) => {
     const r = el.closest('.person'), p = r?.parentElement;
-    r?.remove();
-    $('.person input', p)?.focus();
-    setAdminDirty(true);
-  }], ['.work-toggle', (e, el) => { e.preventDefault();
-    const line = el.closest('.work-line');
-    const n = Number(line?.dataset.ticket || 0), run = Number(line?.dataset.workRun || 0);
-    const open = el.getAttribute('aria-expanded') !== 'true';
-    S.workOpen[workKey(n, run)] = open;
-    storeSetJson(KEYS.workOpen, S.workOpen);
-    applyWorkOpen(n, run, open);
+    r?.remove(); $('.person input', p)?.focus(); setAdminDirty(true);
   }],
-  ['.tab-bar [role="tab"]', (e, el) => { e.preventDefault();
-    el.dataset.tab ? selectThreadTab(el.dataset.tab, false) : selectAdminTab(el.dataset.adminTab, false); }],
+  ['.work-toggle', (e, el) => {
+    e.preventDefault();
+    const line = el.closest('.work-line'), n = Number(line?.dataset.ticket || 0), run = Number(line?.dataset.workRun || 0);
+    const open = el.getAttribute('aria-expanded') !== 'true';
+    S.workOpen[workKey(n, run)] = open; storeSetJson(KEYS.workOpen, S.workOpen); applyWorkOpen(n, run, open);
+  }],
+  ['.tab-bar [role="tab"]', (e, el) => {
+    e.preventDefault();
+    el.dataset.tab ? selectThreadTab(el.dataset.tab, false) : selectAdminTab(el.dataset.adminTab, false);
+  }],
   ['[data-mine]', (e, el) => { e.preventDefault(); setMineOnly(el.dataset.mine === 'mine'); }],
   ['[data-action]', (_, el) => handleAction(el)]
 ];
@@ -3549,16 +3225,12 @@ function bindEvents() {
         if (line?.classList.contains('thread-head-line') && !line.children.length) line.parentElement?.remove();
       });
     }
-    for (const [sel, fn] of CLICK_ROUTES) {
-      const el = e.target.closest(sel);
-      if (el && fn(e, el) !== false) return;
-    }
+    for (const [sel, fn] of CLICK_ROUTES) { const el = e.target.closest(sel); if (el && fn(e, el) !== false) return; }
   });
   document.addEventListener('toggle', (e) => {
     const d = e.target;
     if (!d?.matches?.('details[data-fold]')) return;
-    S.foldState[d.dataset.fold] = !!d.open;
-    storeSetJson(KEYS.folds, S.foldState);
+    S.foldState[d.dataset.fold] = !!d.open; storeSetJson(KEYS.folds, S.foldState);
   }, true);
   document.addEventListener('click', (e) => {
     const picker = $('.label-picker');
@@ -3568,12 +3240,10 @@ function bindEvents() {
     if (e.target.matches?.('.label-picker-search')) return;
     const form = e.target.closest?.('#settings-form');
     if (!form) return;
-    setAdminDirty(true);
-    clearSettingsErrors(form, e.target);
+    setAdminDirty(true); clearSettingsErrors(form, e.target);
   });
   document.addEventListener('keydown', (e) => {
-    const t = e.target, mod = e.ctrlKey || e.metaKey;
-    const inField = !!t?.closest?.('input, textarea, select, [contenteditable="true"]');
+    const t = e.target, mod = e.ctrlKey || e.metaKey, inField = !!t?.closest?.('input, textarea, select, [contenteditable="true"]');
     if (handleTabKeys(e)) return;
     if (mod && !e.altKey && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
@@ -3585,7 +3255,7 @@ function bindEvents() {
     if ((e.key === '[' || e.key === ']') && !inField && !mod && !e.altKey) { e.preventDefault(); return toggleThemeMode(); }
     if (S.route === 'admin' && e.key === 'Escape') {
       const bar = $('.discard-bar');
-      if (bar && !bar.hidden) { e.preventDefault(); bar.hidden = true; S.discardTarget = null; return; }
+      if (bar && !bar.hidden) { e.preventDefault(); closeDiscard(); return; }
       e.preventDefault();
       return inField ? t.blur() : requestLeaveAdmin();
     }
@@ -3599,10 +3269,7 @@ function bindEvents() {
     else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
     else if (e.key === 'e') {
       const sel = S.selected != null ? findTicket(S.selected) : null;
-      if (sel && sel.group === 'needs' && sel.can_dismiss !== false) {
-        e.preventDefault();
-        dismissRows([sel.number]);
-      }
+      if (sel && sel.group === 'needs' && sel.can_dismiss !== false) { e.preventDefault(); dismissRows([sel.number]); }
     }
   });
   addEventListener('popstate', onPopState);
@@ -3612,7 +3279,6 @@ function bindEvents() {
     if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
   });
 }
-
 async function init() {
   initThemeUI();
   initQuickUI();

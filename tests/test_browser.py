@@ -51,6 +51,51 @@ def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path):
         finally:
             browser.close()
 
+def test_quick_switcher_fuzzy_github_jump_and_commands(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 7, "title": "Change", "status": "stopped", "updated_at": now},
+        {"number": 12, "title": "Fuzzy alpha", "status": "stopped", "updated_at": now},
+    ])
+    save_ticket(node, 12, pr_number=9, pr_url="https://github.com/org/project/pull/9")
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.keyboard.press("Control+k")
+            combo = page.get_by_role("combobox")
+            expect(combo).to_be_focused()
+            combo.fill("fz alpha")
+            expect(page.locator(".quick-item.is-active")).to_contain_text("Fuzzy alpha")
+            combo.press("Enter")
+            expect(page).to_have_url(origin + "/t/12")
+            page.keyboard.press("/")
+            expect(combo).to_be_focused()
+            combo.fill("https://github.com/org/project/pull/9")
+            expect(page.locator(".quick-item")).to_have_count(1)
+            expect(page.locator(".quick-item")).to_contain_text("Fuzzy alpha")
+            combo.press("Enter")
+            expect(page).to_have_url(origin + "/t/12")
+            page.keyboard.press("Control+k")
+            combo.fill("Switch to light")
+            combo.press("Enter")
+            expect(page.locator("html")).to_have_attribute("data-mode", "light")
+            page.keyboard.press("Control+k")
+            combo.fill("Pause")
+            combo.press("Enter")
+            expect(page.locator(".pill")).to_have_text("Paused")
+            for _ in range(40):
+                if node.state()["paused"]:
+                    break
+                time.sleep(0.05)
+            assert node.state()["paused"]
+            assert not errors
+        finally:
+            browser.close()
+
 
 def test_failed_run_hides_live_steps_and_recovers_history(system, tmp_path):
     (node, _), _, _, pool = system
