@@ -24,10 +24,11 @@ WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
 GRANT = "secret-grant-token-987654321"
 
 
-def make_tar_gz(entries: list[tuple[str, bytes | str, str]]) -> bytes:
+def make_tar_gz(entries: list[tuple[str, bytes | str, str]], meta: dict | None = None) -> bytes:
     """Build a .tar.gz archive. Each entry is (name, content_or_linktarget, kind)."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    headers = {"tiny-factory-meta": json.dumps(meta or {})}
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers=headers) as tf:
         for name, data, kind in entries:
             info = tarfile.TarInfo(name=name)
             if kind == "file":
@@ -1376,7 +1377,7 @@ def test_review_step_approves_read_only_reverts_and_uses_model_override(tmp_path
     assert [(c["index"], c.get("active")) for c in srv.checkpoints] == [(1, 1), (2, 2), (3, 3), (4, 3)]
 
 
-def test_reviewer_revise_repairs_once_rechecks_and_publishes_second_revise(tmp_path):
+def test_reviewer_second_revise_returns_question_without_publishing(tmp_path):
     archive = make_tar_gz([("app.txt", "base\n", "file")])
     state = tmp_path / "calls.txt"
     marker = tmp_path / "checks.txt"
@@ -1418,10 +1419,10 @@ def test_reviewer_revise_repairs_once_rechecks_and_publishes_second_revise(tmp_p
     assert int(state.read_text().strip()) == 5
     assert len(marker.read_text().splitlines()) == 2
     result = srv.results[-1]
-    assert result["status"] == "pr"
+    assert result["status"] == "question"
     assert result["review"] == {"verdict": "revise", "impact": "low", "findings": ["Still uncertain"], "model": "cpa/reviewer"}
-    assert base64.b64decode(result["files"]["app.txt"]) == b"fixed\n"
-    assert base64.b64decode(result["files"]["repair.txt"]) == b"repaired\n"
+    assert "Still uncertain" in result["question"]
+    assert result["files"] == {}
     assert "outcome (pr|question|no_pr)" in prompt_dump.read_text()
     active = [c.get("active") for c in srv.checkpoints]
     assert active[:4] == [1, 2, 3, 1]
@@ -1745,6 +1746,232 @@ def test_eval_check_once_empty_command_fails_repo_and_held_out_grading(tmp_path)
     assert result["held_out_passed"] is False
 
 
+def test_cumulative_merge_base_impact_and_review_diff(tmp_path):
+    old_lines = "".join(f"old-{i}\n" for i in range(180))
+    new_lines = "".join(f"new-{i}\n" for i in range(180))
+    meta = {
+        "merge_base": "a" * 40,
+        "prior_paths": ["app.txt"],
+        "prior_added": 180,
+        "prior_deleted": 180,
+        "baseline": {
+            "app.txt": base64.b64encode(old_lines.encode()).decode(),
+            "other.txt": base64.b64encode(b"keep\n").decode(),
+        },
+    }
+    archive = make_tar_gz([("app.txt", new_lines, "file"), ("other.txt", "keep\n", "file")], meta=meta)
+    state = tmp_path / "calls.txt"
+    reviewer_prompt = tmp_path / "review.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit other", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'changed\\n' > other.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "followup"})}}),
+        "else",
+        f'printf "%s\\n" "$8" > "{reviewer_prompt}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="test -f other.txt")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["impact"] == "high"
+    prompt = reviewer_prompt.read_text()
+    assert "old-0" in prompt and "new-0" in prompt
+    assert "other.txt" in prompt
+
+
+def test_prior_impact_floor_prevents_downgrade(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")], meta={"prior_impact": "high"})
+    state = tmp_path / "calls.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'changed\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "small followup"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="test -f app.txt", prior_impact="low")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    result = srv.results[-1]
+    assert result["status"] == "pr" and result["impact"] == "high"
+    assert "Prior impact floor is high." in result["impact_reasons"]
+
+
+def test_review_dirty_checkpoint_forces_check_and_resumes_cost_seq(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    counter = tmp_path / "checks.txt"
+    check = (f'n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{counter}"; '
+             'test "$n" -eq 1 || { test "$n" -eq 3 && grep -q fixed app.txt; }')
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit app", "test_command": check})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'first\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "implemented"})}}),
+        'elif [ "$n" -eq 3 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "revise", "impact": "low", "findings": ["Fix behavior"]})}}),
+        'elif [ "$n" -eq 4 ]; then',
+        "printf 'fixed\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "repaired"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check=check)
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+    ]
+    srv1 = FakeServer(task, archive)
+    try:
+        proc1 = run_worker(srv1, tmp_path / "first", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv1.close()
+    assert proc1.returncode == 1
+    cp = srv1.checkpoints[-1]
+    assert cp.get("partial") is True and cp["index"] == 3 and cp["review_dirty"] is True
+    assert base64.b64decode(cp["files"]["app.txt"]) == b"fixed\n"
+    assert any(c.get("cost_key") == "4:1" for c in srv1.checkpoints)
+    resume = base_task(check="", checkpoint=cp, step_totals={"5:1": 1, "6:2": 2})
+    resume["steps"] = task["steps"]
+    srv2 = FakeServer(resume, archive)
+    try:
+        proc2 = run_worker(srv2, tmp_path / "second", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv2.close()
+    assert proc2.returncode == 0, proc2.stderr
+    result = srv2.results[-1]
+    assert result["status"] == "pr" and result["checks"] == [check]
+    assert counter.read_text().strip() == "3"
+    assert any(c.get("cost_key") == "7:2" for c in srv2.checkpoints)
+
+
+def test_review_diff_truncation_notice_names_omitted_bytes_and_paths(tmp_path):
+    archive = make_tar_gz([("big.txt", "old\n", "file"), ("z.txt", "old\n", "file")])
+    state = tmp_path / "calls.txt"
+    prompt_dump = tmp_path / "review.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit big", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "i=0; : > big.txt; while [ $i -lt 900 ]; do echo 'abcdefghijklmnopqrst' >> big.txt; i=$((i + 1)); done",
+        "printf 'new\\n' > z.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "large edit"})}}),
+        "else",
+        f'printf "%s\\n" "$8" > "{prompt_dump}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert srv.results[-1]["status"] == "pr"
+    prompt = prompt_dump.read_text()
+    assert "[Diff truncated:" in prompt
+    notice = prompt.split("[Diff truncated:", 1)[1]
+    assert "bytes omitted" in notice
+    assert "big.txt" in notice and "z.txt" in notice
+
+
+def test_check_receives_sorted_changed_files_env(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    dump = tmp_path / "changed.txt"
+    check = f'printf "%s" "$TF_CHANGED_FILES" > "{dump}" && test -f b.txt'
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "add files", "test_command": ""})}}),
+        "else",
+        "printf 'a\\n' > a.txt",
+        "printf 'b\\n' > b.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "added files"})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    srv = FakeServer(base_task(check=check), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert srv.results[-1]["status"] == "pr"
+    assert dump.read_text() == "a.txt\nb.txt"
+
+
 def test_map_event_formats_decision_json_and_strips_worker_paths():
     from factory import worker
 
@@ -1769,3 +1996,165 @@ def test_map_event_formats_decision_json_and_strips_worker_paths():
          ("run", "Ran pytest -q")),
     ]:
         assert worker._map_event({"type": "tool_use", "part": part}, [], {}) == expected
+
+
+def test_read_source_meta_rejects_malformed_and_duplicate_metadata():
+    from factory import worker
+
+    def raw_archive(members, pax=None):
+        buf = io.BytesIO()
+        kw = {"format": tarfile.PAX_FORMAT, "pax_headers": pax} if pax is not None else {}
+        with tarfile.open(fileobj=buf, mode="w:gz", **kw) as tf:
+            for name, data in members:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    with pytest.raises(ValueError, match="Invalid source metadata"):
+        worker.read_source_meta(raw_archive([(".tiny-factory-meta.json", b"{bad")]))
+    with pytest.raises(ValueError, match="Ambiguous source metadata"):
+        worker.read_source_meta(raw_archive([
+            (".tiny-factory-meta.json", b'{"prior_impact":"low"}'),
+            (".tiny-factory-meta.json", b'{"prior_impact":"high"}'),
+        ]))
+    with pytest.raises(ValueError, match="Invalid source metadata"):
+        worker.read_source_meta(raw_archive([("app.txt", b"x")], pax={"tiny-factory-meta": "not-json"}))
+    with pytest.raises(ValueError, match="Invalid source metadata"):
+        worker.read_source_meta(raw_archive([("app.txt", b"x")], pax={"tiny-factory-meta": "[]"}))
+
+
+def test_conflict_cumulative_diff_excludes_target_branch_changes(tmp_path):
+    archive = make_tar_gz(
+        [("pr.txt", "pr\n", "file"), ("main_only.txt", "target\n", "file")],
+        meta={"baseline": {
+            "pr.txt": base64.b64encode(b"base\n").decode(),
+            "main_only.txt": base64.b64encode(b"target\n").decode(),
+        }},
+    )
+    state = tmp_path / "calls.txt"
+    prompt_dump = tmp_path / "review.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit pr", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'pr2\\n' > pr.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "resolved"})}}),
+        "else",
+        f'printf "%s\\n" "$8" > "{prompt_dump}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="test -f pr.txt")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    prompt = prompt_dump.read_text()
+    assert "pr.txt" in prompt and "base" in prompt and "pr2" in prompt
+    assert "main_only.txt" not in prompt
+
+
+def test_reviewer_raised_impact_floor_does_not_downgrade_after_repair(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'first\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "implemented"})}}),
+        'elif [ "$n" -eq 3 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "revise", "impact": "high", "findings": ["Tighten behavior"]})}}),
+        'elif [ "$n" -eq 4 ]; then',
+        "printf 'fixed\\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "repaired"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="test -f app.txt")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    result = srv.results[-1]
+    assert result["status"] == "pr" and result["impact"] == "high"
+
+
+def test_review_diff_truncation_reports_omitted_utf8_bytes(tmp_path):
+    import difflib
+
+    line = "é" * 20 + "\n"
+    archive = make_tar_gz([("big.txt", "old\n", "file")])
+    state = tmp_path / "calls.txt"
+    prompt_dump = tmp_path / "review.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "build", "summary": "planned", "plan": "edit big", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "i=0; : > big.txt; while [ $i -lt 900 ]; do printf '" + line.replace("\n", "\\n") + "' >> big.txt; i=$((i + 1)); done",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "outcome": "pr", "summary": "unicode edit"})}}),
+        "else",
+        f'printf "%s\\n" "$8" > "{prompt_dump}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    prompt = prompt_dump.read_text()
+    full_diff = "".join(difflib.unified_diff(["old\n"], [line] * 900, fromfile="a/big.txt", tofile="b/big.txt"))
+    expected = len(full_diff[16000:].encode("utf-8"))
+    assert expected > len(full_diff) - 16000
+    notice = prompt.split("[Diff truncated: ", 1)[1]
+    assert notice.startswith(f"{expected} bytes omitted")
+    assert "big.txt" in notice

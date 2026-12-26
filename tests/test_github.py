@@ -305,6 +305,16 @@ def test_merge_close_reopen(github):
         assert json.loads(request.content) == {"state": state}
 
 
+def test_update_pull_refreshes_body(github):
+    gh, pending, calls = github
+    updated = dict(PULL, body="Updated body")
+    pending.append(updated)
+    assert gh.update_pull(4, "Updated body") == updated
+    assert calls[0].method == "PATCH"
+    assert calls[0].url.path == ROOT + "/pulls/4"
+    assert json.loads(calls[0].content) == {"body": "Updated body"}
+
+
 def test_update_branch_checks_head_and_sends_expected_sha(github):
     gh, pending, calls = github
     updated = {"message": "Updating", "url": "https://api.github.com/repos/owner/project/pulls/4"}

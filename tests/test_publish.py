@@ -19,7 +19,15 @@ def encode(text):
 def unpack(source):
     with tarfile.open(fileobj=io.BytesIO(source), mode="r:gz") as tar:
         assert all(item.isfile() for item in tar)
-        return {name: tar.extractfile(name).read() for name in tar.getnames()}
+        skip = {".tiny-factory-meta.json"} if tar.pax_headers.get("tiny-factory-meta-member") == "1" else set()
+        return {name: tar.extractfile(name).read() for name in tar.getnames() if name not in skip}
+
+
+def unpack_meta(source):
+    with tarfile.open(fileobj=io.BytesIO(source), mode="r:gz") as tar:
+        raw = tar.pax_headers.get("tiny-factory-meta")
+        assert raw is not None
+        return json.loads(raw)
 
 
 class Fake:
@@ -385,3 +393,69 @@ def test_pin_base_explicit_base_validates_reachability_and_skips_held_out(tmp_pa
     assert base_sha == base and held == {}
     with pytest.raises(ValueError, match="not reachable"):
         pub.pin_base(7, BRANCH, pull, base_sha="0" * 40)
+
+
+def test_prepare_followup_embeds_cumulative_metadata(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"other": encode("changed\none\n")}, False)["head"]["sha"]
+    source, followup = repo.prepare(head)
+    info = unpack_meta(source)
+    assert info["merge_base"] == meta["default_sha"]
+    assert info["prior_paths"] == ["other"]
+    assert info["prior_added"] == 2 and info["prior_deleted"] == 1
+    assert base64.b64decode(info["baseline"]["other"]) == b"existing\n"
+    assert base64.b64decode(info["baseline"]["test"]) == b"keep\nold\nkeep\n"
+    assert followup["merge_base"] == info["merge_base"]
+    assert followup["prior_paths"] == ["other"]
+    assert followup["prior_added"] == 2 and followup["prior_deleted"] == 1
+
+
+def test_followup_publish_refreshes_pr_body_when_supported(repo):
+    calls = []
+    repo.update_pull = lambda number, body: calls.append((number, body))
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"other": encode("first\n")})["head"]["sha"]
+    assert calls == []
+    source, meta = repo.prepare(head)
+    repo.publish(meta, {"test": encode("keep\nnew\nkeep\n")})
+    assert calls == [(9, "Closes #7")]
+
+
+def test_prepare_conflict_baseline_uses_target_tip(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"test": encode("keep\nleft\nkeep\n"), "pr-only": encode("pr\n")}, False)["head"]["sha"]
+    main = repo.main(test="keep\nright\nkeep\n", main_only="target\n")
+    source, conflict = repo.prepare(head, True)
+    info = unpack_meta(source)
+    assert info["baseline_ref"] == main
+    assert base64.b64decode(info["baseline"]["main_only"]) == b"target\n"
+    assert base64.b64decode(info["baseline"]["test"]) == b"keep\nright\nkeep\n"
+    assert info["prior_paths"] == ["pr-only", "test"]
+    assert conflict["prior_paths"] == ["pr-only", "test"]
+
+
+def test_prepare_followup_emits_prior_impact_floor(repo):
+    _, meta = repo.prepare()
+    big = "".join(f"line {i}\n" for i in range(160))
+    head = repo.publish(meta, {"big": encode(big)}, False)["head"]["sha"]
+    source, followup = repo.prepare(head)
+    info = unpack_meta(source)
+    assert info["prior_impact"] == "high"
+    assert followup["prior_impact"] == "high"
+
+
+def test_prepare_repo_meta_file_does_not_spoof_archive_metadata(repo):
+    from factory import worker
+
+    spoof = json.dumps({"baseline": {"test": encode("evil")}, "prior_impact": "low"})
+    repo.main(**{".tiny-factory-meta.json": spoof})
+    source, meta = repo.prepare()
+    assert unpack(source)[".tiny-factory-meta.json"].decode() == spoof
+    assert unpack_meta(source) == {}
+    assert worker.read_source_meta(source) == {}
+    head = repo.publish(meta, {"other": encode("changed\n")}, False)["head"]["sha"]
+    source, _ = repo.prepare(head)
+    info = worker.read_source_meta(source)
+    assert info["prior_paths"] == ["other"]
+    assert info["prior_impact"] == "low"
+    assert info["baseline"]["test"] != encode("evil")

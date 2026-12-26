@@ -19,7 +19,7 @@ from factory.main import provider_store, refresh_providers
 from factory.providers import InvalidSetup
 from factory.publish import Publisher
 from factory.store import Store
-from test_engine import Jobs, finish_pr, start_worker, system  # noqa: F401
+from test_engine import Jobs, finish_pr, finish_result, start_worker, system  # noqa: F401
 from test_publish import encode
 
 
@@ -168,6 +168,7 @@ class FakeBBCloud:
         self.workflow_yaml = workflow_yaml
         self.closed = False
         self.get_calls = []
+        self.puts = []
         self.commit_gets = 0
         self.repo_obj = SimpleNamespace(
             data={"full_name": full_name, "mainbranch": {"name": mainbranch}},
@@ -207,6 +208,15 @@ class FakeBBCloud:
         if pr_id not in self.prs:
             raise http_error(404)
         return self.prs[pr_id]
+
+    def put(self, path, data=None, **kwargs):
+        self.puts.append((path, data))
+        prefix = f"repositories/{self.full_name}/pullrequests/"
+        if path.startswith(prefix):
+            pr = self.prs[int(path.rsplit("/", 1)[1])]
+            pr.data.update(data or {})
+            return pr.data
+        raise AssertionError(f"Unexpected BB PUT {path}")
 
     def _create_pr(self, title, source_branch, destination_branch=None, description=None):
         pr_id = max(self.prs, default=0) + 1
@@ -386,6 +396,9 @@ def test_bitbucket_adapter_identity_unmapped_rate_limit_and_sha_guards():
     cloud.commits[full_sha[:12]] = full_sha
     created = bb.create_pull("teeny-tiny/7-1", "main", "Fix", "Body")
     assert created["number"] == 1 and created["head"]["sha"] == full_sha and bb.owned_pull(created)
+    bb.update_pull(1, "Updated body")
+    assert cloud.prs[1].data["description"] == "Updated body"
+    assert cloud.puts[-1] == ("repositories/org/project/pullrequests/1", {"description": "Updated body"})
 
     # pulls() lists rows directly with ZERO commit GETs (rate-limit safe).
     cloud.commit_gets = 0
@@ -512,10 +525,13 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path, pg_uri
         # Second commit edits README.md -> cumulative diff still touches bitbucket-pipelines.yml -> keeps [skip ci]!
         engine.action("message", n, {"id": "m1", "text": "Also update readme"}, "alex")
         start_worker(engine, jobs)
-        finish_pr(engine, jobs, pool, {"README.md": encode("hello\nworld\n")})
+        finish_result(engine, jobs, pool, {"README.md": encode("hello\nworld\n")}, impact="low")
         ticket = engine.state()["tickets"][0]
         assert "[skip ci]" in git("log", "-1", "--pretty=%B", ticket["branch"])
         assert ticket["status"] == "pr_open" and ticket["pr_number"] == 1
+        assert any(path.endswith("/pullrequests/1") for path, _ in cloud.puts)
+        assert "## Proof of work" in cloud.prs[1].data["description"]
+        assert "Impact: **low**" in cloud.prs[1].data["description"]
         engine.action("close", n, {"sha": ticket["head_sha"]}, "alex")
         assert engine.state()["tickets"][0]["can_reopen"] is False
         cloud.prs[1].data["state"] = "OPEN"

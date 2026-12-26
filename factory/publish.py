@@ -2,6 +2,7 @@
 
 import base64
 import io
+import json
 import re
 import subprocess
 import tarfile
@@ -11,6 +12,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .domain import generated_path as _generated, safe_path as _path
+
+_SOURCE_META = ".tiny-factory-meta.json"
+_META_KEY = "tiny-factory-meta"
+_META_MEMBER_KEY = "tiny-factory-meta-member"
+_PROTECTED_PATHS = (".github/", "deploy/", "Dockerfile", "auth", "secret", "migration", "schema")
 
 class PublicationUnconfirmed(ValueError):
     def __init__(self, sha, number):
@@ -54,12 +60,31 @@ def _tree(git, ref):
         entries[_path(path)] = (mode, sha)
     return entries
 
-def _archive(git, entries):
+def _contents(git, entries):
+    paths = sorted(path for path, (mode, _) in entries.items() if mode not in ("120000", "160000"))
+    ids = "".join(entries[path][1] + "\n" for path in paths).encode()
+    blobs = io.BytesIO(git("cat-file", "--batch", data=ids))
+    contents = {}
+    for path in paths:
+        sha = entries[path][1]
+        digest, kind, size = blobs.readline().decode().split()
+        if digest != sha or kind != "blob":
+            raise ValueError("Missing repository file.")
+        contents[path] = base64.b64encode(blobs.read(int(size))).decode("ascii")
+        blobs.read(1)
+    return contents
+
+def _archive(git, entries, extra=None):
     data = io.BytesIO()
     entries = {p: e for p, e in entries.items() if e[0] not in ("120000", "160000")}
     ids = "".join(sha + "\n" for _, sha in entries.values()).encode()
     blobs = io.BytesIO(git("cat-file", "--batch", data=ids))
-    with tarfile.open(fileobj=data, mode="w:gz") as tar:
+    meta = json.dumps(extra or {}, sort_keys=True)
+    headers = {_META_KEY: meta}
+    member = _SOURCE_META not in entries
+    if member:
+        headers[_META_MEMBER_KEY] = "1"
+    with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers=headers) as tar:
         for path, (mode, sha) in entries.items():
             digest, kind, size = blobs.readline().decode().split()
             if digest != sha or kind != "blob":
@@ -68,7 +93,17 @@ def _archive(git, entries):
             item.mode, item.size = int(mode[-3:], 8), int(size)
             tar.addfile(item, blobs)
             blobs.read(1)
+        if member:
+            raw = meta.encode("utf-8")
+            item = tarfile.TarInfo(_SOURCE_META)
+            item.mode, item.size = 0o600, len(raw)
+            tar.addfile(item, io.BytesIO(raw))
     return data.getvalue()
+
+def _prior_impact(paths, added, deleted):
+    files, total = len(set(paths)), added + deleted
+    protected = any(any(t.lower() in path.lower() for t in _PROTECTED_PATHS) for path in paths)
+    return "high" if protected or files > 5 or total > 150 else "low"
 
 def _snapshot(git, meta):
     head, default = meta["base"], meta["default_sha"]
@@ -265,10 +300,45 @@ class Publisher:
                     "default_sha": sha, "conflict": conflict, "date": int(time.time()), **({"pinned_base": pinned_base} if pinned_base else {})}
             _validate_meta(meta, branch, default, sha)
             _, merged, _, meta["conflict_files"] = _snapshot(git, meta)
-            if exclude:
-                excluded = {_path(path) for path in exclude}
+            excluded = {_path(path) for path in exclude} if exclude else set()
+            if excluded:
                 merged = {path: entry for path, entry in merged.items() if path not in excluded}
-            return _archive(git, merged), meta
+            extra = None
+            if head:
+                merge_base = git("merge-base", meta["default_sha"], head).decode().strip()
+                if not re.fullmatch("[a-f0-9]{40}", merge_base):
+                    raise ValueError("Missing merge base.")
+                prior_paths, prior_added, prior_deleted = [], 0, 0
+                numstat = git("diff", "--numstat", "-z", "--no-renames", merge_base, head)
+                for row in numstat.split(b"\0"):
+                    if not row:
+                        continue
+                    added, deleted, raw_path = row.split(b"\t", 2)
+                    prior_paths.append(_path(raw_path.decode()))
+                    if added.isdigit():
+                        prior_added += int(added)
+                    if deleted.isdigit():
+                        prior_deleted += int(deleted)
+                baseline_ref = meta["default_sha"] if conflict else merge_base
+                baseline = {
+                    path: encoded
+                    for path, encoded in _contents(git, _tree(git, baseline_ref)).items()
+                    if path not in excluded
+                }
+                prior_paths = sorted(set(prior_paths))
+                prior_impact = _prior_impact(prior_paths, prior_added, prior_deleted)
+                extra = {
+                    "merge_base": merge_base,
+                    "baseline_ref": baseline_ref,
+                    "prior_paths": prior_paths,
+                    "prior_added": prior_added,
+                    "prior_deleted": prior_deleted,
+                    "prior_impact": prior_impact,
+                    "baseline": baseline,
+                }
+                meta.update({key: extra[key] for key in (
+                    "merge_base", "baseline_ref", "prior_paths", "prior_added", "prior_deleted", "prior_impact")})
+            return _archive(git, merged, extra), meta
 
     def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):
         host = self.host
@@ -323,4 +393,6 @@ class Publisher:
                 pr = host.create_pull(branch, default, title, body)
             if not host.owned_pull(pr) or pr["head"]["ref"] != branch or pr["head"]["sha"] != commit:
                 raise ValueError("Unexpected published pull request.")
+            if pull and callable(getattr(host, "update_pull", None)):
+                host.update_pull(pull["number"], body)
             return pr

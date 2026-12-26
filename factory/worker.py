@@ -34,6 +34,9 @@ TEST_CI_PATH = re.compile(
     r"(^|/)(\.gitlab-ci\.yml|\.travis\.yml|azure-pipelines\.yml|appveyor\.yml|Jenkinsfile|bitbucket-pipelines\.yml|\.drone\.yml|cloudbuild\.ya?ml)$")
 IMPACT_ORDER = {"low": 0, "medium": 1, "high": 2}
 REVIEW_VERDICTS = {"approve", "revise", "escalate"}
+SOURCE_META = ".tiny-factory-meta.json"
+SOURCE_META_KEY = "tiny-factory-meta"
+SOURCE_META_MEMBER_KEY = "tiny-factory-meta-member"
 _STOP = 0
 
 def _classify_impact(diff_paths, added, deleted, executed_checks_passed, kind="", extra_protected=()):
@@ -107,6 +110,8 @@ def unpack_source(archive_bytes: bytes, repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     root = repo.resolve()
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        legacy_meta = (SOURCE_META_KEY not in tf.pax_headers
+                       or tf.pax_headers.get(SOURCE_META_MEMBER_KEY) == "1")
         for m in tf.getmembers():
             if not (m.isfile() or m.isdir()):
                 continue
@@ -114,7 +119,7 @@ def unpack_source(archive_bytes: bytes, repo: Path) -> None:
             while rel.startswith("./"):
                 rel = rel[2:]
             rel = rel.rstrip("/")
-            if not rel or rel == ".":
+            if not rel or rel == "." or (legacy_meta and rel == SOURCE_META):
                 continue
             try:
                 dest = safe_rel_path(repo, rel, allow_excluded=True)
@@ -128,6 +133,37 @@ def unpack_source(archive_bytes: bytes, repo: Path) -> None:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(src.read())
                 os.chmod(dest, m.mode & 0o777)
+
+def read_source_meta(archive_bytes: bytes) -> dict:
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+            if SOURCE_META_KEY in tf.pax_headers:
+                raw = tf.pax_headers[SOURCE_META_KEY]
+            else:
+                matches = []
+                for m in tf.getmembers():
+                    rel = m.name
+                    while rel.startswith("./"):
+                        rel = rel[2:]
+                    if rel.rstrip("/") == SOURCE_META and m.isfile():
+                        matches.append(m)
+                if not matches:
+                    return {}
+                if len(matches) != 1:
+                    raise ValueError("Ambiguous source metadata.")
+                src = tf.extractfile(matches[0])
+                if src is None:
+                    raise ValueError("Invalid source metadata.")
+                raw = src.read()
+    except (tarfile.TarError, OSError):
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (TypeError, ValueError, UnicodeError):
+        raise ValueError("Invalid source metadata.") from None
+    if not isinstance(data, dict):
+        raise ValueError("Invalid source metadata.")
+    return data
 
 def scan_repo(repo: Path, modes: dict[str, int] | None = None) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
@@ -228,13 +264,16 @@ class Client:
             except Exception:
                 pass
 
-    def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "", test_command: str = "", partial: bool = False, active: int | None = None, cost_key: str | None = None) -> None:
+    def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "",
+                   test_command: str = "", partial: bool = False, active: int | None = None,
+                   cost_key: str | None = None, review_dirty: bool = False) -> None:
         self.req("POST", "/checkpoint", {
             "index": index, "summary": redact(summary, self.grant), "files": files,
             "plan": redact(plan, self.grant), "test_command": redact(test_command, self.grant),
             **({"partial": True} if partial else {}),
             **({"active": active} if active is not None else {}),
             **({"cost_key": cost_key} if cost_key is not None else {}),
+            "review_dirty": bool(review_dirty),
         })
 
     def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None, **extra) -> int:
@@ -455,7 +494,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
     is_review = lambda s: s.get("review") is True or s.get("name", "").strip().lower() == "pr review"
     repo, home, tested = work_dir / "repo", Path(os.environ.get("HOME") or str(work_dir / "home")), []
     executed, eval_repo = [], [None]
-    unpack_source(client.req("GET", "/source"), repo)
+    source = client.req("GET", "/source")
+    unpack_source(source, repo)
+    source_meta = read_source_meta(source)
     held_out = task.get("held_out_files") if kind == "eval" and isinstance(task.get("held_out_files"), dict) else {}
     for rel in held_out:
         path = safe_rel_path(repo, rel)
@@ -465,6 +506,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
     cp = task.get("checkpoint") if isinstance(task.get("checkpoint"), dict) else None
     start_index, summary = (int(cp.get("index") or 0), str(cp.get("summary") or "")) if cp else (0, "")
     completed = start_index
+    review_dirty = bool((cp or {}).get("review_dirty") or task.get("review_dirty"))
     live_active = cp.get("active") if cp and type(cp.get("active")) is int else None
     check_key = next((k for k in ("test_command", "check_command", "check") if cp and k in cp), None)
     cp_has_check = check_key is not None
@@ -492,9 +534,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
     check_timeout_s = task_timeout("check_timeout", "TF_AGENT_TEST_TIMEOUT_MS", 600_000.0)
     step_timeout_s = task_timeout("step_timeout", "TF_AGENT_OPENCODE_TIMEOUT_MS", 1_800_000.0)
 
-    def run_sh(c, lbl):
+    def run_sh(c, lbl, env_extra=None):
         timeout = check_timeout_s if deadline is None else min(check_timeout_s, max(0.001, float(deadline) - time.time()))
-        rc, o, e = run_process(["sh", "-c", c], repo, clean_env(), timeout, client, lbl)
+        rc, o, e = run_process(["sh", "-c", c], repo, clean_env(env_extra), timeout, client, lbl)
         return rc == 0, o + (("\n" if o and not o.endswith("\n") else "") + e if e.strip() else "")
     setup_cmd = (task.get("setup") or "").strip()
     setup_before, setup_after = (scan_repo(repo), None) if setup_cmd else (None, None)
@@ -506,11 +548,39 @@ def execute_task(client: Client, work_dir: Path) -> int:
         setup_after = scan_repo(repo)
 
     current_diff = lambda: diff_files(baseline, scan_repo(repo), setup_before, setup_after)
+    source_baseline = None
+    if isinstance(source_meta.get("baseline"), dict):
+        try:
+            source_baseline = {
+                rel: base64.b64decode(data, validate=True)
+                for rel, data in source_meta["baseline"].items() if isinstance(data, str)
+            }
+        except ValueError:
+            source_baseline = None
+    impact_floor = max(
+        (value for value in (source_meta.get("prior_impact"), task.get("prior_impact")) if value in IMPACT_ORDER),
+        key=IMPACT_ORDER.get, default="low",
+    )
+
+    def cumulative_for(files: dict) -> tuple[dict, dict]:
+        if source_baseline is None:
+            return files, baseline
+        final = dict(baseline)
+        for rel, encoded in files.items():
+            if encoded is None:
+                final.pop(rel, None)
+            else:
+                final[rel] = base64.b64decode(encoded)
+        return diff_files(source_baseline, final), source_baseline
+
+    def check_env() -> dict[str, str]:
+        return {"TF_CHANGED_FILES": "\n".join(sorted(current_diff()))}
 
     def checkpoint_partial() -> None:
         if completed > 0:
             try:
-                client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True, active=live_active, cost_key="progress")
+                client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True,
+                                  active=live_active, cost_key="progress", review_dirty=review_dirty)
             except Exception:
                 pass
 
@@ -531,15 +601,18 @@ def execute_task(client: Client, work_dir: Path) -> int:
         return early
 
     def run_check(cmd: str, ticket: str = "", repair: bool = False, label: str = "Check") -> tuple[str, str, str] | None:
+        nonlocal review_dirty
         if not cmd:
+            review_dirty = False
             return None
         for attempt in range(3 if repair else 1):
-            ok, output = run_sh(cmd, "check")
+            ok, output = run_sh(cmd, "check", check_env())
             client.log("run", f"Ran {cut(cmd, 80)}: {'passed' if ok else 'failed'}")
             if ok:
                 tested.append(f"ran `{cmd}`: passed")
                 if cmd not in executed:
                     executed.append(cmd)
+                review_dirty = False
             if kind == "eval":
                 eval_repo[0] = ok
                 return None
@@ -554,15 +627,19 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 f"Prior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\n"
                 f"Output:\n{output[-4000:]}\n\nTicket:\n{ticket}"
             )
+            before = current_diff()
             ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
+            if current_diff() != before:
+                review_dirty = True
             if early := _check_early(ans, "outcome", "pr", "implementer"):
                 return early
         return None
 
-    def diff_counts(files: dict) -> tuple[int, int]:
+    def diff_counts(files: dict, base: dict | None = None) -> tuple[int, int]:
+        old_base = baseline if base is None else base
         added = deleted = 0
         for rel, encoded in files.items():
-            old = baseline.get(rel, b"").decode("utf-8", "replace").splitlines()
+            old = old_base.get(rel, b"").decode("utf-8", "replace").splitlines()
             new = (base64.b64decode(encoded) if encoded is not None else b"").decode("utf-8", "replace").splitlines()
             for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new).get_opcodes():
                 deleted += i2 - i1 if tag in ("replace", "delete") else 0
@@ -570,8 +647,14 @@ def execute_task(client: Client, work_dir: Path) -> int:
         return added, deleted
 
     def impact_for(files: dict) -> tuple[str, list[str]]:
-        added, deleted = diff_counts(files)
-        return _classify_impact(sorted(files), added, deleted, len(executed), kind, task.get("extra_protected") or ())
+        cumulative, cbase = cumulative_for(files)
+        added, deleted = diff_counts(cumulative, cbase)
+        impact, reasons = _classify_impact(
+            sorted(cumulative), added, deleted, len(executed), kind, task.get("extra_protected") or ())
+        if IMPACT_ORDER[impact_floor] > IMPACT_ORDER[impact]:
+            reasons = list(reasons) + [f"Prior impact floor is {impact_floor}."]
+            impact = impact_floor
+        return impact, reasons
 
     if kind == "check":
         run_check(check_cmd)
@@ -593,12 +676,16 @@ def execute_task(client: Client, work_dir: Path) -> int:
         review_step = steps[review_index] if review_index is not None else None
         impl_index = next((i for i, s in enumerate(steps) if not is_check(s) and not is_review(s) and not s.get("read_only")), 0)
         check_index = next((i for i, s in enumerate(steps) if is_check(s)), len(steps) - 1)
-        cost_seq = len(steps)
+        totals = task.get("step_totals") if isinstance(task.get("step_totals"), dict) else {}
+        seqs = [int(key.split(":")[0]) for key in totals
+                if isinstance(key, str) and re.fullmatch(r"\d+:\d+", key)]
+        cost_seq = max(seqs, default=len(steps))
 
         def progress(active: int, cost_key: str = "progress") -> None:
             nonlocal live_active
             live_active = active
-            client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True, active=active, cost_key=cost_key)
+            client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True,
+                              active=active, cost_key=cost_key, review_dirty=review_dirty)
 
         def close_cost(step_i: int, active: int) -> None:
             nonlocal cost_seq
@@ -616,13 +703,28 @@ def execute_task(client: Client, work_dir: Path) -> int:
             return ans
 
         def run_review(files: dict) -> dict:
-            paths = sorted(files)
+            review_files, review_base = cumulative_for(files)
+            paths = sorted(review_files)
             det_impact, reasons = impact_for(files)
             model = review_step.get("model") or task.get("review_model") or task["default_model"]
-            preview = "".join("".join(difflib.unified_diff(
-                baseline.get(rel, b"").decode("utf-8", "replace").splitlines(True),
-                (base64.b64decode(enc) if enc is not None else b"").decode("utf-8", "replace").splitlines(True),
-                fromfile=f"a/{rel}", tofile=f"b/{rel}")) for rel, enc in sorted(files.items()))[:16000]
+            chunks = []
+            for rel, enc in sorted(review_files.items()):
+                old = review_base.get(rel, b"").decode("utf-8", "replace").splitlines(True)
+                new = (base64.b64decode(enc) if enc is not None else b"").decode("utf-8", "replace").splitlines(True)
+                chunks.append((rel, "".join(difflib.unified_diff(old, new, fromfile=f"a/{rel}", tofile=f"b/{rel}"))))
+            full_diff = "".join(chunk for _, chunk in chunks)
+            if len(full_diff) > 16000:
+                omitted_paths, used = [], 0
+                for rel, chunk in chunks:
+                    if used + len(chunk) > 16000:
+                        omitted_paths.append(rel)
+                    used += len(chunk)
+                omitted_bytes = len(full_diff[16000:].encode("utf-8"))
+                preview = full_diff[:16000]
+                preview += (f"\n\n[Diff truncated: {omitted_bytes} bytes omitted for: "
+                            f"{', '.join(omitted_paths)}]")
+            else:
+                preview = full_diff
             prompt = (
                 f"PR reviewer in {repo} (read-only).\nStep: {review_step.get('name', 'PR Review')}\nDo: {review_step.get('do', '')}\n"
                 f"Deterministic impact: {det_impact} ({'; '.join(reasons)}).\nChanged paths: {', '.join(paths)}\n"
@@ -638,13 +740,15 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
 
         def finalize(initial_review=None) -> int:
-            nonlocal summary
+            nonlocal summary, review_dirty, impact_floor
             final_files = current_diff()
             if not final_files:
                 if kind == "message":
                     return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
                 raise RuntimeError("Implementer reported a PR but changed no files.")
             impact, reasons = impact_for(final_files)
+            if initial_review:
+                impact_floor = max(impact_floor, initial_review["impact"], key=IMPACT_ORDER.get)
             review = initial_review
             reviewed = initial_review is not None and reviewed_files == final_files or review_step is None
             for revision in range(2):
@@ -652,6 +756,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     if review_step:
                         progress(review_index)
                         review = run_review(final_files)
+                        impact_floor = max(impact_floor, review["impact"], key=IMPACT_ORDER.get)
                         close_cost(review_index, review_index if review["verdict"] != "revise" or revision else impl_index)
                     else:
                         review = None
@@ -666,12 +771,16 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
                 )
                 progress(impl_index)
+                before_repair = current_diff()
                 ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
+                if current_diff() != before_repair:
+                    review_dirty = True
+                close_cost(impl_index, check_index)
                 if early := implementer_answer(ans, "pr"):
                     return finish_early(early)
-                close_cost(impl_index, check_index)
                 if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
                     return finish_early(early)
+                review_dirty = False
                 final_files = current_diff()
                 if not final_files:
                     raise RuntimeError("Implementer reported a PR but changed no files.")
@@ -680,7 +789,13 @@ def execute_task(client: Client, work_dir: Path) -> int:
             if review:
                 if IMPACT_ORDER[review["impact"]] > IMPACT_ORDER[impact]:
                     reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
-                impact = max(impact, review["impact"], key=IMPACT_ORDER.get)
+                impact = max(impact, review["impact"], impact_floor, key=IMPACT_ORDER.get)
+            if review and review["verdict"] == "revise":
+                findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
+                question = ("The PR reviewer still requested changes after one repair; decide whether to continue.\n"
+                            + findings)
+                return client.result("question", summary=summary, question=question, tested=tested,
+                                     impact=impact, impact_reasons=reasons, review=review)
             extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
             if kind == "eval":
                 cmd = check_cmd or planner_cmd
@@ -752,8 +867,10 @@ def execute_task(client: Client, work_dir: Path) -> int:
             if completed == len(steps):
                 active = impl_index if review and review["verdict"] == "revise" else i
             live_active = active
-            client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, active=active)
-        if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
+            client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, active=active,
+                              review_dirty=review_dirty)
+        force_check = bool(cp) and (review_dirty or start_index >= len(steps))
+        if (force_check or not saw_check) and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
             return finish_early(early)
         return finalize(review)
     except Exception:
