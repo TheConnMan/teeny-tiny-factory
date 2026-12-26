@@ -5,7 +5,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1] / "factory"
 allowed = {
     "domain": {"datetime", "re", "yaml"},
-    "engine": {"domain", "hashlib", "re", "time"},
+    "engine": {"domain", "hashlib", "logging", "re", "time"},
 }
 adapters = {"github", "bitbucket", "jira", "linear"}
 modules = {p.stem for p in root.glob("*.py")}

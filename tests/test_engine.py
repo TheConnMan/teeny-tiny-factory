@@ -2655,3 +2655,150 @@ check: test -f README.md
         a.store.save(c, t)
     assert [s["name"] for s in t["steps"]] == ["Plan", "Implement", "Check"]
     assert t["task"]["check"] == ""
+
+
+def test_followup_preserves_impact_floor_and_accumulates_run_history(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=1.5 WHERE id=%s", (key[0],))
+    finish_result(a, jobs, pool, {"README.md": encode("first\n")}, impact="high",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    t = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    first_sha = t["head_sha"]
+    assert t["first_published_sha"] == first_sha
+    assert t["total_cost_usd"] == pytest.approx(1.5)
+    first_history = t["run_history"][0]
+    assert first_history["run"] == 1 and first_history["status"] == "pr"
+    assert first_history["cost_usd"] == pytest.approx(1.5) and first_history["impact"] == "high"
+    assert first_history["verdict"] == "approve"
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        a.queue(c, ticket, "alex", "Follow up", "work")
+        a.save(c, ticket)
+    assert ticket["prior_impact"] == "high" and "impact" not in ticket
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        task = c.execute("SELECT task FROM jobs WHERE ticket=7").fetchone()["task"]
+    assert task["prior_impact"] == "high"
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.5 WHERE id=%s", (key[0],))
+    finish_result(a, jobs, pool, {"README.md": encode("second\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "revise", "findings": []})
+    t = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert t["impact"] == "high" and t["prior_impact"] == "high"
+    assert t["first_published_sha"] == first_sha and t["published_sha"] == t["head_sha"] != first_sha
+    assert t["cost_usd"] == pytest.approx(0.5) and t["total_cost_usd"] == pytest.approx(2.0)
+    assert len(t["run_history"]) == 2 and t["run_history"][0] == first_history
+    assert t["run_history"][1]["run"] == 2 and t["run_history"][1]["impact"] == "high"
+    assert t["run_history"][1]["verdict"] == "revise"
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+
+
+def test_auto_repair_logs_upcoming_run_and_uses_cumulative_spend(system):
+    (a, _), repo, _, pool = system
+    a.action("settings", None, {"repair_ci": "true", "spend_limit_usd": 2}, "alex")
+    a.sync()
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="head-1"),
+                base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda number: pull
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-1", published_sha="head-1",
+                  first_published_sha="head-1", started_by="alex")
+    a.sync()
+    with pool.connection() as c:
+        row = c.execute("SELECT data FROM decision_events WHERE kind='auto_repair' ORDER BY id DESC LIMIT 1").fetchone()
+    assert row["data"]["run"] == 2
+    reset_pr_open(a, run=2, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    pull["head"]["sha"] = "head-2"
+    pull["ci"] = "passed"
+    a.sync()
+    with pool.connection() as c:
+        rows = c.execute("SELECT data FROM decision_events WHERE kind='ci_result' ORDER BY id").fetchall()
+    assert rows[-1]["data"]["first_try"] is False and rows[-1]["data"]["passed"] is True
+    assert a.state()["north_star"]["first_try_ci_pass_rate"] == 0.0
+    pull["ci"] = "failed"
+    pull["head"]["sha"] = "head-3"
+    reset_pr_open(a, run=2, pr_number=9, head_sha="head-3", published_sha="head-3",
+                  cost_usd=0, total_cost_usd=2, started_by="alex")
+    a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["status"] == "pr_open" and [9, "head-3"] not in ticket["auto_repairs"]
+
+
+def test_eval_cost_per_pass_counts_only_validated_passes(system):
+    (a, _), repo, _, pool = system
+    with a.store.lock(-6) as c:
+        a.store.put(c, "eval_suites", [{"id": 1, "cases": [1], "variants": [{"model": "cpa/m", "workflow": ""}],
+                                        "spend_limit_usd": 1.0, "runs": [99, 100, 101, 102], "created_at": 1}])
+        base = {"kind": "eval", "eval": {"suite_id": 1, "case_id": 1, "variant": 0}}
+        for n, kw in [(99, dict(outcome_ok=True, repo_check_passed=True, held_out_passed=True, cost_usd=2.0)),
+                      (100, dict(outcome_ok=True, repo_check_passed=True, held_out_passed=False, cost_usd=1.0,
+                                 eval={"suite_id": 1, "case_id": 1, "variant": 0, "held_out_files": {"tests/x.py": "eA=="}})),
+                      (101, dict(outcome_ok=True, repo_check_passed=False, held_out_passed=True, cost_usd=1.0)),
+                      (102, dict(outcome_ok=False, repo_check_passed=True, held_out_passed=True, cost_usd=1.0))]:
+            a.store.save(c, dict(base, number=n, status="pr", **kw))
+    metrics = a.eval_suite_results(1)["variants"][0]["metrics"]
+    assert metrics["outcome_pass_rate"] == 0.75
+    assert metrics["cost_per_pass_usd"] == pytest.approx(5.0)
+
+
+def test_sync_failures_are_logged_and_counted_per_ticket(system, caplog, monkeypatch):
+    (a, _), repo, _, _ = system
+    a.sync()
+    def boom(*args, **kwargs):
+        raise ValueError("sync boom")
+    monkeypatch.setattr(a, "refresh", boom)
+    with caplog.at_level("WARNING"):
+        a.sync()
+        a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["sync_error_count"] == 2
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "ticket 7" in r.getMessage()]
+    assert len(warnings) >= 2 and all("ValueError" in message for message in warnings)
+
+
+def test_eval_events_do_not_pollute_review_revision_rate(system):
+    (a, _), repo, _, pool = system
+    a.sync()
+    with pool.connection() as c:
+        a.store.save(c, dict(number=1_000_000_000_001, kind="eval", status="pr", run=1,
+                             review={"verdict": "revise"}, cost_usd=0, messages=[]))
+        a.store.record_decision(c, "review_revision", "review_revision:internal:eval",
+                                1_000_000_000_001, data=dict(pr_number=99, review_id=1, head_sha="sha"))
+        a.store.record_decision(c, "review_revision", "review_revision:no-pr", 7, data={})
+    metrics = a.state()["north_star"]
+    assert metrics["review_revision_rate"] == 0.0
+
+
+def test_sync_label_and_cancel_failures_are_logged_and_counted(system, caplog, monkeypatch):
+    (a, _), repo, _, _ = system
+    a.sync()
+    with a.store.lock(50) as c:
+        a.store.save(c, {"number": 50, "title": "Queued", "body": "", "created_at": 1, "updated_at": 1,
+                         "status": "queued", "run": 1, "kind": "work", "messages": []})
+    calls = {"n": 0}
+    def fail_label(label):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise ValueError("label boom")
+        return []
+    monkeypatch.setattr(repo, "issues", fail_label)
+    with caplog.at_level("WARNING"):
+        a.sync()
+    with a.store.lock(50) as c:
+        assert a.store.ticket(c, 50)["sync_error_count"] == 1
+    assert any("ticket 50" in r.getMessage() and "ValueError" in r.getMessage() for r in caplog.records)
+    monkeypatch.setattr(repo, "issues", lambda label: [])
+    def cancel_boom(c, t):
+        raise RuntimeError("cancel boom")
+    monkeypatch.setattr(a, "_cancel_job", cancel_boom)
+    with caplog.at_level("WARNING"):
+        a.sync()
+    with a.store.lock(50) as c:
+        assert a.store.ticket(c, 50)["sync_error_count"] == 2
+    assert any("ticket 50" in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records)

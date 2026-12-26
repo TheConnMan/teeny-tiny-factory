@@ -491,7 +491,7 @@ def create_app(engine, db, config, providers=None):
                        inbox.data->>'started_by' AS started_by, inbox.data->'created_at' AS created_at,
                        inbox.data->'updated_at' AS updated_at, inbox.data->'run' AS run,
                        inbox.data->>'status' AS status, inbox.data->'cost_usd' AS cost_usd,
-                       inbox.data->'tested' AS tested, inbox.data->'impact' AS impact,
+                       inbox.data->'tested' AS tested, inbox.data->'impact' AS impact, inbox.data->'run_history' AS run_history,
                        inbox.data->'impact_reasons' AS impact_reasons, inbox.data->'review' AS review,
                        j.spent, j.result->'checks' AS job_checks, j.result->'tested' AS job_tested,
                        j.result->'impact' AS job_impact, j.result->'impact_reasons' AS job_impact_reasons,
@@ -504,16 +504,17 @@ def create_app(engine, db, config, providers=None):
                 return error(404, "Run trace not found.")
             logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq", (ticket, row["run_id"])).fetchall()
         pick = lambda key: row[key] if row[key] is not None else row[key.removeprefix("job_")]
+        history = next((x for x in row["run_history"] or [] if x.get("run") == row["ordinal"]), {})
+        hist_review = {"verdict": history["verdict"]} if history.get("verdict") else None
         tested = pick("job_tested") or []
         checks = row["job_checks"] if row["job_checks"] is not None else [item for item in tested if isinstance(item, str) and item.startswith("ran `")]
         ticket_data = {key: row[key] for key in row if not key.startswith("job_") and key not in ("ordinal", "run_id", "spent") and row[key] is not None}
-        trace = {
-            "ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs],
-            "checks": checks, "tested": tested,
-            "impact": pick("job_impact"), "impact_reasons": pick("job_impact_reasons"), "review": pick("job_review"),
-            "cost_usd": row["cost_usd"] if row["cost_usd"] is not None else row["spent"], "spend": row["spent"],
-            "status": row["job_status"] or row["status"],
-        }
+        if history: ticket_data.update({k: history.get(k) for k in ("status", "cost_usd", "impact")}, review=hist_review)
+        trace = {"ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs],
+                 "checks": checks, "tested": tested, "impact": history.get("impact") if history else pick("job_impact"),
+                 "impact_reasons": pick("job_impact_reasons"), "review": hist_review if history else pick("job_review"),
+                 "cost_usd": history.get("cost_usd") if history else (row["cost_usd"] if row["cost_usd"] is not None else row["spent"]),
+                 "spend": row["spent"], "status": history.get("status") if history else (row["job_status"] or row["status"])}
         return jsonify(scrub_trace(redact(trace), trace_secrets))
 
     def audit(action, ids, outcome):
