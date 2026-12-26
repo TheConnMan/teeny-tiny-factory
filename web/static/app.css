@@ -661,7 +661,7 @@ dialog.quick-overlay{
 .admin-wrap .providers .provider-row,.admin-wrap .tokens-list .provider-row{gap:8px; padding:8px 0}
 .admin-wrap .providers .provider-row span,.admin-wrap .tokens-list .provider-row span{font-size:12.5px}
 .admin-wrap .providers .provider-card{padding:0 0 4px}
-.admin-wrap .providers .provider-default{max-width:540px; padding:2px 0 10px}
+.admin-wrap .providers .provider-form .provider-default{max-width:100%; padding:0}
 .admin-wrap .providers .provider-form{gap:10px; padding:6px 0 12px; max-width:540px; align-items:flex-start}
 .admin-wrap .providers .provider-actions{gap:8px}
 .admin-wrap .providers .btn.sm,.admin-wrap .tokens-list .btn.sm{min-height:var(--admin-btn-sm-h)}

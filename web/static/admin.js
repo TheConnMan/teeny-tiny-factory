@@ -1,5 +1,5 @@
 import { $, $$, ADMIN_TABS, S, baseBranch, brandIcon, btn, cycleIndex, errorView, extLink, fetchJson,
-  fmtCost, fmtTime, h, hideDiscardBar, icon, postAction, repoLink, setAlert, setIf, setSr, showToast, syncLive,
+  fmtCost, fmtTime, h, hideDiscardBar, icon, loadState, postAction, repoLink, setAlert, setIf, setSr, showToast, syncLive,
   syncTabSet, tabButton, tabPanel, updateChrome, updateDocTitle, updateNav } from './state.js';
 import { renderInbox } from './inbox.js';
 /* ---------- admin ---------- */
@@ -265,9 +265,10 @@ function providerSetup() {
         notice.textContent = action === 'disconnect' ? 'Disconnected.'
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
+        if (provider === 'model') setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
+        await loadSettings();
+        await loadState({ force: true });
         if (provider === 'model') {
-          setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
-          await loadSettings();
           defaultModelInput.value = next.model?.fields?.model || S.settings.default_model || '';
           if (defaultModelDraft) setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
         }
@@ -288,7 +289,6 @@ function providerSetup() {
       let open = null, apply = null;
       const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
       const { row, card } = providerCard(kind, headIcon, picker, rowStatus, toggle);
-      if (kind === 'model') card.append(defaultModel);
       for (const name of options) {
         const state = stateOf(name), status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
@@ -315,6 +315,7 @@ function providerSetup() {
           if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}')).map(([id, login]) => `${id}=${login}`).join('\n');
           form.append(providerField(fieldLabel, input));
         }
+        if (name === 'model') form.append(defaultModel);
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
           if (name === 'github') fields.pem = pem;
