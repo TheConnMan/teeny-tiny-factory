@@ -9,7 +9,6 @@ import pytest
 
 from factory.hooks import hooks
 from factory.linear import Linear
-from factory.notifications import Slack
 from test_engine import system
 
 
@@ -37,36 +36,6 @@ def test_only_signed_deliveries_can_schedule_a_read(system):
     assert post("linear", {"webhookTimestamp": 0}, b"two") == 403
     assert post("linear", {"webhookTimestamp": int(time.time()*1000)}, b"two") == 202
     assert store.get("dirty") > before
-
-
-def test_slack_outbox_avoids_repeated_and_rolled_back_notifications(system):
-    (a, b), _, _, pool = system
-    a.notifications = b.notifications = True
-    a.sync()
-    with pytest.raises(RuntimeError), a.store.lock(7) as c:
-        a.save(c, dict(number=7, status="merged"))
-        raise RuntimeError
-    for node in (a, b):
-        with node.store.lock(7) as c:
-            node.save(c, dict(number=7, status="question", body="exclude this"))
-    requests = []
-
-    def respond(request):
-        requests.append(json.loads(request.content))
-        return httpx.Response(429 if len(requests) == 1 else 200, text="ok")
-
-    slack = Slack("https://hooks.slack.com/services/A/B/C", "https://factory.test",
-                  httpx.Client(transport=httpx.MockTransport(respond)))
-    a.store.deliver(slack)
-    b.store.deliver(slack)
-    assert len(requests) == 1
-    with pool.connection() as c:
-        assert c.execute("UPDATE notices SET due=now() WHERE attempts=1").rowcount == 1
-    b.store.deliver(slack)
-    assert requests[0] == requests[1]
-    assert requests[0]["text"] == "#7 needs an answer\nhttps://factory.test/t/7"
-    with pool.connection() as c:
-        assert not c.execute("SELECT * FROM notices").fetchall()
 
 
 def test_linear_with_github_pr_and_separate_authorities(system):

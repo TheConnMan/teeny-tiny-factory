@@ -59,24 +59,22 @@ export const statusRow = (status) => STATUS[status]?.[1];
 const CI_LABELS = {
   none: 'No CI in this repo', running: 'CI running', passed: 'CI passed', failed: 'CI failed'
 };
-const STALE_CONFLICT_RE = /The conflict merge state is no longer available\.?/gi;
 const MOBILE_MQ = '(max-width: 859px)';
 
 export const S = {
   data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
-  detailOpen: false, pending: new Set(), pausePending: false, saving: false,
+  detailOpen: false, pending: new Map(), pausePending: false, saving: false,
   adminDirty: false, adminTab: 'settings',
   returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
   shelves: { review: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
-  stream: { ticket: null, es: null, fallbackTimer: null, disconnected: false },
+  poll: { timer: null, ticket: null, running: false, disconnected: false },
   liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {},
   quick: { query: '', active: 0, items: [] },
-  answerSending: new Set(), answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
+  answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(), reviewed: new Map(),
-  mergePending: new Set(), mergeCancelPending: new Set(),
-  closePending: new Set(), trackerPrev: {}, failedAvatars: new Set()
+  trackerPrev: {}, failedAvatars: new Set()
 };
 
 /* ---------- core helpers ---------- */
@@ -97,7 +95,6 @@ export const isViewer = () => S.data?.role === 'viewer';
 export const nowSec = () => Date.now() / 1000 + S.clockOffset;
 const normText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 export const sameText = (a, b) => { const x = normText(a), y = normText(b); return !!x && x === y; };
-export const cloneTicket = (t) => (t ? JSON.parse(JSON.stringify(t)) : null);
 export const stripAnsi = (s) => String(s ?? '').replace( /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g, '' );
 export const workKey = (n, run) => `${n}:${run}`;
 export const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true }); };
@@ -290,26 +287,13 @@ export const fmtAge = (ts) => {
   return d < 86400 ? Math.floor(d / 3600) + 'h' : Math.floor(d / 86400) + 'd';
 };
 const pad2 = (n) => String(n).padStart(2, '0');
-const secParts = (sec) => {
-  const s = Math.max(0, Math.floor(sec));
-  return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60];
-};
-export const fmtClock = (sec) => {
-  const [hh, mm, ss] = secParts(sec);
-  return hh ? `${hh}:${pad2(mm)}:${pad2(ss)}` : `${mm}:${pad2(ss)}`;
-};
 export const fmtDuration = (sec) => {
-  const [hh, mm, ss] = secParts(sec);
+  const s = Math.max(0, Math.floor(sec));
+  const [hh, mm, ss] = [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60];
   return hh ? `${hh}h${pad2(mm)}m` : mm ? `${mm}m${pad2(ss)}s` : `${ss}s`;
 };
 export const fmtLiveDuration = (sec, s = Math.max(0, Math.floor(sec))) =>
   s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
-
-export function stripStaleConflict(text) {
-  if (typeof text !== 'string') return '';
-  const out = text.replace(STALE_CONFLICT_RE, '').replace(/\s+/g, ' ').trim();
-  return /^(Update failed|Conflict fix failed|Conflict failed):?$/i.test(out) ? '' : out;
-}
 export const md = (tag, cls, html, text) => h(tag, { class: cls, ...(html != null ? { html } : { text: text || '' }) });
 
 /* ---------- domain helpers ---------- */
@@ -458,7 +442,7 @@ export function updateChrome() {
   if (pill) {
     const cts = counts(d.tickets);
     const live = cts.running + cts.waiting;
-    const disc = !!S.stream.disconnected;
+    const disc = !!S.poll.disconnected;
     const text = d.paused ? 'Paused' : disc ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
     const others = (d.online || []).filter((name) => name !== d.me);
     const title = (d.paused ? 'New work waits until you resume' : text)
@@ -534,17 +518,6 @@ export async function loadState(opts = {}) {
     if (etag) S.etag = etag;
     const prev = S.data;
     const prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
-    const prevCleared = new Map((prev?.tickets || [])
-      .filter((t) => t.summary === 'Cleared by you.')
-      .map((t) => [t.number, t]));
-    for (const t of json.tickets) {
-      const p = prevCleared.get(t.number);
-      if (!p || (!t.dismissed && Number(t.updated_at) > Number(p.updated_at))) continue;
-      Object.assign(t, {
-        summary: p.summary, summary_html: p.summary_html, group: p.group,
-        can_dismiss: p.can_dismiss, updated_at: p.updated_at
-      });
-    }
     S.data = json;
     if (quickDialog().open) renderQuick();
     const nowSel = S.selected != null ? findTicket(S.selected) : null;
@@ -553,8 +526,14 @@ export async function loadState(opts = {}) {
     if (prev && !opts.initial) announceChange(prev, json);
     updateChrome();
     if (!opts.initial) refreshInbox();
+    S.poll.disconnected = false;
+    const notice = $('.connection');
+    if (notice) notice.hidden = true;
     return true;
   } catch {
+    S.poll.disconnected = true;
+    const notice = $('.connection');
+    if (notice && S.data) { notice.hidden = false; notice.textContent = 'Disconnected. Checking again shortly.'; updateChrome(); }
     if (opts.initial && S.route === 'inbox' && !S.data) renderLoadError();
     return false;
   }
@@ -577,21 +556,12 @@ export async function postAction(url, params) {
 function blankOutput(ticket, finished) {
   return {
     ticket, lines: [], seen: new Set(), lastSeq: 0, autoFollow: true, scrollTop: 0,
-    capped: false, finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false
+    finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false
   };
 }
-const stopFallback = () => {
-  if (S.stream.fallbackTimer) { clearInterval(S.stream.fallbackTimer); S.stream.fallbackTimer = null; }
-};
-const stopLive = () => {
-  try { S.stream.es?.close(); } catch {}
-  stopFallback();
-  S.stream = { ticket: null, es: null, fallbackTimer: null, disconnected: false };
-};
 export function ensureOutputState(t) {
   const n = (t && S.route === 'inbox' && (!isMobile() || S.detailOpen)) ? t.number : null;
   if (S.output.ticket !== n || (n && S.output.run !== t.run)) {
-    if (n && S.stream.ticket === n) stopLive();
     S.output = blankOutput(n, n ? !isActiveTicket(t) : true);
     S.output.run = t?.run;
   } else if (t && S.output.finished !== !isActiveTicket(t)) {
@@ -599,15 +569,36 @@ export function ensureOutputState(t) {
     Object.assign(S.output, { finished: done, finishedFetched: false, streamState: done ? 'finished' : 'idle' });
   }
 }
+function schedulePoll(delay) {
+  if (S.poll.timer) clearTimeout(S.poll.timer);
+  S.poll.timer = document.hidden ? null : setTimeout(pollTick, delay ?? (S.poll.ticket ? 1000 : 1500));
+}
+async function pollTick() {
+  S.poll.timer = null;
+  if (S.poll.running || document.hidden) return;
+  S.poll.running = true;
+  try {
+    await loadState();
+    if (S.poll.ticket && S.output.ticket === S.poll.ticket) await fetchOutput(S.poll.ticket);
+  } finally {
+    S.poll.running = false;
+    schedulePoll();
+  }
+}
 export function syncLive() {
   const t = S.route === 'inbox' && S.output.ticket ? findTicket(S.output.ticket) : null;
   const ticket = isActiveTicket(t) ? t.number : null;
-  if (!S.stream.es || S.stream.ticket !== ticket) openStream(ticket);
-  if (t && !ticket && !S.output.finishedFetched) {
+  const changed = S.poll.ticket !== ticket;
+  S.poll.ticket = ticket;
+  if (ticket) {
+    S.output.streamState = 'live';
+    if (changed || !S.output.lastSeq) fetchOutput(ticket);
+  } else if (t && !S.output.finishedFetched) {
     S.output.finishedFetched = true;
     S.output.streamState = 'finished';
-    fetchOutput(t.number, false);
+    fetchOutput(t.number);
   }
+  if (!S.poll.running) schedulePoll();
 }
 
 function mergeOutputLines(raw) {
@@ -623,7 +614,6 @@ function mergeOutputLines(raw) {
     S.output.seen.add(ln.seq);
     S.output.lines.push(ln);
     if (ln.seq > S.output.lastSeq) S.output.lastSeq = ln.seq;
-    if (/output cap|rest was left out/i.test(ln.text)) S.output.capped = true;
     changed = true;
   }
   if (changed) S.output.lines.sort((a, b) => a.seq - b.seq);
@@ -636,61 +626,23 @@ const scheduleLiveFlush = () => {
   S.liveFlushPending = true;
   requestAnimationFrame(() => { S.liveFlushPending = false; tickLive(); updateLivePanelDom(); });
 };
-function handleOutputEvent(data) {
-  let ln;
-  try { ln = JSON.parse(data); } catch { return; }
-  if (!ln) return;
-  if ((Number(ln.seq) || 0) > S.output.lastSeq + 1) fetchOutput(S.output.ticket, true, true);
-  if (mergeOutputLines([ln])) scheduleLiveFlush();
-}
-function openStream(n, reconnect = false) {
-  stopLive();
-  const notice = $('.connection');
-  if (n) S.output.streamState = 'connecting';
-  const es = new EventSource('/api/stream' + (n ? '?ticket=' + n : ''));
-  S.stream = { ticket: n, es, fallbackTimer: null, disconnected: reconnect };
-  es.onopen = () => {
-    if (S.stream.es !== es) return;
-    stopFallback();
-    if (notice) notice.hidden = true;
-    if (n) S.output.streamState = 'live';
-    if (S.stream.disconnected || !S.data) loadState();
-    S.stream.disconnected = false;
-    updateLivePanelDom();
-  };
-  es.addEventListener('output', (ev) => { if (n && S.stream.es === es) handleOutputEvent(ev.data); });
-  es.addEventListener('factory', (ev) => {
-    if (S.stream.es === es && S.data) { Object.assign(S.data, JSON.parse(ev.data)); updateChrome(); }
-  });
-  es.addEventListener('online', (ev) => {
-    if (S.stream.es === es && S.data) { S.data.online = JSON.parse(ev.data); updateChrome(); }
-  });
-  es.addEventListener('tickets', () => { if (S.stream.es === es) loadState(); });
-  es.onerror = () => {
-    if (S.stream.es !== es || S.stream.fallbackTimer) return;
-    S.stream.disconnected = true;
-    if (notice) { notice.hidden = false; notice.textContent = 'Disconnected. Checking every 5 seconds.'; }
-    if (n) S.output.streamState = 'fallback';
-    updateLivePanelDom();
-    S.stream.fallbackTimer = setInterval(() => {
-      loadState();
-      if (n) fetchOutput(n, true);
-      if (es.readyState === EventSource.CLOSED) openStream(n, true);
-    }, 5000);
-  };
-}
 
-async function fetchOutput(n, isFallback, full) {
+async function fetchOutput(n) {
   try {
     const output = S.output;
-    const { status, data } = await fetchJson(`/api/output?ticket=${n}&after=${full ? 0 : output.lastSeq}`);
-    if (status === 401 || status === 304) return;
-    const raw = Array.isArray(data?.lines) ? data.lines : [];
-    if (S.output !== output || S.output.ticket !== n) return;
-    const firstLoad = !output.lastSeq;
-    if (!mergeOutputLines(raw)) return;
-    if ((output.finished && !isFallback) || firstLoad) renderInbox({ preserve: true });
-    else scheduleLiveFlush();
+    let changed = false;
+    for (let page = 0; page < 20; page++) {
+      const { status, data } = await fetchJson(`/api/output?ticket=${n}&after=${output.lastSeq}`);
+      if (status === 401 || status === 304 || S.output !== output || S.output.ticket !== n) return;
+      const raw = Array.isArray(data?.lines) ? data.lines : [];
+      const firstLoad = !output.lastSeq;
+      if (mergeOutputLines(raw)) {
+        changed = true;
+        if (firstLoad) renderInbox({ preserve: true });
+      }
+      if (raw.length < 1000) break;
+    }
+    if (changed) output.finished ? renderInbox({ preserve: true }) : scheduleLiveFlush();
   } catch {}
 }
 
@@ -840,24 +792,22 @@ function onPopState() {
 
 /* ---------- actions ---------- */
 
-const setOutcomeSummary = (t, text, now, extra = {}) => Object.assign(t, { updated_at: now, summary: text, summary_html: null, ...extra });
-const markCleared = (t, now) => {
-  setOutcomeSummary(t, 'Cleared by you.', now, { group: 'done', can_dismiss: false });
-};
-const applyTicket = (t, res) => Object.assign(t, res.ticket || {});
+export function replaceTicket(n, ticket) {
+  if (!S.data || !ticket) return;
+  const idx = S.data.tickets.findIndex((x) => x.number === n);
+  if (idx >= 0) S.data.tickets[idx] = ticket;
+}
 export const doMerge = (t) => {
-  if (!t || S.mergePending.has(t.number)) return;
+  if (!t || S.pending.has(t.number)) return;
   const sha = reviewedSha(t);
   if (!sha || sha !== t.head_sha) {
     S.mergeErrors.set(t.number, STALE_REVISION_NOTE);
     return renderInbox({ preserve: true });
   }
   const conflict = hasMergeConflict(t);
-  return ticketAction(t.number, {
-    can: mergeCanArm, pending: S.mergePending,
-    url: (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
+  return ticketAction(t.number, 'merge', {
+    can: mergeCanArm, url: (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
     data: (x) => ({ sha: x.head_sha }),
-    mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
     okSr: (n, res, x) => res.status === 'merging' || res.ticket?.status === 'merging'
       ? `Merge queued for ${ticketRef(x)}.` : conflict ? `Fixing conflict for ${ticketRef(x)}.` : `Merged #${x.number}.`,
     reload: (res) => conflict && res.status !== 'merging' && res.ticket?.status !== 'merging',
@@ -866,60 +816,41 @@ export const doMerge = (t) => {
 };
 
 const TICKET_ACTION_SPECS = {
-  stop: {
-    can: (t) => t.can_stop, url: (t) => `/api/stop?t=${t.number}`, errVerb: 'stop', okSr: (id) => `Stopped #${id}.`,
-    mutate: (t, now) => setOutcomeSummary(t, 'Stopped by you. No PR was opened.', now, {
-      group: 'done', status: 'stopped', can_stop: false, can_retry: true, can_dismiss: false, ended_at: now })
-  },
-  retry: {
-    can: (t) => t.can_retry, url: (t) => `/api/retry?t=${t.number}`, errVerb: 'retry', okSr: (id) => `Retry queued for #${id}.`,
-    mutate: (t, now) => {
-      for (const key of ['pr_number', 'pr_url', 'branch', 'head_sha', 'conflict', 'ci', 'ci_url', 'behind', 'mergeable', 'resume', 'auto_repairs', 'approval']) delete t[key];
-      return setOutcomeSummary(t, 'Retry queued. The result appears here when it finishes.', now, {
-        status: 'queued', group: 'working', run: (Number(t.run) || 0) + 1, can_retry: false, can_stop: false,
-        can_dismiss: false, can_reopen: false, started_at: null, created_at: now, ended_at: 0 });
-    }
-  },
-  'run-ci': { can: (t) => t.can_run_ci === true, url: (t) => `/tickets/${t.number}/run-ci`, errVerb: 'allow CI for',
-    okSr: (id) => `CI requested for #${id}.`, mutate: (t, now) => Object.assign(t, { can_run_ci: false, updated_at: now }), applyRes: applyTicket },
-  reopen: { can: (t) => t.can_reopen === true, url: (t) => `/api/reopen?t=${t.number}`, errVerb: 'reopen',
-    okSr: (id) => `Reopened #${id}.`, reload: true, applyRes: applyTicket },
-  close: { can: (x) => hasOpenPr(x) && x.can_close === true, pending: S.closePending, url: (t) => `/api/close?t=${t.number}`,
-    data: (x) => ({ sha: x.head_sha || '' }), applyRes: applyTicket, okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
+  stop: { can: (t) => t.can_stop, url: (t) => `/api/stop?t=${t.number}`, errVerb: 'stop', okSr: (id) => `Stopped #${id}.` },
+  retry: { can: (t) => t.can_retry, url: (t) => `/api/retry?t=${t.number}`, errVerb: 'retry', okSr: (id) => `Retry queued for #${id}.` },
+  'run-ci': { can: (t) => t.can_run_ci === true, url: (t) => `/tickets/${t.number}/run-ci`, errVerb: 'allow CI for', okSr: (id) => `CI requested for #${id}.` },
+  reopen: { can: (t) => t.can_reopen === true, url: (t) => `/api/reopen?t=${t.number}`, errVerb: 'reopen', okSr: (id) => `Reopened #${id}.`, reload: true },
+  close: { can: (x) => hasOpenPr(x) && x.can_close === true, url: (t) => `/api/close?t=${t.number}`,
+    data: (x) => ({ sha: x.head_sha || '' }), okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
     onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error') },
-  'merge-cancel': { can: () => true, pending: S.mergeCancelPending, url: (t) => `/api/merge/cancel?t=${t.number}`,
-    data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }), mutate: (x) => S.mergeErrors.delete(x.number), applyRes: applyTicket,
-    okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
-    onErr: (x, msg) => { S.mergeErrors.set(x.number, msg);
-      showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); } }
+  'merge-cancel': { can: () => true, url: (t) => `/api/merge/cancel?t=${t.number}`,
+    data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }), okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
+    onErr: (x, msg) => { S.mergeErrors.set(x.number, msg); showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); } }
 };
 const ticketActionFor = (key) => (arg) => {
   const t = typeof arg === 'object' ? arg : findTicket(arg);
-  return t && ticketAction(t.number, TICKET_ACTION_SPECS[key]);
+  return t && ticketAction(t.number, key, TICKET_ACTION_SPECS[key]);
 };
 const cancelMergeQueue = ticketActionFor('merge-cancel');
 const doClose = ticketActionFor('close');
 
-async function ticketAction(n, { can, url, data, pending = S.pending, mutate, okSr, errVerb, reload, applyRes, onErr }) {
-  if (pending.has(n)) return;
+async function ticketAction(n, kind, { can, url, data, okSr, errVerb, reload, onErr }) {
+  if (S.pending.has(n)) return;
   const t = findTicket(n);
   if (!t || !can(t)) return;
-  const snapshot = { ...t };
-  const now = Math.floor(Date.now() / 1000);
-  pending.add(n);
-  mutate?.(t, now);
+  S.pending.set(n, kind);
+  S.mergeErrors.delete(n);
   renderInbox({ preserve: true });
   const params = { csrf: S.data?.csrf || '', ...data?.(t) };
   const res = await postAction(typeof url === 'function' ? url(t) : url, new URLSearchParams(params));
-  pending.delete(n);
+  S.pending.delete(n);
   if (res?.ok) {
-    applyRes?.(t, res);
-    setSr(okSr(n, res, t));
+    replaceTicket(n, res.ticket);
+    setSr(okSr(n, res, res.ticket || t));
     renderInbox({ preserve: true });
-    if (typeof reload === 'function' ? reload(res, t) : reload) loadState({ force: true });
+    if (typeof reload === 'function' ? reload(res, res.ticket || t) : reload) loadState({ force: true });
   } else {
     const msg = res?.error || 'The server did not answer.';
-    Object.assign(t, snapshot);
     if (onErr) onErr(t, msg); else showToast(`Could not ${errVerb} #${n}. ${msg}`, 'error');
     renderInbox({ preserve: true });
   }
@@ -934,14 +865,13 @@ export async function doPauseToggle() {
   if (S.pausePending || !S.data) return;
   const was = !!S.data.paused;
   S.pausePending = true;
-  S.data.paused = !was;
   updateChrome();
-  renderInbox({ preserve: true });
   const res = await postAction(was ? '/api/resume' : '/api/pause');
   S.pausePending = false;
-  if (res?.ok) setSr(S.data.paused ? 'New work paused.' : 'New work resumed.');
-  else {
-    S.data.paused = was;
+  if (res?.ok) {
+    S.data.paused = !was;
+    setSr(S.data.paused ? 'New work paused.' : 'New work resumed.');
+  } else {
     showToast(`Could not ${was ? 'resume' : 'pause'} new work. ${res?.error || 'The server did not answer.'}`, 'error');
   }
   updateChrome();
@@ -955,24 +885,18 @@ async function dismissRows(nums, verb = 'Cleared') {
     return t && t.can_dismiss !== false && !S.pending.has(n);
   });
   if (!ids.length) return;
-  ids.forEach((n) => { S.pending.add(n); S.rowErrors.delete(n); });
+  ids.forEach((n) => { S.pending.set(n, 'dismiss'); S.rowErrors.delete(n); });
   renderInbox({ preserve: true });
-  const now = Math.floor(Date.now() / 1000);
   let failed = 0, error = '';
   for (let i = 0; i < ids.length; i += 500) {
     const chunk = ids.slice(i, i + 500);
     const res = await postAction('/api/dismiss', new URLSearchParams({ t: chunk.join(',') }));
     for (const n of chunk) {
-      const t = findTicket(n);
-      if (res?.ok && t) markCleared(t, now);
-      else if (!res?.ok) {
-        failed++;
-        error = res?.error || 'The server did not answer.';
-        S.rowErrors.set(n, error);
-      }
+      if (!res?.ok) { failed++; error = res?.error || 'The server did not answer.'; S.rowErrors.set(n, error); }
       S.pending.delete(n);
     }
   }
+  if (failed < ids.length) await loadState({ force: true });
   if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
   if (failed) {
     const msg = `Could not clear ${failed} ${failed === 1 ? 'ticket' : 'tickets'}. ${error}`;
@@ -1088,8 +1012,6 @@ function bindEvents() {
         if (line?.classList.contains('thread-head-line') && !line.children.length) line.parentElement?.remove();
       });
     }
-    const picker = $('.label-picker');
-    if (picker && !picker.contains(e.target)) labelPickerApi?.close(false);
     for (const [sel, fn] of CLICK_ROUTES) {
       const el = e.target.closest(sel);
       if (el && fn(e, el) !== false) return;
@@ -1102,7 +1024,6 @@ function bindEvents() {
     storeSetJson(KEYS.folds, S.foldState);
   }, true);
   document.addEventListener('input', (e) => {
-    if (e.target.matches?.('.label-picker-search')) return;
     const form = e.target.closest?.('#settings-form');
     if (!form) return;
     setAdminDirty(true);
@@ -1131,6 +1052,7 @@ function bindEvents() {
     }
   });
   addEventListener('popstate', onPopState);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.data) schedulePoll(0); });
   matchMedia(MOBILE_MQ).addEventListener('change', () => {
     if (S.route === 'inbox' && S.data) renderInbox({ preserve: true });
   });

@@ -2318,6 +2318,7 @@ def test_shadow_records_would_auto_merge_and_human_decisions_across_interfaces(s
 @pytest.mark.parametrize("reference", ["pr", "sha"])
 def test_revert_demotes_to_shadow_notifies_and_is_idempotent(system, reference):
     (a, _), repo, jobs, pool = system
+    a.slack = True
     a.sync()
     a.action("settings", None, {"auto_merge_level": "low"}, "alex")
     start_worker(a, jobs)
@@ -2335,13 +2336,13 @@ def test_revert_demotes_to_shadow_notifies_and_is_idempotent(system, reference):
     assert state["north_star"]["circuit_breaker"] == "tripped"
     with pool.connection() as c:
         events = c.execute("SELECT data FROM decision_events WHERE kind='circuit_breaker'").fetchall()
-        notices = c.execute("SELECT ticket, message FROM notices").fetchall()
+        alerts = c.execute("SELECT ticket, payload FROM slack_runs WHERE run=0").fetchall()
     assert len(events) == 1 and events[0]["data"]["pr_number"] == 9
-    assert len(notices) == 1 and "revert" in notices[0]["message"].lower()
+    assert len(alerts) == 1 and "revert" in alerts[0]["payload"]["summary"].lower()
     a.sync()
     with pool.connection() as c:
         assert c.execute("SELECT count(*) AS n FROM decision_events WHERE kind='circuit_breaker'").fetchone()["n"] == 1
-        assert c.execute("SELECT count(*) AS n FROM notices").fetchone()["n"] == 1
+        assert c.execute("SELECT count(*) AS n FROM slack_runs WHERE run=0").fetchone()["n"] == 1
     a.action("settings", None, {"auto_merge_level": "off"}, "alex")
     repo.git("commit", "--allow-empty", "-m", "Revert again (#9)")
     a.sync()

@@ -37,7 +37,7 @@ def web(tmp_path, server):
             return create_app(engine, pool, config).test_client()
         first = node()
         with pool.connection() as conn:
-            conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit,web_tokens")
+            conn.execute("TRUNCATE web_sessions,web_oauth,web_attempts,web_audit,web_tokens")
         yield first, node, engine, pool, config
 
 
@@ -261,20 +261,13 @@ def test_settings_and_stream(web):
         engine.action.assert_called_with(route, None, {}, "root", token=None)
     engine.output.return_value = [{"seq": 4, "text": "line"}]
     assert client.get("/api/output?ticket=8&after=3").json["next"] == 4
-    assert client.get("/api/stream", headers={"Origin": "null"}).status_code == 403
     other = node()
     login(other, "read")
-    with client.get("/api/stream?ticket=8", headers={"Last-Event-ID": "3"}) as response:
-        assert b"event: output\nid: 4" in next(response.response)
-        engine.output.assert_called_with(8, 3)
-        tickets_event = next(response.response)
-        assert tickets_event.startswith(b"event: tickets\n")
-        assert b"\"number\":8" not in tickets_event
-        online_event = next(response.response)
-        assert online_event.startswith(b"event: online\n")
-        assert b'"root"' in online_event
-        assert other.get("/api/state").json["online"] == ["root"]
-    assert other.get("/api/state").json["online"] == []
+    state = other.get("/api/state")
+    assert state.json["online"] == ["read", "root"]
+    assert other.get("/api/state", headers={"If-None-Match": state.headers["ETag"]}).status_code == 304
+    assert client.post("/logout", headers=ORIGIN, data={"csrf": csrf}).status_code == 303
+    assert other.get("/api/state").json["online"] == ["read"]
 
 
 @pytest.mark.parametrize("admin,role", [("", "member"), ("Bob", "member"), ("ALICE", "admin")])
@@ -574,7 +567,7 @@ def test_github_signin_admin_saves_rotation_across_replicas(web):
 
     with pool.connection() as conn:
         conn.execute("DROP TABLE IF EXISTS provider_settings")
-        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit,web_tokens")
+        conn.execute("TRUNCATE web_sessions,web_oauth,web_attempts,web_audit,web_tokens")
     first = provider_store(pool, config, secret)
     second = provider_store(pool, config, secret)
     app_a, app_b = create_app(engine, pool, config, first), create_app(engine, pool, config, second)
@@ -627,8 +620,8 @@ def test_github_signin_admin_saves_rotation_across_replicas(web):
     assert admin_b.get("/api/providers").json["signin"]["fields"]["client_id"] == "client-two"
     assert second.signin()["secret"] == "secret-two"
     with pool.connection() as conn:
-        row = conn.execute("SELECT payload,signin_payload FROM provider_settings").fetchone()
-        stored = bytes(row["payload"] or b"") + bytes(row["signin_payload"] or b"")
+        row = conn.execute("SELECT payload FROM provider_settings").fetchone()
+        stored = bytes(row["payload"] or b"")
         assert b"secret-one" not in stored and b"secret-two" not in stored
 
 
@@ -640,7 +633,7 @@ def test_github_signin_stale_callback_and_disable(web, monkeypatch):
                   TF_ALLOWED_LOGINS="alice", TF_GITHUB_ADMIN="ALICE")
     with pool.connection() as conn:
         conn.execute("DROP TABLE IF EXISTS provider_settings")
-        conn.execute("TRUNCATE web_sessions,web_streams,web_oauth,web_attempts,web_audit,web_tokens")
+        conn.execute("TRUNCATE web_sessions,web_oauth,web_attempts,web_audit,web_tokens")
     providers = provider_store(pool, config, lambda _: "")
     app = create_app(engine, pool, config, providers)
     admin = app.test_client()
@@ -710,10 +703,10 @@ def test_github_signin_disable_requires_local_admin(web, tmp_path):
     with pool.connection() as conn:
         conn.execute("DROP TABLE IF EXISTS provider_settings")
     providers = provider_store(pool, config, lambda _: "")
-    providers.update_signin(dict(provider="signin", action="save", version="0",
-                                 client_id="client", client_secret="secret"))
+    providers.update(dict(provider="signin", action="save", version="0",
+                          client_id="client", client_secret="secret"))
     with pytest.raises(InvalidSetup, match="local administrator"):
-        providers.update_signin(dict(provider="signin", action="disable", version="1"))
+        providers.update(dict(provider="signin", action="disable", version="1"))
     assert providers.signin()["version"] == 1 and providers.signin()["configured"]
 
 
@@ -857,8 +850,8 @@ def test_mcp_tools_roles_and_audit(web, tmp_path):
 def test_run_trace_redacts_and_requires_member(web, tmp_path):
     from factory.store import Store
 
-    _, node, _, pool, _ = web
-    Store(pool)
+    _, node, engine, pool, _ = web
+    engine.run_trace = Store(pool).run_trace
     (tmp_path / "api-tokens").write_text("mounted:member:tf_mounted_secret\n")
     (tmp_path / "github-client-secret").write_text("mounted-client-secret\n")
     client = node()

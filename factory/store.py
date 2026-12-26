@@ -3,8 +3,6 @@ from contextlib import contextmanager, nullcontext
 from psycopg.types.json import Jsonb
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS notices(id bigserial PRIMARY KEY, ticket bigint, reference text,
- message text, attempts int DEFAULT 0, due timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS deliveries(id text PRIMARY KEY, received timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS meta(key text PRIMARY KEY, value jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox(number bigint PRIMARY KEY, data jsonb NOT NULL);
@@ -95,19 +93,48 @@ class Store:
         with self._conn(c) as c:
             return [r["data"] for r in c.execute("SELECT data FROM inbox ORDER BY number DESC")]
 
+    _RUN_ORDINALS = """
+        WITH runs AS (
+          SELECT run FROM logs WHERE ticket=%(n)s GROUP BY run
+          UNION SELECT id FROM jobs WHERE ticket=%(n)s
+        ), ordinals AS (
+          SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
+          FROM runs JOIN inbox ON number=%(n)s
+        )
+    """
+    _TRACE_KEYS = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
+                   "updated_at", "run", "status", "cost_usd", "tested", "impact", "impact_reasons", "review")
+
     def output(self, n, after):
         with self.pool.connection() as c:
-            return c.execute("""
-                WITH runs AS (
-                  SELECT run FROM logs WHERE ticket=%(n)s GROUP BY run
-                  UNION SELECT id FROM jobs WHERE ticket=%(n)s
-                ), ordinals AS (
-                  SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
-                  FROM runs JOIN inbox ON number=%(n)s
-                )
+            return c.execute(self._RUN_ORDINALS + """
                 SELECT seq,ordinal AS run,at,kind,body AS text FROM logs JOIN ordinals USING(run)
                 WHERE ticket=%(n)s AND seq>%(after)s ORDER BY seq LIMIT 1000
             """, dict(n=n, after=after)).fetchall()
+
+    def run_trace(self, ticket, run):
+        with self.pool.connection() as c:
+            row = c.execute(self._RUN_ORDINALS + """
+                SELECT o.ordinal, o.run AS run_id, inbox.data, j.spent, j.result
+                FROM ordinals o JOIN inbox ON number=%(n)s LEFT JOIN jobs j ON j.id=o.run
+                WHERE o.ordinal=%(run)s
+            """, dict(n=ticket, run=run)).fetchone()
+            if not row:
+                return None
+            logs = c.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
+                             (ticket, row["run_id"])).fetchall()
+        data, res = row["data"] or {}, row["result"] or {}
+        pick = lambda key: res[key] if res.get(key) is not None else data.get(key)
+        tested = pick("tested") or []
+        checks = res["checks"] if res.get("checks") is not None else [
+            item for item in tested if isinstance(item, str) and item.startswith("ran `")]
+        return {
+            "ticket": {k: data[k] for k in self._TRACE_KEYS if data.get(k) is not None},
+            "run": row["ordinal"], "logs": [dict(line) for line in logs], "checks": checks, "tested": tested,
+            "impact": pick("impact"), "impact_reasons": pick("impact_reasons"), "review": pick("review"),
+            "cost_usd": data["cost_usd"] if data.get("cost_usd") is not None else row["spent"],
+            "spend": row["spent"], "status": res.get("status") or data.get("status"),
+        }
 
     def dismiss(self, c, numbers, dismissed):
         for n in sorted(numbers):
@@ -115,7 +142,7 @@ class Store:
                 raise BlockingIOError
             t = self.ticket(c, n)
             if t:
-                self.save(c, dict(t, dismissed=dismissed))
+                self.save(c, dict(t, dismissed=dismissed, **({"summary": "Cleared by you."} if dismissed else {})))
 
     def cancel(self, c, n):
         c.execute("DELETE FROM jobs WHERE ticket=%s", (n,))
@@ -164,7 +191,6 @@ class Store:
 
     def prune(self, c, before):
         c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")
-        c.execute("DELETE FROM notices WHERE attempts>=6 AND due<now()-interval '7 days'")
         c.execute("DELETE FROM logs WHERE at < %s AND ticket NOT IN (SELECT ticket FROM jobs)", (before,))
         c.execute("DELETE FROM web_audit WHERE ctid IN (SELECT ctid FROM web_audit ORDER BY at DESC OFFSET 10000)")
 
@@ -237,9 +263,6 @@ class Store:
                 self.bind_slack_thread(c, channel_id, message_ts, row["ticket"])
             return True
 
-    def notify(self, c, ticket, reference, message):
-        c.execute("INSERT INTO notices(ticket,reference,message) VALUES(%s,%s,%s)", (ticket, reference, message))
-
     def record_decision(self, c, kind, event_key, ticket=None, interface="", actor="", data=None, at=None):
         changed = c.execute("INSERT INTO decision_events(at,event_key,ticket,interface,actor,kind,data) VALUES"
                             "(COALESCE(%s,extract(epoch from now())::bigint),%s,%s,%s,%s,%s,%s) ON CONFLICT(event_key) DO NOTHING",
@@ -250,15 +273,3 @@ class Store:
     def decisions(self):
         with self.pool.connection() as c:
             return [dict(r) for r in c.execute("SELECT * FROM decision_events ORDER BY id")]
-
-    def deliver(self, slack):
-        with self.pool.connection() as c:
-            event = c.execute("""SELECT * FROM notices WHERE attempts<6 AND due<=now() ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
-            if not event:
-                return
-            if slack.send(event):
-                c.execute("DELETE FROM notices WHERE id=%s", (event["id"],))
-            else:
-                c.execute("""UPDATE notices SET attempts=attempts+1, due=now()+interval '10 seconds'*power(2,attempts) WHERE id=%s""", (event["id"],))
-                if event["attempts"] == 5:
-                    print(f"Slack delivery failed for ticket {event['ticket']}", flush=True)

@@ -10,22 +10,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .domain import generated_path as _generated, safe_path as _path
+
 class PublicationUnconfirmed(ValueError):
     def __init__(self, sha, number):
         super().__init__("Publication is unconfirmed: the commit was pushed, but GitHub did not confirm it in time.")
         self.sha, self.number = sha, number
-
-def _path(path):
-    if (not isinstance(path, str) or path.startswith(":") or re.search(r"[\x00-\x1f\\\x7f]", path) or any(p.lower() in ("", ".", "..", ".git") for p in path.split("/"))):
-        raise ValueError("Unsafe repository path.")
-    return path
-
-def _generated(path):
-    parts = path.split("/")
-    return (any(p in (".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-                or p.endswith(".egg-info") for p in parts)
-            or path.endswith((".pyc", ".pyo"))
-            or parts[-1] in (".coverage", ".DS_Store"))
 
 def _ci(path):
     return path.startswith((".github/", ".circleci/", ".buildkite/", ".gitlab/", ".woodpecker")) or path in {

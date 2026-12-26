@@ -1,10 +1,10 @@
 import { $, $$, KEYS, S, STALE_REVISION_NOTE, TICKET_TABS, actionLabel, baseBranch, btn, buildCiMark,
-  changeCounts, ciEffective, cloneTicket, counts, displayGroup, extLink, findTicket, fmtCost,
+  changeCounts, ciEffective, counts, displayGroup, extLink, findTicket, fmtCost,
   fmtDuration, fmtFull, fmtLiveDuration, fmtTime, h, hasMergeConflict, hasOpenPr, icon, isActiveTicket, isFixingCi,
   isMergeStatus, isMergingQueue, isViewer, liveStatus, md, mergeCanArm, mergeChecking, mergeShaReady,
-  nowSec, placeName, postAction, refreshInbox, replaceKeeping, reviewedSha, safeUrl, sameText,
+  nowSec, placeName, postAction, refreshInbox, replaceKeeping, replaceTicket, reviewedSha, safeUrl, sameText,
   setAttrIf, setIf, setSr, showToast, statusIcon, statusWord, storeGet, storeSet, stripAnsi,
-  stripStaleConflict, svgEl, syncChatLatest, syncTabSet, workKey } from './state.js';
+  svgEl, syncChatLatest, syncTabSet, workKey } from './state.js';
 import { renderInbox, ticketRef, trackerName } from './inbox.js';
 export const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"][data-work-run="${run}"]`).forEach((line) => {
   line.classList.toggle('is-open', open);
@@ -111,9 +111,7 @@ function syncLivePanel(panel, t, run, lines, initial) {
   const oldTop = vp ? vp.scrollTop : 0;
   const wasBottom = out.autoFollow;
   renderStepList(stepsBox, t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
-  const cap = $('.live-cap', panel);
   const newest = $('.live-new', panel);
-  if (cap) cap.hidden = !(out.capped && isCur);
   if (newest) newest.hidden = !(isCur && out.newSincePause && !out.autoFollow);
   setAttrIf(panel, 'data-stream-state', out.streamState);
   if (!initial && vp) {
@@ -205,8 +203,6 @@ function buildWorkLine(t, run) {
     const runLines = runOutputLines(t, r);
     if ((isActiveTicket(t) && isCur) || runLines.length) {
       panel = h('section.live-panel.work-live', { 'data-live-panel': '', 'data-run': String(r), 'data-stream-state': S.output.streamState, 'aria-label': 'Steps' },
-        h('div.live-cap', { hidden: true }, h('span.mark', { 'data-state': 'stopped' }, h('span.mark-g'), h('span.mark-w', { text: 'cap' })),
-          h('span', { text: 'Output cap reached. The rest was left out.' })),
         h('div.live-viewport', { 'data-live-viewport': '' }, h('div.live-steps')),
         btn('button.btn.quiet.sm.live-new', { 'data-action': 'live-newest', hidden: true }, h('span', { text: 'New lines' })));
       syncLivePanel(panel, t, r, runLines, true);
@@ -373,13 +369,12 @@ function buildOutcome(t) {
   if (t.status === 'question' && t.question) {
     sp = ['question', 'Question', 'warn', [md('div', 'q-text md', t.question_html, t.question)]];
   } else if (t.status === 'failed') {
-    const body = stripStaleConflict(t.failure || t.summary) || 'The run stopped before it produced a usable result.';
-    sp = ['failure', 'What failed', 'bad', [md('div', 'md', stripStaleConflict(t.failure) ? t.failure_html : stripStaleConflict(t.summary) ? t.summary_html : null, body)], 'Failure'];
+    const body = t.failure || t.summary || 'The run stopped before it produced a usable result.';
+    sp = ['failure', 'What failed', 'bad', [md('div', 'md', t.failure ? t.failure_html : t.summary ? t.summary_html : null, body)], 'Failure'];
   } else if (t.status === 'stopped' && t.failure) {
-    const f = stripStaleConflict(t.failure);
-    if (f && !sameText(f, t.summary)) sp = ['stopped', 'Stopped', 'warn', [md('div', 'md', t.failure_html, f)]];
+    if (!sameText(t.failure, t.summary)) sp = ['stopped', 'Stopped', 'warn', [md('div', 'md', t.failure_html, t.failure)]];
   } else if (t.status === 'no_pr') {
-    sp = ['nopr', 'Why no code changed', 'info', [md('div', 'md', stripStaleConflict(t.summary) ? t.summary_html : null, stripStaleConflict(t.summary) || 'No pull request was needed for this ticket.')]];
+    sp = ['nopr', 'Why no code changed', 'info', [md('div', 'md', t.summary ? t.summary_html : null, t.summary || 'No pull request was needed for this ticket.')]];
   }
   return sp && h('section.outcome', { class: sp[0], 'aria-label': sp[4] || sp[1] },
     h('div.outcome-label', { class: sp[2], text: sp[1] }), ...sp[3]);
@@ -401,12 +396,12 @@ function buildMetaLine(t) {
 
 function buildThreadMessage(m) {
   const who = m.who === 'person' ? 'person' : m.who === 'agent' ? 'agent' : 'ticket';
-  const text = who === 'agent' ? stripStaleConflict(m.text || '') : (m.text || '');
+  const text = m.text || '';
   if (who === 'agent' && !text) return null;
   const whoText = who === 'person' ? ((!m.name || m.name === S.data?.comment_author) ? 'You' : m.name.replace(/^local:/, '')) : (m.name || (who === 'agent' ? 'Agent' : 'Ticket'));
-  return h('div.thread-msg', { class: `is-${who}${m.pending ? ' is-sending' : ''}` },
-    h('div.msg-meta', h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) }),
-      m.pending && h('span.msg-sending', { text: 'Sending' })), md('div', 'msg-text md', m.text_html, text));
+  return h('div.thread-msg', { class: `is-${who}` },
+    h('div.msg-meta', h('span.msg-who', { text: whoText }), m.at && h('span.msg-at', { text: fmtTime(m.at), title: fmtFull(m.at) })),
+    md('div', 'msg-text md', m.text_html, text));
 }
 
 export function buildDetailTabs(t) {
@@ -449,14 +444,14 @@ function buildThread(t) {
   }
   const stats = runStats(t);
   for (const r of Array.from(stats.keys()).sort((a, b) => a - b)) add(stats.get(r).start, 1, buildWorkLine(t, r));
-  if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
+  if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && m.text)) {
     const reason = t.status === 'no_pr' ? (t.summary || 'No pull request was needed for this ticket.') : '';
-    const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure
-      : ((t.status === 'queued' || t.status === 'running') ? '' : (statusWord(t.status) + '.'))));
+    const sumTxt = t.summary || ((t.status === 'stopped' && t.failure) ? t.failure
+      : ((t.status === 'queued' || t.status === 'running') ? '' : (statusWord(t.status) + '.')));
     const parts = [];
     const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));
-    const sumHtml = sameText(sumTxt, stripStaleConflict(t.summary || '')) ? t.summary_html : null;
+    const sumHtml = sameText(sumTxt, t.summary || '') ? t.summary_html : null;
     if (showSum) parts.push(md('div', 'md', sumHtml, sumTxt));
     const out = buildOutcome(t);
     if (out) parts.push(out);
@@ -471,12 +466,12 @@ function mergeButtonState(t, pending) {
   const n = t.number, branch = baseBranch();
   const base = { cls: 'btn primary merge-btn', icon: 'prOpen', disabled: true, title: 'Merging pull request', action: '' };
   if (isMergingQueue(t)) {
-    const cancelling = S.mergeCancelPending.has(n);
+    const cancelling = S.pending.get(n) === 'merge-cancel';
     return { ...base, cls: 'btn merge-btn merging-btn', label: cancelling ? 'Merging' : 'Cancel merge', icon: 'merged',
       disabled: cancelling, title: cancelling ? 'Cancelling merge' : 'Cancel merge',
       action: cancelling ? '' : 'merge-cancel', cancelX: !cancelling };
   }
-  if (S.mergePending.has(n)) return { ...base, label: 'Merging' };
+  if (S.pending.get(n) === 'merge') return { ...base, label: 'Merging' };
   if (mergeChecking(t)) return { ...base, cls: 'btn merge-btn checking-btn', label: 'Checking…', title: 'Checking for conflicts…' };
   const hasSha = mergeShaReady(t), canMerge = mergeCanArm(t), conflict = hasMergeConflict(t);
   const title = !hasSha ? 'Ready in a few minutes'
@@ -503,7 +498,7 @@ function buildMergeButton(t, pending) {
 
 function buildCloseButton(t) {
   const n = t.number;
-  const pending = S.closePending.has(n) || S.pending.has(n);
+  const pending = S.pending.has(n);
   const spec = { key: 'close-btn', cls: 'btn sm quiet close-btn', disabled: pending, focus: 'close-' + n };
   if (!hasOpenPr(t)) {
     return headerButton(t, { ...spec, action: 'close-ticket', title: 'Close' }, actionLabel('Close', 'Close'));
@@ -592,7 +587,7 @@ function updateComposerPrimary(el, t, text) {
   const canSend = t.can_answer === true || t.can_message === true;
   el.className = 'composer-send' + (stop ? ' is-stop' : '');
   el.dataset.action = stop ? 'stop' : 'send-answer';
-  el.disabled = stop ? S.pending.has(t.number) : (!canSend || !String(text || '').trim() || S.answerSending.has(t.number));
+  el.disabled = stop ? S.pending.has(t.number) : (!canSend || !String(text || '').trim() || S.pending.has(t.number));
   el.title = stop ? 'Stop' : 'Send';
   el.setAttribute('aria-label', el.title);
   el.replaceChildren(icon(stop ? 'stop' : 'arrowUp', 16));
@@ -640,7 +635,7 @@ export function buildComposer(t) {
 }
 
 export async function sendAnswer(n) {
-  if (!S.data || S.answerSending.has(n) || S.selected !== n) return;
+  if (!S.data || S.pending.has(n) || S.selected !== n) return;
   const t = findTicket(n);
   if (!t || (t.can_answer !== true && t.can_message !== true)) return;
   const isAnswer = t.can_answer === true;
@@ -650,36 +645,26 @@ export async function sendAnswer(n) {
   if (!text) return ta?.focus();
   let id = S.answerIds.get(n);
   if (!id) { id = crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; S.answerIds.set(n, id); }
-  const snapshot = cloneTicket(t), now = Math.floor(nowSec());
-  t.messages = (Array.isArray(t.messages) ? t.messages : []).concat([{ at: now, who: 'person', name: 'You', text, run: Number(t.run) || 0, pending: true, localId: id }]);
-  if (isAnswer) Object.assign(t, { group: 'working', status: 'queued', can_answer: false });
-  t.updated_at = now;
-  S.answerSending.add(n);
+  S.pending.set(n, 'answer');
   S.answerErrors.delete(n);
-  Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
-  storeSet(KEYS.tab, 'chat');
-  setDraft(n, '');
-  if (ta) { ta.value = ''; ta.style.height = 'auto'; }
   renderInbox({ preserve: true });
-  composerInput(n)?.focus({ preventScroll: true });
   const params = new URLSearchParams({ csrf: S.data.csrf || '', text, id });
   if (!isAnswer) params.set('number', String(n));
   const res = await postAction(isAnswer ? '/api/answer?t=' + n : '/api/message', params);
-  S.answerSending.delete(n);
-  const cur = findTicket(n);
+  S.pending.delete(n);
   if (res?.ok) {
     S.answerIds.delete(n);
-    const sent = cur?.messages?.find((m) => m?.localId === id);
-    if (sent) delete sent.pending;
+    replaceTicket(n, res.ticket);
+    Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
+    storeSet(KEYS.tab, 'chat');
     syncComposerDraft(n, text, { clear: true });
     setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`);
     refreshInbox();
+    composerInput(n)?.focus({ preventScroll: true });
     return;
   }
-  if (cur) Object.assign(cur, snapshot);
-  const restore = !getDraft(n);
   S.answerErrors.set(n, res?.error || 'The server did not answer.');
   refreshInbox();
-  if (restore) syncComposerDraft(n, text, { focus: true });
+  syncComposerDraft(n, text, { focus: true });
   showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
 }

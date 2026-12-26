@@ -154,7 +154,7 @@ class GitHub:
                 raise RuntimeError(f"GitHub unavailable (HTTP {code}).")
             raise ValueError(f"GitHub refused the request (HTTP {code}).")
 
-    def _pages(self, path, field=None, **params):
+    def _pages(self, path, field=None, max_pages=None, **params):
         # Keep the repository and filters fixed. Never send credentials to a Link URL.
         items = []
         page = 1
@@ -169,7 +169,7 @@ class GitHub:
             ):
                 raise RuntimeError("Invalid GitHub page.")
             items.extend(data)
-            if "next" not in response.links:
+            if "next" not in response.links or (max_pages and page >= max_pages):
                 return items
             page += 1
 
@@ -341,4 +341,4 @@ class GitHub:
 
     def commits(self, branch=None):
         return [dict(row, sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
-                for row in self._pages("/commits", **({"sha": branch} if branch else {}))]
+                for row in self._pages("/commits", max_pages=1, **({"sha": branch} if branch else {}))]

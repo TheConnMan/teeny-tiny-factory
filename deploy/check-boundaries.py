@@ -4,10 +4,9 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1] / "factory"
 allowed = {
-    "domain": {"datetime", "re", "yaml"},
+    "domain": {"datetime", "math", "re", "yaml"},
     "engine": {"domain", "hashlib", "re", "time"},
 }
-adapters = {"github", "bitbucket", "jira", "linear"}
 modules = {p.stem for p in root.glob("*.py")}
 for file in root.glob("*.py"):
     if file.stem == "main":
@@ -23,8 +22,6 @@ for file in root.glob("*.py"):
             if file.stem in allowed:
                 forbidden = name not in allowed[file.stem]
             else:
-                forbidden = name in modules | {"factory"}
-                if file.stem in adapters and name == "domain":
-                    forbidden = False
+                forbidden = name in modules | {"factory"} and not (file.stem != "worker" and name == "domain")
             if forbidden:
                 raise SystemExit(f"{file.name}:{node.lineno} cannot import {name}")

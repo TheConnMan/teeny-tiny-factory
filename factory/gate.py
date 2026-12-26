@@ -2,13 +2,9 @@
 
 import base64
 import hashlib
-import http.client
 import json
 import math
 import re
-import socket
-import ssl
-import threading
 import time
 
 import httpx
@@ -16,109 +12,51 @@ from flask import Flask, Response, abort, g, request
 from psycopg.types.json import Jsonb
 from werkzeug.exceptions import HTTPException
 
+from .domain import scrub_secrets
+
 NOW = "floor(extract(epoch from clock_timestamp()))::bigint"
 LIVE = f"grant_hash=%s AND result IS NULL AND deadline>{NOW}"
 MAX_BODY = 4 * 1024 * 1024
-PRICE_TTL, PRICE_RETRY = 3600, 60
-PRICE_KEYS = {"prompt", "completion", "input_cache_read", "input_cache_write", "request",
-              "overrides", "discount", "min_prompt_tokens", "input_cache_write_1h", "internal_reasoning"}
-OPTIONAL_PRICE_KEYS = {"web_search", "image", "image_output", "image_token", "audio", "audio_output", "input_audio_cache"}
 CHAT_FIELDS = ("model", "messages", "temperature", "tools", "tool_choice", "response_format",
                "stop", "top_p")
 class SpendLimit(HTTPException):
     code = 402
 
 
-def _rate(value, default=None):
-    if value is None and default is not None:
-        return default
+def _rate(value):
     if value is None or isinstance(value, bool):
-        raise ValueError
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise ValueError from None
-    if not math.isfinite(number) or number < 0:
-        raise ValueError
-    return number
-
-
-def _tier(raw, base=None):
-    if not isinstance(raw, dict) or any(k not in PRICE_KEYS and _rate(v, 0.0) and k not in OPTIONAL_PRICE_KEYS
-                                        for k, v in raw.items()):
-        raise ValueError
-    prompt = _rate(raw.get("prompt"), base[0] if base else None)
-    completion = max(_rate(raw.get("completion"), base[1] if base else None), _rate(raw.get("internal_reasoning"), 0.0))
-    read = _rate(raw.get("input_cache_read"), prompt)
-    write = max(_rate(raw.get("input_cache_write"), prompt), _rate(raw.get("input_cache_write_1h"), 0.0))
-    fee = _rate(raw.get("request"), base[4] if base else 0.0)
-    return (prompt, completion, read, write, fee)
-
-
-def parse_price(raw):
-    try:
-        base = _tier(raw)
-        overrides = raw.get("overrides", [])
-        if not isinstance(overrides, list):
-            return None
-        tiers = [(_rate(item["min_prompt_tokens"]), _tier(item, base))
-                 for item in overrides if isinstance(item, dict) and "min_prompt_tokens" in item]
-        if len(tiers) != len(overrides):
-            return None
-        return (base, tiers)
-    except ValueError:
         return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
-def reserve_for(price, inputs, outputs):
-    tiers = [price[0]] + [tier for minimum, tier in price[1] if minimum <= inputs]
-    return (inputs * max(max(tier[0], tier[2], tier[3]) for tier in tiers)
-            + outputs * max(tier[1] for tier in tiers) + max(tier[4] for tier in tiers))
-
-
-def usage_cost(price, usage):
+def usage_cost(usage, prices, reserve):
     if not isinstance(usage, dict):
-        return None
-    byok = bool(usage.get("is_byok"))
-    try:
-        cost = _rate(usage.get("cost"))
-    except ValueError:
-        cost = None
-    if cost is not None and not byok:
-        return cost
-    if byok:
+        return reserve
+    cost = _rate(usage.get("cost"))
+    if usage.get("is_byok"):
         details = usage.get("cost_details")
-        try:
-            return (cost + _rate(details.get("upstream_inference_cost"))
-                    if cost is not None and isinstance(details, dict) else None)
-        except ValueError:
-            return None
+        up = _rate(details.get("upstream_inference_cost")) if isinstance(details, dict) else None
+        return cost + up if cost is not None and up is not None else None
+    if cost is not None:
+        return cost
     prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
     details = usage.get("prompt_tokens_details") or {}
-    if not isinstance(details, dict):
-        return None
-    hits = details.get("cached_tokens", 0)
-    writes = details.get("cache_write_tokens", details.get("cache_creation_input_tokens", 0))
-    if not all(type(n) is int and n >= 0 for n in (prompt, completion, hits, writes)) or hits + writes > prompt:
-        return None
-    tier = max([(-1, price[0])] + [(m, t) for m, t in price[1] if m <= prompt], key=lambda x: x[0])[1]
-    return ((prompt - hits - writes) * tier[0] + hits * tier[2] + writes * tier[3]
-            + completion * tier[1] + tier[4])
+    hits = details.get("cached_tokens", 0) if isinstance(details, dict) else -1
+    if all(type(n) is int and n >= 0 for n in (prompt, completion, hits)) and hits <= prompt:
+        inp, cached, out = prices
+        return ((prompt - hits) * inp + hits * cached + completion * out) / 1e6
+    return reserve
 
 
 def scrub(value):
-    if isinstance(value, str):
-        if "\x00" in value:
-            abort(400)
-        value.encode()
-        for secret in g.secrets:
-            value = value.replace(secret, "[redacted]")
-        return re.sub(r"(?i)\b(bearer\s+|gh[pousr]_|github_pat_|sk-)[\w.~-]+", "[redacted]", value)
-    if isinstance(value, list):
-        return [scrub(v) for v in value]
-    if isinstance(value, dict):
-        return {scrub(k): scrub(v) for k, v in value.items()}
-    return value
+    try:
+        return scrub_secrets(value, g.secrets, reject_null=True)
+    except (ValueError, UnicodeEncodeError):
+        abort(400)
 
 
 def body():
@@ -134,31 +72,6 @@ def body():
 
 def strings(value):
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
-
-
-class PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host, port, ip, timeout):
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
-        self._ip = ip
-
-    def connect(self):
-        raw = socket.create_connection((self._ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
-
-
-def _read_upstream(status, end, read, before=None):
-    if not 200 <= status < 300:
-        abort(429 if status == 429 else 502)
-    raw = bytearray()
-    while True:
-        if before:
-            before()
-        chunk = read()
-        if not chunk:
-            return bytes(raw)
-        if time.time() >= end or len(raw) + len(chunk) > MAX_BODY:
-            abort(502)
-        raw.extend(chunk)
 
 
 def create_gate(db, config, providers=None):
@@ -193,47 +106,6 @@ def create_gate(db, config, providers=None):
 
     def model_provider():
         return providers.model() if providers else None
-
-    catalog = {"data": None, "at": 0.0, "next": 0.0, "busy": False}
-    catalog_cond = threading.Condition()
-
-    def lookup_price(model, provider, base, deadline):
-        while True:
-            with catalog_cond:
-                now = time.monotonic()
-                data = catalog["data"]
-                fresh = data is not None and 0 <= now - catalog["at"] < PRICE_TTL
-                price = parse_price(data.get(model)) if fresh else None
-                if price is not None:
-                    return price
-                if catalog["busy"]:
-                    catalog_cond.wait()
-                    continue
-                if now < catalog["next"]:
-                    return None
-                catalog["busy"] = True
-            try:
-                end = min(deadline, time.time() + 10)
-                raw = upstream(providers if provider else None, base, None, None, end, "GET",
-                               "/api/v1/models" if provider else "/models", False)
-                result = json.loads(raw)
-                if not isinstance(result, dict) or not isinstance(result.get("data"), list):
-                    raise ValueError
-                fetched = {item["id"]: item["pricing"] for item in result["data"]
-                           if isinstance(item, dict) and isinstance(item.get("id"), str)
-                           and isinstance(item.get("pricing"), dict)}
-            except Exception:
-                fetched = None
-            found = parse_price(fetched.get(model) if fetched is not None else None)
-            with catalog_cond:
-                now = time.monotonic()
-                catalog["busy"] = False
-                if fetched is not None:
-                    catalog["data"] = fetched
-                    catalog["at"] = now
-                catalog["next"] = 0.0 if found is not None else now + PRICE_RETRY
-                catalog_cond.notify_all()
-                return found
 
     @app.before_request
     def authorize():
@@ -380,14 +252,8 @@ def create_gate(db, config, providers=None):
         if not math.isfinite(cap) or cap <= 0:
             raise SpendLimit
         # Reserve conservatively. Ambiguous failures retain the reservation.
-        price = lookup_price(model, provider, up_base, g.job["deadline"]) if openrouter else None
-        if openrouter and price is None:
-            return {"error": "Live OpenRouter pricing is unavailable for this model. Check the model ID or try again later."}, 422
-        if price is not None:
-            reserve = reserve_for(price, len(encoded) + 16, tokens)
-        else:
-            inp, cached, out = prices
-            reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
+        inp, cached, out = prices
+        reserve = ((len(encoded) + 16) * max(inp, cached) + tokens * out) / 1e6
         write(", task=task-'budget_blocked', reserved=reserved+%s", (reserve,),
               "AND spent+reserved+%s<=%s", (reserve, cap), 402)
         try:
@@ -403,14 +269,7 @@ def create_gate(db, config, providers=None):
             if not chunks or not all(isinstance(c, dict) and "error" not in c for c in chunks):
                 abort(502)
             usage = next((c.get("usage") for c in reversed(chunks) if c.get("usage")), {})
-            if price is not None:
-                actual = usage_cost(price, usage)
-            else:
-                prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
-                hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-                actual = reserve
-                if all(type(n) is int and n >= 0 for n in (prompt, completion, hits)) and hits <= prompt:
-                    actual = ((prompt - hits) * inp + hits * cached + completion * out) / 1e6
+            actual = usage_cost(usage, prices, reserve)
         except (httpx.HTTPError, ValueError, RecursionError, AttributeError, OverflowError):
             abort(502)
         if actual is not None:
@@ -420,49 +279,35 @@ def create_gate(db, config, providers=None):
     return app
 
 
-def upstream(providers, base, key, encoded, deadline, method="POST", path=None, auth=True):
+def upstream(providers, base, key, encoded, deadline):
+    end = min(time.time() + 120, deadline)
+    remaining = end - time.time()
+    if remaining <= 0:
+        abort(401)
+    headers = {"Accept-Encoding": "identity", "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     if providers is not None:
         try:
             host, port, target = providers.model_target(base)
             ips = providers.model_addresses(host, port)
         except providers.invalid:
             abort(502)
-    headers = {"Accept-Encoding": "identity"}
-    if auth:
-        headers.update({"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-    end = min(time.time() + 120, deadline)
-    remaining = end - time.time()
-    if remaining <= 0:
-        abort(401)
-    if providers is None:
-        with httpx.stream(method, base + ("/chat/completions" if path is None else path), content=encoded,
-                          headers=headers, timeout=remaining, trust_env=False) as response:
-            chunks = iter(response.iter_bytes())
-            return _read_upstream(response.status_code, end, lambda: next(chunks, b""))
-    conn = None
-    try:
-        for ip in ips:
-            candidate = PinnedHTTPSConnection(host, port, ip, remaining)
-            try:
-                candidate.connect()
-                conn = candidate
-                break
-            except (OSError, ssl.SSLError):
-                candidate.close()
-        if conn is None:
-            abort(502)
-        conn.request(method, path or target, body=encoded, headers=headers)
-        response = conn.getresponse()
-
-        def before():
-            if time.time() >= end:
+        host_hdr = host if port == 443 else f"{host}:{port}"
+        targets = [(f"https://{f'[{ip}]' if ':' in ip else ip}:{port}{target}",
+                    {**headers, "Host": host_hdr}, {"sni_hostname": host}) for ip in ips]
+    else:
+        targets = [(base + "/chat/completions", headers, {})]
+    for i, (url, hdrs, ext) in enumerate(targets):
+        try:
+            with httpx.stream("POST", url, content=encoded, headers=hdrs, extensions=ext,
+                              timeout=remaining, trust_env=False) as response:
+                if not 200 <= response.status_code < 300:
+                    abort(429 if response.status_code == 429 else 502)
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    if time.time() >= end or len(raw) + len(chunk) > MAX_BODY:
+                        abort(502)
+                    raw.extend(chunk)
+                return bytes(raw)
+        except httpx.ConnectError:
+            if i + 1 == len(targets):
                 abort(502)
-            if conn.sock:
-                conn.sock.settimeout(max(0.001, end - time.time()))
-
-        return _read_upstream(response.status, end, lambda: response.read1(65536), before)
-    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
-        abort(502)
-    finally:
-        if conn is not None:
-            conn.close()
