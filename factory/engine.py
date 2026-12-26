@@ -2,7 +2,8 @@
 import hashlib
 import re
 import time
-from .domain import (ACTIVE, epoch, normalize_review, normalize_review_comment, review_comment_text, project_pr, restore, thread, valid_model, view, workflow)
+from .domain import (ACTIVE, epoch, generated_path, missing_setup, normalize_review, normalize_review_comment,
+                     project_pr, restore, review_comment_text, safe_path, thread, valid_model, validate_settings, view, workflow)
 
 def now():
     return int(time.time())
@@ -19,20 +20,10 @@ def set_starter(t, value):
     if type(value) is int and 0 < value < 2**53:
         t["started_by_id"] = value
 
-def missing_setup(status):
-    def ok(name):
-        return bool((status.get(name) or {}).get("configured"))
-    tickets = status.get("tickets", "github")
-    if tickets == "both":
-        tickets = ok("github") and (ok("linear") or ok("jira"))
-    else:
-        tickets = ok(tickets)
-    return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))), ("model", ok("model"))) if not r]
-
 class Engine:
-    def __init__(self, store, tracker, host, publisher, cluster, config, external=None, notifications=False, slack=False):
+    def __init__(self, store, tracker, host, publisher, cluster, config, external=None, slack=False):
         self.ticket_source = "both"
-        self.external, self.notifications, self.slack = external, notifications, bool(slack)
+        self.external, self.slack = external, bool(slack)
         self.slack_coalesce = max(0, int(config.get("TF_SLACK_COALESCE_SECONDS", "2")))
         self.store, self.tracker, self.host = store, tracker, host
         self.publisher, self.cluster = publisher, cluster
@@ -47,19 +38,12 @@ class Engine:
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
         self.output = store.output
         self.revision = store.revision
+        self.run_trace = store.run_trace
     def save(self, c, t):
         if t.get("kind") == "eval":
             self.store.save(c, t)
             return
-        old = self.store.ticket(c, t["number"]) if (self.notifications or self.slack) else None
-        if self.notifications:
-            messages = {"pr_open": "has a pull request ready for review", "question": "needs an answer",
-                        "failed": "failed", "merged": "merged", "no_pr": "finished without a PR"}
-            message = messages.get(t["status"])
-            if t.get("ci") == "failed" and t["status"] == "pr_open":
-                message = "failed CI"
-            if old and message and (old["status"], old.get("ci") == "failed") != (t["status"], t.get("ci") == "failed"):
-                self.store.notify(c, t["number"], t.get("identifier", f"#{t['number']}"), message)
+        old = self.store.ticket(c, t["number"]) if self.slack else None
         self.store.save(c, t)
         if self.slack:
             self._sync_slack(c, t, old)
@@ -297,9 +281,10 @@ class Engine:
                 self.store.model_lock(c)
                 saved = self.store.get("settings", {}, c=c)
                 s = self.settings(c, saved)
+                problem = validate_settings(fields)
+                if problem:
+                    raise ValueError(problem[1])
                 maximum = int(fields.get("max_concurrent", s["max_concurrent"]))
-                if maximum < 1:
-                    raise ValueError("Enter a whole number of at least one.")
                 if "default_model" in fields and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")
                 old_default = s["default_model"]
@@ -327,10 +312,7 @@ class Engine:
                                    for row in fields["people"].splitlines() if row.strip()]
                 for key in ("check_timeout_s", "step_timeout_s"):
                     if key in fields:
-                        raw = str(fields[key]).strip() if not isinstance(fields[key], bool) else ""
-                        if not raw.isascii() or not raw.isdecimal() or not 1 <= int(raw) <= 86400:
-                            raise ValueError("Enter a whole number from 1 to 86400 seconds.")
-                        s[key] = int(raw)
+                        s[key] = int(str(fields[key]).strip())
                 s.update(max_concurrent=maximum, spend_limit_usd=float(fields.get("spend_limit_usd", s["spend_limit_usd"])),
                          auto_ci=fields.get("auto_ci", str(s["auto_ci"])).lower() == "true")
                 if "auto_merge_level" in fields: s["auto_merge_level"] = fields["auto_merge_level"].strip()
@@ -442,15 +424,11 @@ class Engine:
 
     def _eval_held_out(self, value):
         _check(isinstance(value, dict), "held_out_files must be an object.")
-        excluded = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".venv"}
         for path, content in value.items():
-            parts = path.split("/") if isinstance(path, str) else []
-            _check(isinstance(path, str) and path and "\\" not in path and not path.startswith("/")
-                   and not re.search(r"[\x00-\x1f\x7f]", path)
-                   and all(p not in ("", ".", "..", ".git") for p in parts)
-                   and not any(p in excluded or p.endswith(".egg-info") for p in parts)
-                   and parts[-1] not in (".coverage", ".DS_Store") and not parts[-1].endswith((".pyc", ".pyo")),
-                   f"Unsafe held-out path: {path!r}")
+            try:
+                _check(not generated_path(safe_path(path)), "")
+            except ValueError:
+                raise ValueError(f"Unsafe held-out path: {path!r}") from None
             _check(isinstance(content, str) and re.fullmatch(
                 r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?", content) is not None,
                 f"Invalid base64 content for held-out path: {path}")
@@ -728,8 +706,12 @@ class Engine:
         reader = getattr(self.host, "commits", None)
         if not merges or not callable(reader):
             return
+        hw = self.store.get("commit_high_water")
         try:
-            rows = reader()
+            try:
+                rows = reader(stop_sha=hw)
+            except TypeError:
+                rows = reader()
         except Exception:
             return
         rows = [
@@ -737,7 +719,6 @@ class Engine:
                  message=r.get("message") or ((r.get("commit") or {}).get("message")) or r.get("title") or "")
             for r in (rows or []) if isinstance(r, dict)
         ]
-        hw = self.store.get("commit_high_water")
         if rows and rows[0]["sha"]:
             self.store.put(c, "commit_high_water", rows[0]["sha"])
         for row in rows:
@@ -760,9 +741,15 @@ class Engine:
             if demote:
                 self.store.put(c, "settings", dict(self.store.get("settings", {}, c=c), auto_merge_level="shadow"))
                 self.store.put(c, "circuit_breaker", detail)
-                self.store.notify(
-                    c, hit.get("number"), hit.get("identifier") or f"#{hit['number']}",
-                    f"Auto-merge circuit breaker tripped by revert {sha[:7]}; level changed from {prev} to shadow.")
+                if self.slack:
+                    n = hit["number"]
+                    channel, thread_ts = self.store.slack_thread(c, n)
+                    payload = dict(ticket=n, reference=hit.get("identifier") or f"#{n}", title=hit.get("title", ""),
+                                   status="circuit_breaker", run=0, ticket_url=hit.get("ticket_url", ""),
+                                   pr_number=hit.get("pr_number"), pr_url=hit.get("pr_url", ""),
+                                   summary=f"Auto-merge circuit breaker tripped by revert {sha[:7]}; level changed from {prev} to shadow.")
+                    digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
+                    self.store.upsert_slack_run(c, n, 0, channel, thread_ts, payload, digest, urgent=True, coalesce=0)
 
     def _owns_head(self, t, pr, allowed):
         if t.get("pr_number") != pr["number"]:

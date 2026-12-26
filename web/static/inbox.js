@@ -30,7 +30,7 @@ function quickCommandsList() {
   const prUrl = t && safeUrl(t.pr_url);
   const openPr = () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} };
   const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && reviewedSha(t) === t.head_sha
-    && t.can_merge !== false && !S.mergePending.has(t.number));
+    && t.can_merge !== false && !S.pending.has(t.number));
   return [
     ['cmd-inbox', 'Inbox', 'inbox', true, navigateInbox],
     ['cmd-ci', 'Waiting on CI', 'prOpen', true, () => setFilter('ci')],

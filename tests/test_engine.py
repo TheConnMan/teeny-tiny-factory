@@ -1622,6 +1622,11 @@ def test_removed_start_label_stops_queued_ticket_before_claim(system):
     ticket = a.state()["tickets"][0]
     assert ticket["status"] == "stopped" and ticket["dismissed"]
     assert ticket["summary"] == "Start label removed."
+    a.action("dismiss", None, {"tickets": [7]}, "alex")
+    assert a.state()["tickets"][0]["summary"] == "Cleared by you."
+    a.action("undo", None, {"tickets": [7]}, "alex")
+    assert a.state()["tickets"][0]["summary"] == "Start label removed."
+    a.action("dismiss", None, {"tickets": [7]}, "alex")
     assert ticket["group"] == "done" and ticket["ended_at"] > 0
     a.tick()
     assert not jobs.started
@@ -1973,14 +1978,14 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     assert ticket["cost_usd"] == pytest.approx(0.184)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         if method == "GET":
             return nullcontext(httpx.Response(200, json={"data": [{
                 "id": "deepseek/deepseek-v4.1-flash",
                 "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     gate = create_gate(pool, {"TF_MODEL_KEY": "gate-key",
                               "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant
@@ -2408,6 +2413,7 @@ def test_shadow_records_would_auto_merge_and_human_decisions_across_interfaces(s
 @pytest.mark.parametrize("reference", ["pr", "sha"])
 def test_revert_demotes_to_shadow_notifies_and_is_idempotent(system, reference):
     (a, _), repo, jobs, pool = system
+    a.slack = True
     a.sync()
     a.action("settings", None, {"auto_merge_level": "low"}, "alex")
     start_worker(a, jobs)
@@ -2425,13 +2431,13 @@ def test_revert_demotes_to_shadow_notifies_and_is_idempotent(system, reference):
     assert state["north_star"]["circuit_breaker"] == "tripped"
     with pool.connection() as c:
         events = c.execute("SELECT data FROM decision_events WHERE kind='circuit_breaker'").fetchall()
-        notices = c.execute("SELECT ticket, message FROM notices").fetchall()
+        alerts = c.execute("SELECT ticket, payload FROM slack_runs WHERE run=0").fetchall()
     assert len(events) == 1 and events[0]["data"]["pr_number"] == 9
-    assert len(notices) == 1 and "revert" in notices[0]["message"].lower()
+    assert len(alerts) == 1 and "revert" in alerts[0]["payload"]["summary"].lower()
     a.sync()
     with pool.connection() as c:
         assert c.execute("SELECT count(*) AS n FROM decision_events WHERE kind='circuit_breaker'").fetchone()["n"] == 1
-        assert c.execute("SELECT count(*) AS n FROM notices").fetchone()["n"] == 1
+        assert c.execute("SELECT count(*) AS n FROM slack_runs WHERE run=0").fetchone()["n"] == 1
     a.action("settings", None, {"auto_merge_level": "off"}, "alex")
     repo.git("commit", "--allow-empty", "-m", "Revert again (#9)")
     a.sync()
