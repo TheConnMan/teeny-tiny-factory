@@ -1373,6 +1373,7 @@ def test_review_step_approves_read_only_reverts_and_uses_model_override(tmp_path
     assert result["review"] == {"verdict": "approve", "impact": "high", "findings": ["Touches runtime path"], "model": "cpa/reviewer"}
     assert result["checks"] == ["test -f new.txt"]
     assert "Reviewer raised impact to high." in result["impact_reasons"]
+    assert [(c["index"], c.get("active")) for c in srv.checkpoints] == [(1, 1), (2, 2), (3, 3), (4, 3)]
 
 
 def test_reviewer_revise_repairs_once_rechecks_and_publishes_second_revise(tmp_path):
@@ -1422,6 +1423,141 @@ def test_reviewer_revise_repairs_once_rechecks_and_publishes_second_revise(tmp_p
     assert base64.b64decode(result["files"]["app.txt"]) == b"fixed\n"
     assert base64.b64decode(result["files"]["repair.txt"]) == b"repaired\n"
     assert "outcome (pr|question|no_pr)" in prompt_dump.read_text()
+    active = [c.get("active") for c in srv.checkpoints]
+    assert active[:4] == [1, 2, 3, 1]
+    assert [i for i, a in enumerate(active) if i >= 4 and a == 1]
+    assert [i for i, a in enumerate(active) if i >= 4 and a == 3]
+    assert [i for i, a in enumerate(active) if i >= 4 and a == 2]
+    assert [c["index"] for c in srv.checkpoints] == sorted(c["index"] for c in srv.checkpoints)
+    assert [c.get("cost_key") for c in srv.checkpoints if ":" in str(c.get("cost_key"))] == ["5:1", "6:3", "7:2"]
+
+
+@pytest.mark.parametrize("fail_at,expected_index,expected_active", [(3, 2, 2), (4, 4, 1), (5, 4, 3)])
+def test_failed_review_or_revision_partial_checkpoint_keeps_live_step_and_cost_boundary(
+        tmp_path, fail_at, expected_index, expected_active):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    checks = tmp_path / "checks.txt"
+    check = (
+        f'n=$(cat "{checks}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{checks}"; '
+        "test $n -eq 1"
+    )
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'first\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented"})}}),
+        'elif [ "$n" -eq 3 ]; then',
+        event_line({"type": "error", "error": {"message": "review failed"}}) if fail_at == 3 else
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Fix"]})}}),
+        'elif [ "$n" -eq 4 ]; then',
+        event_line({"type": "error", "error": {"message": "revision failed"}}) if fail_at == 4 else
+        ("printf 'fixed\n' > fixed.txt\n" + event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "revised"})}})),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check=check)
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True, model="cpa/reviewer"),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path / "run", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 1
+    cp = srv.checkpoints[-1]
+    assert cp.get("partial") is True
+    assert cp["index"] == expected_index
+    assert cp.get("active") == expected_active
+    assert cp.get("cost_key") == "progress"
+    if fail_at == 5:
+        assert any(c.get("cost_key") == "5:1" and c.get("active") == 3 for c in srv.checkpoints)
+
+
+def test_check_repair_after_initial_review_triggers_rereview(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'first\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented"})}}),
+        'elif [ "$n" -eq 3 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "approve", "impact": "low", "findings": ["first review"]})}}),
+        'elif [ "$n" -eq 4 ]; then',
+        "printf 'repaired\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired after check"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "approve", "impact": "low", "findings": ["second review"]})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check="grep -q repaired app.txt")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True, model="cpa/reviewer"),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path / "run", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert int(state.read_text().strip()) == 5
+    result = srv.results[-1]
+    assert result["review"]["findings"] == ["second review"]
+    assert base64.b64decode(result["files"]["app.txt"]) == b"repaired\n"
+    assert any(c.get("active") == 2 and c.get("cost_key") == "progress" for c in srv.checkpoints)
+    assert srv.checkpoints[-1].get("cost_key") == "5:2"
+
+
+def test_conflict_checkpoints_bound_implement_spend_before_review(tmp_path):
+    conflict = "top\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\nbottom\n"
+    archive = make_tar_gz([("a.txt", conflict, "file")])
+    state = tmp_path / "calls.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        "printf 'resolved\n' > a.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "resolved conflict"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(kind="conflict", conflict_files=["a.txt"], check="grep -q resolved a.txt")
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True, model="cpa/reviewer"),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path / "run", {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert [c.get("active") for c in srv.checkpoints] == [1, 2, 2, 2]
+    assert [c.get("cost_key") for c in srv.checkpoints] == ["progress", "5:1", "progress", "6:2"]
 
 
 def test_no_review_step_skips_reviewer_and_classifies_pr(tmp_path):
