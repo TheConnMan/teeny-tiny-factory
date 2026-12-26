@@ -501,6 +501,96 @@ def test_contact_rotation_preserves_checkpoint_and_deadline_and_rejects_stale_gr
     assert [s["state"] for s in running["steps"][:2]] == ["done", "live"]
 
 
+def test_review_and_revision_progress_states_and_costs(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: (
+        "workflow:\n"
+        "  - name: Plan\n    do: Read\n    read_only: true\n"
+        "  - name: Implement\n    do: Edit\n"
+        "  - name: PR Review\n    do: Review\n    read_only: true\n    review: true\n"
+    )
+    a.sync()
+    start_worker(a, jobs)
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {}).test_client()
+    headers = {"Authorization": "Bearer " + jobs.token(*key)}
+    assert gate.get("/task", headers=headers).status_code == 200
+    a.tick()
+    steps = a.state()["tickets"][0]["steps"]
+    assert [s["state"] for s in steps] == ["live", "pending", "pending", "pending"]
+
+    def checkpoint(index, active, spent, cost_key=None):
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET spent=%s", (spent,))
+        body = dict(index=index, summary="step", files={}, active=active, partial=True)
+        if cost_key is not None:
+            body["cost_key"] = cost_key
+        assert gate.post("/checkpoint", json=body, headers=headers).status_code == 200
+        a.tick()
+        ticket = a.state()["tickets"][0]
+        states = [s["state"] for s in ticket["steps"]]
+        assert "live" in states
+        return ticket["steps"]
+
+    checkpoint(1, 1, 0.10)
+    steps = checkpoint(2, 2, 0.25)
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    steps = checkpoint(3, 3, 0.40)
+    assert steps[2]["cost_usd"] == pytest.approx(0.15)
+    steps = checkpoint(4, 1, 0.50)
+    assert [s["state"] for s in steps] == ["done", "live", "pending", "pending"]
+    steps = checkpoint(4, 3, 0.70, "5:1")
+    assert [s["state"] for s in steps] == ["done", "done", "done", "live"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.35)
+    steps = checkpoint(4, 2, 0.70, "6:3")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[3]["cost_usd"] == pytest.approx(0.10)
+    steps = checkpoint(4, 2, 0.85, "7:2")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[2]["cost_usd"] == pytest.approx(0.30)
+
+
+def test_conflict_progress_attributes_prior_spend_to_implement_before_review(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: (
+        "workflow:\n"
+        "  - name: Plan\n    do: Read\n    read_only: true\n"
+        "  - name: Implement\n    do: Edit\n"
+        "  - name: PR Review\n    do: Review\n    read_only: true\n    review: true\n"
+    )
+    a.sync()
+    start_worker(a, jobs)
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {}).test_client()
+    headers = {"Authorization": "Bearer " + jobs.token(*key)}
+    assert gate.get("/task", headers=headers).status_code == 200
+    a.tick()
+
+    def checkpoint(index, active, spent, cost_key):
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET spent=%s", (spent,))
+        body = dict(index=index, summary="step", files={}, active=active, partial=True, cost_key=cost_key)
+        assert gate.post("/checkpoint", json=body, headers=headers).status_code == 200
+        a.tick()
+        ticket = a.state()["tickets"][0]
+        states = [s["state"] for s in ticket["steps"]]
+        assert "live" in states
+        return ticket["steps"]
+
+    steps = checkpoint(0, 1, 0.0, "progress")
+    assert [s["state"] for s in steps] == ["done", "live", "pending", "pending"]
+    steps = checkpoint(0, 2, 0.40, "5:1")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.40)
+    steps = checkpoint(0, 2, 0.40, "progress")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.40)
+    steps = checkpoint(0, 2, 0.70, "6:2")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.40)
+    assert steps[2]["cost_usd"] == pytest.approx(0.30)
+
+
 def test_merge_waits_for_matching_checks_and_can_cancel(system):
     (a, b), gh, jobs, pool = system
     gh.branch = "teeny-tiny/7-1"

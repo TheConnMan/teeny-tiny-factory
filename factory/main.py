@@ -98,12 +98,8 @@ class Disconnected:
     login = ""
     author_email = ""
 
-    def reviews(self, number):
-        return []
-
-    def review_comments(self, number):
-        return []
-
+    def reviews(self, number): return []
+    def review_comments(self, number): return []
     def __getattr__(self, name):
         raise ValueError("Connect a code host in Admin first.")
 

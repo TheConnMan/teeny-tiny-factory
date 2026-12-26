@@ -6,7 +6,7 @@ from datetime import datetime
 import yaml
 
 ACTIVE = {"queued", "running", "publishing"}
-SECRET_RE = re.compile(r"(?i)\b(bearer\s+|gh[pousr]_|github_pat_|sk-)[\w.~-]+")
+SECRET_RE = re.compile(r"\b(?:eyJ[\w-]*\.[\w-]+\.[\w-]+|(?:gh[pousr]_|github_pat_|sk-|tf_)[\w.~:/+=-]+|(?i:bearer)\s+([\w.~:/+=-]+))")
 GENERATED_DIRS = {".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 DEFAULT_STEPS = [
     {"name": "Plan", "do": "Read the ticket and repository. Plan or ask one question.", "read_only": True},
@@ -49,6 +49,11 @@ def generated_path(path):
             or path.endswith((".pyc", ".pyo")) or parts[-1] in (".coverage", ".DS_Store"))
 
 
+def _redact(match):
+    token = (match.group(1) or "").rstrip(".")
+    return "[redacted]" if not token or len(token) >= 12 or re.search(r"\d|[_.\-:/+=]", token) else match.group(0)
+
+
 def scrub_secrets(value, secrets, *, reject_null=False):
     if isinstance(value, str):
         if reject_null:
@@ -57,7 +62,7 @@ def scrub_secrets(value, secrets, *, reject_null=False):
             value.encode()
         for secret in secrets:
             value = value.replace(secret, "[redacted]")
-        return SECRET_RE.sub("[redacted]", value)
+        return SECRET_RE.sub(_redact, value)
     if isinstance(value, list):
         return [scrub_secrets(v, secrets, reject_null=reject_null) for v in value]
     if isinstance(value, dict):

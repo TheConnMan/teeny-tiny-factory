@@ -1,12 +1,14 @@
 timeout: 30m
-check: 'python3 deploy/check-size.py && python3 deploy/check-boundaries.py && for f in web/static/*.js; do node --input-type=module --check < "$f" || exit 1; done && python3 -m pytest -q --ignore=tests/test_browser.py'
+check: >-
+  python3 deploy/check-size.py && python3 deploy/check-boundaries.py &&
+  for f in web/static/*.js; do node --input-type=module --check < "$f" || exit 1; done &&
+  python3 -m pytest -q --ignore=tests/test_browser.py &&
+  F=${TF_CHANGED_FILES:-};K=;case "$F" in *web/static/admin.js*)K="$K or admin";;
+  *web/static/detail.js*)K="$K or detail or ticket or message or answer or review";;
+  *web/static/inbox.js*|*web/static/state.js*|*web/static/app.css*)K="$K or inbox or sidebar or theme or mobile or missing_setup or token";;
+  *web/static/*)K="$K or theme or sidebar or mobile or token";;esac;[ -z "$K" ]||python3 -m pytest -q tests/test_browser.py -k "${K# or }"
 workflow:
-  - name: Plan
-    read_only: true
-    do: Read the ticket and repository. Plan or ask one question.
+  - {name: Plan, read_only: true, do: Read the ticket and repository. Plan or ask one question.}
   - name: Implement
     do: Implement the approved request, run targeted pytest (including tests/test_browser.py -k for UI changes), and report the change.
-  - name: PR Review
-    read_only: true
-    review: true
-    do: Review the ticket and final diff read-only and return strict JSON.
+  - {name: PR Review, read_only: true, review: true, do: Review the ticket and final diff read-only and return strict JSON.}

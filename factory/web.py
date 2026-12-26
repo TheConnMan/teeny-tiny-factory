@@ -204,11 +204,11 @@ def create_app(engine, db, config, providers=None):
         api = request.path == "/mcp" or request.path.startswith("/api/")
         auth = request.headers.get("Authorization", "")
         if api and any(k.lower() in ("token", "access_token", "access-token", "api_token", "api-token", "api_key") or v.startswith("tf_") for k, v in request.args.items()):
-            return error(401, "[redacted] required.")
+            return error(401, "Bearer token required.")
         g.token_auth = bool(api and (auth or request.path == "/mcp"))
         if g.token_auth:
             token = auth[7:] if auth.lower().startswith("bearer ") else ""
-            if not token: return error(401, "[redacted] required.")
+            if not token: return error(401, "Bearer token required.")
             token_hash = digest(token)
             with db.connection() as conn:
                 row = conn.execute("SELECT name,role FROM web_tokens WHERE token_hash=%s", (token_hash,)).fetchone()

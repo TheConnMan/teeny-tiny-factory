@@ -784,10 +784,12 @@ def test_api_tokens_and_mounted_auth(web, tmp_path):
     assert engine.action.call_args.args[:2] == ("retry", 8) and engine.action.call_args.args[3] == "ci"
     assert client.post("/api/pause", headers={"Authorization": "Bearer " + created["ci"]}).status_code == 403
     assert client.post("/api/pause", headers={"Authorization": "Bearer " + created["ops"]}).status_code == 200
-    assert client.get("/api/state?token=" + created["ops"]).status_code == 401
+    denied = client.get("/api/state?token=" + created["ops"])
+    assert denied.status_code == 401 and denied.json["error"] == "Bearer token required."
     assert client.get("/api/state?access_token=" + created["ops"]).status_code == 401
     assert client.get("/api/state", headers={"Authorization": "Bearer tf_nope"}).status_code == 401
-    assert client.get("/api/state", headers={"Authorization": "Basic " + created["ops"]}).status_code == 401
+    basic = client.get("/api/state", headers={"Authorization": "Basic " + created["ops"]})
+    assert basic.status_code == 401 and basic.json["error"] == "Bearer token required."
     revoked = client.post("/api/tokens/revoke", headers=ORIGIN, data=dict(csrf=csrf, id=created["view"]))
     assert revoked.status_code == 200
     assert bearer(created["view"]).status_code == 401
