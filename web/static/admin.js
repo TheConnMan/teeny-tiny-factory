@@ -477,19 +477,19 @@ function buildTokensSection() {
   const name = fieldInput({ id: 'token-name', name: 'name', placeholder: 'ci-agent', autocomplete: 'off', 'data-token-name': '' });
   const role = h('select.in', { id: 'token-role', name: 'role', 'data-token-role': '' }, ...['viewer', 'member', 'admin'].map((value) => h('option', { value, selected: value === 'member', text: value })));
   const create = btn('button.btn.sm.primary', { 'data-token-create': '' }, h('span', { text: 'Create token' }));
-  const secret = h('div.field.wide', { 'data-token-secret': '', hidden: true });
+  const secret = h('div.field.wide.token-reveal', { 'data-token-secret': '', hidden: true });
   const list = h('div.tokens-list', { 'data-token-list': '' }, 'Loading tokens…');
   const load = async () => {
     try {
       const rows = (await fetchJson('/api/tokens')).data?.tokens || [];
-      list.replaceChildren(...rows.map((t) => h('div.provider-row', { 'data-token-row': t.id },
-        h('strong.provider-name', h('span', { text: t.name })), h('span', { text: t.role }), btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
+      list.replaceChildren(...rows.map((t) => h('div.provider-row.token-row', { 'data-token-row': t.id },
+        h('strong.provider-name', h('span', { text: t.name })), h('span.token-role', { text: t.role }), btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
     } catch { list.textContent = 'Tokens unavailable. Reload to retry.'; }
   };
   const show = (token) => {
     const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
     copy.onclick = () => navigator.clipboard.writeText(token).then(() => showToast('Copied.'), () => window.prompt('Copy this token', token));
-    secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions',
+    secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions.token-reveal-row',
       fieldInput({ id: 'new-token', value: token, readOnly: true, 'aria-label': 'New API token' }), copy));
     secret.hidden = false;
   };

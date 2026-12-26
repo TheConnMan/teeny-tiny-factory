@@ -2526,9 +2526,17 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path):
                 section.get_by_label("Role").select_option("member")
                 section.get_by_role("button", name="Create token", exact=True).click()
                 expect(section.locator("[data-token-secret]")).to_be_visible()
+                create_box = section.get_by_role("button", name="Create token", exact=True).bounding_box()
+                secret_box = section.locator("[data-token-secret]").bounding_box()
+                assert create_box and secret_box and secret_box["y"] >= create_box["y"] + create_box["height"] + 8
                 token = section.get_by_label("New API token").input_value()
                 assert token.startswith("tf_")
                 expect(section).to_contain_text(f"agent-{width}")
+                input_box = section.get_by_label("New API token").bounding_box()
+                copy_box = section.get_by_role("button", name="Copy", exact=True).bounding_box()
+                assert input_box and copy_box
+                assert copy_box["x"] >= input_box["x"] + input_box["width"]
+                assert abs((copy_box["y"] + copy_box["height"] / 2) - (input_box["y"] + input_box["height"] / 2)) <= 4
                 section.get_by_role("button", name="Copy", exact=True).click()
                 expect(page.locator(".toast")).to_contain_text("Copied")
                 assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 200
@@ -2536,6 +2544,17 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path):
                 expect(section.locator("[data-token-secret]")).to_be_hidden()
                 assert token not in page.content()
                 row = section.locator("[data-token-row]").filter(has_text=f"agent-{width}")
+                row_box = row.bounding_box()
+                name_cell = row.locator(".provider-name").bounding_box()
+                role_cell = row.locator(".token-role").bounding_box()
+                revoke_box = row.get_by_role("button", name="Revoke").bounding_box()
+                assert row_box and name_cell and role_cell and revoke_box
+                centers = [box["y"] + box["height"] / 2 for box in (name_cell, role_cell, revoke_box)]
+                assert max(centers) - min(centers) <= 8
+                assert revoke_box["x"] > role_cell["x"]
+                assert revoke_box["x"] + revoke_box["width"] <= row_box["x"] + row_box["width"] + 1
+                assert revoke_box["width"] < row_box["width"] * 0.5
+                assert row_box["height"] <= 72
                 row.get_by_role("button", name="Revoke").click()
                 expect(section.locator("[data-token-row]").filter(has_text=f"agent-{width}")).to_have_count(0)
                 expect(page.locator(".toast")).to_contain_text("revoked")

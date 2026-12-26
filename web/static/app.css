@@ -611,6 +611,12 @@ dialog.quick-overlay{
   .provider-row{grid-template-columns:1fr minmax(150px,1fr)}
   .provider-row .btn:last-child:not(:nth-child(4)){grid-column:1/-1}
 }
+.tokens-list .provider-row.token-row{grid-template-columns:minmax(0,1fr) auto auto}
+.tokens-list .provider-row.token-row .btn{grid-column:auto; justify-self:end; width:auto}
+.token-reveal{margin-top:12px}
+.token-reveal-row{display:flex; align-items:center; gap:8px; flex-wrap:nowrap}
+.token-reveal-row .in{flex:1; min-width:0}
+.token-reveal-row .btn{flex:none}
 .provider-row strong {margin-right:auto; color:var(--fg)}
 .provider-name {display:inline-flex; align-items:center; gap:7px; min-width:0}
 .provider-name .brand-ico {flex:none; color:var(--fg-2)}
