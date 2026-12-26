@@ -86,11 +86,11 @@ def test_cluster_job_body_and_condition_ended():
 def test_gate_unified_upstream_uses_legacy_transport(monkeypatch):
     seen = {}
 
-    def stream(method, url, **kwargs):
-        seen.update(method=method, url=url, **kwargs)
+    def stream(self, method, url, **kwargs):
+        seen.update(method=method, url=url, trust_env=self._trust_env, **kwargs)
         return nullcontext(httpx.Response(200, content=b"response"))
 
-    monkeypatch.setattr("factory.gate.httpx.stream", stream)
+    monkeypatch.setattr(httpx.Client, "stream", stream)
     assert upstream(None, "https://upstream.test/v1", "key", b"{}", time.time() + 10) == b"response"
     assert seen["method"] == "POST" and seen["url"] == "https://upstream.test/v1/chat/completions"
     assert "Authorization" in seen["headers"]

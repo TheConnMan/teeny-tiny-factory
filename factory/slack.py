@@ -20,6 +20,7 @@ STATUS_LABELS = {
     "stopped": "Stopped",
     "no_pr": "Done (no PR)",
     "closed": "Closed",
+    "circuit_breaker": "Auto-merge paused",
 }
 
 

@@ -1,4 +1,4 @@
-import { $, $$, ADMIN_TABS, S, baseBranch, brandIcon, btn, cycleIndex, errorView, extLink, fetchJson,
+import { $, $$, ADMIN_TABS, S, baseBranch, brandIcon, btn, errorView, extLink, fetchJson,
   fmtCost, fmtTime, h, hideDiscardBar, icon, loadState, postAction, repoLink, setAlert, setIf, setSr, showToast, syncLive,
   syncTabSet, tabButton, tabPanel, updateChrome, updateDocTitle, updateNav } from './state.js';
 import { renderInbox } from './inbox.js';
@@ -35,86 +35,40 @@ let defaultModelDraft = false;
 
 function buildLabelPicker() {
   const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
-  const search = h('input.in.has-prefix.label-picker-search', {
-    type: 'search', placeholder: 'Search labels', 'aria-label': 'Search labels', autocomplete: 'off', spellcheck: 'false' });
   const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
   const value = h('span.label-picker-value', { text: 'Loading labels…' });
   const more = h('span.label-picker-more', { hidden: true });
-  const toggle = h('button.in.label-picker-toggle', {
-    type: 'button', 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-controls': 'label-picker-panel' },
-    h('span.sr-only', { text: 'Labels that start work' }), value, more, icon('chevronRight', 12));
-  const panel = h('div.label-picker-panel', { id: 'label-picker-panel', hidden: true }, h('div.input-wrap', h('span.prefix', icon('search', 13)), search), box, empty);
-  const picker = h('div.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
-  const options = () => $$('.label-option:not([hidden]) input[name="labels"]', box);
+  const toggle = h('summary.in.label-picker-toggle', h('span.sr-only', { text: 'Labels that start work' }), value, more, icon('chevronRight', 12));
+  const panel = h('div.label-picker-panel', box, empty);
+  const picker = h('details.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
   const sync = () => {
-    const state = picker.dataset.state || 'loading', query = search.value.trim().toLowerCase();
-    const rows = $$('.label-option', box);
-    let visible = 0;
-    for (const row of rows) {
-      const match = !query || $('input', row).value.toLowerCase().includes(query);
-      row.hidden = !match;
-      if (match) visible++;
-    }
-    const noMatch = state === 'ready' && rows.length > 0 && !visible;
-    empty.hidden = !(noMatch || state === 'empty' || state === 'error');
-    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.' : state === 'empty' ? 'No labels available.' : noMatch ? 'No labels match your search.' : '';
+    const state = picker.dataset.state || 'loading';
+    empty.hidden = !(state === 'empty' || state === 'error');
+    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.' : state === 'empty' ? 'No labels available.' : '';
     const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
     value.textContent = state === 'loading' ? 'Loading labels…' : state === 'empty' ? 'No labels available' : state === 'error' ? 'Labels unavailable'
       : !selected.length ? 'Select labels' : selected.slice(0, 2).join(', ');
     more.hidden = state !== 'ready' || selected.length <= 2;
     more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
-    toggle.setAttribute('aria-expanded', String(!panel.hidden));
   };
-  const setOpen = (on, restoreFocus = true) => {
-    if (on === !panel.hidden) return;
-    panel.hidden = !on;
-    search.value = '';
-    sync();
-    if (on) search.focus();
-    else if (restoreFocus) toggle.focus();
-  };
-  const close = (restoreFocus = true) => setOpen(false, restoreFocus);
   const refresh = async () => {
     delete box.dataset.source;
+    picker.open = false;
     picker.dataset.state = 'loading';
     box.replaceChildren();
-    close(false);
     sync();
     try {
       const { data } = await fetchJson('/api/labels');
       if (!data?.labels) throw Error();
       box.dataset.source = data.source;
-      box.replaceChildren(...data.labels.map(name => h('label.wf-check.label-option',
+      box.replaceChildren(...data.labels.map((name) => h('label.wf-check.label-option',
         h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }), h('span', { text: name }))));
       picker.dataset.state = data.labels.length ? 'ready' : 'empty';
     } catch { picker.dataset.state = 'error'; }
     sync();
   };
-  toggle.onclick = () => toggle.getAttribute('aria-expanded') === 'true' ? close(false) : setOpen(true);
-  search.addEventListener('input', sync);
-  picker.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
-      e.preventDefault();
-      e.stopPropagation();
-      close();
-      return;
-    }
-    if (e.key === 'Enter' && e.target === search) { e.preventDefault(); e.stopPropagation(); return; }
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
-    if (e.target !== search && !e.target?.matches?.('input[name="labels"]')) return;
-    const list = options();
-    if (!list.length) return;
-    if (e.target === search) {
-      e.preventDefault();
-      return list[e.key === 'ArrowUp' || e.key === 'End' ? list.length - 1 : 0].focus();
-    }
-    const index = list.indexOf(e.target);
-    if (index < 0) return;
-    e.preventDefault();
-    list[cycleIndex(list.length, index, e.key)]?.focus();
-  });
   box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) sync(); });
-  labelPickerApi = { close, refresh, reload: refresh };
+  labelPickerApi = { reload: refresh };
   return picker;
 }
 const refreshStartLabels = () => labelPickerApi?.reload?.();
@@ -233,13 +187,16 @@ function providerSetup() {
         link('Manage Slack apps', 'https://api.slack.com/apps'), copy('Copy scope', 'connections:write'))
     ], [['channel', 'Channel ID', 'C…'], ['users', 'Members'], ['bot_token', 'Bot token', 'xoxb-…', true], ['app_token', 'App token', 'xapp-…', true]]],
     model: ['Model', [
-      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint for new runs. Leave the base URL free of credentials, query and fragment; leave the key blank to keep it for the same URL.')
-    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]]
+      h('p', 'Use an OpenAI-compatible HTTPS Chat Completions endpoint for new runs. Leave the key blank to keep it for the same URL.')
+    ], [['base_url', 'Base URL', 'https://api.openai.com/v1'], ['key', 'API key', 'sk-…', true]]],
+    signin: ['GitHub sign-in', [
+      h('p', 'Register a GitHub OAuth App with the callback URL below (not the repository App ID or .pem key used by Code). Keep a local admin for recovery.')
+    ], [['callback', 'Callback URL', '', false, true], ['client_id', 'Client ID', 'GitHub OAuth Client ID'], ['client_secret', 'Client secret', 'GitHub OAuth client secret', true]]]
   };
   const rowDefs = [
     ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider'],
-    ['chat', 'Chat', ['slack'], 'Chat provider']
+    ['chat', 'Chat', ['slack'], 'Chat provider'], ['signin', 'GitHub sign-in', ['signin'], '']
   ];
   const providerName = (name) => specs[name][0].split(' · ').pop();
   function render(data, picked = {}) {
@@ -277,26 +234,30 @@ function providerSetup() {
       } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
-    const cards = rowDefs.map(([kind, label, options, aria]) => {
+    const cards = rowDefs.filter(([kind]) => kind !== 'signin' || data.signin).map(([kind, label, options, aria]) => {
+      const isSignin = kind === 'signin';
       const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github') : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
-      const picker = h('select.in', { 'aria-label': aria }, ...options.map((name) => h('option', {
+      const picker = isSignin ? null : h('select.in', { 'aria-label': aria }, ...options.map((name) => h('option', {
         value: name, selected: name === initial, text: kind === 'tickets' && name === 'github' ? 'GitHub Issues' : providerName(name) })));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
-      const tag = kind === 'chat' ? 'Optional' : 'Required';
-      const headIcon = providerHead(label, initial, tag), rowStatus = h('span', { 'data-provider-status': '' });
+      const tag = kind === 'chat' || isSignin ? 'Optional' : 'Required';
+      const headIcon = providerHead(label, isSignin ? 'github' : initial, tag), rowStatus = h('span', { 'data-provider-status': '' });
       const forms = {};
       let open = null, apply = null;
-      const toggle = toggleButton('Configure', () => { open = open === picker.value ? null : picker.value; sync(); });
-      const { row, card } = providerCard(kind, headIcon, picker, rowStatus, toggle);
+      const current = () => (picker ? picker.value : options[0]);
+      const toggle = toggleButton('Configure', () => { open = open === current() ? null : current(); sync(); });
+      const { row, card } = providerCard(kind, headIcon, picker || h('span', { text: 'OAuth login' }), rowStatus, toggle);
       for (const name of options) {
         const state = stateOf(name), status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
-        const form = formShell(...(!shared ? specs[name][1] : [
-          h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.') ]));
+        const intro = shared ? [h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')]
+          : isSignin ? [...specs[name][1], actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', state.callback || ''))]
+          : specs[name][1];
+        const form = formShell(...intro);
         const inputs = {};
         let pem = '';
-        if (!shared) for (const [key, fieldLabel, placeholder, secret] of specs[name][2]) {
+        if (!shared) for (const [key, fieldLabel, placeholder, secret, ro] of specs[name][2]) {
           if (key === 'pem') {
             const file = h('input.in', { type: 'file', accept: '.pem', 'aria-label': fieldLabel });
             file.onchange = async () => {
@@ -307,11 +268,12 @@ function providerSetup() {
             form.append(providerField(fieldLabel, file));
             continue;
           }
-          const input = inputs[key] = key === 'users'
+          const input = key === 'users'
             ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none' })
-            : fieldInput({ type: secret ? 'password' : 'text',
-                placeholder: secret && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
-                value: state.fields[key] || '', autocapitalize: 'none' });
+            : fieldInput({ type: secret ? 'password' : 'text', readOnly: !!ro, autocomplete: isSignin && secret ? 'new-password' : 'off',
+                placeholder: secret && !isSignin && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
+                value: key === 'callback' ? (state.callback || '') : (state.fields?.[key] || ''), autocapitalize: 'none' });
+          if (!ro) inputs[key] = input;
           if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}')).map(([id, login]) => `${id}=${login}`).join('\n');
           form.append(providerField(fieldLabel, input));
         }
@@ -330,9 +292,9 @@ function providerSetup() {
           }
           submit(name, action, fields, status);
         };
-        const actions = name === 'model' ? [] : [button('Test connection', () => send('test'))];
-        if (!shared) actions.push(button(name === 'model' ? 'Save' : state.configured ? 'Save changes' : 'Connect', () => send('connect'), true));
-        if (state.configured && !shared && name !== 'model') actions.push(button('Disconnect', () => submit(name, 'disconnect', {}, status)));
+        const actions = name === 'model' || isSignin ? [] : [button('Test connection', () => send('test'))];
+        if (!shared) actions.push(button(name === 'model' || isSignin ? 'Save' : state.configured ? 'Save changes' : 'Connect', () => send(isSignin ? 'save' : 'connect'), true));
+        if (state.configured && !shared && name !== 'model') actions.push(button(isSignin ? 'Disable' : 'Disconnect', () => submit(name, isSignin ? 'disable' : 'disconnect', {}, status)));
         form.append(actionBar(...actions), status);
         forms[name] = form;
       }
@@ -341,12 +303,13 @@ function providerSetup() {
         row.append(apply);
       }
       const sync = () => {
-        const choice = options.includes(picker.value) ? picker.value : active, state = stateOf(choice);
-        headIcon.replaceChildren(brandIcon(choice), h('span', { text: label }), providerTag(tag));
+        const choice = options.includes(current()) ? current() : active, state = stateOf(choice);
+        headIcon.replaceChildren(brandIcon(isSignin ? 'github' : choice), h('span', { text: label }), providerTag(tag));
         rowStatus.title = state.env ? 'Active from TF_MODEL_UPSTREAM. Save an override below.' : state.mounted ? 'Configured when the factory was installed.' : '';
-        rowStatus.textContent = state.env ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
+        rowStatus.textContent = isSignin ? (state.state || (state.disabled ? 'Disabled' : state.configured ? 'Saved' : 'Not set up'))
+          : state.env ? `Configured (env · ${state.env.name && state.env.name !== state.env.host ? state.env.name + '/' + state.env.host : state.env.host})`
           : state.configured ? 'Configured' : 'Not set up';
-        toggle.textContent = state.configured ? 'Configure' : 'Set up';
+        toggle.textContent = state.configured || state.disabled ? 'Configure' : 'Set up';
         toggle.setAttribute('aria-expanded', String(open === choice));
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
         if (apply) {
@@ -354,35 +317,12 @@ function providerSetup() {
           apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : providerName(choice)) + ' for ' + kind;
         }
       };
-      picker.addEventListener('change', () => { open = null; sync(); });
+      picker?.addEventListener('change', () => { open = null; sync(); });
       sync();
       card.append(...Object.values(forms));
       return card;
     });
-    const signin = data.signin;
-    const signinCard = signin && (() => {
-      const configured = signin.configured;
-      const stateLabel = signin.state || (signin.disabled ? 'Disabled' : configured ? (signin.mounted ? 'Mounted' : 'Saved') : 'Not set up');
-      const rowStatus = h('span', { 'data-provider-status': '' }, stateLabel), form = formShell();
-      const callback = fieldInput({ type: null, value: signin.callback || '', readOnly: true, 'aria-label': 'Callback URL', autocomplete: null });
-      const clientId = fieldInput({ type: null, value: signin.fields?.client_id || '', placeholder: 'GitHub OAuth Client ID' });
-      const secret = fieldInput({ type: 'password', value: '', placeholder: 'GitHub OAuth client secret', autocomplete: 'new-password' });
-      const status = h('p.hint', { role: 'status' });
-      const disable = configured ? button('Disable', () => submit('signin', 'disable', {}, status)) : null;
-      const save = button('Save', () => submit('signin', 'save', { client_id: clientId.value, client_secret: secret.value }, status), true);
-      form.append(
-        h('p', 'Create a GitHub OAuth App under Developer settings and register the callback URL exactly. Client ID and secret here are for user sign-in, not the repository App ID or .pem key used by Code. Allowed logins sign in as members; TF_GITHUB_ADMIN maps one to admin. Keep a local admin for recovery.'),
-        actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', signin.callback || '')),
-        providerField('Callback URL', callback), providerField('Client ID', clientId), providerField('Client secret', secret),
-        actionBar(save, disable), status);
-      const toggle = toggleButton(configured || signin.disabled ? 'Configure' : 'Set up', () => {
-        form.hidden = !form.hidden;
-        toggle.setAttribute('aria-expanded', String(!form.hidden));
-      });
-      const { card } = providerCard('signin', providerHead('GitHub sign-in', 'github', 'Optional'), h('span', { text: 'OAuth login' }), rowStatus, toggle, [form]);
-      return card;
-    })();
-    rows.replaceChildren(...cards, ...(signinCard ? [signinCard] : []));
+    rows.replaceChildren(...cards);
     const code = data.code || 'github';
     if (!(data[code] && data[code].configured)) notice.textContent = 'Set up a code host before starting work.';
     else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured))

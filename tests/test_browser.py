@@ -768,9 +768,9 @@ def test_ticket_markdown_on_phone(system, tmp_path):
             }""")
             page.locator("textarea.composer-input").fill("Pending <img src=x onerror=alert(1)> and `code`")
             page.locator("button.composer-send").click()
-            pending = page.locator(".thread-msg.is-sending .msg-text")
-            expect(pending).to_contain_text("Pending <img src=x onerror=alert(1)> and `code`")
-            assert not pending.locator("img").count() and not pending.locator("code").count()
+            expect(page.locator("button.composer-send")).to_be_disabled()
+            expect(page.locator("textarea.composer-input")).to_have_value("Pending <img src=x onerror=alert(1)> and `code`")
+            assert not page.locator(".thread-msg img").count()
             assert not errors
             page.reload()
             fits(page)
@@ -1088,9 +1088,9 @@ def test_waiting_for_contact_shows_queued_shelf_detail_and_stop(system, tmp_path
             expect(queued.locator(".row")).to_have_attribute("data-ticket", "7")
             expect(queued.locator(".shelf-count")).to_have_text("1")
             expect(page.locator('.shelf[data-shelf="working"] .row')).to_have_count(0)
-            with page.expect_response(lambda response: "/api/stream?ticket=7" in response.url) as stream:
+            with page.expect_response(lambda response: "/api/output?ticket=7" in response.url) as out:
                 page.goto(origin + "/t/7")
-            assert stream.value.ok
+            assert out.value.ok
             expect(page.locator(".composer-status-text")).to_have_text("Queued")
             tracker = page.locator("[data-tracker]")
             expect(tracker.locator('.tracker-step[data-step="wf_s0"]')).to_have_attribute("data-state", "pending")
@@ -1449,25 +1449,18 @@ def test_admin_label_multiselect_and_drafts(system, tmp_path):
             expect(phone.get_by_text(warning)).to_be_visible()
             expect(ptoggle).to_be_visible()
             expect(ppanel).to_be_hidden()
-            expect(ppicker.locator("button:visible")).to_have_count(1)
             expect(ppicker.locator(".label-picker-value")).to_contain_text(first)
             expect(ppicker.locator(".label-picker-more")).to_be_hidden()
             assert ptoggle.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
             fits(phone)
             ptoggle.click()
-            psearch = ppicker.locator(".label-picker-search")
-            expect(psearch).to_be_focused()
             expect(ppicker.locator(".label-option:visible")).to_have_count(100)
             assert ppicker.locator(".label-options").evaluate(
                 "el => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto'")
             expect(phone.locator(".save-state")).to_have_text("No unsaved changes")
-            psearch.fill("label-002")
-            expect(ppicker.locator(".label-option:visible")).to_have_count(1)
-            expect(phone.locator(".save-state")).to_have_text("No unsaved changes")
             fits(phone)
-            phone.keyboard.press("Escape")
+            ptoggle.click()
             expect(ppanel).to_be_hidden()
-            expect(ptoggle).to_be_focused()
 
             page = login(browser, origin, "alex", 1280, errors)
             page.goto(origin + "/admin")
@@ -1477,7 +1470,6 @@ def test_admin_label_multiselect_and_drafts(system, tmp_path):
             panel = picker.locator(".label-picker-panel")
             expect(toggle).to_be_visible()
             expect(panel).to_be_hidden()
-            expect(picker.locator("button:visible")).to_have_count(1)
             expect(picker.locator(".label-picker-value")).to_contain_text(first)
             expect(picker.locator(".label-picker-value")).to_contain_text(second)
             expect(picker.locator(".label-picker-more")).to_be_hidden()
@@ -1501,52 +1493,23 @@ def test_admin_label_multiselect_and_drafts(system, tmp_path):
             draft.fill("2")
             expect(page.locator(".save-state")).to_have_text("Unsaved changes")
             toggle.click()
-            search = picker.locator(".label-picker-search")
             expect(panel).to_be_visible()
-            expect(search).to_be_focused()
             expect(picker.locator(".label-option:visible")).to_have_count(100)
             fits(page)
-            search.fill("label-002")
-            expect(picker.locator(".label-option:visible")).to_have_count(1)
-            expect(picker.locator(".label-option:visible")).to_contain_text("label-002")
-            search.fill("missing-label")
-            expect(picker.locator(".label-picker-empty")).to_be_visible()
-            expect(picker.locator(".label-picker-empty")).to_have_text("No labels match your search.")
-            expect(picker.locator(".label-option:visible")).to_have_count(0)
-            search.fill("label-002")
-            search.press("ArrowDown")
-            option = picker.locator('.label-option:not([hidden]) input[name="labels"]')
-            expect(option).to_be_focused()
-            page.keyboard.press("Space")
+            option = picker.locator('input[name="labels"][value="label-002"]')
+            option.check()
             expect(option).to_be_checked()
             expect(picker.locator(".label-picker-more")).to_be_visible()
             expect(picker.locator(".label-picker-more")).to_have_text("+1")
-            search.focus()
-            search.press("Enter")
-            expect(panel).to_be_visible()
             assert posts == []
             assert node.settings()["labels"] == [first, second]
             assert node.state()["tickets"] == []
-            page.keyboard.press("Escape")
-            expect(panel).to_be_hidden()
-            expect(toggle).to_be_focused()
 
-            toggle.click()
-            expect(search).to_be_focused()
-            draft.click()
-            expect(panel).to_be_hidden()
-            expect(draft).to_be_focused()
-
-            toggle.click()
-            search.fill("label-003")
-            hidden = picker.locator('input[name="labels"][value="label-002"]')
-            expect(hidden).to_be_checked()
-            expect(hidden).to_be_hidden()
             page.locator(".admin-save").click()
             expect(page.locator("#form-summary")).to_be_visible()
             expect(page.locator("#form-summary")).to_contain_text("Choose labels from the current ticket source.")
             expect(draft).to_have_value("2")
-            expect(hidden).to_be_checked()
+            expect(option).to_be_checked()
             expect(picker.locator('input[name="labels"][value="' + first + '"]')).to_be_checked()
             expect(page.locator(".save-state")).to_have_text("Unsaved changes")
             expect(page.locator(".admin-save")).to_be_enabled()
@@ -2009,14 +1972,14 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
         c.execute("UPDATE jobs SET spent=0.184, reserved=0.006")
     node.tick()
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         if method == "GET":
             return nullcontext(httpx.Response(200, json={"data": [{
                 "id": "deepseek/deepseek-v4.1-flash",
                 "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     gate = create_gate(pool, {"TF_MODEL_KEY": "gate-key",
                               "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant

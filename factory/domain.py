@@ -1,10 +1,13 @@
 """Pure ticket projection and workflow policy."""
+import math
 import re
 from datetime import datetime
 
 import yaml
 
 ACTIVE = {"queued", "running", "publishing"}
+SECRET_RE = re.compile(r"\b(?:eyJ[\w-]*\.[\w-]+\.[\w-]+|(?:gh[pousr]_|github_pat_|sk-|tf_)[\w.~:/+=-]+|(?i:bearer)\s+([\w.~:/+=-]+))")
+GENERATED_DIRS = {".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 DEFAULT_STEPS = [
     {"name": "Plan", "do": "Read the ticket and repository. Plan or ask one question.", "read_only": True},
     {"name": "Implement", "do": "Implement the approved request, test and report the change."},
@@ -15,6 +18,77 @@ DEFAULT_REVIEW = {"name": "PR Review", "do": "Review the ticket and final diff r
 def valid_model(value):
     return isinstance(value, str) and len(value) <= 160 and bool(
         re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
+
+
+def parse_pos_int(raw, default=None):
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw < 2**63:
+        return raw
+    value = (raw or "").strip() if isinstance(raw, str) else ""
+    if value.isascii() and value.isdecimal() and len(value) <= 19 and 0 < int(value) < 2**63:
+        return int(value)
+    return default
+
+
+def missing_setup(status):
+    ok = lambda name: bool((status.get(name) or {}).get("configured"))
+    tickets = status.get("tickets", "github")
+    tickets = ok("github") and (ok("linear") or ok("jira")) if tickets == "both" else ok(tickets)
+    return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))), ("model", ok("model"))) if not r]
+
+
+def safe_path(path):
+    if (not isinstance(path, str) or path.startswith(":") or re.search(r"[\x00-\x1f\\\x7f]", path)
+            or any(p.lower() in ("", ".", "..", ".git") for p in path.split("/"))):
+        raise ValueError("Unsafe repository path.")
+    return path
+
+
+def generated_path(path):
+    parts = path.split("/")
+    return (any(p in GENERATED_DIRS or p.endswith(".egg-info") for p in parts)
+            or path.endswith((".pyc", ".pyo")) or parts[-1] in (".coverage", ".DS_Store"))
+
+
+def _redact(match):
+    token = (match.group(1) or "").rstrip(".")
+    return "[redacted]" if not token or len(token) >= 12 or re.search(r"\d|[_.\-:/+=]", token) else match.group(0)
+
+
+def scrub_secrets(value, secrets, *, reject_null=False):
+    if isinstance(value, str):
+        if reject_null:
+            if "\x00" in value:
+                raise ValueError("Null byte in string.")
+            value.encode()
+        for secret in secrets:
+            value = value.replace(secret, "[redacted]")
+        return SECRET_RE.sub(_redact, value)
+    if isinstance(value, list):
+        return [scrub_secrets(v, secrets, reject_null=reject_null) for v in value]
+    if isinstance(value, dict):
+        return {scrub_secrets(k, secrets, reject_null=reject_null): scrub_secrets(v, secrets, reject_null=reject_null)
+                for k, v in value.items()}
+    return value
+
+
+def validate_settings(fields, repo=None):
+    if repo is not None and str(fields.get("repo", repo)).strip() != repo:
+        return "repo", "The repository cannot be changed here."
+    if "max_concurrent" in fields and not parse_pos_int(fields["max_concurrent"]):
+        return "max_concurrent", "Enter a whole number of at least one."
+    for key in ("check_timeout_s", "step_timeout_s"):
+        if key in fields:
+            val = parse_pos_int(fields[key])
+            if not val or val > 86400:
+                return key, "Enter a whole number from 1 to 86400 seconds."
+    if "spend_limit_usd" in fields:
+        try:
+            limit = float(fields["spend_limit_usd"])
+            if not (math.isfinite(limit) and limit > 0):
+                raise ValueError
+        except (TypeError, ValueError):
+            return "spend_limit_usd", "Enter an amount above zero."
+    return None
 
 
 def workflow(text, defaults=None):
@@ -165,9 +239,11 @@ def view(t, waiting=False, can_reopen=True):
     done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
     group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
-    public = {k: v for k, v in t.items() if k not in ("task", "resume", "approval", "sent", "last_comment", "external_id", "external_source")}
+    public = {k: v for k, v in t.items() if k not in ("task", "resume", "approval", "sent", "last_comment", "external_id", "external_source", "cleared_by_user")}
     if waiting:
         public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
+    if t.get("dismissed") and t.get("cleared_by_user"):
+        public["summary"] = "Cleared by you."
     return dict(public, group=group, status="running" if status == "publishing" else status,
                 can_answer=status == "question", can_stop=active, can_close=opened,
                 can_reopen=can_reopen and status == "closed", can_dismiss=group == "needs",

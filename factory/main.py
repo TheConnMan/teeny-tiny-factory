@@ -17,7 +17,6 @@ from .github import GitHub
 from .hooks import hooks
 from .jira import JiraTracker
 from .linear import Linear
-from .notifications import Slack
 from .publish import Publisher
 from .providers import Providers, model_url
 from .slack import SlackBot
@@ -147,9 +146,7 @@ def main():
                           min_size=2, max_size=16, timeout=5, check=ConnectionPool.check_connection)
     store = Store(pool)
     providers = provider_store(pool, config, secret)
-    slack_url = secret("slack-webhook")
-    slack = Slack(slack_url, config["TF_PUBLIC_URL"]) if slack_url else None
-    engine = Engine(store, None, None, None, Cluster(config), config, notifications=bool(slack))
+    engine = Engine(store, None, None, None, Cluster(config), config)
     refresh_providers(engine, providers, config.get("TF_PUBLIC_URL", ""))
     app = create_app(engine, pool, config, providers)
     webhook = secret("webhook-secret").encode()
@@ -159,8 +156,6 @@ def main():
     if webhook or linear_hook or jira_hook or bb_hook:
         signed = hooks(store, engine.repo, webhook, linear_hook, jira_hook, bb_hook)
         Thread(target=serve, args=(signed,), kwargs=dict(port=8083, threads=4), daemon=True).start()
-    if slack:
-        Thread(target=loop, args=(lambda: store.deliver(slack), 1), daemon=True).start()
 
     def listen():
         if bot := engine.slack_bot:
@@ -204,7 +199,7 @@ def main():
         Thread(target=loop, args=(step, delay), daemon=True).start()
     gate = create_gate(pool, config, providers)
     Thread(target=serve, args=(gate,), kwargs=dict(port=8081, threads=12), daemon=True).start()
-    serve(app, port=8080, threads=144, connection_limit=512, expose_tracebacks=False)
+    serve(app, port=8080, threads=32, connection_limit=512, expose_tracebacks=False)
 
 
 if __name__ == "__main__":
