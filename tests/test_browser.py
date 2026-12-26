@@ -1972,14 +1972,14 @@ def test_pending_reservation_stays_out_of_rendered_spend(system, tmp_path, monke
         c.execute("UPDATE jobs SET spent=0.184, reserved=0.006")
     node.tick()
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         if method == "GET":
             return nullcontext(httpx.Response(200, json={"data": [{
                 "id": "deepseek/deepseek-v4.1-flash",
                 "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     gate = create_gate(pool, {"TF_MODEL_KEY": "gate-key",
                               "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant

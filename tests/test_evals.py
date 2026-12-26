@@ -363,7 +363,7 @@ def case_spend_limit_blocks_model_request(ws, monkeypatch):
         upstream_calls.append(1)
         raise AssertionError("upstream must not be called when budget is exceeded")
 
-    monkeypatch.setattr("httpx.stream", blocked)
+    monkeypatch.setattr("httpx.Client.stream", blocked)
     client = ws.gate_client(
         key,
         {"TF_MODEL_KEY": "private-key", "TF_MODEL_UPSTREAM": "https://mock.invalid/v1/"},

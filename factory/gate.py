@@ -297,9 +297,12 @@ def upstream(providers, base, key, encoded, deadline):
     else:
         targets = [(base + "/chat/completions", headers, {})]
     for i, (url, hdrs, ext) in enumerate(targets):
+        remaining = end - time.time()
+        if remaining <= 0:
+            abort(401)
         try:
-            with httpx.stream("POST", url, content=encoded, headers=hdrs, extensions=ext,
-                              timeout=remaining, trust_env=False) as response:
+            with (httpx.Client(trust_env=False, timeout=remaining) as client,
+                  client.stream("POST", url, content=encoded, headers=hdrs, extensions=ext) as response):
                 if not 200 <= response.status_code < 300:
                     abort(429 if response.status_code == 429 else 502)
                 raw = bytearray()

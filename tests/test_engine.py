@@ -1532,6 +1532,11 @@ def test_removed_start_label_stops_queued_ticket_before_claim(system):
     ticket = a.state()["tickets"][0]
     assert ticket["status"] == "stopped" and ticket["dismissed"]
     assert ticket["summary"] == "Start label removed."
+    a.action("dismiss", None, {"tickets": [7]}, "alex")
+    assert a.state()["tickets"][0]["summary"] == "Cleared by you."
+    a.action("undo", None, {"tickets": [7]}, "alex")
+    assert a.state()["tickets"][0]["summary"] == "Start label removed."
+    a.action("dismiss", None, {"tickets": [7]}, "alex")
     assert ticket["group"] == "done" and ticket["ended_at"] > 0
     a.tick()
     assert not jobs.started
@@ -1883,14 +1888,14 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     assert ticket["cost_usd"] == pytest.approx(0.184)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         if method == "GET":
             return nullcontext(httpx.Response(200, json={"data": [{
                 "id": "deepseek/deepseek-v4.1-flash",
                 "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     gate = create_gate(pool, {"TF_MODEL_KEY": "gate-key",
                               "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant

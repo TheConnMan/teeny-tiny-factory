@@ -665,6 +665,6 @@ export async function sendAnswer(n) {
   }
   S.answerErrors.set(n, res?.error || 'The server did not answer.');
   refreshInbox();
-  syncComposerDraft(n, text, { focus: true });
+  if (!getDraft(n)) syncComposerDraft(n, text, { focus: true });
   showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
 }

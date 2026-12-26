@@ -234,9 +234,11 @@ def view(t, waiting=False, can_reopen=True):
     done = status in ("merged", "closed", "stopped", "no_pr") or t.get("dismissed")
     group = "queued" if status == "queued" else "working" if active else "done" if done else "ci" if status == "waiting_ci" else "needs"
     dirty = bool(t.get("conflict"))
-    public = {k: v for k, v in t.items() if k not in ("task", "resume", "approval", "sent", "last_comment", "external_id", "external_source")}
+    public = {k: v for k, v in t.items() if k not in ("task", "resume", "approval", "sent", "last_comment", "external_id", "external_source", "cleared_by_user")}
     if waiting:
         public["steps"] = [dict(s, state="pending") if s.get("state") == "live" else s for s in t.get("steps", [])]
+    if t.get("dismissed") and t.get("cleared_by_user"):
+        public["summary"] = "Cleared by you."
     return dict(public, group=group, status="running" if status == "publishing" else status,
                 can_answer=status == "question", can_stop=active, can_close=opened,
                 can_reopen=can_reopen and status == "closed", can_dismiss=group == "needs",

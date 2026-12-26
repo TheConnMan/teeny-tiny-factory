@@ -706,8 +706,12 @@ class Engine:
         reader = getattr(self.host, "commits", None)
         if not merges or not callable(reader):
             return
+        hw = self.store.get("commit_high_water")
         try:
-            rows = reader()
+            try:
+                rows = reader(stop_sha=hw)
+            except TypeError:
+                rows = reader()
         except Exception:
             return
         rows = [
@@ -715,7 +719,6 @@ class Engine:
                  message=r.get("message") or ((r.get("commit") or {}).get("message")) or r.get("title") or "")
             for r in (rows or []) if isinstance(r, dict)
         ]
-        hw = self.store.get("commit_high_water")
         if rows and rows[0]["sha"]:
             self.store.put(c, "commit_high_water", rows[0]["sha"])
         for row in rows:

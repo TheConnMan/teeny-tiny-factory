@@ -152,7 +152,7 @@ def test_model(gate, pool, monkeypatch):
             200, json={"choices": [KEY], "usage": {"prompt_tokens": 20, "completion_tokens": 2}}
         )
 
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(respond(*a, **kw)))
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(respond(*a, **kw)))
     assert gate.post(CHAT, json=dict(PROMPT, model="other")).status_code == 403
     assert gate.post(CHAT, json=dict(PROMPT, n=2)).status_code == 400
     assert gate.post(CHAT, json=dict(PROMPT, max_tokens=99999)).json["choices"] == ["[redacted]"]
@@ -176,7 +176,7 @@ def test_model_preserves_ids_verbatim(gate, pool, monkeypatch):
         seen.append(payload["model"])
         return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
 
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(respond(*a, **kw)))
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(respond(*a, **kw)))
     for rejected in ("gpt-4.1", "claude-3.5-sonnet", "legacy-plan", "cpa/openai/gpt-4.1"):
         assert gate.post(CHAT, json=dict(PROMPT, model=rejected)).status_code == 403
     for accepted in ("openai/gpt-4.1", "anthropic/claude-3.5-sonnet", "cpa/legacy-plan"):
@@ -185,7 +185,7 @@ def test_model_preserves_ids_verbatim(gate, pool, monkeypatch):
 
 
 def test_upstream_failure(gate, monkeypatch):
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(503, text=KEY)))
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(httpx.Response(503, text=KEY)))
     reply = gate.post(CHAT, json=PROMPT)
     assert reply.status_code == 502 and KEY.encode() not in reply.data
     assert gate.post(CHAT, json=PROMPT).status_code == 402
@@ -194,14 +194,14 @@ def test_upstream_failure(gate, monkeypatch):
 def test_stream(gate, monkeypatch):
     chunk = json.dumps({"choices": [{"delta": {"content": KEY}}]})
     response = httpx.Response(200, text=f"data: {chunk}\n\ndata: [DONE]\n\n")
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(response))
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(response))
     reply = gate.post(CHAT, json=dict(PROMPT, model="code", stream=True))
     assert reply.mimetype == "text/event-stream" and KEY.encode() not in reply.data
     assert b"[redacted]" in reply.data and reply.data.endswith(b"[DONE]\n\n")
 
 
 def test_limits(gate, monkeypatch):
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: pytest.fail("unexpected upstream request"))
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: pytest.fail("unexpected upstream request"))
     media = [{"role": "user", "content": [{"type": "image_url"}]}]
     assert gate.post(CHAT, json=dict(PROMPT, messages=media)).status_code == 400
     assert gate.post(CHAT, json=dict(PROMPT, model="other/plan")).status_code == 403
@@ -213,12 +213,12 @@ def test_httpx_upstream_status_and_body_limit(gate, pool, monkeypatch):
     import factory.gate as module
 
     for status, expected in ((429, 429), (503, 502)):
-        monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(status)))
+        monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(httpx.Response(status)))
         assert gate.post(CHAT, json=PROMPT).status_code == expected
         with pool.connection() as c:
             c.execute("UPDATE jobs SET reserved=0, spent=0")
     body = b"x" * (module.MAX_BODY + 1)
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(200, content=body)))
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(httpx.Response(200, content=body)))
     assert gate.post(CHAT, json=PROMPT).status_code == 502
 
 
@@ -234,8 +234,8 @@ def test_gate_http_rejection_reasons_are_fixed_and_non_secret(gate, pool, monkey
         (503, 502, "upstream model error"),
     ):
         monkeypatch.setattr(
-            httpx, "stream",
-            lambda *a, **kw: nullcontext(httpx.Response(status, text=GRANT + " " + KEY + " upstream-body-secret")),
+            httpx.Client, "stream",
+            lambda self, *a, **kw: nullcontext(httpx.Response(status, text=GRANT + " " + KEY + " upstream-body-secret")),
         )
         cases.append((gate.post(CHAT, json=PROMPT), expected, reason))
         with pool.connection() as c:
@@ -285,11 +285,11 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     resp_body = json.dumps({"choices": [{"message": {"content": "saved-provider-key"}}],
                             "usage": {"prompt_tokens": 2, "completion_tokens": 1}}).encode()
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         seen.append((method, url, kwargs))
         return nullcontext(httpx.Response(status[0], content=resp_body))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     config = dict(TF_PROVIDER_KEY="provider-secret-" * 3, TF_MODEL_KEY=KEY,
                   TF_MODEL_UPSTREAM="https://legacy.invalid/v1")
     gate = create_gate(pool, config, providers).test_client()
@@ -331,7 +331,7 @@ def test_saved_model_provider_routes_payload_redacts_and_blocks_unsafe_destinati
     # The legacy path remains on the deployment endpoint without validation.
     with pool.connection() as c:
         c.execute("UPDATE provider_settings SET version=0,payload=NULL")
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(httpx.Response(
         200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))
     assert gate.post(CHAT, json=dict(PROMPT, model="openai/gpt-4.1")).status_code == 200
 
@@ -367,13 +367,13 @@ def test_pinned_provider_route_keeps_running_job_on_old_endpoint_and_key(pool, m
 
     seen = []
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         seen.append((method, url, kwargs))
         return nullcontext(httpx.Response(200, json={
             "choices": [{"message": {"content": "old-provider-key new-provider-key"}}],
             "usage": {"prompt_tokens": 2, "completion_tokens": 1}}))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     gate = create_gate(pool, dict(TF_PROVIDER_KEY="provider-secret-" * 3, TF_MODEL_KEY=KEY,
                                   TF_MODEL_UPSTREAM="https://legacy.invalid/v1"), providers).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
@@ -416,13 +416,13 @@ def test_pinned_deployment_route_survives_first_provider_setup(pool, monkeypatch
 
     calls = []
 
-    def stream(method, url, **kwargs):
+    def stream(self, method, url, **kwargs):
         calls.append((method, url, kwargs))
         return nullcontext(httpx.Response(200, json={
             "choices": [{"message": {"content": "saved-provider-key " + KEY}}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1}}))
 
-    monkeypatch.setattr(httpx, "stream", stream)
+    monkeypatch.setattr(httpx.Client, "stream", stream)
     gate = create_gate(pool, dict(TF_MODEL_KEY=KEY, TF_MODEL_UPSTREAM="https://legacy.invalid/v1"),
                        providers).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
@@ -442,11 +442,11 @@ def test_pinned_transport_enforces_body_limit_and_headers(pool, monkeypatch):
     _openrouter_job(pool, task)
     seen = []
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         seen.append((method, url, kwargs))
         return nullcontext(httpx.Response(200, content=b"x" * (module.MAX_BODY + 1)))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     config = dict(TF_PROVIDER_KEY="provider-secret-" * 3, TF_MODEL_KEY=KEY,
                   TF_MODEL_UPSTREAM="https://legacy.invalid/v1")
     gate = create_gate(pool, config, providers).test_client()
@@ -492,7 +492,7 @@ def _openrouter(pool, monkeypatch, task, catalog=CATALOG, complete=None, spent=0
     _openrouter_job(pool, task, spent, reserved)
     calls = []
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         calls.append((method, url, kwargs))
         if method == "GET":
             assert url == OR_BASE + "/models"
@@ -508,7 +508,7 @@ def _openrouter(pool, monkeypatch, task, catalog=CATALOG, complete=None, spent=0
             raise result
         return nullcontext(result)
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     app = create_gate(pool, {"TF_MODEL_KEY": KEY, "TF_MODEL_UPSTREAM": OR_BASE})
     client = app.test_client()
     client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
@@ -666,11 +666,11 @@ def test_admin_openrouter_provider_uses_pinned_completion_transport(pool, monkey
     _openrouter_job(pool, task)
     seen = []
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         seen.append((method, url, kwargs))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.002}}))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     gate = create_gate(pool, dict(TF_MODEL_KEY=KEY, TF_MODEL_UPSTREAM="https://legacy.invalid/v1"),
                        providers).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + GRANT
@@ -689,10 +689,75 @@ def test_admin_openrouter_provider_uses_pinned_completion_transport(pool, monkey
 
 
 def test_gate_rejection_logs_status(gate, pool, monkeypatch):
-    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(httpx.Response(503, text=KEY + " upstream-private-body")))
+    monkeypatch.setattr(httpx.Client, "stream", lambda self, *a, **kw: nullcontext(httpx.Response(503, text=KEY + " upstream-private-body")))
     reply = gate.post(CHAT, json=PROMPT)
     assert reply.status_code == 502 and reply.json == {"error": "Request rejected"}
     with pool.connection() as c:
         rows = c.execute("SELECT kind,body FROM logs WHERE kind='gate' ORDER BY seq").fetchall()
     assert len(rows) == 1 and rows[0]["body"] == "Gate rejected request (HTTP 502)"
     assert KEY not in rows[0]["body"] and "upstream-private-body" not in rows[0]["body"]
+
+
+def test_upstream_real_httpx_tls_hostname_pinning(tmp_path, monkeypatch):
+    import datetime
+    import http.server
+    import ssl
+    import threading
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    from werkzeug.exceptions import HTTPException
+    from factory.gate import upstream
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pinned.example")])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=1))
+            .not_valid_after(now + datetime.timedelta(hours=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("pinned.example")]), critical=False)
+            .sign(key, hashes.SHA256()))
+    cert_file, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
+    seen_hosts = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen_hosts.append((self.headers.get("Host"), self.path))
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices":[]}')
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client_ctx = ssl.create_default_context(cafile=str(cert_file))
+    orig_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: orig_client(*a, verify=client_ctx, **kw))
+
+    class FakeProviders:
+        invalid = ValueError
+        def __init__(self, host): self._host = host
+        def model_target(self, raw): return self._host, port, "/v1/chat/completions"
+        def model_addresses(self, host, p): return ["127.0.0.1"]
+
+    try:
+        raw = upstream(FakeProviders("pinned.example"), "https://pinned.example/v1", "k", b"{}", time.time() + 10)
+        assert raw == b'{"choices":[]}'
+        assert seen_hosts == [(f"pinned.example:{port}", "/v1/chat/completions")]
+        with pytest.raises(HTTPException) as exc:
+            upstream(FakeProviders("wrong.example"), "https://wrong.example/v1", "k", b"{}", time.time() + 10)
+        assert exc.value.code == 502
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -69,7 +69,7 @@ export const S = {
   shelves: { review: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
-  poll: { timer: null, ticket: null, running: false, disconnected: false },
+  poll: { timer: null, ticket: null, running: false, disconnected: false }, actionGen: 0,
   liveFlushPending: false, toastTimer: null, rowErrors: new Map(), foldState: {}, workOpen: {},
   quick: { query: '', active: 0, items: [] },
   answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
@@ -501,7 +501,8 @@ function announceChange(prev, next) {
 }
 
 export async function fetchJson(url, opts = {}) {
-  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', ...opts });
+  const signal = opts.signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined);
+  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', ...opts, ...(signal ? { signal } : {}) });
   if (res.status === 401) { location.href = '/login'; return { status: 401, data: null, res }; }
   if (res.status === 304) return { status: 304, data: null, res };
   if (!res.ok) throw new Error('Server answered ' + res.status);
@@ -509,11 +510,17 @@ export async function fetchJson(url, opts = {}) {
 }
 
 export async function loadState(opts = {}) {
+  const gen = S.actionGen;
   try {
     const headers = (!opts.force && S.etag) ? { 'If-None-Match': S.etag } : {};
     const { status, data: json, res } = await fetchJson('/api/state', { headers });
     if (status === 401) return false;
-    if (status === 304) return true;
+    const wasDisc = S.poll.disconnected;
+    S.poll.disconnected = false;
+    const notice = $('.connection');
+    if (notice) notice.hidden = true;
+    if (status === 304) { if (wasDisc) updateChrome(); return true; }
+    if (!opts.force && S.actionGen !== gen) return true;
     const etag = res.headers.get('ETag');
     if (etag) S.etag = etag;
     const prev = S.data;
@@ -526,9 +533,6 @@ export async function loadState(opts = {}) {
     if (prev && !opts.initial) announceChange(prev, json);
     updateChrome();
     if (!opts.initial) refreshInbox();
-    S.poll.disconnected = false;
-    const notice = $('.connection');
-    if (notice) notice.hidden = true;
     return true;
   } catch {
     S.poll.disconnected = true;
@@ -794,6 +798,7 @@ function onPopState() {
 
 export function replaceTicket(n, ticket) {
   if (!S.data || !ticket) return;
+  S.actionGen++;
   const idx = S.data.tickets.findIndex((x) => x.number === n);
   if (idx >= 0) S.data.tickets[idx] = ticket;
 }

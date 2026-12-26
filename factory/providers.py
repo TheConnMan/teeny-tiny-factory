@@ -84,20 +84,22 @@ class Providers:
         self.jira, self.bitbucket = jira, bitbucket
         self.box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(
             b"factory/providers/v1\0" + key.encode()).digest())) if len(key) >= 32 else None
-        with pool.connection() as c:
+        with pool.connection() as c, c.transaction():
             c.execute("SELECT pg_advisory_xact_lock(74129004)")
+            c.execute("SELECT pg_advisory_xact_lock(74129005)")
             c.execute("""CREATE TABLE IF NOT EXISTS provider_settings (
                 singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea)""")
             c.execute("INSERT INTO provider_settings VALUES(true,0,NULL) ON CONFLICT DO NOTHING")
             has_legacy = c.execute("SELECT 1 FROM information_schema.columns WHERE table_name='provider_settings' AND column_name='signin_payload'").fetchone()
             if has_legacy and self.box:
-                row = c.execute("SELECT version, payload, signin_version, signin_payload FROM provider_settings").fetchone()
-                if row and row["signin_version"]:
+                row = c.execute("SELECT version, payload, signin_version, signin_payload FROM provider_settings FOR UPDATE").fetchone()
+                if row and row["signin_version"] and row["signin_payload"] is not None:
                     data = json.loads(self.box.decrypt(row["payload"])) if row["payload"] else {}
                     if "signin" not in data:
-                        sig = json.loads(self.box.decrypt(row["signin_payload"])) if row["signin_payload"] else {}
+                        sig = json.loads(self.box.decrypt(row["signin_payload"]))
                         data["signin"] = dict(sig, version=row["signin_version"])
-                        c.execute("UPDATE provider_settings SET payload=%s", (self.box.encrypt(json.dumps(data).encode()),))
+                        c.execute("UPDATE provider_settings SET version=version+1, payload=%s, signin_payload=NULL WHERE version=%s",
+                                  (self.box.encrypt(json.dumps(data).encode()), row["version"]))
 
     def read(self, c=None):
         with (self.pool.connection() if c is None else nullcontext(c)) as conn:
@@ -179,35 +181,34 @@ class Providers:
     def update(self, form):
         name, action = form.get("provider"), form.get("action")
         _require(self.box, "Set a shared provider encryption key before setup.")
-        with self.pool.connection() as c, c.transaction():
-            if name in ("signin", "model"):
+        if name in ("signin", "model"):
+            with self.pool.connection() as c, c.transaction():
                 c.execute("SELECT pg_advisory_xact_lock(%s)", (74129005 if name == "signin" else -5,))
-            version, changes = self.read(c)
-            data = self.defaults | changes
-            if name == "signin":
-                enabled = action in ("connect", "save", "enable", "rotate")
-                _require(enabled or action in ("disable", "disconnect"), "Unknown provider action.")
-                sig_ver = int((changes.get("signin") or {}).get("version", 0))
-                _require(str(sig_ver) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
-                if enabled:
-                    public = ((self.defaults.get("signin") or {}).get("public") or "").rstrip("/")
-                    _require(public.startswith(("https://", "http://")), "Set TF_PUBLIC_URL before enabling GitHub sign-in.")
-                    client_id = form.get("client_id", "").strip()
-                    secret = (form.get("client_secret") or form.get("secret") or "").strip()
-                    _require(client_id and secret, "Enter the GitHub OAuth Client ID and client secret.")
-                    changes["signin"] = dict(version=sig_ver + 1, enabled=True, client_id=client_id, secret=secret)
-                else:
-                    _require(self.local_admin and self.local_admin(),
-                             "Keep a local administrator account before disabling GitHub sign-in.")
-                    changes["signin"] = dict(version=sig_ver + 1, enabled=False)
-                _require(self._write(c, version, changes), "Settings changed. Reload Admin before saving.")
-                if c.execute("SELECT to_regclass('web_oauth') AS t").fetchone()["t"]:
-                    c.execute("DELETE FROM web_oauth")
-                if not enabled and c.execute("SELECT to_regclass('web_sessions') AS t").fetchone()["t"]:
-                    c.execute("DELETE FROM web_sessions WHERE github IS NOT NULL")
-                return
-            _require(str(version) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
-            if name == "model":
+                version, changes = self.read(c)
+                data = self.defaults | changes
+                if name == "signin":
+                    enabled = action in ("connect", "save", "enable", "rotate")
+                    _require(enabled or action in ("disable", "disconnect"), "Unknown provider action.")
+                    sig_ver = int((changes.get("signin") or {}).get("version", 0))
+                    _require(str(sig_ver) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
+                    if enabled:
+                        public = ((self.defaults.get("signin") or {}).get("public") or "").rstrip("/")
+                        _require(public.startswith(("https://", "http://")), "Set TF_PUBLIC_URL before enabling GitHub sign-in.")
+                        client_id = form.get("client_id", "").strip()
+                        secret = (form.get("client_secret") or form.get("secret") or "").strip()
+                        _require(client_id and secret, "Enter the GitHub OAuth Client ID and client secret.")
+                        changes["signin"] = dict(version=sig_ver + 1, enabled=True, client_id=client_id, secret=secret)
+                    else:
+                        _require(self.local_admin and self.local_admin(),
+                                 "Keep a local administrator account before disabling GitHub sign-in.")
+                        changes["signin"] = dict(version=sig_ver + 1, enabled=False)
+                    _require(self._write(c, version, changes), "Settings changed. Reload Admin before saving.")
+                    if c.execute("SELECT to_regclass('web_oauth') AS t").fetchone()["t"]:
+                        c.execute("DELETE FROM web_oauth")
+                    if not enabled and c.execute("SELECT to_regclass('web_sessions') AS t").fetchone()["t"]:
+                        c.execute("DELETE FROM web_sessions WHERE github IS NOT NULL")
+                    return
+                _require(str(version) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
                 _require(action in ("connect", "save", "test"), "Unknown provider action.")
                 old = data.get("model") or {}
                 base, host, port = model_url(form.get("base_url", "").strip())
@@ -227,31 +228,37 @@ class Providers:
                     if c.execute("SELECT to_regclass('jobs') AS t").fetchone()["t"]:
                         c.execute("UPDATE jobs SET model_route=%s WHERE model_route IS NULL", (token,))
                 changes["model"] = dict(base_url=base, key=key, **({"model": model} if model else {}))
-            elif action == "select" and name in ("tickets", "code"):
-                choices = ("github", "linear", "jira") if name == "tickets" else ("github", "bitbucket")
-                choice = form.get("choice")
-                label = "ticket" if name == "tickets" else "code"
-                _require(choice in choices and data.get(choice), f"Configure the selected {label} provider first.")
-                self.check(choice, data[choice])
-                changes[name] = choice
-            elif name in self.public and action == "disconnect":
-                changes[name] = None
-                if name in ("linear", "jira") and data["tickets"] in ("both", name):
-                    changes["tickets"] = "github"
-                if name == "bitbucket" and data.get("code") == "bitbucket":
-                    changes["code"] = "github"
-            elif name in self.public and action in ("test", "connect"):
-                old = data.get(name) or {}
-                values = {k: form.get(k, old.get(k, "")).strip() for k in self.public[name]}
-                _require(name != "jira" or values["base_url"].rstrip("/") == (old.get("base_url") or "").rstrip("/")
-                         or form.get("token", "").strip(), "Enter a new API token when changing the Jira site URL.")
-                values |= {k: form.get(k, "").strip() or old.get(k, "") for k in self.private[name]}
-                self.check(name, values)
-                if action == "test":
-                    return
-                changes[name] = values
-            else:
-                raise InvalidSetup("Unknown provider action.")
+                _require(self._write(c, version, changes), "Settings changed. Reload Admin before saving.")
+            return
+        version, changes = self.read()
+        data = self.defaults | changes
+        _require(str(version) == str(form.get("version")), "Settings changed. Reload Admin before saving.")
+        if action == "select" and name in ("tickets", "code"):
+            choices = ("github", "linear", "jira") if name == "tickets" else ("github", "bitbucket")
+            choice = form.get("choice")
+            label = "ticket" if name == "tickets" else "code"
+            _require(choice in choices and data.get(choice), f"Configure the selected {label} provider first.")
+            self.check(choice, data[choice])
+            changes[name] = choice
+        elif name in self.public and action == "disconnect":
+            changes[name] = None
+            if name in ("linear", "jira") and data["tickets"] in ("both", name):
+                changes["tickets"] = "github"
+            if name == "bitbucket" and data.get("code") == "bitbucket":
+                changes["code"] = "github"
+        elif name in self.public and action in ("test", "connect"):
+            old = data.get(name) or {}
+            values = {k: form.get(k, old.get(k, "")).strip() for k in self.public[name]}
+            _require(name != "jira" or values["base_url"].rstrip("/") == (old.get("base_url") or "").rstrip("/")
+                     or form.get("token", "").strip(), "Enter a new API token when changing the Jira site URL.")
+            values |= {k: form.get(k, "").strip() or old.get(k, "") for k in self.private[name]}
+            self.check(name, values)
+            if action == "test":
+                return
+            changes[name] = values
+        else:
+            raise InvalidSetup("Unknown provider action.")
+        with self.pool.connection() as c:
             _require(self._write(c, version, changes), "Settings changed. Reload Admin before saving.")
 
     def check(self, name, v):

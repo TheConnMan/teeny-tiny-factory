@@ -142,7 +142,7 @@ class Store:
                 raise BlockingIOError
             t = self.ticket(c, n)
             if t:
-                self.save(c, dict(t, dismissed=dismissed, **({"summary": "Cleared by you."} if dismissed else {})))
+                self.save(c, dict(t, dismissed=dismissed, cleared_by_user=dismissed))
 
     def cancel(self, c, n):
         c.execute("DELETE FROM jobs WHERE ticket=%s", (n,))

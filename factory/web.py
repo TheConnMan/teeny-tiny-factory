@@ -31,7 +31,7 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS web_sessions (
     sid text PRIMARY KEY, login text NOT NULL, csrf text NOT NULL, github bytea,
-    github_id bigint, expires timestamptz NOT NULL, last_seen timestamptz DEFAULT now());
+    github_id bigint, expires timestamptz NOT NULL, last_seen timestamptz);
 CREATE TABLE IF NOT EXISTS web_attempts (
     bucket text PRIMARY KEY, attempts int, expires timestamptz, locked timestamptz);
 CREATE TABLE IF NOT EXISTS web_oauth (
@@ -114,8 +114,13 @@ def mounted_tokens(directory, raw=None):
 def redact(value):
     if isinstance(value, dict): return {k: redact(v) for k, v in value.items() if k not in ("key", "pem") and not any(x in k.lower() for x in ("secret", "token", "password", "private"))}
     return [redact(v) for v in value] if isinstance(value, list) else value
-MCP_TOOLS = {name: {} for name in "get_state get_ticket get_output get_settings ticket_action factory_control update_settings eval_action".split()}
 TICKET_ACTIONS = set("retry stop merge cancel_merge close reopen answer message fix_conflict run_ci dismiss undo".split())
+MCP_TOOLS = {
+    "get_state": {}, "get_ticket": {}, "get_output": {}, "get_settings": {}, "update_settings": {},
+    "ticket_action": {"action": {"type": "string", "enum": sorted(TICKET_ACTIONS)}},
+    "factory_control": {"action": {"type": "string", "enum": ["pause", "resume"]}},
+    "eval_action": {"action": {"type": "string", "enum": ["create_case", "update_case", "create_suite", "get_suite"]}},
+}
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
 
@@ -159,7 +164,7 @@ def create_app(engine, db, config, providers=None):
         conn.execute("SELECT pg_advisory_xact_lock(74129001)")
         conn.execute(SCHEMA)
         conn.execute("ALTER TABLE web_sessions ADD COLUMN IF NOT EXISTS github_id bigint")
-        conn.execute("ALTER TABLE web_sessions ADD COLUMN IF NOT EXISTS last_seen timestamptz DEFAULT now()")
+        conn.execute("ALTER TABLE web_sessions ADD COLUMN IF NOT EXISTS last_seen timestamptz")
         conn.execute("ALTER TABLE web_oauth ADD COLUMN IF NOT EXISTS signin_version bigint NOT NULL DEFAULT 0")
 
     @app.after_request
@@ -258,8 +263,8 @@ def create_app(engine, db, config, providers=None):
                 if current["version"] != version or not current["configured"]:
                     return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
             conn.execute("DELETE FROM web_sessions WHERE expires<=now() OR sid=%s", (digest(request.cookies.get(COOKIE, "")),))
-            conn.execute("""INSERT INTO web_sessions(sid,login,csrf,github,github_id,expires)
-                            VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second')""",
+            conn.execute("""INSERT INTO web_sessions(sid,login,csrf,github,github_id,expires,last_seen)
+                            VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second',now())""",
                          (digest(key), name, secrets.token_hex(32), encrypted, account, ttl))
         response = redirect("/", 303)
         response.set_cookie(COOKIE, key, max_age=ttl, **FLAGS)

@@ -710,6 +710,32 @@ def test_github_signin_disable_requires_local_admin(web, tmp_path):
     assert providers.signin()["version"] == 1 and providers.signin()["configured"]
 
 
+def test_legacy_signin_migration_bumps_version_and_nulls_old_column(web):
+    from cryptography.fernet import Fernet
+    from factory.main import provider_store
+
+    _, _, _, pool, config = web
+    key = "m" * 32
+    config.update(TF_WORKER_SECRET=key, TF_PUBLIC_URL=ORIGIN["Origin"])
+    box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"factory/providers/v1\0" + key.encode()).digest()))
+    with pool.connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS provider_settings")
+        conn.execute("""CREATE TABLE provider_settings (
+            singleton boolean PRIMARY KEY CHECK(singleton), version bigint, payload bytea,
+            signin_version bigint NOT NULL DEFAULT 0, signin_payload bytea)""")
+        conn.execute("INSERT INTO provider_settings VALUES (true, 2, %s, 3, %s)", (
+            box.encrypt(json.dumps({"tickets": "github"}).encode()),
+            box.encrypt(json.dumps({"enabled": True, "client_id": "old-id", "secret": "old-sec"}).encode()),
+        ))
+    providers = provider_store(pool, config, lambda _: "")
+    ver, changes = providers.read()
+    assert ver == 3 and changes["signin"] == {"version": 3, "enabled": True, "client_id": "old-id", "secret": "old-sec"}
+    assert providers.signin()["configured"] and providers.signin()["client_id"] == "old-id"
+    with pool.connection() as conn:
+        row = conn.execute("SELECT version, signin_payload FROM provider_settings").fetchone()
+    assert row["version"] == 3 and row["signin_payload"] is None
+
+
 @pytest.mark.parametrize(
     ("configured", "expected"),
     [(" v0.3.1 ", "v0.3.1"), (None, "dev"), ("", "dev"), ("   ", "dev")],
