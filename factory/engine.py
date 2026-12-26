@@ -1076,8 +1076,15 @@ class Engine:
             return self.fail(c, t, "The agent reached its time or idle limit.")
         totals = {"0": 0, **(job["task"] or {}).get("step_totals", {})}
         for i, step in enumerate(t["steps"]):
-            if str(i) in totals and str(i + 1) in totals:
-                step["cost_usd"] = max(0, totals[str(i + 1)] - totals[str(i)])
+            step["cost_usd"] = max(0, totals[str(i + 1)] - totals[str(i)]) if str(i) in totals and str(i + 1) in totals else 0
+        extra = sorted((int(k.split(":")[0]), int(k.split(":")[1]), v)
+                       for k, v in totals.items() if isinstance(k, str) and re.fullmatch(r"\d+:\d+", k))
+        prev = totals.get(str(len(t["steps"])), 0)
+        for _, step_i, spent in extra:
+            if 0 <= step_i < len(t["steps"]):
+                step = t["steps"][step_i]
+                step["cost_usd"] = max(0, (step.get("cost_usd") or 0) + spent - prev)
+            prev = spent
         if job["result"]:
             self.finish(c, t, job)
             return
@@ -1102,7 +1109,9 @@ class Engine:
         if contacted and now() - max(job["touched"], contacted) > 1800:
             self.cluster.delete(job["id"], job["attempt"])
             return self.fail(c, t, "The agent reached its time or idle limit.")
-        index = job["progress"] or 0
+        checkpoint = job["checkpoint"] if isinstance(job["checkpoint"], dict) else {}
+        active = checkpoint.get("active")
+        index = active if type(active) is int and 0 <= active <= len(t["steps"]) else job["progress"] or 0
         for i, step in enumerate(t["steps"]):
             step["state"] = "done" if i < index else "live" if i == index and contacted else "pending"
         attempt = job["attempt"]

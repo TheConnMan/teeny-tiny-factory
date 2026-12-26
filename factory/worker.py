@@ -228,11 +228,13 @@ class Client:
             except Exception:
                 pass
 
-    def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "", test_command: str = "", partial: bool = False) -> None:
+    def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "", test_command: str = "", partial: bool = False, active: int | None = None, cost_key: str | None = None) -> None:
         self.req("POST", "/checkpoint", {
             "index": index, "summary": redact(summary, self.grant), "files": files,
             "plan": redact(plan, self.grant), "test_command": redact(test_command, self.grant),
             **({"partial": True} if partial else {}),
+            **({"active": active} if active is not None else {}),
+            **({"cost_key": cost_key} if cost_key is not None else {}),
         })
 
     def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None, **extra) -> int:
@@ -463,6 +465,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
     cp = task.get("checkpoint") if isinstance(task.get("checkpoint"), dict) else None
     start_index, summary = (int(cp.get("index") or 0), str(cp.get("summary") or "")) if cp else (0, "")
     completed = start_index
+    live_active = cp.get("active") if cp and type(cp.get("active")) is int else None
     check_key = next((k for k in ("test_command", "check_command", "check") if cp and k in cp), None)
     cp_has_check = check_key is not None
     plan = str(cp.get("plan") or summary or "") if cp else ""
@@ -507,7 +510,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
     def checkpoint_partial() -> None:
         if completed > 0:
             try:
-                client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True)
+                client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True, active=live_active, cost_key="progress")
             except Exception:
                 pass
 
@@ -586,7 +589,21 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if recent := task.get("recent_messages"):
             lines = [f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent]
             ticket += "\n\nRecent conversation:\n" + "\n".join(lines)
-        review_step = next((s for s in steps if is_review(s)), None)
+        review_index = next((i for i, s in enumerate(steps) if is_review(s)), None)
+        review_step = steps[review_index] if review_index is not None else None
+        impl_index = next((i for i, s in enumerate(steps) if not is_check(s) and not is_review(s) and not s.get("read_only")), 0)
+        check_index = next((i for i, s in enumerate(steps) if is_check(s)), len(steps) - 1)
+        cost_seq = len(steps)
+
+        def progress(active: int, cost_key: str = "progress") -> None:
+            nonlocal live_active
+            live_active = active
+            client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True, active=active, cost_key=cost_key)
+
+        def close_cost(step_i: int, active: int) -> None:
+            nonlocal cost_seq
+            cost_seq += 1
+            progress(active, f"{cost_seq}:{step_i}")
 
         def call_readonly(step, prompt, role, model):
             before_modes = {}
@@ -620,7 +637,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
             except ValueError as exc:
                 raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
 
-        def finalize() -> int:
+        def finalize(initial_review=None) -> int:
             nonlocal summary
             final_files = current_diff()
             if not final_files:
@@ -628,9 +645,17 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     return client.result("no_pr", summary=summary or "No files changed.", tested=tested)
                 raise RuntimeError("Implementer reported a PR but changed no files.")
             impact, reasons = impact_for(final_files)
-            review = None
+            review = initial_review
+            reviewed = initial_review is not None and reviewed_files == final_files or review_step is None
             for revision in range(2):
-                review = run_review(final_files) if review_step else None
+                if not reviewed:
+                    if review_step:
+                        progress(review_index)
+                        review = run_review(final_files)
+                        close_cost(review_index, review_index if review["verdict"] != "revise" or revision else impl_index)
+                    else:
+                        review = None
+                reviewed = False
                 if not review or review["verdict"] != "revise" or revision:
                     break
                 client.log("say", "Reviewer requested revision; asking implementer to repair once.")
@@ -640,15 +665,18 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     "outcome (pr|question|no_pr), summary, question, reason, tested. Current-run edits are pending changes relative to the base; keep them.\n"
                     f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
                 )
+                progress(impl_index)
                 ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
                 if early := implementer_answer(ans, "pr"):
                     return finish_early(early)
+                close_cost(impl_index, check_index)
                 if early := run_check(check_cmd or planner_cmd, ticket, repair=False, label="Review check"):
                     return finish_early(early)
                 final_files = current_diff()
                 if not final_files:
                     raise RuntimeError("Implementer reported a PR but changed no files.")
                 impact, reasons = impact_for(final_files)
+                close_cost(check_index, review_index)
             if review:
                 if IMPACT_ORDER[review["impact"]] > IMPACT_ORDER[impact]:
                     reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
@@ -668,8 +696,10 @@ def execute_task(client: Client, work_dir: Path) -> int:
                              changed_files=len(final_files), changed_lines=added + deleted)
             return client.result("pr", summary=summary, files=final_files, tested=tested, **extra)
 
+        review = reviewed_files = None
         if kind == "conflict":
             targets = list(task.get("conflict_files") or []) or [r for r, d in scan_repo(repo).items() if b"<<<<<<< " in d and b">>>>>>> " in d]
+            progress(impl_index)
             if targets:
                 prompt = (
                     f"Implementer in {repo}.\nResolve only the merge conflicts in: {', '.join(targets)}. "
@@ -684,12 +714,14 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 return finish_early(early)
             if not summary.strip():
                 summary = f"Resolved conflicts in {', '.join(targets)}."
+            close_cost(impl_index, review_index if review_index is not None else impl_index)
             return finalize()
         saw_check = any(is_check(s) for s in steps[:start_index])
         for i in range(start_index, len(steps)):
             step = steps[i]
             if is_review(step):
-                pass
+                reviewed_files = current_diff()
+                review = run_review(reviewed_files)
             elif is_check(step):
                 saw_check = True
                 cmd = check_cmd or planner_cmd
@@ -716,10 +748,14 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 if early := implementer_answer(ans, outcome):
                     return finish_early(early)
             completed = i + 1
-            client.checkpoint(i + 1, summary, current_diff(), plan, planner_cmd)
+            active = i + 1
+            if completed == len(steps):
+                active = impl_index if review and review["verdict"] == "revise" else i
+            live_active = active
+            client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, active=active)
         if not saw_check and (early := run_check(check_cmd or planner_cmd, ticket, repair=True)):
             return finish_early(early)
-        return finalize()
+        return finalize(review)
     except Exception:
         checkpoint_partial()
         raise
