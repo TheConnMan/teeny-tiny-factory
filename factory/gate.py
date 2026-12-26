@@ -25,6 +25,7 @@ PRICE_KEYS = {"prompt", "completion", "input_cache_read", "input_cache_write", "
 OPTIONAL_PRICE_KEYS = {"web_search", "image", "image_output", "image_token", "audio", "audio_output", "input_audio_cache"}
 CHAT_FIELDS = ("model", "messages", "temperature", "tools", "tool_choice", "response_format",
                "stop", "top_p")
+SECRET_RE = re.compile(r"\b(?:eyJ[\w-]*\.[\w-]+\.[\w-]+|(?:gh[pousr]_|github_pat_|sk-|tf_)[\w.~:/+=-]+|(?i:bearer)\s+([\w.~:/+=-]+))")
 class SpendLimit(HTTPException):
     code = 402
 
@@ -106,6 +107,11 @@ def usage_cost(price, usage):
             + completion * tier[1] + tier[4])
 
 
+def _redact(match):
+    token = (match.group(1) or "").rstrip(".")
+    return "[redacted]" if not token or len(token) >= 12 or re.search(r"\d|[_.\-:/+=]", token) else match.group(0)
+
+
 def scrub(value):
     if isinstance(value, str):
         if "\x00" in value:
@@ -113,7 +119,7 @@ def scrub(value):
         value.encode()
         for secret in g.secrets:
             value = value.replace(secret, "[redacted]")
-        return re.sub(r"(?i)\b(bearer\s+|gh[pousr]_|github_pat_|sk-)[\w.~-]+", "[redacted]", value)
+        return SECRET_RE.sub(_redact, value)
     if isinstance(value, list):
         return [scrub(v) for v in value]
     if isinstance(value, dict):
