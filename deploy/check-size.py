@@ -11,6 +11,8 @@ import tokenize
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMIT = 10_000
+LONG_LINE_LIMIT = 140
+LONG_LINE_BASELINE = 344
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
              "node_modules", ".venv"}
 SKIP_NAMES = {".coverage", ".DS_Store"}
@@ -340,6 +342,17 @@ def _scan_css(text):
     return hits
 
 
+def long_line_violations(root=ROOT):
+    violations = []
+    for path, file in _production_files(root):
+        if file.suffix not in {".py", ".js", ".css"}:
+            continue
+        for lineno, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+            if len(line) > LONG_LINE_LIMIT:
+                violations.append(f"{path}:{lineno}")
+    return violations
+
+
 def line_packing_violations(root=ROOT):
     scanners = {".py": _scan_python, ".js": _scan_js, ".css": _scan_css}
     violations = []
@@ -360,4 +373,8 @@ if __name__ == "__main__":
     violations = line_packing_violations()
     for violation in violations:
         print(violation)
-    sys.exit(totals.total() > LIMIT or bool(violations))
+    long_lines = long_line_violations()
+    if len(long_lines) > LONG_LINE_BASELINE:
+        for violation in long_lines:
+            print(violation)
+    sys.exit(totals.total() > LIMIT or bool(violations) or len(long_lines) > LONG_LINE_BASELINE)

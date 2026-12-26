@@ -6,7 +6,7 @@ The number to watch is decisions a person makes per merged pull request. If it i
 
 ## What ships today
 
-An authorized label can start a run. A person must approve the exact commit to merge. GitHub hosts the code. Teams can also use Linear for tickets and Slack to start runs, follow progress and answer questions. The permanent size limit applies now. The autonomy ladder and lossless recovery below are goals.
+An authorized label can start a run. Auto-merge follows the Admin-set `auto_merge_level`: `off` requires a person to approve the exact commit to merge; `shadow` only records what would merge; `low` and `low_medium` merge eligible PRs after checks and review. High-impact PRs always require human approval, and only an Admin can change `auto_merge_level`. GitHub hosts the code. Teams can also use Linear for tickets and Slack to start runs, follow progress and answer questions. The permanent size limit applies now. The autonomy ladder and lossless recovery below are goals.
 
 Count a decision when someone answers a blocking question, chooses a retry or decides a review. For a consistent comparison, follow each week's merged PRs back to their tickets, count those decisions once across both interfaces and divide by merged PRs. Report stopped and declined tickets alongside that ratio so dropping difficult work cannot look like progress. This is a manual measure today.
 
@@ -41,7 +41,7 @@ The first three have proof outside the agent. For the last two a person has alre
 
 Each kind of work earns this from its record: we note whether we would have merged, a person decides as usual, and enough agreement in a row lets it through. One revert puts it back. Passing CI is never enough by itself. The factory starts work on its own only in kinds already trusted to merge.
 
-Today a person authorizes work with a label, an addressed comment or an inbox action. The factory cannot select its own tickets or approve its own merges. It can wait for checks after someone clicks Merge.
+Today a person authorizes work with a label, an addressed comment or an inbox action. The factory cannot select its own tickets. Auto-merge follows `auto_merge_level` for eligible low and low-medium impact PRs, while high-impact PRs always require human approval. It can wait for checks after someone clicks Merge.
 
 ## Design commitments
 

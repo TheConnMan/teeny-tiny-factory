@@ -359,6 +359,48 @@ def test_tiny_factory_yaml():
     assert not re.search(r"https?://|@|curie-eng|github\.com", text)
 
 
+def test_tiny_factory_yaml_conditional_browser_checks(tmp_path):
+    from factory.domain import workflow
+
+    check = workflow((ROOT / "tiny-factory.yaml").read_text(encoding="utf-8"))["check"]
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    log = tmp_path / "calls"
+    for name in ("python3", "node"):
+        path = stub / name
+        path.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\nexit 0\n', encoding="utf-8")
+        path.chmod(0o755)
+    work = tmp_path / "work"
+    (work / "web/static").mkdir(parents=True)
+    (work / "web/static/app.js").write_text("export {};\n", encoding="utf-8")
+
+    def calls(changed=None):
+        if log.exists():
+            log.unlink()
+        env = {"PATH": f"{stub}:{os.environ['PATH']}", "CALLS": str(log)}
+        if changed is not None:
+            env["TF_CHANGED_FILES"] = changed
+        subprocess.run(["bash", "-c", check], cwd=work, env=env, check=True,
+                       capture_output=True, text=True, timeout=10)
+        return log.read_text(encoding="utf-8").splitlines()
+
+    def browser(calls_list):
+        return [call for call in calls_list
+                if "tests/test_browser.py" in call and "--ignore" not in call]
+
+    assert browser(calls()) == []
+    assert browser(calls("factory/domain.py")) == []
+    assert any(call.endswith("-k admin") for call in browser(calls("web/static/admin.js")))
+    assert any("detail or ticket or message or answer or review" in call
+               for call in browser(calls("web/static/detail.js")))
+    inbox_filter = "inbox or sidebar or theme or mobile or missing_setup or token"
+    for changed in ("web/static/inbox.js", "web/static/state.js", "web/static/app.css"):
+        assert any(call.endswith(f"-k {inbox_filter}") for call in browser(calls(changed)))
+    for changed in ("web/static/app.js", "web/static/themes.css"):
+        selected = browser(calls(changed))
+        assert selected and "-k " in selected[0]
+
+
 def test_ci_runs_size_boundaries_and_full_suite():
     workflow = (ROOT / ".github/workflows/check.yml").read_text(encoding="utf-8")
     for command in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
@@ -475,3 +517,43 @@ def test_line_packing_detects_minified_sources(tmp_path):
     assert run.returncode != 0
     for violation in ("factory/bad.py:2", "web/static/bad.js:2", "web/static/bad.css:2"):
         assert violation in run.stdout
+
+
+def test_long_line_ratchet_threshold_and_boundary(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_size", ROOT / "deploy/check-size.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    (tmp_path / "factory").mkdir()
+    (tmp_path / "factory/lines.py").write_text(
+        "# " + "x" * 138 + "\n"   # 140 characters, allowed
+        "# " + "x" * 139 + "\n"   # 141 characters, counted
+        "value = 1\n", encoding="utf-8")
+    assert module.LONG_LINE_LIMIT == 140
+    assert module.LONG_LINE_BASELINE == 344
+    assert module.long_line_violations(tmp_path) == ["factory/lines.py:2"]
+
+
+def test_long_line_ratchet_passes_at_cap_and_fails_above(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    script = tmp_path / "deploy/check-size.py"
+    script.parent.mkdir()
+    script.write_text((ROOT / "deploy/check-size.py").read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "factory").mkdir()
+    long_file = tmp_path / "factory/long.py"
+    line = "# " + "x" * 139 + "\n"
+    long_file.write_text(line * 344, encoding="utf-8")
+    at_cap = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=10)
+    assert at_cap.returncode == 0, at_cap.stdout + at_cap.stderr
+    assert "factory/long.py:" not in at_cap.stdout
+    long_file.write_text(line * 345, encoding="utf-8")
+    above_cap = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                               capture_output=True, text=True, timeout=10)
+    assert above_cap.returncode != 0
+    assert "factory/long.py:1" in above_cap.stdout
+    assert "factory/long.py:345" in above_cap.stdout
