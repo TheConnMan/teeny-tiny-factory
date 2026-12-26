@@ -8,15 +8,15 @@ Start with a disposable GitHub repository containing a README. The goal is one s
 
 **Already running a factory?** Skip to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
 
-**Installing from scratch?** You need the infrastructure above, a model key for a tool-calling Chat Completions endpoint, and permission to create a GitHub App. Use a shell with Git, Python 3, Docker, OpenSSL and kubectl. The factory sends repository content to the model, so use a project approved for that endpoint.
+**Installing from scratch?** You need the infrastructure above and permission to create a GitHub App. Use a shell with Git, Python 3, Docker, OpenSSL and kubectl. Model and Code can be configured in Admin after the factory boots; the factory sends repository content to the model, so use a project approved for that endpoint.
 
-1. In a fresh Bash shell, create the four required secret files outside the checkout. Paste values at the hidden prompts. Use a URL of the form `postgresql://USER:PASSWORD@HOST/DB?sslmode=require` with a host reachable from the cluster.
+1. In a fresh Bash shell, create the three required secret files outside the checkout. Paste values at the hidden prompts. Use a URL of the form `postgresql://USER:PASSWORD@HOST/DB?sslmode=require` with a host reachable from the cluster.
 
 ```bash
 umask 077
 SECRET_DIR=$(mktemp -d)
 openssl rand -hex 32 > "$SECRET_DIR/worker-secret"
-for key in database-url model-key admin-login; do
+for key in database-url admin-login; do
   read -rsp "Enter $key (admin-login uses username:password): " value
   printf '\n'
   printf '%s' "$value" > "$SECRET_DIR/$key"
@@ -24,9 +24,9 @@ for key in database-url model-key admin-login; do
 done
 ```
 
-For non-interactive setup, prepare the same four files in a protected directory yourself, for example from your secret manager. Step 2 creates the Secret from `SECRET_DIR` without prompts after the namespace exists.
+For non-interactive setup, prepare the same three files in a protected directory yourself, for example from your secret manager. Step 2 creates the Secret from `SECRET_DIR` without prompts after the namespace exists.
 
-2. Run the [install from a published release](#install-from-a-published-release) commands below. Replace the example settings, including your GitHub login in `TF_ALLOWED_LOGINS`. Preserve the worker secret in your secret manager before removing the temporary files. Check that both pods are ready and your private HTTPS address returns `ok` at `/ready`. A disconnected factory can be ready for setup.
+2. Run the [install from a published release](#install-from-a-published-release) commands below. Replace the example settings, including your GitHub login in `TF_ALLOWED_LOGINS`. Preserve the worker secret in your secret manager before removing the temporary files. Check that both pods are ready and your private HTTPS address returns `ok` at `/ready`. A disconnected factory boots with `missing_setup=[tickets, code, model]` and can be ready for setup; configure Model and Code in Admin.
 
 ### Connect GitHub and run a ticket
 
@@ -43,7 +43,7 @@ For non-interactive setup, prepare the same four files in a protected directory 
 
 ### Using OpenRouter
 
-Create an [API key](https://openrouter.ai/settings/keys) with a credit limit and enter it at the `model-key` prompt. Set `TF_MODEL_UPSTREAM=https://openrouter.ai/api/v1` in the install example below. Choose a [model with tool support](https://openrouter.ai/models?supported_parameters=tools) and paste its full ID, for example `deepseek/deepseek-v4.1-flash`, into **Connections → Model → Default model**. Each step can use a different ID in tiny-factory.yaml. Use the same provider endpoint for all steps.
+Create an [API key](https://openrouter.ai/settings/keys) with a credit limit. Enter it in **Connections → Model**, or optionally mount it as `model-key` and set `TF_MODEL_UPSTREAM=https://openrouter.ai/api/v1` during install to preconfigure the endpoint. Choose a [model with tool support](https://openrouter.ai/models?supported_parameters=tools) and paste its full ID, for example `deepseek/deepseek-v4.1-flash`, into **Connections → Model → Default model**. Each step can use a different ID in tiny-factory.yaml. Use the same provider endpoint for all steps.
 
 For the official OpenRouter endpoint, the gate fetches the public model catalog (without credentials), caches valid prices for at most one hour, refreshes on a missing or expired model, and throttles failed or repeated misses. Before sending a request it reserves conservatively using the encoded input bound, capped output tokens, the highest applicable rates across the base and reachable long-context tiers including cache reads and writes, and any flat request fee. Missing cache rates use normal input, and an unpriceable model or enabled feature is refused before a paid call with an actionable error that omits keys and payloads. OpenRouter requests ask for usage explicitly; final spend uses the reported `usage.cost` in USD (including zero), adds `cost_details.upstream_inference_cost` for BYOK responses, and falls back to validated token usage and the applicable tier when cost is unavailable.
 
@@ -63,16 +63,16 @@ cd tiny-factory
 export KUBECTL_CONTEXT=example-context NAMESPACE=factory-team
 export TF_REPO=example/project TF_ALLOWED_LOGINS=example-maintainer
 export TF_ORIGINS=https://factory.example.org TF_PUBLIC_URL=https://factory.example.org
-export TF_MODEL_UPSTREAM=https://model.example.org/v1 TF_IMPORT_EXISTING=true
+export TF_IMPORT_EXISTING=true
 export IMAGE="ghcr.io/curie-eng/tiny-factory-engine:$RELEASE_TAG"
 export AGENT_IMAGE="ghcr.io/curie-eng/tiny-factory-worker:$RELEASE_TAG"
 docker pull "$IMAGE"
 docker pull "$AGENT_IMAGE"
 ```
 
-To build your own images instead of pulling the release images, follow [Build from source](#build-from-source).
+To build your own images instead of pulling the release images, follow [Build from source](#build-from-source). The model is optional at install time: configure Model and Code in Admin after booting. To preconfigure the model from environment instead, also mount a `model-key` file in the Secret and set `TF_MODEL_UPSTREAM=https://model.example.org/v1` before running `deploy/ship.sh`.
 
-2. Keep the same shell so `SECRET_DIR` still points to your four files. Confirm the target context. The create commands intentionally fail on an existing namespace or Secret. Use the upgrade procedure for an existing installation. The `kubectl create secret` line creates the Secret non-interactively from the prepared files in `SECRET_DIR` after the namespace exists.
+2. Keep the same shell so `SECRET_DIR` still points to your three files. Confirm the target context. The create commands intentionally fail on an existing namespace or Secret. Use the upgrade procedure for an existing installation. The `kubectl create secret` line creates the Secret non-interactively from the prepared files in `SECRET_DIR` after the namespace exists.
 
 ```sh
 kubectl --context "$KUBECTL_CONTEXT" create namespace "$NAMESPACE"
@@ -87,7 +87,7 @@ factoryctl get endpointslices -l kubernetes.io/service-name=factory
 ```
 
 3. Route the private HTTPS origin to Service `factory` port 8080 via a proxy pod labeled `factory-access=web` in that namespace. Session cookies require HTTPS. Preserve Origin and allow unbuffered event streams. See [HTTPS proxy](#https-proxy) for a copy-paste example. Agents alone reach 8081. The Service must exist before engine Pods start because they use its injected host address. Allow engine access to DNS, Kubernetes API, PostgreSQL, GitHub, the model and any enabled providers. Agent egress goes only to the gate. Do not add a broader policy that grants other access.
-4. Check both pods are Ready and on distinct nodes if host availability matters. Verify `curl -fsS "$TF_PUBLIC_URL/ready"` returns `ok`. With GitHub configured, readiness means a sync has succeeded at least once. Check current sync time separately. Sign in, verify repository, models, spend and people in Admin. Import mode suppresses existing GitHub labels on first sync only. New authorized labels can start immediately. On the disposable repo apply the label to one new issue, verify one Job, one outcome and the expected PR head. Confirm viewer access in a second browser. Keep merges manual.
+4. Check both pods are Ready and on distinct nodes if host availability matters. Verify `curl -fsS "$TF_PUBLIC_URL/ready"` returns `ok`. A bare install boots with `missing_setup=[tickets, code, model]`; sign in and configure Model and Code in Admin. With GitHub configured, readiness means a sync has succeeded at least once. Check current sync time separately. Sign in, verify repository, models, spend and people in Admin. Import mode suppresses existing GitHub labels on first sync only. New authorized labels can start immediately. On the disposable repo apply the label to one new issue, verify one Job, one outcome and the expected PR head. Confirm viewer access in a second browser. Keep merges manual.
 5. For webhooks follow [provider setup](#events-and-integrations). Only forward the signed POST paths to 8083 from a separate same-namespace proxy labeled `factory-access=hooks`. The listener starts only with a signing secret. Verify a provider ping, the next sync and rejection of unsigned requests before relying on events.
 
 Return to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
@@ -322,7 +322,7 @@ Then continue with the namespace, Secret and `deploy/ship.sh` steps above. If yo
 ### Optional preconfigured connections
 
 1. Install a GitHub App on just the target repository. Give it read and write for contents, issues, pull requests and Actions (reruns), plus read for checks and metadata. Keep branch protection in place. Create the `teeny-tiny` label. Check the default branch's `tiny-factory.yaml` and ensure its setup and check commands work in the isolated worker without network downloads. The workflow's optional `image` key does not select the worker. Only `AGENT_IMAGE` does. Test first on a disposable repository.
-2. In a protected directory outside the checkout, create one file per [Secret key](#run-it). Include only required files and keys for enabled integrations. For preconfigured GitHub the names are `app.json` (numeric `id` field), `app.pem`, `database-url`, `worker-secret`, `model-key` and `admin-login`. For two-way Slack Socket Mode add `slack-bot-token`, `slack-app-token` and `slack-users.json` alongside `TF_SLACK_CHANNEL`. Generate the worker key once with `openssl rand -hex 32`. Redirect its output to the protected file. Use separate local users for team access. Back up the keys separately. Keep optional integrations disabled until their destinations are approved.
+2. In a protected directory outside the checkout, create one file per [Secret key](#run-it). Include only required files and keys for enabled integrations. For preconfigured GitHub the names are `app.json` (numeric `id` field), `app.pem`, `database-url`, `worker-secret` and `admin-login`; add `model-key` only for environment-based model setup. For two-way Slack Socket Mode add `slack-bot-token`, `slack-app-token` and `slack-users.json` alongside `TF_SLACK_CHANNEL`. Generate the worker key once with `openssl rand -hex 32`. Redirect its output to the protected file. Use separate local users for team access. Back up the keys separately. Keep optional integrations disabled until their destinations are approved.
 
 ### Custom worker images
 
@@ -395,12 +395,12 @@ Use Python 3.12, Git, PostgreSQL 16 and Kubernetes with network policy enforceme
 Create a Secret named `factory` with these keys.
 
 1. Optional when connecting through Admin. Use `app.json` with the GitHub App id and `app.pem` with its signing key. Install the app on the selected repository with access to issues, pull requests, contents, checks and Actions.
-2. `database-url` with the PostgreSQL connection string, `worker-secret` with at least 32 random bytes encoded as text, and `model-key` for the model endpoint. Keep the same worker secret on all replicas.
+2. `database-url` with the PostgreSQL connection string and `worker-secret` with at least 32 random bytes encoded as text. Keep the same worker secret on all replicas. Optional `model-key` preconfigures the model endpoint; otherwise configure Model in Admin.
 3. `admin-login` containing one username and password separated by a colon. Optional `team-logins` has one username, role and password per line separated by colons. Roles are admin, member and viewer. Restart the replicas after changes.
 4. Optional `github-client-secret` for GitHub sign-in. Set TF_PUBLIC_URL and TF_GITHUB_CLIENT_ID and register the public URL followed by `/auth/github/callback`, or configure sign-in in Admin → Connections as described below. Allowed GitHub users sign in as members and can post as themselves. Use a local admin account for settings or set TF_GITHUB_ADMIN to one allowed GitHub login. The sliders button opens Admin at the bottom of the sidebar. Local comments are attributed through the app. Expired GitHub sessions require sign-in again.
 5. Optional `webhook-secret` for signed requests at `/hooks/github`. When all enabled trackers have signing secrets, the engine reconciles every five minutes as a fallback. Otherwise it checks every 90 seconds. A cold import reads label histories and pull request checks, so large repositories need GitHub API headroom.
 
-Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS, TF_ORIGINS and TF_MODEL_UPSTREAM for `deploy/ship.sh`. Use an owner/repository pair, comma-separated login and HTTPS origin lists, and an OpenAI-compatible base URL including the API version. Route HTTPS to port 8080 from pods labeled `factory-access=web` in the same namespace. Keep port 8081 private to the workers. Check `/ready` before routing requests.
+Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS and TF_ORIGINS for `deploy/ship.sh`. Use an owner/repository pair, comma-separated login and HTTPS origin lists. Optionally set `TF_MODEL_UPSTREAM` with `model-key` to preconfigure the model using an OpenAI-compatible base URL including the API version; otherwise configure Model in Admin. Route HTTPS to port 8080 from pods labeled `factory-access=web` in the same namespace. Keep port 8081 private to the workers. Check `/ready` before routing requests.
 
 ## Admin connections
 
@@ -418,7 +418,7 @@ Rotating the Client ID or secret invalidates pending callbacks, including a call
 
 ## Model provider
 
-Open Admin → Connections → Model and choose **Set up**. Enter an HTTPS OpenAI-compatible base URL such as `https://api.openai.com/v1` or `https://openrouter.ai/api/v1`, the API key, and the default model ID from that provider (for example `deepseek/deepseek-v4.1-flash`). Only public destinations are accepted; credentials, query strings and fragments are rejected. Save validates the URL and public DNS answers without sending a completion request. The key is encrypted with the shared provider key and never returned to browsers, logs, tickets or workers. Until the first save, the deployment's `model-key` and `TF_MODEL_UPSTREAM` settings continue to serve requests unchanged.
+Open Admin → Connections → Model and choose **Set up**. Enter an HTTPS OpenAI-compatible base URL such as `https://api.openai.com/v1` or `https://openrouter.ai/api/v1`, the API key, and the default model ID from that provider (for example `deepseek/deepseek-v4.1-flash`). Only public destinations are accepted; credentials, query strings and fragments are rejected. Save validates the URL and public DNS answers without sending a completion request. The key is encrypted with the shared provider key and never returned to browsers, logs, tickets or workers. If mounted, the deployment's `model-key` and `TF_MODEL_UPSTREAM` settings continue to serve requests until the first save.
 
 The saved URL, key and default model are stored together in PostgreSQL and used by both replicas on the next request. Workflow shows the active steps and raw tiny-factory.yaml read-only; edit the file in the repository to change a step model. Provider or model changes are rejected while any run is queued, running or publishing.
 

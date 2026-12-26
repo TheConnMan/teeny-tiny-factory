@@ -87,6 +87,9 @@ esac
     ]
     deployment = resources["Deployment", "factory"]["spec"]
     assert deployment["replicas"] == 2
+    annotations = deployment["template"]["metadata"]["annotations"]
+    config_hash = annotations["factory/config-hash"]
+    assert config_hash and "__" not in config_hash
     pod = deployment["template"]["spec"]
     assert pod["topologySpreadConstraints"][0]["topologyKey"] == "kubernetes.io/hostname"
     assert pod["volumes"][0]["secret"]["secretName"] == "factory"
@@ -118,6 +121,10 @@ esac
     assert "env" not in app
     assert app["envFrom"] == [{"configMapRef": {"name": "factory-env"}}]
     assert app["volumeMounts"] == [{"name": "secrets", "mountPath": "/secrets", "readOnly": True}]
+    subprocess.run(["deploy/ship.sh"], env=env, check=True, timeout=10)
+    same_resources = {(r["kind"], r["metadata"]["name"]): r for r in yaml.safe_load_all((tmp_path / "rendered").read_text())}
+    same_hash = same_resources["Deployment", "factory"]["spec"]["template"]["metadata"]["annotations"]["factory/config-hash"]
+    assert same_hash == config_hash
     env.update(TF_PRICE_INPUT_PER_M="3.5", TF_PRICE_CACHED_INPUT_PER_M="0.7", TF_PRICE_OUTPUT_PER_M="12")
     subprocess.run(["deploy/ship.sh"], env=env, check=True, timeout=10)
     custom_resources = {(r["kind"], r["metadata"]["name"]): r for r in yaml.safe_load_all((tmp_path / "rendered").read_text())}
@@ -125,6 +132,13 @@ esac
     assert custom_config["TF_PRICE_INPUT_PER_M"] == "3.5"
     assert custom_config["TF_PRICE_CACHED_INPUT_PER_M"] == "0.7"
     assert custom_config["TF_PRICE_OUTPUT_PER_M"] == "12"
+    custom_hash = custom_resources["Deployment", "factory"]["spec"]["template"]["metadata"]["annotations"]["factory/config-hash"]
+    assert custom_hash != config_hash
+    bare = subprocess.run(["deploy/ship.sh"], env={k: v for k, v in env.items() if k != "TF_MODEL_UPSTREAM"},
+                          check=True, timeout=10)
+    assert bare.returncode == 0
+    bare_resources = {(r["kind"], r["metadata"]["name"]): r for r in yaml.safe_load_all((tmp_path / "rendered").read_text())}
+    assert bare_resources["ConfigMap", "factory-env"]["data"]["TF_MODEL_UPSTREAM"] == ""
     service = resources["Service", "factory"]["spec"]
     assert service["selector"] == deployment["template"]["metadata"]["labels"]
     assert {p["name"]: p["port"] for p in service["ports"]} == {"web": 8080, "gate": 8081, "hooks": 8083}
@@ -272,6 +286,20 @@ def test_deployment_cold_start_orders_release_install_and_keeps_proxy_private():
     assert "git checkout" in source
     assert "docker build -f deploy/Dockerfile" in source
     assert "docker build -f deploy/agent/Dockerfile" in source
+
+
+def test_deployment_cold_start_allows_admin_model_and_code_setup():
+    text = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    release = text[text.index("### Install from a published release"):text.index("#### In-cluster PostgreSQL 16")]
+    try_one = text[text.index("## Try one ticket"):text.index("### Install from a published release")]
+    prompt_block = try_one.split("```bash", 1)[1].split("```", 1)[0]
+    assert "for key in database-url admin-login; do" in prompt_block
+    assert "model-key" not in prompt_block
+    assert "export TF_MODEL_UPSTREAM=" not in release
+    assert "missing_setup=[tickets, code, model]" in text
+    assert "Model and Code in Admin" in release
+    assert "model-key" in release and "TF_MODEL_UPSTREAM" in release
+    assert "Optional `model-key`" in text[text.index("## Run it"):]
 
 
 def test_worker_guide_documents_base_contract_and_offline_recipes():

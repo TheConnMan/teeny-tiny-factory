@@ -47,6 +47,8 @@ spec:
     matchLabels: {app: factory}
   template:
     metadata:
+      annotations:
+        factory/config-hash: "__CONFIG_HASH__"
       labels: {app: factory}
     spec:
       serviceAccountName: factory
