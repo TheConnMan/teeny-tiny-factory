@@ -175,6 +175,11 @@ class Bitbucket:
         repo = self._repository()
         return self._norm_pr(self._call(repo.pullrequests.create, title, branch, base, description=body), repo, resolve_sha=True)
 
+    def update_pull(self, number, body):
+        self._raw_pull(number)
+        path = f"repositories/{self._ws}/{self._slug}/pullrequests/{number}"
+        return self._call(self._cloud.put, path, data={"description": body})
+
     def _raw_pull(self, number):
         if type(number) is not int or number < 1:
             raise ValueError("Expected a positive Bitbucket pull request number.")
