@@ -2396,12 +2396,13 @@ def test_shadow_records_would_auto_merge_and_human_decisions_across_interfaces(s
     a.action("merge", 7, {"sha": ticket["head_sha"]}, "alex")
     state = a.state()
     assert state["north_star"]["shadow_agreement_streak"] == 1
-    assert state["north_star"]["decisions_per_merged_pr"] == 3.0
+    assert state["north_star"]["decisions_per_merged_pr"] == 4.0
     with pool.connection() as c:
         rows = [(r["kind"], r["interface"], r["actor"]) for r in c.execute(
             "SELECT kind, interface, actor FROM decision_events ORDER BY id")]
     assert ("answer", "slack", "alex") in rows
     assert ("review", "github", "alex") in rows
+    assert ("review", "engine", "factory") in rows
     assert ("merge", "web", "alex") in rows
 
 
@@ -2695,6 +2696,83 @@ def test_followup_preserves_impact_floor_and_accumulates_run_history(system):
     assert len(t["run_history"]) == 2 and t["run_history"][0] == first_history
     assert t["run_history"][1]["run"] == 2 and t["run_history"][1]["impact"] == "high"
     assert t["run_history"][1]["verdict"] == "revise"
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+
+
+@pytest.mark.parametrize("mode", ["timeout", "error"])
+def test_failed_and_timed_out_runs_accumulate_spend_and_history(system, mode, monkeypatch):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(total_cost_usd=1.0, impact="medium", review={"verdict": "approve"})
+        a.save(c, ticket)
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.75 WHERE id=%s", (key[0],))
+    if mode == "timeout":
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET deadline=0 WHERE id=%s", (key[0],))
+    else:
+        def boom(*args, **kwargs):
+            raise ValueError("worker failed")
+        monkeypatch.setattr(a.cluster, "status", boom)
+    a.tick()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["status"] == "failed"
+    assert ticket["total_cost_usd"] == pytest.approx(1.75)
+    entry = ticket["run_history"][-1]
+    assert entry["run"] == 1 and entry["status"] == "failed"
+    assert entry["cost_usd"] == pytest.approx(0.75)
+    assert entry["impact"] == "medium" and entry["verdict"] == "approve"
+    assert entry["started_at"] and entry["ended_at"]
+
+
+@pytest.mark.parametrize("mode", ["timeout", "error"])
+def test_eval_failed_runs_accumulate_spend_and_history(system, mode, monkeypatch):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    case = a.eval_case({"ticket": 7, "prompt": "Do thing", "held_out_files": {}}, "alex")
+    suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": ""}],
+                          "spend_limit_usd": 1.0}, "alex")
+    n = suite["runs"][0]
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.4, deadline=0 WHERE id=%s", (key[0],))
+    if mode == "error":
+        def boom(*args, **kwargs):
+            raise ValueError("eval worker failed")
+        monkeypatch.setattr(a.cluster, "status", boom)
+    a.tick()
+    with a.store.lock(n) as c:
+        ticket = a.store.ticket(c, n)
+    assert ticket["status"] == "failed"
+    assert ticket["cost_usd"] == pytest.approx(0.4) and ticket["total_cost_usd"] == pytest.approx(0.4)
+    entry = ticket["run_history"][-1]
+    assert entry["run"] == 1 and entry["status"] == "failed" and entry["cost_usd"] == pytest.approx(0.4)
+    assert entry["started_at"] and entry["ended_at"]
+
+
+def test_internal_review_approve_and_revise_rates(system):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    finish_result(a, jobs, pool, {"README.md": encode("first\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    assert a.state()["north_star"]["review_revision_rate"] == 0.0
+    with pool.connection() as c:
+        rows = c.execute("SELECT kind, data FROM decision_events WHERE kind IN ('review', 'review_revision') ORDER BY id").fetchall()
+    assert [(r["kind"], r["data"]["pr_number"], r["data"]["review_id"]) for r in rows] == [("review", 9, key[0])]
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        a.queue(c, ticket, "alex", "Follow up", "work")
+        a.save(c, ticket)
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("second\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "revise", "findings": []})
     assert a.state()["north_star"]["review_revision_rate"] == 1.0
 
 

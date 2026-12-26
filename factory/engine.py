@@ -41,8 +41,7 @@ class Engine:
         self.defaults = dict(
             repo=self.repo, labels=[config.get("TF_LABEL", "teeny-tiny")],
             repair_ci=False, repair_conflicts=False, max_concurrent=3, spend_limit_usd=5,
-            auto_ci=True, auto_merge_level="off", check_timeout_s=600,
-            step_timeout_s=900, default_model=model,
+            auto_ci=True, auto_merge_level="off", check_timeout_s=600, step_timeout_s=900, default_model=model,
             people=[dict(github=name, chat="") for name in sorted(self.allowed)],
         )
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
@@ -417,9 +416,8 @@ class Engine:
             ctx = {}
         for key in ("prior_question", "prior_summary", "recent_messages"):
             t.pop(key, None)
-        prior = [x for x in (t.get("impact"), t.get("prior_impact")) if x in ("low", "medium", "high")]
+        prior = [x for x in (t.pop("prior_impact", None), t.get("impact")) if x in ("low", "medium", "high")]
         if t.get("pr_number") and prior: t["prior_impact"] = max(prior, key=("low", "medium", "high").index)
-        else: t.pop("prior_impact", None)
         for key in ("impact", "impact_reasons", "review"):
             t.pop(key, None)
         t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
@@ -454,8 +452,7 @@ class Engine:
         expected = (t.get("eval") or {}).get("expected_outcome") or "pr"
         ended = now()
         t.update(status=status, outcome_ok=status == expected, ended_at=ended, updated_at=ended,
-                 repo_check_passed=bool(result.get("repo_check_passed")),
-                 held_out_passed=bool(result.get("held_out_passed")),
+                 repo_check_passed=bool(result.get("repo_check_passed")), held_out_passed=bool(result.get("held_out_passed")),
                  changed_files=int(result.get("changed_files") or 0), changed_lines=int(result.get("changed_lines") or 0),
                  impact=result.get("impact"), review=result.get("review"), cost_usd=cost,
                  duration_s=max(0, ended - int(t.get("started_at") or ended)))
@@ -567,10 +564,8 @@ class Engine:
                 t = tickets.get(n, {})
                 ev = t.get("eval") or {}
                 review = t.get("review") if isinstance(t.get("review"), dict) else None
-                rows.append(dict(ev, number=n, ticket=n, status=t.get("status"),
-                                 outcome_ok=bool(t.get("outcome_ok")),
-                                 repo_check_passed=bool(t.get("repo_check_passed")),
-                                 held_out_passed=bool(t.get("held_out_passed")),
+                rows.append(dict(ev, number=n, ticket=n, status=t.get("status"), outcome_ok=bool(t.get("outcome_ok")),
+                                 repo_check_passed=bool(t.get("repo_check_passed")), held_out_passed=bool(t.get("held_out_passed")),
                                  impact=t.get("impact"), review=review, changed_files=t.get("changed_files", 0),
                                  changed_lines=t.get("changed_lines", 0), cost_usd=float(t.get("cost_usd") or 0),
                                  duration_s=float(t.get("duration_s") or 0)))
@@ -603,7 +598,8 @@ class Engine:
             with self.store.lock(n) as c:
                 if t := self.store.ticket(c, n):
                     self.store.save(c, dict(t, sync_error_count=int(t.get("sync_error_count") or 0) + 1))
-        except BlockingIOError: pass
+        except BlockingIOError:
+            pass
 
     def sync(self):
         started = time.time()
@@ -636,11 +632,10 @@ class Engine:
                 pull = pulls.get(n)
                 try:
                     self.refresh(issue, pull, settings, importing)
+                    if pull:
+                        refreshed.add(n)
                 except Exception as exc:
                     self._sync_error(n, exc)
-                    continue
-                if pull:
-                    refreshed.add(n)
             # Reconcile tracked pull requests that no longer match an active issue label.
             for row in self.store.pending_reviews(sync):
                 n = row["number"]
@@ -649,16 +644,14 @@ class Engine:
                 try:
                     with self.store.lock(n) as c:
                         ticket = self.store.ticket(c, n)
-                        number = ticket.get("pr_number") if ticket else None
-                        if not number or ticket["status"] not in ("pr_open", "waiting_ci", "merging"):
+                        if not ticket.get("pr_number") or ticket["status"] not in ("pr_open", "waiting_ci", "merging"):
                             continue
-                        project_pr(ticket, self.host.pr(number))
+                        project_pr(ticket, self.host.pr(ticket["pr_number"]))
                         if ticket["status"] in ("merged", "closed"):
                             ticket.pop("approval", None)
                         self.save(c, ticket)
                 except Exception as exc:
                     self._sync_error(n, exc)
-                    continue
             external = self.external
             external_visible = set()
             if external and self.ticket_source != "github":
@@ -672,7 +665,6 @@ class Engine:
                             self.refresh(issue, pulls.get(issue["number"]), settings, initial, external=external)
                         except Exception as exc:
                             self._sync_error(issue["number"], exc)
-                            continue
                 except RuntimeError:
                     self.store.put(sync, f"external_delayed:{src}", True)
                 else:
@@ -693,10 +685,6 @@ class Engine:
                 try:
                     if any(row["number"] == n for label in settings["labels"] for row in tracker.issues(label)):
                         continue
-                except Exception as exc:
-                    self._sync_error(n, exc)
-                    continue
-                try:
                     with self.store.lock(n) as c:
                         current = self.store.ticket(c, n)
                         if current.get("status") not in ("queued", "running") or current.get("pr_number"):
@@ -708,7 +696,6 @@ class Engine:
                         self.save(c, current)
                 except Exception as exc:
                     self._sync_error(n, exc)
-                    continue
             self._sync_reverts(sync)
             self.store.put(sync, "failures", 0)
             self.store.put(sync, "synced", started)
@@ -913,8 +900,7 @@ class Engine:
                         self._log(c, "auto_repair",
                                   f"auto_repair:{n}:{t.get('run', 0) + 1}:{kind}:{t.get('pr_number')}:{t.get('head_sha')}:{base_sha}",
                                   n, data=dict(run=t.get("run", 0) + 1, kind=kind, pr_number=t.get("pr_number"),
-                                               head_sha=t.get("head_sha"), base=base_sha,
-                                               base_ref=(pr.get("base") or {}).get("ref", "")))
+                                               head_sha=t.get("head_sha"), base=base_sha, base_ref=(pr.get("base") or {}).get("ref", "")))
             if pull and owned and pr.get("state") == "open" and not self.store.get("paused", c=c): self._auto_merge(c, t, pr, settings, reviews)
             t["last_comment"] = max([t.get("last_comment", 0)] + [r["id"] for r in comments + reviews + inline])
             self.save(c, t)
@@ -1002,21 +988,33 @@ class Engine:
     def keep_resume(self, t, job):
         checkpoint, meta = (job or {}).get("checkpoint"), (job or {}).get("meta")
         if isinstance(checkpoint, dict) and isinstance(meta, dict) and (checkpoint.get("index") or 0) > 0:
-            t["resume"] = dict(branch=meta.get("branch"), head=meta.get("head"),
-                               default_sha=meta.get("default_sha"), checkpoint=checkpoint)
+            t["resume"] = dict(branch=meta.get("branch"),
+                               head=meta.get("head"),
+                               default_sha=meta.get("default_sha"),
+                               checkpoint=checkpoint)
 
     def fail(self, c, t, reason):
-        if t.get("kind") == "eval":
-            job = self.store.job(c, t["number"])
-            self.store.cancel(c, t["number"])
-            self._complete_steps(t)
-            self._eval_fields(t, {}, "failed", job["spent"] if job else t.get("cost_usd"))
-            t["failure"] = reason
-            return
-        self.keep_resume(t, self.store.job(c, t["number"]))
+        job = self.store.job(c, t["number"])
         self.store.cancel(c, t["number"])
         self._complete_steps(t)
-        t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
+        if t.get("kind") == "eval":
+            self._eval_fields(t, {}, "failed", job["spent"] if job else t.get("cost_usd"))
+            t["failure"] = reason
+        else:
+            self.keep_resume(t, job)
+            t.update(status="failed", failure=reason, ended_at=now(), updated_at=now())
+        if job:
+            self._record_run(t, job, "failed")
+
+    def _record_run(self, t, job, status):
+        t["total_cost_usd"] = float(t.get("total_cost_usd") or 0) + float(job["spent"] or 0)
+        t["run_history"] = [*(t.get("run_history") or []), dict(run=t.get("run", 0),
+            status=status,
+            cost_usd=job["spent"],
+            impact=t.get("impact"),
+            verdict=r.get("verdict") if isinstance(r := t.get("review"), dict) else None,
+            started_at=t.get("started_at"),
+            ended_at=t.get("ended_at"))]
 
     def advance(self, c, t):
         n = t["number"]
@@ -1140,9 +1138,12 @@ class Engine:
         n = t["number"]
         status = result["status"]
         summary = safe(result.get("summary", ""))[:30000]
-        total_cost = float(t.get("total_cost_usd") or 0) + float(job["spent"] or 0)
-        t.update(summary=summary, cost_usd=job["spent"], total_cost_usd=total_cost, tested=result.get("tested", []),
-                 ended_at=now(), updated_at=now(), **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
+        t.update(summary=summary,
+                 cost_usd=job["spent"],
+                 tested=result.get("tested", []),
+                 ended_at=now(),
+                 updated_at=now(),
+                 **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
         if status == "pr" and t.get("prior_impact"):
             t["impact"] = max(t.get("impact") or "low", t["prior_impact"], key=("low", "medium", "high").index)
         if t.get("kind") == "eval":
@@ -1166,7 +1167,7 @@ class Engine:
                 raise
             project_pr(t, pr)
             t["published_sha"] = t["head_sha"]
-            if not t.get("first_published_sha"): t["first_published_sha"] = t["head_sha"]
+            t["first_published_sha"] = t.get("first_published_sha") or t["head_sha"]
             if followup and callable(getattr(self.host, "comment", None)):
                 self.host.comment(pr["number"], f"Updated in {t['head_sha']}.\n\n{summary}".strip(), f"<!-- tf:update:{t['head_sha']} -->")
             self._complete_steps(t, True)
@@ -1182,11 +1183,9 @@ class Engine:
         else:
             t.pop("resume", None)
         review = t.get("review") if isinstance(t.get("review"), dict) else None
-        if status == "pr" and t.get("kind") != "eval" and review and review.get("verdict") == "revise":
-            self._log(c, "review_revision", f"review_revision:internal:{n}:{job['id']}", n,
-                      data=dict(pr_number=t.get("pr_number"), review_id=job["id"], head_sha=t.get("head_sha")))
-        t["run_history"] = [*(t.get("run_history") or []), dict(
-            run=t.get("run", 0), status=status, cost_usd=job["spent"], impact=t.get("impact"),
-            verdict=review.get("verdict") if review else None, started_at=t.get("started_at"), ended_at=t.get("ended_at"))]
+        if status == "pr" and t.get("kind") != "eval" and review and review.get("verdict") in ("approve", "revise"):
+            kind = "review_revision" if review["verdict"] == "revise" else "review"
+            self._log(c, kind, f"{kind}:internal:{n}:{job['id']}", n, data=dict(pr_number=t.get("pr_number"), review_id=job["id"]))
+        self._record_run(t, job, status)
         self._log(c, status, f"run:{job['id']}:{status}", n, actor=t.get("started_by", ""), data=dict(status=status, outcome=status, impact=t.get("impact"), verdict=review.get("verdict") if review else None, spend=job["spent"], would_auto_merge=None))
         self.store.cancel(c, n)
