@@ -951,6 +951,45 @@ def test_run_trace_redacts_and_requires_member(web, tmp_path):
             conn.execute("DELETE FROM jobs WHERE ticket=88")
 
 
+def test_run_trace_prefers_run_history_metadata(web):
+    from factory.store import Store
+
+    _, node, _, pool, _ = web
+    Store(pool)
+    client = node()
+    login(client)
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM inbox WHERE number=89")
+        conn.execute("DELETE FROM logs WHERE ticket=89")
+        conn.execute("DELETE FROM jobs WHERE ticket=89")
+        conn.execute("INSERT INTO inbox(number,data) VALUES (89,%s::jsonb)", (json.dumps({
+            "number": 89, "title": "History", "body": "Fix", "status": "pr_open",
+            "run": 1, "ticket_url": "https://example.test/89", "started_by": "alex",
+            "created_at": 100, "updated_at": 300, "cost_usd": 9.0,
+            "impact": "high", "review": {"verdict": "approve", "findings": []},
+            "run_history": [{"run": 1, "status": "failed", "cost_usd": 1.25,
+                             "impact": "medium", "verdict": "revise",
+                             "started_at": 100, "ended_at": 200}],
+        }),))
+        job_id = conn.execute(
+            "INSERT INTO jobs(ticket,spent,result,source,grant_hash,task,meta) VALUES (89,0.5,%s::jsonb,%s,%s,%s::jsonb,%s::jsonb) RETURNING id",
+            (json.dumps({"status": "pr", "summary": "s", "files": {}, "impact": "high",
+                         "review": {"verdict": "approve", "findings": []}}),
+             b"s", "g", json.dumps({}), json.dumps({}))).fetchone()["id"]
+        conn.execute("INSERT INTO logs(ticket,run,at,kind,body) VALUES (89,%s,100,'run','go')", (job_id,))
+    try:
+        data = client.get("/api/runs/89/1/trace").json
+        assert data["status"] == "failed" and data["cost_usd"] == 1.25
+        assert data["impact"] == "medium" and data["review"] == {"verdict": "revise"}
+        assert data["ticket"]["status"] == "failed" and data["ticket"]["cost_usd"] == 1.25
+        assert data["ticket"]["impact"] == "medium" and data["ticket"]["review"] == {"verdict": "revise"}
+    finally:
+        with pool.connection() as conn:
+            conn.execute("DELETE FROM inbox WHERE number=89")
+            conn.execute("DELETE FROM logs WHERE ticket=89")
+            conn.execute("DELETE FROM jobs WHERE ticket=89")
+
+
 def test_eval_case_and_suite_roles_and_mcp(web, tmp_path):
     _, node, engine, pool, config = web
     (tmp_path / "api-tokens").write_text("adm:admin:tf_admin\nmem:member:tf_member\nview:viewer:tf_viewer\n")
