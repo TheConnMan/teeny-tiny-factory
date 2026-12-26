@@ -1,6 +1,6 @@
 import { $, $$, KEYS, S, STALE_REVISION_NOTE, TICKET_TABS, actionLabel, baseBranch, btn, buildCiMark,
-  changeCounts, ciEffective, cloneTicket, counts, displayGroup, extLink, findTicket, fmtClock, fmtCost,
-  fmtDuration, fmtFull, fmtTime, h, hasMergeConflict, hasOpenPr, icon, isActiveTicket, isFixingCi,
+  changeCounts, ciEffective, cloneTicket, counts, displayGroup, extLink, findTicket, fmtCost,
+  fmtDuration, fmtFull, fmtLiveDuration, fmtTime, h, hasMergeConflict, hasOpenPr, icon, isActiveTicket, isFixingCi,
   isMergeStatus, isMergingQueue, isViewer, liveStatus, md, mergeCanArm, mergeChecking, mergeShaReady,
   nowSec, placeName, postAction, refreshInbox, replaceKeeping, reviewedSha, safeUrl, sameText,
   setAttrIf, setIf, setSr, showToast, statusIcon, statusWord, storeGet, storeSet, stripAnsi,
@@ -13,11 +13,18 @@ export const applyWorkOpen = (n, run, open) => $$(`.work-line[data-ticket="${n}"
 });
 /* ---------- live steps and output panels ---------- */
 
-const stripRepoPrefix = (s) => String(s || '').replace(/\/work\/repo\//g, '').replace(/\/work\/repo$/g, '');
+const stripRepoPrefix = (s) => String(s || '')
+  .replace(/^cd\s+(?:\/tmp\/tf-worker-[^/\s]+\/repo|\/work\/repo)\s*&&\s*/, '')
+  .replace(/(?:\/tmp\/tf-worker-[^/\s]+\/repo|\/work\/repo)\/?/g, '');
 
 function sayStepText(raw) {
   const out = String(raw || '').trim();
-  return out && !/[.!?…]$/.test(out) ? out + '.' : out;
+  try {
+    const obj = JSON.parse(out.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    const text = obj && ['decision', 'outcome', 'verdict'].some((k) => k in obj)
+      && [obj.question, obj.reason, obj.summary, obj.verdict, obj.outcome, obj.decision].find((x) => typeof x === 'string' && x.trim()) || out;
+    return text && !/[.!?…]$/.test(text) ? text + '.' : text;
+  } catch { return out && !/[.!?…]$/.test(out) ? out + '.' : out; }
 }
 
 function stepActionText(ln) {
@@ -288,7 +295,7 @@ export const tickLive = () => {
   const now = nowSec();
   $$('[data-live-since]').forEach((el) => {
     const secs = Math.max(0, now - Number(el.dataset.liveSince));
-    el.textContent = el.dataset.liveClock ? fmtClock(secs)
+    el.textContent = el.dataset.liveClock ? fmtLiveDuration(secs)
       : el.dataset.liveLabel ? `${el.dataset.liveLabel} · ${fmtDuration(secs)}` : fmtDuration(secs);
   });
 };
@@ -445,7 +452,7 @@ function buildThread(t) {
   if (!rest.some((m) => m.who === 'agent' && Number(m.run) === Number(t.run) && stripStaleConflict(m.text || ''))) {
     const reason = t.status === 'no_pr' ? (t.summary || 'No pull request was needed for this ticket.') : '';
     const sumTxt = stripStaleConflict(t.summary || ((t.status === 'stopped' && t.failure) ? t.failure
-      : (t.status === 'queued' ? '' : (statusWord(t.status) + '.'))));
+      : ((t.status === 'queued' || t.status === 'running') ? '' : (statusWord(t.status) + '.'))));
     const parts = [];
     const showSum = t.status !== 'question' && sumTxt && !sameText(sumTxt, t.question)
       && !sameText(sumTxt, reason) && !(t.status === 'failed' && sameText(sumTxt, t.failure));

@@ -1607,3 +1607,29 @@ def test_eval_check_once_empty_command_fails_repo_and_held_out_grading(tmp_path)
     assert result["status"] == "pr"
     assert result["repo_check_passed"] is False
     assert result["held_out_passed"] is False
+
+
+def test_map_event_formats_decision_json_and_strips_worker_paths():
+    from factory import worker
+
+    for data, expected in [
+        ({"decision": "build", "summary": "plan ready", "plan": "edit"}, "plan ready"),
+        ({"decision": "question", "summary": "need clarity", "question": "Which port?"}, "Which port?"),
+        ({"decision": "no_pr", "reason": "already done"}, "already done"),
+        ({"outcome": "pr", "summary": "added new.txt"}, "added new.txt"),
+        ({"verdict": "revise", "summary": "Fix tests", "findings": []}, "Fix tests"),
+    ]:
+        texts = []
+        event = {"type": "text", "part": {"type": "text", "text": json.dumps(data)}}
+        assert worker._map_event(event, texts, {}) == ("say", expected)
+        assert json.loads(texts[0]) == data
+
+    for part, expected in [
+        ({"tool": "edit", "state": {"input": {"filePath": "/tmp/tf-worker-pt8xkuds/repo/factory/engine.py"}}},
+         ("edit", "Edited factory/engine.py")),
+        ({"tool": "read", "state": {"input": {"filePath": "/work/repo/web/static/detail.js"}}},
+         ("read", "Read web/static/detail.js")),
+        ({"tool": "bash", "state": {"input": {"command": "cd /tmp/tf-worker-pt8xkuds/repo && pytest -q"}}},
+         ("run", "Ran pytest -q")),
+    ]:
+        assert worker._map_event({"type": "tool_use", "part": part}, [], {}) == expected

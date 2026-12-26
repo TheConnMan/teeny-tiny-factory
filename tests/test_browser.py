@@ -688,7 +688,9 @@ def test_sidebar_running_rows_show_live_clock(system, tmp_path):
                 age = row.locator(".row-age")
                 expect(age).to_have_attribute("data-live-clock", "1")
                 expect(age).to_have_attribute("data-live-since", str(since))
-                expect(age).to_have_text(re.compile(r"^\d+:\d{2}$"))
+                expect(age).to_have_text(re.compile(r"^\d+[smh]$"))
+                if number == 89:
+                    expect(age).to_have_text(re.compile(r"^\d+s$"))
 
             page.locator('[data-shelf-toggle="done"]').click()
             for number, age_text in ((90, "3m"), (91, "6m")):
@@ -2410,6 +2412,48 @@ def test_running_ticket_steps_start_collapsed_and_stay_open_across_live_updates(
             expect(fresh).to_contain_text("Working")
             expect(fresh.locator(".work-toggle")).to_have_attribute("aria-expanded", "false")
             expect(fresh.locator(".work-body")).to_be_hidden()
+            assert not errors
+        finally:
+            browser.close()
+
+
+def test_running_ticket_steps_strip_paths_and_format_decision_json(system, tmp_path):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 74, "title": "Clean live steps", "status": "running", "updated_at": now},
+    ])
+    save_ticket(node, 74, run=1, started_at=now - 30)
+    with pool.connection() as conn:
+        for offset, kind, body in (
+            (0, "say", json.dumps({"decision": "question", "summary": "Need choice", "question": "Which port?"})),
+            (1, "say", json.dumps({"verdict": "revise", "summary": "Fix tests", "findings": []})),
+            (2, "edit", "Edited /tmp/tf-worker-pt8xkuds/repo/factory/engine.py"),
+            (3, "read", "Read /tmp/tf-worker-pt8xkuds/repo/web/static/detail.js"),
+            (4, "run", "Ran cd /tmp/tf-worker-pt8xkuds/repo && pytest -q"),
+        ):
+            conn.execute(
+                "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                (74, 1, now - 20 + offset, kind, body),
+            )
+    errors = []
+    with serve(node, pool, tmp_path) as origin, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = login(browser, origin, "alex", 1280, errors)
+            page.goto(origin + "/t/74")
+            expect(page.locator(".thread-msg.is-agent")).to_have_count(0)
+            line = page.locator('.work-line[data-ticket="74"]')
+            line.locator(".work-toggle").click()
+            steps = line.locator(".live-steps")
+            expect(steps).to_contain_text("Which port?")
+            expect(steps).to_contain_text("Fix tests")
+            expect(steps).not_to_contain_text('"decision"')
+            expect(steps).not_to_contain_text("tf-worker")
+            expect(steps).to_contain_text("factory/engine.py")
+            expect(steps).to_contain_text("web/static/detail.js")
+            expect(steps).to_contain_text("Ran pytest -q")
             assert not errors
         finally:
             browser.close()
